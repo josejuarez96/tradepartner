@@ -40,7 +40,10 @@ def stored_lists(directory: Path) -> list[PickList]:
     """Every stored list in order, after checking the hash chain."""
     prev, out = "", []
     for row in _rows(directory / LISTS):
-        body = {k: row[k] for k in ("list_date", "known_at", "picks", "model", "prompt_version")}
+        keys = ("list_date", "known_at", "picks", "model", "prompt_version")
+        if "model" not in row:
+            raise RecordError("an old-format list row (no model); start a fresh data directory")
+        body = {k: row[k] for k in keys}
         if row["prev"] != prev or row["hash"] != _digest(prev, body):
             raise RecordError("the list record does not verify (edited or reordered)")
         prev = str(row["hash"])

@@ -151,8 +151,13 @@ def validate(
             out.append(f"{p.ticker}: illiquid (median dollar volume {f.median_dollar_volume})")
     if total > risk.max_gross_exposure + cfg.weight_tolerance:
         out.append(f"weights sum {total:.4f} over {risk.max_gross_exposure}")
-    if picks.list_date != last_session_of_week(*picks.list_date.isocalendar()[:2]):
-        out.append("the list must be dated the last session of its week")
+    try:
+        last = last_session_of_week(*picks.list_date.isocalendar()[:2])
+    except ValueError:
+        out.append("the list date is outside the trading calendar")
+    else:
+        if picks.list_date != last:
+            out.append("the list must be dated the last session of its week")
     if order_session <= picks.list_date:
         out.append("orders must go on a session after the list date")
     return out

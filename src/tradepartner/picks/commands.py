@@ -32,6 +32,11 @@ from tradepartner.store.journal import open_window
 BrokerFactory = Callable[[Settings, Callable[[], datetime], str], Broker]
 
 
+def picks_dir(s: Settings, cfg: PicksConfig) -> Path:
+    """The records directory: `data_dir` under the store's folder unless it is absolute."""
+    return Path(s.store.path).parent / cfg.data_dir
+
+
 def _fail(message: str) -> typer.Exit:
     typer.echo(message, err=True)
     return typer.Exit(1)
@@ -102,15 +107,20 @@ def add_picks_commands(
 
     def _run(file: Path, dry_run: bool) -> None:
         s, cfg, risk, now = settings(), PicksConfig(), RiskConfig(), clock()
-        directory = Path(cfg.data_dir)
+        directory = picks_dir(s, cfg)
         try:
             picks = parse_pick_file(file.read_text(encoding="utf-8"))
         except (OSError, ValueError) as err:
             raise _fail(f"bad pick file: {err}") from None
-        session = next_session(picks.list_date)
-        if now < session_close(picks.list_date):
+        try:
+            session = next_session(picks.list_date)
+            closed = session_close(picks.list_date)
+            session_end = session_close(session)
+        except ValueError as err:
+            raise _fail(f"bad list date: {err}") from None
+        if now < closed:
             raise _fail("the list is dated before its Friday close has passed")
-        if now >= session_close(session):
+        if now >= session_end:
             raise _fail(f"session {session} is over; this list is stale")
         if not Path(s.store.path).exists():
             raise _fail(f"no store at {s.store.path}")
@@ -180,7 +190,7 @@ def add_picks_commands(
     def report() -> None:
         """Book against the same cash in the benchmark, with each one's max drawdown."""
         s, cfg, now = settings(), PicksConfig(), clock()
-        directory = Path(cfg.data_dir)
+        directory = picks_dir(s, cfg)
         b = broker(s, clock, cfg.book_id)
         record.note_equity(directory, now, b.account().equity)
         snaps = record.equity_snapshots(directory)

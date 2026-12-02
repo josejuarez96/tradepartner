@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import ast
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from tradepartner.adapters.broker import Asset, Side
 from tradepartner.adapters.fake_broker import FakeBroker
-from tradepartner.config import RiskConfig
+from tradepartner.config import RiskConfig, Settings
 from tradepartner.picks import record
 from tradepartner.picks.commands import send_orders
 from tradepartner.picks.rules import (
@@ -203,3 +203,63 @@ def test_opened_is_per_book(tmp_path: Path) -> None:
     record.note_opened(tmp_path, "daily", "AAA", NOW)
     assert record.opened_tickers(tmp_path, "daily") == {"AAA"}
     assert record.opened_tickers(tmp_path, "other") == set()
+
+
+def _store_with_bars(settings: Settings, tickers: list[str]) -> None:
+    import duckdb
+
+    from tradepartner.store.schema import init_schema
+
+    path = settings.store.path
+    sessions = [date(2026, 11, 6) + timedelta(days=i) for i in range(29)]
+    sessions = [d for d in sessions if d.weekday() < 5]
+    with duckdb.connect(path) as conn:
+        init_schema(conn)
+        for t in tickers:
+            conn.execute(
+                "INSERT INTO listings (security_id, ticker, exchange, valid_from, known_at, "
+                "ingested_at, source, provenance) "
+                "VALUES (?, ?, 'NYSE', '2020-01-01', ?, ?, 'x', 'snapshot')",
+                [t, t, datetime(2020, 1, 1, tzinfo=UTC), datetime(2020, 1, 1, tzinfo=UTC)],
+            )
+            for d in sessions:
+                at = datetime(d.year, d.month, d.day, 21, 30, tzinfo=UTC)
+                conn.execute(
+                    "INSERT INTO prices_daily (security_id, session, open, high, low, close, "
+                    "volume, "
+                    "known_at, ingested_at, source, provenance) "
+                    "VALUES (?, ?, 50, 51, 49, 50, 1000000, ?, ?, 'x', 'bar')",
+                    [t, d, at, at],
+                )
+
+
+def test_run_end_to_end(settings: Settings, tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    from tradepartner import cli
+
+    _store_with_bars(settings, ["AAA"])
+    broker = FakeBroker(
+        clock=lambda: NOW,
+        price_of=lambda s: 50.0,
+        auto_fill=False,
+        assets=FakeBroker.active_assets("AAA"),
+        paper=True,
+    )
+    app = cli.make_app(
+        settings=lambda: settings,
+        clock=lambda: NOW,
+        broker=lambda s, c, b: broker,
+    )
+    f = tmp_path / "list.txt"
+    f.write_text(listing("AAA,0.05,x"))
+    run = ["picks", "run", "--file", str(f)]
+    dry = CliRunner().invoke(app, run)
+    assert dry.exit_code == 0, dry.output
+    assert "would buy AAA" in dry.output and broker.open_orders() == []
+    assert not (tmp_path / "data" / "picks" / record.LISTS).exists()
+    sent = CliRunner().invoke(app, [*run, "--no-dry-run"])
+    assert sent.exit_code == 0 and "sent buy AAA" in sent.output, sent.output
+    again = CliRunner().invoke(app, [*run, "--no-dry-run"])
+    assert "already sent" in again.output and len(broker.open_orders()) == 1
+    assert len(record.stored_lists(tmp_path / "data" / "picks")) == 1
