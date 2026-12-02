@@ -29,6 +29,7 @@ from test_ingest import (
 
 from tradepartner.adapters.filings import FilingIndexEntry, SecFormFiling
 from tradepartner.adapters.fixture_filings import FixtureFilingSource
+from tradepartner.adapters.stamp_repair import ManifestRow
 from tradepartner.config import Settings
 from tradepartner.ingest import FAILED, OK
 
@@ -92,10 +93,11 @@ def _second_day_facts() -> list[FactRecord]:
     ]
 
 
-def _failing(**kwargs: Any) -> _Failing:
+def _failing(extra_index: list[FilingIndexEntry] | None = None, **kwargs: Any) -> _Failing:
     base = _filings(
         extra_index=[
             FilingIndexEntry(ACME, "Acme Corp", "10-Q", BAD_ACCESSION, _at(2019, 5, 1)),
+            *(extra_index or []),
         ],
         **kwargs,
     )
@@ -253,3 +255,41 @@ def test_a_quarantined_earlier_failure_is_not_fenced_again(
     assert run.status == OK
     assert "edgar_fenced: 0 ciks" in run.message
     assert _facts_by_cik(read)[ACME] == before[ACME] + 1
+
+
+def test_a_combined_filing_fences_every_cik_it_is_listed_under(
+    settings: Settings, read: Callable[[str], list[tuple[Any, ...]]]
+) -> None:
+    """Greptile P1: one accession listed under two issuer CIKs fences both."""
+    _seed(settings)
+    before = _facts_by_cik(read)
+    source = _failing(
+        extra_facts=_second_day_facts(),
+        extra_index=[FilingIndexEntry(DUAL, "Dual Corp", "10-Q", BAD_ACCESSION, _at(2019, 5, 1))],
+    )
+    run = _run(settings, filings=source, source="edgar", now=LATER).runs[0]
+    assert run.status == OK
+    assert "edgar_fenced: 2 ciks, 1 accessions" in run.message
+    assert _facts_by_cik(read) == before  # neither issuer got the new fact
+
+
+def test_a_restamp_run_does_not_move_a_fenced_ciks_stamps(
+    settings: Settings, read: Callable[[str], list[tuple[Any, ...]]]
+) -> None:
+    """Greptile P1: the fence applies before the repair, so a restamp change for a
+    fenced CIK is dropped and its rows keep `known_at` and `ingested_at`."""
+    _seed(settings)
+    query = f"SELECT known_at, ingested_at, * FROM facts WHERE {_OF_ACME['facts']} ORDER BY ALL"
+    stored = read(query)
+    change = ManifestRow(
+        ACME,
+        f"{ACME}-19-000001",
+        _at(2019, 3, 1),
+        _at(2019, 3, 1) + timedelta(hours=1),
+        "sgml",
+        "test",
+    )
+    source = _failing()
+    run = _run(settings, filings=source, source="edgar", now=LATER, restamp=[change]).runs[0]
+    assert run.status == OK and "edgar_fenced: 1 ciks" in run.message
+    assert read(query) == stored

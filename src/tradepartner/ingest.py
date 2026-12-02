@@ -3541,6 +3541,15 @@ def statement_backfill_session(
     return IngestResult((final,))
 
 
+def _without_fenced(
+    changes: Sequence[ManifestRow], fenced: Container[str], delistings: Iterable[DelistingFiling]
+) -> list[ManifestRow]:
+    """The restamp `changes` that touch no fenced CIK (#3550): neither the change's
+    own CIK nor, for a Form 25 / 25-NSE accession, that filing's subject."""
+    subject = {d.accession: d.cik for d in delistings}
+    return [c for c in changes if c.cik not in fenced and subject.get(c.accession) not in fenced]
+
+
 def _fence_set(recorded: _Recorded) -> tuple[frozenset[str], int, int]:
     """The CIKs to fence, how many accessions failed this run, and how many of
     those map to no CIK (#3550). Only this run's pending failures and filename
@@ -3549,10 +3558,11 @@ def _fence_set(recorded: _Recorded) -> tuple[frozenset[str], int, int]:
     source = _unwrap(recorded)
     pending: Mapping[str, Any] = getattr(source, "_pending_failures", {})
     fetch_failed = set(getattr(source, "filename_fetch_failed_ciks", ()))
-    by_accession = (
-        {entry.accession: entry.cik for entry in recorded.filing_index(None)} if pending else {}
-    )
-    mapped = {by_accession[a] for a in pending if a in by_accession}
+    # A combined filing is listed under several issuer CIKs: every one is fenced.
+    by_accession: dict[str, set[str]] = defaultdict(set)
+    for entry in recorded.filing_index(None) if pending else ():
+        by_accession[entry.accession].add(entry.cik)
+    mapped = {cik for a in pending for cik in by_accession.get(a, ())}
     unmapped = sum(1 for a in pending if a not in by_accession)
     return frozenset(mapped | fetch_failed), len(pending), unmapped
 
@@ -4866,8 +4876,15 @@ def _ingest_filings(
         renames=stored_rename_changes(conn, now, touched_ciks),
     )
     record_snapshot_sightings(conn, recorded.companies_snapshot(), now, master.listings)
+    # #3550: the CIKs of this run's failed filings, fenced by `_prefetch`: their
+    # stored rows stay as stored and nothing new is written for them. Decided before
+    # the repair below, so a restamp cannot move a fenced CIK's stamps either.
+    fence_pass = filings if isinstance(filings, _Recorded) else recorded
+    fenced = fence_pass.fenced
     restamped = ""
     if restamp is not None:
+        if fenced:
+            restamp = _without_fenced(restamp, fenced, recorded.delistings())
         # The moves are an ingest of their own, one tick before the day's
         # rows: at `now` itself a moved fact accession would be part of this
         # run's ingest (`facts_as_of`'s latest-ingest rule), so a revision of
@@ -4889,10 +4906,6 @@ def _ingest_filings(
         }
     else:
         skipped = frozenset()
-    # #3550: the CIKs of this run's failed filings, fenced by `_prefetch`: their
-    # stored rows stay as stored and nothing new is written for them.
-    fence_pass = filings if isinstance(filings, _Recorded) else recorded
-    fenced = fence_pass.fenced
     if fenced:
         skipped = frozenset(skipped) | {
             row["security_id"] for row in master.securities if row["cik"] in fenced
