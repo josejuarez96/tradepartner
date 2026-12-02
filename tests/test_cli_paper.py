@@ -2927,6 +2927,8 @@ def test_paper_shakedown_prints_seven_lines_and_fails_on_an_empty_journal(
         failures: tuple[str, ...] = ()
 
     monkeypatch.setattr(paper_shakedown, "health_report", lambda conn, t, s: _Healthy())
+    # the span is stamped by the registry's clock: freeze it before the CLI's clock (#3761)
+    monkeypatch.setattr(registry, "utc_now", lambda: datetime(2026, 12, 1, 13, tzinfo=UTC))
     with open_for_write(_settings()) as conn:
         registry.record_decision(
             conn,
