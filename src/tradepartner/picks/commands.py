@@ -210,6 +210,8 @@ def add_picks_commands(
             opens, closes, divs = load_series(conn, sorted(names), plan[0].session, now)
             days = sorted(set().union(*(set(v) for v in closes.values())))
             days = [d for d in days if d >= plan[0].session]
+            if not days:
+                raise _fail("no stored closes from the first entry session; ingest first")
             universes = (
                 {rb.session: eligible(conn, previous_session(rb.session), now, cfg) for rb in plan}
                 if cfg.control_draws
