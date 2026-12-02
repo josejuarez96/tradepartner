@@ -43,7 +43,7 @@ class PicksConfig(BaseSettings):
     weeks: int = Field(default=26, gt=0)
     benchmarks: tuple[str, ...] = ("SPY", "QQQ")
     start_cash: float = Field(default=100_000.0, gt=0)
-    cost_bp: float = Field(default=5.0, ge=0)
+    cost_bp: float = Field(default=10.0, ge=0)
     control_draws: int = Field(default=200, ge=0)
     control_seed: int = 0
     data_dir: str = "data/picks"

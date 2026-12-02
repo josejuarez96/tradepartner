@@ -22,6 +22,7 @@ from tradepartner.picks.rules import (
     validate,
 )
 from tradepartner.picks.score import (
+    Market,
     Rebalance,
     beta,
     draw_paths,
@@ -180,17 +181,58 @@ def test_stops_after_the_weeks(tmp_path: Path) -> None:
         record.store_list(tmp_path, later, NOW, 1)
 
 
+D = [date(2026, 12, 7), date(2026, 12, 8), date(2026, 12, 9), date(2026, 12, 10)]
+
+
+def _mkt(
+    opens: dict[date, float],
+    closes: dict[date, float],
+    *,
+    divs: dict[date, float] | None = None,
+    splits: dict[date, float] | None = None,
+    delisted: tuple[date, bool] | None = None,
+) -> Market:
+    return Market(
+        {"A": opens},
+        {"A": closes},
+        {"A": divs or {}},
+        {"A": splits or {}},
+        {"A": delisted} if delisted else {},
+    )
+
+
 def test_simulate_costs_dividends_turnover() -> None:
-    d = [date(2026, 12, 7), date(2026, 12, 8), date(2026, 12, 9)]
-    opens = {"A": {d[0]: 100.0, d[1]: 100.0, d[2]: 100.0}}
-    closes = {"A": {d[0]: 100.0, d[1]: 110.0, d[2]: 99.0}}
-    divs = {"A": {d[1]: 1.0}}
-    out = simulate([Rebalance(d[0], {"A": 1.0})], opens, closes, divs, d, 1000.0, 10.0)
+    m = _mkt(
+        dict.fromkeys(D[:3], 100.0),
+        dict(zip(D[:3], [100.0, 110.0, 99.0], strict=True)),
+        divs={D[1]: 1.0},
+    )
+    out = simulate([Rebalance(D[0], {"A": 1.0})], m, D[:3], 1000.0, 10.0)
     assert out.turnover == [pytest.approx(0.4995)]
     shares = 1000.0 * (1 - 0.001) / 100.0  # room left for the 10 bp cost
     spare = 1000.0 - shares * 100.0 - shares * 100.0 * 0.001
-    assert out.equity[d[0]] == pytest.approx(shares * 100.0 + spare)
-    assert out.equity[d[1]] == pytest.approx(shares * 110.0 + shares * 1.0 + spare)
+    assert out.equity[D[0]] == pytest.approx(shares * 100.0 + spare)
+    assert out.equity[D[1]] == pytest.approx(shares * 110.0 + shares * 1.0 + spare)
+
+
+def test_a_split_does_not_change_the_value() -> None:
+    m = _mkt({D[0]: 100.0, D[1]: 50.0}, {D[0]: 100.0, D[1]: 50.0}, splits={D[1]: 2.0})
+    out = simulate([Rebalance(D[0], {"A": 1.0})], m, D[:2], 1000.0, 0.0)
+    assert out.equity[D[1]] == pytest.approx(out.equity[D[0]])
+
+
+def test_a_missing_price_is_carried_and_flagged() -> None:
+    m = _mkt({D[0]: 100.0}, {D[0]: 100.0, D[2]: 100.0})
+    out = simulate([Rebalance(D[0], {"A": 1.0})], m, D[:3], 1000.0, 0.0)
+    assert out.equity[D[1]] == pytest.approx(1000.0) and out.carried == {"A": 1}
+
+
+def test_delisting_closes_out_at_last_close_or_zero_for_bankruptcy() -> None:
+    bars = {D[0]: 100.0, D[1]: 120.0}
+    for bankrupt, final in ((False, 1200.0), (True, 0.0)):
+        m = _mkt(bars, bars, delisted=(D[2], bankrupt))
+        out = simulate([Rebalance(D[0], {"A": 1.0})], m, D[:4], 1000.0, 0.0)
+        assert out.equity[D[3]] == pytest.approx(final) and out.delisted == {"A": D[2]}
 
 
 def test_drawdown_beta_percentile() -> None:

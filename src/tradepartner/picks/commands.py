@@ -26,6 +26,7 @@ from tradepartner.picks.rules import (
     validate,
 )
 from tradepartner.picks.score import (
+    Market,
     Rebalance,
     Scored,
     beta,
@@ -207,8 +208,8 @@ def add_picks_commands(
         ]
         with duckdb.connect(s.store.path, read_only=True) as conn:
             names = {t for rb in plan for t in rb.weights} | set(cfg.benchmarks)
-            opens, closes, divs = load_series(conn, sorted(names), plan[0].session, now)
-            days = sorted(set().union(*(set(v) for v in closes.values())))
+            market = load_series(conn, sorted(names), plan[0].session, now)
+            days = sorted(set().union(*(set(v) for v in market.closes.values())))
             days = [d for d in days if d >= plan[0].session]
             if not days:
                 raise _fail("no stored closes from the first entry session; ingest first")
@@ -220,11 +221,17 @@ def add_picks_commands(
             paths = draw_paths(plan, universes, cfg.control_draws, cfg.control_seed)
             extra = sorted({t for path in paths for rb in path for t in rb.weights} - names)
             if extra:
-                o2, c2, d2 = load_series(conn, extra, plan[0].session, now)
-                opens, closes, divs = {**opens, **o2}, {**closes, **c2}, {**divs, **d2}
+                more = load_series(conn, extra, plan[0].session, now)
+                market = Market(
+                    {**market.opens, **more.opens},
+                    {**market.closes, **more.closes},
+                    {**market.dividends, **more.dividends},
+                    {**market.splits, **more.splits},
+                    {**market.delisted, **more.delisted},
+                )
 
         def run(p: list[Rebalance]) -> Scored:
-            return simulate(p, opens, closes, divs, days, cfg.start_cash, cfg.cost_bp)
+            return simulate(p, market, days, cfg.start_cash, cfg.cost_bp)
 
         book = run(plan)
         typer.echo(
@@ -232,18 +239,22 @@ def add_picks_commands(
             f"{cfg.cost_bp:g} bp per traded dollar; models: {sorted({x.model for x in lists})}"
         )
         typer.echo(_line("book", book.equity, cfg.start_cash))
-        market: dict[date, float] = {}
+        for t, n in sorted(book.carried.items()):
+            typer.echo(f"  flag: {t} had no price on {n} day(s); carried at its last close")
+        for t, d in sorted(book.delisted.items()):
+            typer.echo(f"  flag: {t} delisted, closed out on {d} (no recovery value in the store)")
+        spy_returns: dict[date, float] = {}
         for name in cfg.benchmarks:
-            if name not in closes or plan[0].session not in opens.get(name, {}):
+            if name not in market.closes or plan[0].session not in market.opens.get(name, {}):
                 typer.echo(f"{name}: no open on {plan[0].session}; ingest first")
                 continue
             bench = run([Rebalance(plan[0].session, {name: 1.0})])
             typer.echo(_line(name, bench.equity, cfg.start_cash))
             if name == cfg.benchmarks[0]:
-                market = daily_returns(bench.equity)
+                spy_returns = daily_returns(bench.equity)
         mine = daily_returns(book.equity)
-        shared = sorted(set(mine) & set(market))
-        b = beta([mine[d] for d in shared], [market[d] for d in shared])
+        shared = sorted(set(mine) & set(spy_returns))
+        b = beta([mine[d] for d in shared], [spy_returns[d] for d in shared])
         typer.echo(f"beta to {cfg.benchmarks[0]}: {'n/a' if b is None else f'{b:.2f}'}")
         if book.turnover:
             mean_turnover = sum(book.turnover) / len(book.turnover)
@@ -259,14 +270,14 @@ def add_picks_commands(
 
 def load_series(
     conn: duckdb.DuckDBPyConnection, tickers: list[str], since: date, now: datetime
-) -> tuple[
-    dict[str, dict[date, float]], dict[str, dict[date, float]], dict[str, dict[date, float]]
-]:
-    """(opens, closes, cash dividends) per ticker from `since`, as known at `now`. A ticker
-    with several listings uses the one with the newest bar. Raw prices, as stored."""
+) -> Market:
+    """Raw opens and closes, cash dividends, splits and delistings per ticker from `since`,
+    as known at `now`. A ticker with several listings uses the one with the newest bar."""
     opens: dict[str, dict[date, float]] = {}
     closes: dict[str, dict[date, float]] = {}
     divs: dict[str, dict[date, float]] = {}
+    splits: dict[str, dict[date, float]] = {}
+    delisted: dict[str, tuple[date, bool]] = {}
     for t in tickers:
         best: tuple[date, str] | None = None
         ids = conn.execute(
@@ -291,16 +302,28 @@ def load_series(
         ).fetchall()
         opens[t] = {d: o for d, o, _ in bars}
         closes[t] = {d: c for d, _, c in bars}
-        divs[t] = dict(
-            conn.execute(
-                "SELECT ex_date, ratio_or_amount FROM corporate_actions WHERE security_id = ? "
-                "AND action_type = 'dividend' AND NOT cancelled AND known_at <= ? "
-                "AND ex_date >= ? QUALIFY row_number() OVER (PARTITION BY source_action_id, "
-                "ex_date ORDER BY known_at DESC) = 1",
-                [sid, now, since],
-            ).fetchall()
-        )
-    return opens, closes, divs
+        for kind, into in (("dividend", divs), ("split", splits)):
+            into[t] = dict(
+                conn.execute(
+                    "SELECT ex_date, ratio_or_amount FROM corporate_actions "
+                    "WHERE security_id = ? AND action_type = ? AND NOT cancelled "
+                    "AND known_at <= ? AND ex_date >= ? QUALIFY row_number() OVER "
+                    "(PARTITION BY source_action_id, ex_date ORDER BY known_at DESC) = 1",
+                    [sid, kind, now, since],
+                ).fetchall()
+            )
+        end = conn.execute(
+            "SELECT d.effective_on, "
+            "coalesce(bool_or(r.reason = 'bankruptcy'), FALSE) FROM delistings d "
+            "LEFT JOIN delisting_reasons r ON r.security_id = d.security_id "
+            "AND r.delisting_form = d.form AND r.delisting_filed_at = d.filed_at "
+            "AND r.known_at <= ? WHERE d.security_id = ? AND d.known_at <= ? "
+            "GROUP BY d.effective_on ORDER BY d.effective_on LIMIT 1",
+            [now, sid, now],
+        ).fetchone()
+        if end is not None:
+            delisted[t] = (end[0], bool(end[1]))
+    return Market(opens, closes, divs, splits, delisted)
 
 
 def eligible(
@@ -322,7 +345,16 @@ def eligible(
         "WHERE a.last = ? AND a.close > ? AND a.dv >= ?",
         [now, on, cfg.liquidity_window, now, on, cfg.min_price, cfg.min_median_dollar_volume],
     ).fetchall()
-    return sorted(r[0] for r in rows)
+    tickers = {r[0] for r in rows}
+    from tradepartner.universe import _assets_snapshot_known, _tradable_symbols
+
+    at = session_close(on)
+    if _assets_snapshot_known(conn, at):  # the book's tradable rule, where the store has it
+        from tradepartner.adapters.alpaca_prices import alpaca_symbol
+
+        ok = _tradable_symbols(conn, at)
+        tickers = {t for t in tickers if alpaca_symbol(t) in ok}
+    return sorted(tickers)
 
 
 def _line(name: str, equity: dict[date, float], start_cash: float) -> str:

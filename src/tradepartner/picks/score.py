@@ -4,7 +4,10 @@ The same engine scores the book, each benchmark and each random control path, so
 share one basis: entries at the official open of the session after a list, exits and
 rebalances at that open too, a cost haircut in bp on every traded dollar, cash dividends
 credited to the holder on the ex-date (held as cash, not reinvested), marks at the close.
-Splits are not handled. A name with no open on an entry day is skipped (stays cash).
+A split multiplies the held shares by its ratio on the ex-date. A held name with no close
+on a day is carried at its last close and flagged; one the store records as delisted is
+closed out at its effective date (zero for a bankruptcy, else the last close: the store
+holds no recovery value). A name with no open on an entry day is skipped (stays cash).
 """
 
 from __future__ import annotations
@@ -28,18 +31,32 @@ class Rebalance:
 
 
 @dataclass(frozen=True)
+class Market:
+    """Stored prices by ticker: raw opens and closes, cash dividends per share and split
+    ratios (new shares per old) by ex-date, and delistings as ticker -> (effective date,
+    whether it was a bankruptcy)."""
+
+    opens: Series
+    closes: Series
+    dividends: Series
+    splits: Series
+    delisted: Mapping[str, tuple[date, bool]]
+
+
+@dataclass(frozen=True)
 class Scored:
-    """The daily close equity and each rebalance's one-way turnover (share of equity)."""
+    """The daily close equity, each rebalance's one-way turnover (share of equity), and
+    the held names carried without a price: ticker -> days carried."""
 
     equity: dict[date, float]
     turnover: list[float]
+    carried: dict[str, int]
+    delisted: dict[str, date]
 
 
 def simulate(
     plan: Sequence[Rebalance],
-    opens: Series,
-    closes: Series,
-    dividends: Series,
+    market: Market,
     days: Sequence[date],
     start_cash: float,
     cost_bp: float,
@@ -51,10 +68,22 @@ def simulate(
     by_day = {r.session: r for r in plan}
     equity: dict[date, float] = {}
     turnover: list[float] = []
+    carried: dict[str, int] = {}
+    gone: dict[str, date] = {}
+    opens, closes = market.opens, market.closes
     started = False
     for day in days:
-        for t, qty in shares.items():
-            cash += qty * dividends.get(t, {}).get(day, 0.0)
+        for t in list(shares):
+            ratio = market.splits.get(t, {}).get(day)
+            if ratio:
+                shares[t] *= ratio
+                last[t] = last.get(t, 0.0) / ratio
+            cash += shares[t] * market.dividends.get(t, {}).get(day, 0.0)
+            end = market.delisted.get(t)
+            if end is not None and day >= end[0] and day not in closes.get(t, {}):
+                cash += 0.0 if end[1] else shares[t] * last.get(t, 0.0)
+                del shares[t]
+                gone[t] = day
         if day in by_day:
             started = True
             wanted = by_day[day].weights
@@ -68,14 +97,19 @@ def simulate(
                 traded += abs(delta)
                 cash -= delta
             cash -= traded * cost_bp / 1e4
+            for t in new:
+                if t not in shares:
+                    last[t] = px[t]
             shares = new
             turnover.append(traded / 2 / eq if eq else 0.0)
         for t in shares:
             if day in closes.get(t, {}):
                 last[t] = closes[t][day]
+            else:
+                carried[t] = carried.get(t, 0) + 1
         if started:
             equity[day] = cash + sum(q * last.get(t, 0.0) for t, q in shares.items())
-    return Scored(equity, turnover)
+    return Scored(equity, turnover, carried, gone)
 
 
 def max_drawdown(values: Sequence[float]) -> float:
