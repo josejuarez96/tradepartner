@@ -100,6 +100,7 @@ def test_store_defaults() -> None:
     assert s.store.lock_retry_seconds == 60
     assert s.store.pre_migration_backups_to_keep == 2
     assert s.store.backup_disk_margin_bytes == 1_000_000_000
+    assert s.store.orphan_backup_min_age_hours == 24
 
 
 def test_pre_migration_backup_config_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -111,6 +112,8 @@ def test_pre_migration_backup_config_bounds(monkeypatch: pytest.MonkeyPatch) -> 
         Settings(_env_file=None, store={"pre_migration_backups_to_keep": 0})
     with pytest.raises(ValidationError):
         Settings(_env_file=None, store={"backup_disk_margin_bytes": -1})
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, store={"orphan_backup_min_age_hours": 0})
 
 
 def test_calendar_defaults() -> None:
@@ -1948,6 +1951,14 @@ def test_quantity_decimals_matches_the_recorded_paper_fills() -> None:
     assert max(places) == _settings().alpaca.quantity_decimals
 
 
+def test_alpaca_data_request_timeout_default_and_bounds() -> None:
+    """#3622: the market-data clients' per-request timeout defaults to 30 s and is positive."""
+    assert _settings().alpaca.data_request_timeout_seconds == pytest.approx(30.0)
+    for bad in (0, -1.0):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, alpaca={"data_request_timeout_seconds": bad})
+
+
 def test_alpaca_broker_facts_may_still_be_unset() -> None:
     """`None` stays valid, so the adapter's refusal to construct without the
     recorded facts (T48c) can still be exercised."""
@@ -3004,6 +3015,21 @@ def test_openfigi_defaults_are_disabled_and_bounded() -> None:
     assert OpenfigiConfig(jobs_per_request=100).limits(keyed=False)[2] == 5
 
 
+def test_paper_run_lock_retry_defaults_and_bounds() -> None:
+    """#3640: the run lock is retried for 0.25 s every 0.05 s by default; a zero wait
+    is allowed (refuse at once), a zero poll is not, and neither key is frozen."""
+    paper = Settings(_env_file=None).paper
+    assert paper.run_lock_retry_seconds == pytest.approx(0.25)
+    assert paper.run_lock_poll_seconds == pytest.approx(0.05)
+    zero = Settings(_env_file=None, paper={"run_lock_retry_seconds": 0})
+    assert zero.paper.run_lock_retry_seconds == 0
+    for bad in ({"run_lock_retry_seconds": -0.1}, {"run_lock_poll_seconds": 0}):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, paper=bad)
+    assert "run_lock_retry_seconds" not in FROZEN_PAPER_KEYS
+    assert "run_lock_poll_seconds" not in FROZEN_PAPER_KEYS
+
+
 def test_the_free_disk_floor_is_a_run_time_key_that_cannot_be_negative() -> None:
     """#1758: `paper.min_free_disk_gb` defaults above zero, 0 turns it off, a
     negative value is refused, and it is not frozen at `paper start`."""
@@ -4005,3 +4031,86 @@ def test_env_example_names_irrx_keys() -> None:
     text = env_example.read_text(encoding="utf-8")
     for name in Settings.model_fields["irrx"].annotation.model_fields:  # type: ignore[union-attr]
         assert f"IRRX__{name.upper()}=" in text, name
+
+
+# --- #3589: env names that misspell a nested setting are refused ---------------------
+
+
+def _env_file(tmp_path: Path, text: str) -> Path:
+    path = tmp_path / "t.env"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_single_underscore_spelling_of_a_nested_key_is_refused(tmp_path: Path) -> None:
+    path = _env_file(tmp_path, "RISK_MAX_GROSS_EXPOSURE=0.4\n")
+    with pytest.raises(ValueError) as exc:
+        Settings(_env_file=path)
+    message = str(exc.value)
+    assert "RISK_MAX_GROSS_EXPOSURE" in message
+    assert "RISK__MAX_GROSS_EXPOSURE" in message
+    assert "0.4" not in message
+
+
+def test_unknown_section_in_a_dotenv_key_is_refused(tmp_path: Path) -> None:
+    path = _env_file(tmp_path, "RISKS__MAX_GROSS_EXPOSURE=0.3\n")
+    with pytest.raises(ValueError) as exc:
+        Settings(_env_file=path)
+    assert "RISKS__MAX_GROSS_EXPOSURE" in str(exc.value)
+    assert "0.3" not in str(exc.value)
+
+
+def test_misspelt_key_in_process_environment_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("RISK_MAX_GROSS_EXPOSURE", "0.4")
+    with pytest.raises(ValueError) as exc:
+        Settings(_env_file=None)
+    assert "RISK__MAX_GROSS_EXPOSURE" in str(exc.value)
+    assert "0.4" not in str(exc.value)
+
+
+def test_every_offending_key_is_named(tmp_path: Path) -> None:
+    path = _env_file(tmp_path, "RISK_MAX_GROSS_EXPOSURE=0.4\nSTORE_PATH=/x/secret\n")
+    with pytest.raises(ValueError) as exc:
+        Settings(_env_file=path)
+    message = str(exc.value)
+    assert "RISK_MAX_GROSS_EXPOSURE" in message
+    assert "STORE__PATH" in message
+    assert "/x/secret" not in message
+
+
+def test_legitimate_names_that_are_not_settings_fields_still_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _env_file(
+        tmp_path,
+        "ANTHROPIC_API_KEY=k\nALPACA_SANDBOX_API_KEY=k\nALPACA_SANDBOX_API_SECRET=s\n"
+        "TRADEPARTNER_INVOKED_BY=scheduler\nALPACA_PAPER_BOOKS__DAILY__API_KEY=k\n"
+        "ALPACA_PAPER_BOOKS__DAILY__API_SECRET=s\n",
+    )
+    monkeypatch.setenv("__CF_USER_TEXT_ENCODING", "0x1F5:0x0:0x0")
+    assert Settings(_env_file=path).alpaca_paper_books["daily"] is not None
+
+
+def test_env_example_loads_cleanly_with_every_line_uncommented(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[1]
+    lines = []
+    for raw in (root / ".env.example").read_text(encoding="utf-8").splitlines():
+        body = raw.lstrip("# ").strip()
+        name = body.split("=", 1)[0]
+        if "=" in body and name and name == name.upper() and " " not in name:
+            lines.append(body)
+    assert any(line.startswith("STORE__") for line in lines)
+    # The example's sample values need not all be valid settings; the rule under test
+    # is only that no name in it is refused as misspelt.
+    Settings._validate_no_misspelt_env_keys(_env_file(tmp_path, "\n".join(lines) + "\n"))
+
+
+def test_a_pasted_secret_line_without_equals_is_never_echoed(tmp_path: Path) -> None:
+    path = _env_file(tmp_path, "sk-live__abc123secret\nRISK_MAX_GROSS_EXPOSURE=0.4\n")
+    with pytest.raises(ValueError) as exc:
+        Settings(_env_file=path)
+    assert "RISK_MAX_GROSS_EXPOSURE" in str(exc.value)
+    assert "SECRET" not in str(exc.value).upper()
+    Settings(_env_file=_env_file(tmp_path, "sk-live__abc123secret\n"))
