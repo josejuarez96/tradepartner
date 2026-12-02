@@ -4439,11 +4439,7 @@ class EdgarFilingSource(FilingSource):
         whatever the reasons' length (#884); `failed_filings.json` (written
         on a non-dry run by `record_failed_check`) holds them too, and
         accepting one stays the hand edit there."""
-        reasons: list[str] = []
-        self._check_filename_fetches(reasons)
-        self._check_fsn_group(reasons)
-        self._check_per_document_group(reasons)
-        self._check_cross_day_pairs(reasons)
+        reasons = [*self.outage_reasons(), *self.filing_reasons()]
         if reasons:
             full_list, listing = self._unaccepted_listing()
             raise FilingFailuresError(
@@ -4453,6 +4449,24 @@ class EdgarFilingSource(FilingSource):
                 + f" and the FSN manifests under {self._fsn_root() / 'manifests'}"
                 + listing
             )
+
+    def outage_reasons(self) -> list[str]:
+        """The reasons `check_failures` raises for an outage, which no fence
+        can excuse (#3550): too many filename fetches or FSN extractions
+        failed, so the run's inputs are absent rather than a few bad filings."""
+        reasons: list[str] = []
+        self._check_filename_fetches(reasons)
+        self._check_fsn_group(reasons)
+        return reasons
+
+    def filing_reasons(self) -> list[str]:
+        """The reasons `check_failures` raises for bad filings (#3550): the
+        per-document share rule and the cross-day pair rule. `ingest` may
+        fence the CIKs of this run's failed filings instead of failing."""
+        reasons: list[str] = []
+        self._check_per_document_group(reasons)
+        self._check_cross_day_pairs(reasons)
+        return reasons
 
     def _unaccepted_listing(self) -> tuple[str, str]:
         """`check_failures`'s message parts for this run's unaccepted
