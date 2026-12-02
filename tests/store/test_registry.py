@@ -2158,11 +2158,17 @@ def test_a_spinoff_row_moves_no_release_vintage(
 
 
 def test_record_rows_are_never_open_and_say_whether_the_vintage_matches(
-    conn: duckdb.DuckDBPyConnection, settings: Settings, tmp_path: Path
+    conn: duckdb.DuckDBPyConnection,
+    settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The back-fill (runbook): the vintage is read on the backup at the trial's
     cutoff and compared with the trial's, and the backup's repair runs since the
     trial are listed (#1321 pass-2 follow-up)."""
+    # the trial is stamped by the registry's clock: freeze it before the runs below
+    # (a real clock past 2026-12-01 listed none of them as "since the trial", #3761)
+    monkeypatch.setattr(registry, "utc_now", lambda: datetime(2026, 11, 30, tzinfo=UTC))
     _register(conn, settings)
     _price(conn, "A", _T0.replace(hour=0), _T0.replace(hour=1))
     trial = _open(conn, settings, tmp_path)
