@@ -98,6 +98,9 @@ def add_picks_commands(
     """Register the `picks` command group on `app`."""
     picks_app = typer.Typer(no_args_is_help=True, help="The weekly pick-list paper book.")
     app.add_typer(picks_app, name="picks")
+    from tradepartner.picks.pack_cmd import register_pack
+
+    register_pack(picks_app, settings=settings, clock=clock)
 
     @picks_app.command("run")
     def run(
@@ -326,35 +329,43 @@ def load_series(
     return Market(opens, closes, divs, splits, delisted)
 
 
-def eligible(
+def eligible_rows(
     conn: duckdb.DuckDBPyConnection, on: date, now: datetime, cfg: PicksConfig
-) -> list[str]:
-    """Tickers whose last close is `on`, above the price floor, with median dollar volume
-    over the liquidity window at or above the floor: the control's universe (the store's
-    view only; the broker's tradable flag is not applied)."""
+) -> list[tuple[str, str, float, float]]:
+    """(security_id, ticker, last close, median dollar volume) of the securities whose last
+    bar known at `now` is `on`, above the price floor, with median dollar volume over the
+    liquidity window at or above the floor, and, where the store holds an assets snapshot,
+    tradable then. The control's universe and the pack's."""
     rows = conn.execute(
         "WITH b AS (SELECT security_id, session, close, volume, row_number() OVER ("
         "PARTITION BY security_id ORDER BY session DESC) AS n FROM ("
         "SELECT security_id, session, close, volume FROM prices_daily "
         "WHERE known_at <= ? AND session <= ? QUALIFY row_number() OVER "
         "(PARTITION BY security_id, session ORDER BY known_at DESC) = 1)) "
-        "SELECT DISTINCT l.ticker FROM (SELECT security_id, max(session) AS last, "
-        "max_by(close, session) AS close, median(close * volume) AS dv FROM b "
+        "SELECT DISTINCT a.security_id, l.ticker, a.close, a.dv FROM (SELECT security_id, "
+        "max(session) AS last, max_by(close, session) AS close, "
+        "median(close * volume) AS dv FROM b "
         "WHERE n <= ? GROUP BY security_id) a "
         "JOIN listings l ON l.security_id = a.security_id AND l.known_at <= ? "
         "WHERE a.last = ? AND a.close > ? AND a.dv >= ?",
         [now, on, cfg.liquidity_window, now, on, cfg.min_price, cfg.min_median_dollar_volume],
     ).fetchall()
-    tickers = {r[0] for r in rows}
     from tradepartner.universe import _assets_snapshot_known, _tradable_symbols
 
     at = session_close(on)
-    if _assets_snapshot_known(conn, at):  # the book's tradable rule, where the store has it
+    if _assets_snapshot_known(conn, at):
         from tradepartner.adapters.alpaca_prices import alpaca_symbol
 
         ok = _tradable_symbols(conn, at)
-        tickers = {t for t in tickers if alpaca_symbol(t) in ok}
-    return sorted(tickers)
+        rows = [r for r in rows if alpaca_symbol(r[1]) in ok]
+    return sorted(rows, key=lambda r: (r[1], r[0]))
+
+
+def eligible(
+    conn: duckdb.DuckDBPyConnection, on: date, now: datetime, cfg: PicksConfig
+) -> list[str]:
+    """Tickers of `eligible_rows` (the random control's universe)."""
+    return sorted({r[1] for r in eligible_rows(conn, on, now, cfg)})
 
 
 def _line(name: str, equity: dict[date, float], start_cash: float) -> str:

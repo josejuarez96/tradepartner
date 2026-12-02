@@ -349,3 +349,159 @@ def test_report_scores_book_benchmarks_and_control(
     assert out.exit_code == 0, out.output
     for word in ("book", "SPY", "QQQ", "beta to SPY", "random control (3 paths", "m1"):
         assert word in out.output, out.output
+
+
+def test_pack_pure_pieces() -> None:
+    from tradepartner.picks.pack import (
+        Fact,
+        distance_from_high,
+        holdings,
+        latest_facts,
+        recent_actions,
+        trailing_returns,
+    )
+
+    series = {date(2026, 12, 1) - timedelta(days=i): 500.0 - i for i in range(0, 400)}
+    r = trailing_returns(series, date(2026, 12, 1))
+    assert r["ret_1w"] == pytest.approx(500 / 493 - 1) and r["ret_12m"] is not None
+    assert trailing_returns({date(2026, 12, 1): 5.0}, date(2026, 12, 1))["ret_1m"] is None
+    assert distance_from_high(
+        {date(2026, 11, 1): 10.0, date(2026, 12, 1): 8.0}, date(2026, 12, 1)
+    ) == pytest.approx(-0.2)
+    old = Fact("revenue", 1.0, date(2026, 3, 31), 90, "10-Q", datetime(2026, 5, 1, tzinfo=UTC))
+    new = Fact("revenue", 2.0, date(2026, 6, 30), 90, "10-Q", datetime(2026, 8, 1, tzinfo=UTC))
+    assert latest_facts([old, new], datetime(2026, 12, 1, tzinfo=UTC))["revenue"].value == 2.0
+    assert latest_facts([old, new], datetime(2026, 6, 1, tzinfo=UTC))["revenue"].value == 1.0
+    assert "split 2@2026-11-20" in recent_actions(
+        [("split", date(2026, 11, 20), 2.0)], date(2026, 12, 1)
+    )
+    lists = [parse_pick_file(listing("AAA,0.05,first"))]
+    h = holdings(
+        lists,
+        {FRI: MON},
+        {"AAA": {MON: 10.0}},
+        {"AAA": {MON: 10.0, date(2026, 12, 8): 11.0}},
+        date(2026, 12, 8),
+    )
+    assert h[0].entry_price == 10.0 and h[0].ret == pytest.approx(0.1) and h[0].reason == "first"
+
+
+def _pack_store(settings: Settings) -> None:
+    import duckdb
+
+    _store_with_bars(settings, ["AAA"], days=36)
+    early, late = datetime(2026, 11, 1, tzinfo=UTC), datetime(2026, 12, 20, tzinfo=UTC)
+    with duckdb.connect(settings.store.path) as conn:
+        conn.execute(
+            "INSERT INTO securities (security_id, cik, name, known_at, ingested_at, source, "
+            "provenance) VALUES ('AAA', '0001', 'Aaa Inc', ?, ?, 'x', 'snapshot')",
+            [early, early],
+        )
+        for known, end, value in ((early, "2026-09-30", 111.0), (late, "2026-12-31", 999.0)):
+            conn.execute(
+                "INSERT INTO statement_facts VALUES ('0001', 'revenue', 'Revenues', "
+                "'2026-07-01', ?, 90, ?, 'USD', '10-Q', ?, 'reported', FALSE, ?, ?, 'x', 'filing')",
+                [end, value, f"acc-{end}", known, known],
+            )
+        for known, form in ((early, "10-Q"), (late, "10-K")):
+            conn.execute(
+                "INSERT INTO filing_index (cik, accession, form, company_name, filed_on, "
+                "accepted_at, listed_on, known_at, ingested_at, source, provenance) "
+                "VALUES ('0001', ?, ?, 'Aaa', ?, ?, ?, ?, ?, 'x', 'filing')",
+                [f"a-{form}", form, known.date(), known, known.date(), known, known],
+            )
+
+
+def test_pack_writes_file_and_never_shows_later_facts(settings: Settings, tmp_path: Path) -> None:
+    import csv
+
+    from typer.testing import CliRunner
+
+    from tradepartner import cli
+
+    _pack_store(settings)
+    record.store_list(
+        tmp_path / "data" / "picks", parse_pick_file(listing("AAA,0.05,why")), NOW, 26
+    )
+    now = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
+    app = cli.make_app(settings=lambda: settings, clock=lambda: now)
+    out = tmp_path / "pack.csv"
+    res = CliRunner().invoke(app, ["picks", "pack", "--as-of", "2026-12-08", "--out", str(out)])
+    assert res.exit_code == 0, res.output
+    row = next(csv.DictReader(out.open()))
+    assert row["ticker"] == "AAA" and row["name"] == "Aaa Inc"
+    assert float(row["revenue"]) == 111.0 and row["last_filing_form"] == "10-Q"
+    assert "999" not in out.read_text() and "10-K" not in out.read_text()
+    md = out.with_suffix(".md").read_text()
+    assert "latest price session: 2026-12-08" in md, md
+    assert "2026-11-01" in md, md
+    assert "AAA" in md and "why" in md  # the book's holding with its reason
+    assert "not in the store at all" in md  # net_income etc. are not stored
+
+
+def test_pack_detail_for_one_ticker(settings: Settings) -> None:
+    from typer.testing import CliRunner
+
+    from tradepartner import cli
+
+    _pack_store(settings)
+    now = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
+    app = cli.make_app(settings=lambda: settings, clock=lambda: now)
+    res = CliRunner().invoke(app, ["picks", "pack", "--ticker", "aaa", "--as-of", "2026-12-08"])
+    assert res.exit_code == 0, res.output
+    assert "111" in res.output and "10-Q" in res.output and "999" not in res.output
+
+
+def test_insider_net_pure() -> None:
+    from tradepartner.picks.pack import Form4Row, insider_net, recent_filings
+
+    rows = [
+        Form4Row("f1", "P", "A", 100.0, 10.0, date(2026, 12, 1)),
+        Form4Row("f2", "S", "D", 40.0, 10.0, date(2026, 11, 20)),
+        Form4Row("f1", "A", "A", 999.0, None, date(2026, 12, 1)),  # an award, not counted
+        Form4Row("f3", "P", "A", 5.0, 10.0, date(2026, 9, 1)),  # outside 90 days
+    ]
+    out = insider_net(rows, date(2026, 12, 5))
+    assert out["insider_net_shares_30d"] == 60.0 and out["insider_net_usd_90d"] == 600.0
+    assert out["insiders_90d"] == 2.0
+    assert recent_filings(
+        [(datetime(2026, 12, 1, tzinfo=UTC), "2.02,9.01")], date(2026, 12, 5), 30
+    ) == (
+        1,
+        "2.02,9.01",
+    )
+
+
+def test_pack_form4_only_known_by_as_of(tmp_path: Path) -> None:
+    import csv
+
+    import duckdb
+    from typer.testing import CliRunner
+
+    from tradepartner import cli
+
+    st = Settings(
+        _env_file=None,
+        store={"path": str(tmp_path / "s.duckdb")},
+        events={"sec_forms_read_enabled": True},
+    )
+    _pack_store(st)
+    with duckdb.connect(st.store.path) as conn:
+        for acc, known, tdate, shares in (
+            ("f4-a", datetime(2026, 12, 2, 15, tzinfo=UTC), "2026-12-01", 100),
+            ("f4-b", datetime(2026, 12, 20, 15, tzinfo=UTC), "2026-12-19", 7777),
+        ):
+            conn.execute(
+                "INSERT INTO sec_form4_transactions VALUES (?, '0001', 'ins1', 0, TRUE, FALSE, "
+                "FALSE, FALSE, ?, NULL, 'P', 'A', ?, 10, NULL, 'D', 'Common', NULL, ?, ?, ?, "
+                "'x', 'filing')",
+                [acc, tdate, shares, known, known, known],
+            )
+    now = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
+    app = cli.make_app(settings=lambda: st, clock=lambda: now)
+    out = tmp_path / "p.csv"
+    res = CliRunner().invoke(app, ["picks", "pack", "--as-of", "2026-12-08", "--out", str(out)])
+    assert res.exit_code == 0, res.output
+    row = next(csv.DictReader(out.open()))
+    assert float(row["insider_net_shares_30d"]) == 100.0 and "7777" not in out.read_text()
+    assert "sec_form4_transactions: 1 rows" in out.with_suffix(".md").read_text()
