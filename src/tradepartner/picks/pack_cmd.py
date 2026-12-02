@@ -10,11 +10,9 @@ import csv
 from collections.abc import Callable
 from datetime import UTC, date, datetime, time
 from pathlib import Path
-from typing import Annotated
 
 import duckdb
 import polars as pl
-import typer
 
 from tradepartner.calendar import next_session
 from tradepartner.config import Settings
@@ -35,7 +33,7 @@ from tradepartner.picks.pack import (
     summary,
     trailing_returns,
 )
-from tradepartner.picks.rules import PicksConfig
+from tradepartner.picks.rules import PicksConfig, Refused
 from tradepartner.store.asof import (
     adjusted_prices_as_of,
     borrow_status_as_of,
@@ -53,9 +51,8 @@ from tradepartner.universe import latest_shares_as_of
 HISTORY_DAYS = 400
 
 
-def _fail(message: str) -> typer.Exit:
-    typer.echo(message, err=True)
-    return typer.Exit(1)
+def _fail(message: str) -> Refused:
+    return Refused(message)
 
 
 def _t(as_of: date, now: datetime) -> datetime:
@@ -77,59 +74,54 @@ def _facts(rows: list[dict[str, object]]) -> list[Fact]:
     ]
 
 
-def register_pack(
-    picks_app: typer.Typer,
+def pack_picks(
     *,
     settings: Callable[[], Settings],
     clock: Callable[[], datetime],
+    as_of: str | None,
+    out: Path | None,
+    ticker: str | None,
+    echo: Callable[[str], None],
 ) -> None:
-    """Add `picks pack` to the `picks` group."""
-
-    @picks_app.command("pack")
-    def pack(
-        as_of: Annotated[
-            str | None, typer.Option(help="YYYY-MM-DD; default latest session")
-        ] = None,
-        out: Annotated[Path | None, typer.Option(help="CSV path; the .md goes beside it")] = None,
-        ticker: Annotated[str | None, typer.Option(help="print one company's detail")] = None,
-    ) -> None:
-        """Write the eligible universe's stored facts as a CSV and a markdown summary, or
-        with --ticker print one company's stored fundamentals history and filings."""
-        s, cfg, now = settings(), PicksConfig(), clock()
-        if not Path(s.store.path).exists():
-            raise _fail(f"no store at {s.store.path}")
-        with duckdb.connect(s.store.path, read_only=True) as conn:
-            if as_of is None:
-                row = conn.execute(
-                    "SELECT max(session) FROM prices_daily WHERE known_at <= ?", [now]
-                ).fetchone()
-                if not row or row[0] is None:
-                    raise _fail("no stored prices")
-                day = row[0]
-            else:
-                try:
-                    day = date.fromisoformat(as_of)
-                except ValueError:
-                    raise _fail("--as-of must be YYYY-MM-DD") from None
-            t = _t(day, now)
-            if out is not None and out.suffix == ".md":
-                raise _fail("--out is the CSV path (the .md goes beside it)")
-            if ticker is not None:
-                _detail(conn, ticker.upper(), t)
-                return
-            _write_pack(conn, s, cfg, day, t, out or picks_dir(s, cfg) / f"pack-{day}.csv")
+    """Write the eligible universe's stored facts as a CSV and a markdown summary, or
+    with `ticker` print one company's stored fundamentals history and filings."""
+    s, cfg, now = settings(), PicksConfig(), clock()
+    if not Path(s.store.path).exists():
+        raise _fail(f"no store at {s.store.path}")
+    with duckdb.connect(s.store.path, read_only=True) as conn:
+        if as_of is None:
+            row = conn.execute(
+                "SELECT max(session) FROM prices_daily WHERE known_at <= ?", [now]
+            ).fetchone()
+            if not row or row[0] is None:
+                raise _fail("no stored prices")
+            day = row[0]
+        else:
+            try:
+                day = date.fromisoformat(as_of)
+            except ValueError:
+                raise _fail("--as-of must be YYYY-MM-DD") from None
+        t = _t(day, now)
+        if out is not None and out.suffix == ".md":
+            raise _fail("--out is the CSV path (the .md goes beside it)")
+        if ticker is not None:
+            _detail(conn, ticker.upper(), t, echo)
+            return
+        _write_pack(conn, s, cfg, day, t, out or picks_dir(s, cfg) / f"pack-{day}.csv", echo)
 
 
-def _detail(conn: duckdb.DuckDBPyConnection, ticker: str, t: datetime) -> None:
+def _detail(
+    conn: duckdb.DuckDBPyConnection, ticker: str, t: datetime, echo: Callable[[str], None]
+) -> None:
     ids = resolve_ids(conn, ticker, t.date(), t)
     if not ids:
         raise _fail(f"{ticker}: not in the store as of {t.date()}")
     facts = statement_facts_as_of(conn, t, ids)
-    typer.echo(f"{ticker} {ids}: stored fundamentals as of {t.date()}")
+    echo(f"{ticker} {ids}: stored fundamentals as of {t.date()}")
     if facts.height == 0:
-        typer.echo("  none stored")
+        echo("  none stored")
     for r in facts.sort(["fact_name", "period_end"]).iter_rows(named=True):
-        typer.echo(
+        echo(
             f"  {r['fact_name']:<16} {r['period_end']} ({r['period_days']}d) {r['value']:,.0f} "
             f"{r['form']} known {r['known_at']:%Y-%m-%d}"
         )
@@ -144,9 +136,9 @@ def _detail(conn: duckdb.DuckDBPyConnection, ticker: str, t: datetime) -> None:
         "ORDER BY accepted_at DESC LIMIT 40",
         [sorted(ciks), t],
     ).fetchall()
-    typer.echo(f"stored filings ({len(filings)} shown, newest first)")
+    echo(f"stored filings ({len(filings)} shown, newest first)")
     for form, filed, known in filings:
-        typer.echo(f"  {filed} {form} known {known:%Y-%m-%d}")
+        echo(f"  {filed} {form} known {known:%Y-%m-%d}")
 
 
 def _write_pack(
@@ -156,6 +148,7 @@ def _write_pack(
     day: date,
     t: datetime,
     path: Path,
+    echo: Callable[[str], None],
 ) -> None:
     rows = eligible_rows(conn, day, t, cfg)
     ids = sorted({r[0] for r in rows})
@@ -260,8 +253,8 @@ def _write_pack(
         tbill=tbill,
     )  # fmt: skip
     path.with_suffix(".md").write_text(md, encoding="utf-8")
-    typer.echo(f"{len(rows)} securities -> {path}\n{path.with_suffix('.md')}")
-    typer.echo(md)
+    echo(f"{len(rows)} securities -> {path}\n{path.with_suffix('.md')}")
+    echo(md)
 
 
 def _holdings(

@@ -135,6 +135,7 @@ def test_running_twice_sends_nothing_new(tmp_path: Path) -> None:
         price_of=lambda s: 50.0,
         auto_fill=False,
         assets=FakeBroker.active_assets("AAA"),
+        paper=True,
     )
     picks = parse_pick_file(listing("AAA,0.05,x"))
     orders = plan_orders(picks, {}, {"AAA": 50.0}, 100_000.0, 100_000.0, RISK, CFG, 9, MON)
@@ -150,6 +151,7 @@ def test_dry_run_sends_nothing(tmp_path: Path) -> None:
         price_of=lambda s: 50.0,
         auto_fill=False,
         assets=FakeBroker.active_assets("AAA"),
+        paper=True,
     )
     picks = parse_pick_file(listing("AAA,0.05,x"))
     orders = plan_orders(picks, {}, {"AAA": 50.0}, 100_000.0, 100_000.0, RISK, CFG, 9, MON)

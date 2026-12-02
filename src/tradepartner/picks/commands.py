@@ -3,23 +3,23 @@
 from __future__ import annotations
 
 import statistics
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import date, datetime
 from pathlib import Path
-from typing import Annotated
 
 import duckdb
-import typer
 
-from tradepartner.adapters.broker import Broker, DuplicateClientOrderIdError, UnknownOrderError
+from tradepartner.adapters.broker import Broker, OrderRequest
 from tradepartner.calendar import next_session, previous_session, session_close, session_open
 from tradepartner.config import RiskConfig, Settings
 from tradepartner.execution.lock import LockHeld, run_lock
+from tradepartner.execution.wrapper import SuppliedOrderError, submit_supplied_orders
 from tradepartner.picks import record
 from tradepartner.picks.rules import (
     Facts,
     PicksConfig,
     PlannedOrder,
+    Refused,
     account_guard,
     parse_pick_file,
     plan_orders,
@@ -47,9 +47,8 @@ def picks_dir(s: Settings, cfg: PicksConfig) -> Path:
     return Path(s.store.path).parent / cfg.data_dir
 
 
-def _fail(message: str) -> typer.Exit:
-    typer.echo(message, err=True)
-    return typer.Exit(1)
+def _fail(message: str) -> Refused:
+    return Refused(message)
 
 
 def resolve_ids(conn: duckdb.DuckDBPyConnection, ticker: str, on: date, now: datetime) -> list[str]:
@@ -96,187 +95,189 @@ def store_facts(
     return out
 
 
-def add_picks_commands(
-    app: typer.Typer,
+def run_picks(
+    file: Path,
+    dry_run: bool,
     *,
     settings: Callable[[], Settings],
     clock: Callable[[], datetime],
     broker: BrokerFactory,
+    out: Callable[[str], None],
 ) -> None:
-    """Register the `picks` command group on `app`."""
-    picks_app = typer.Typer(no_args_is_help=True, help="The weekly pick-list paper book.")
-    app.add_typer(picks_app, name="picks")
-    from tradepartner.picks.pack_cmd import register_pack
+    """Validate the list, store it, and send (or with dry_run only print) the orders.
+    Holds the book's run lock, so `paper start` and a second run cannot race it."""
+    try:
+        with run_lock(settings(), PicksConfig().book_id):
+            _run(file, dry_run, settings, clock, broker, out)
+    except LockHeld as err:
+        raise _fail(f"refused: {err}") from None
 
-    register_pack(picks_app, settings=settings, clock=clock)
 
-    @picks_app.command("run")
-    def run(
-        file: Annotated[Path, typer.Option(help="the weekly pick file")],
-        dry_run: Annotated[
-            bool, typer.Option("--dry-run/--no-dry-run", help="print orders, send none")
-        ] = True,
-    ) -> None:
-        """Validate the list, store it, and send (or with --dry-run only print) the orders.
-        Holds the book's run lock, so `paper start` and a second run cannot race it."""
+def _run(
+    file: Path,
+    dry_run: bool,
+    settings: Callable[[], Settings],
+    clock: Callable[[], datetime],
+    broker: BrokerFactory,
+    out: Callable[[str], None],
+) -> None:
+    s, cfg, risk, now = settings(), PicksConfig(), RiskConfig(), clock()
+    directory = picks_dir(s, cfg)
+    try:
+        picks = parse_pick_file(file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as err:
+        raise _fail(f"bad pick file: {err}") from None
+    try:
+        session = next_session(picks.list_date)
+        closed = session_close(picks.list_date)
+        opens_at = session_open(session)
+    except ValueError as err:
+        raise _fail(f"bad list date: {err}") from None
+    if now < closed:
+        raise _fail("the list is dated before its Friday close has passed")
+    if now >= opens_at:
+        raise _fail(f"session {session} has opened; orders go before the open (stale list)")
+    if not Path(s.store.path).exists():
+        raise _fail(f"no store at {s.store.path}")
+    tickers = [p.ticker for p in picks.picks]
+    with duckdb.connect(s.store.path, read_only=True) as conn:
+        window_open = open_window(conn, cfg.book_id) is not None
+        raw = store_facts(conn, tickers, now, cfg.liquidity_window)
+    b = broker(s, clock, cfg.book_id)
+    positions = {sym: p.quantity for sym, p in b.positions().items()}
+    problems = account_guard(
+        strategy_window_open=window_open,
+        positions=positions,
+        opened_by_picks=record.opened_tickers(directory, cfg.book_id),
+    )
+    assets = b.assets(sorted({*tickers, *positions}))
+    facts = {t: Facts(assets.get(t), raw[t][1], raw[t][0], raw[t][2]) for t in tickers}
+    problems += validate(picks, facts, cfg, risk, order_session=session)
+    if problems:
+        raise Refused(*[f"refused: {line}" for line in problems])
+    held = _held_prices(s, positions, now)
+    stale = [
+        f"{t}: held, last close {d} is older than the list"
+        for t, (d, _) in sorted(held.items())
+        if d is None or d < picks.list_date
+    ]
+    stale += [f"{t}: held, no price" for t in sorted(set(positions) - set(held))]
+    if stale:
+        raise Refused(*[f"refused: {line}" for line in stale])
+    prices = {sym: p for sym, (_, p) in held.items()}
+    prices.update({t: f.close for t, f in facts.items() if f.close is not None})
+    account = b.account()
+    try:
+        orders = plan_orders(
+            picks,
+            positions,
+            prices,
+            account.equity,
+            account.cash,
+            risk,
+            cfg,
+            s.alpaca.quantity_decimals or 0,
+            session,
+        )
+    except (ValueError, KeyError) as err:
+        raise _fail(f"refused: {err}") from None
+    mode = "DRY RUN" if dry_run else "SENDING"
+    out(f"{mode}: list {picks.list_date}, orders for session {session}, book {cfg.book_id}")
+    if not dry_run:
         try:
-            with run_lock(settings(), PicksConfig().book_id):
-                _run(file, dry_run)
-        except LockHeld as err:
+            record.store_list(directory, picks, now, cfg.weeks)
+        except record.RecordError as err:
             raise _fail(f"refused: {err}") from None
+    sent_lines = send_orders(
+        b,
+        orders,
+        directory,
+        now,
+        cfg.book_id,
+        dry_run=dry_run,
+        positions=positions,
+        max_orders=risk.max_orders_per_run,
+        quantity_decimals=s.alpaca.quantity_decimals or 0,
+    )
+    for line in sent_lines:
+        out(line)
+    if not dry_run:
+        record.note_equity(directory, now, account.equity)
+    if not orders:
+        out("  nothing to do")
 
-    def _run(file: Path, dry_run: bool) -> None:
-        s, cfg, risk, now = settings(), PicksConfig(), RiskConfig(), clock()
-        directory = picks_dir(s, cfg)
-        try:
-            picks = parse_pick_file(file.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as err:
-            raise _fail(f"bad pick file: {err}") from None
-        try:
-            session = next_session(picks.list_date)
-            closed = session_close(picks.list_date)
-            opens_at = session_open(session)
-        except ValueError as err:
-            raise _fail(f"bad list date: {err}") from None
-        if now < closed:
-            raise _fail("the list is dated before its Friday close has passed")
-        if now >= opens_at:
-            raise _fail(f"session {session} has opened; orders go before the open (stale list)")
-        if not Path(s.store.path).exists():
-            raise _fail(f"no store at {s.store.path}")
-        tickers = [p.ticker for p in picks.picks]
-        with duckdb.connect(s.store.path, read_only=True) as conn:
-            window_open = open_window(conn, cfg.book_id) is not None
-            raw = store_facts(conn, tickers, now, cfg.liquidity_window)
-        b = broker(s, clock, cfg.book_id)
-        positions = {sym: p.quantity for sym, p in b.positions().items()}
-        problems = account_guard(
-            strategy_window_open=window_open,
-            positions=positions,
-            opened_by_picks=record.opened_tickers(directory, cfg.book_id),
+
+def report_picks(
+    *,
+    settings: Callable[[], Settings],
+    clock: Callable[[], datetime],
+    out: Callable[[str], None],
+) -> None:
+    """Score the stored lists from stored prices against SPY, QQQ and a random control."""
+    s, cfg, now = settings(), PicksConfig(), clock()
+    lists = record.stored_lists(picks_dir(s, cfg))
+    if not lists:
+        raise _fail("no stored lists yet")
+    plan = [
+        Rebalance(next_session(x.list_date), {p.ticker: p.weight for p in x.picks}) for x in lists
+    ]
+    with duckdb.connect(s.store.path, read_only=True) as conn:
+        names = {t for rb in plan for t in rb.weights} | set(cfg.benchmarks)
+        market = load_series(conn, sorted(names), plan[0].session, now)
+        days = sorted(set().union(*(set(v) for v in market.closes.values())))
+        days = [d for d in days if d >= plan[0].session]
+        if not days:
+            raise _fail("no stored closes from the first entry session; ingest first")
+        universes = (
+            {rb.session: eligible(conn, previous_session(rb.session), now, cfg) for rb in plan}
+            if cfg.control_draws
+            else {}
         )
-        assets = b.assets(sorted({*tickers, *positions}))
-        facts = {t: Facts(assets.get(t), raw[t][1], raw[t][0], raw[t][2]) for t in tickers}
-        problems += validate(picks, facts, cfg, risk, order_session=session)
-        if problems:
-            for line in problems:
-                typer.echo(f"refused: {line}", err=True)
-            raise typer.Exit(1)
-        held = _held_prices(s, positions, now)
-        stale = [
-            f"{t}: held, last close {d} is older than the list"
-            for t, (d, _) in sorted(held.items())
-            if d is None or d < picks.list_date
-        ]
-        stale += [f"{t}: held, no price" for t in sorted(set(positions) - set(held))]
-        if stale:
-            for line in stale:
-                typer.echo(f"refused: {line}", err=True)
-            raise typer.Exit(1)
-        prices = {sym: p for sym, (_, p) in held.items()}
-        prices.update({t: f.close for t, f in facts.items() if f.close is not None})
-        account = b.account()
-        try:
-            orders = plan_orders(
-                picks,
-                positions,
-                prices,
-                account.equity,
-                account.cash,
-                risk,
-                cfg,
-                s.alpaca.quantity_decimals or 0,
-                session,
+        paths = draw_paths(plan, universes, cfg.control_draws, cfg.control_seed)
+        extra = sorted({t for path in paths for rb in path for t in rb.weights} - names)
+        if extra:
+            more = load_series(conn, extra, plan[0].session, now)
+            market = Market(
+                {**market.opens, **more.opens},
+                {**market.closes, **more.closes},
+                {**market.dividends, **more.dividends},
+                {**market.splits, **more.splits},
+                {**market.delisted, **more.delisted},
             )
-        except (ValueError, KeyError) as err:
-            raise _fail(f"refused: {err}") from None
-        mode = "DRY RUN" if dry_run else "SENDING"
-        typer.echo(
-            f"{mode}: list {picks.list_date}, orders for session {session}, book {cfg.book_id}"
-        )
-        if not dry_run:
-            try:
-                record.store_list(directory, picks, now, cfg.weeks)
-            except record.RecordError as err:
-                raise _fail(f"refused: {err}") from None
-        for line in send_orders(b, orders, directory, now, cfg.book_id, dry_run=dry_run):
-            typer.echo(line)
-        if not dry_run:
-            record.note_equity(directory, now, account.equity)
-        if not orders:
-            typer.echo("  nothing to do")
 
-    @picks_app.command("report")
-    def report() -> None:
-        """Score the stored lists from stored prices against SPY, QQQ and a random control."""
-        s, cfg, now = settings(), PicksConfig(), clock()
-        lists = record.stored_lists(picks_dir(s, cfg))
-        if not lists:
-            raise _fail("no stored lists yet")
-        plan = [
-            Rebalance(next_session(x.list_date), {p.ticker: p.weight for p in x.picks})
-            for x in lists
-        ]
-        with duckdb.connect(s.store.path, read_only=True) as conn:
-            names = {t for rb in plan for t in rb.weights} | set(cfg.benchmarks)
-            market = load_series(conn, sorted(names), plan[0].session, now)
-            days = sorted(set().union(*(set(v) for v in market.closes.values())))
-            days = [d for d in days if d >= plan[0].session]
-            if not days:
-                raise _fail("no stored closes from the first entry session; ingest first")
-            universes = (
-                {rb.session: eligible(conn, previous_session(rb.session), now, cfg) for rb in plan}
-                if cfg.control_draws
-                else {}
-            )
-            paths = draw_paths(plan, universes, cfg.control_draws, cfg.control_seed)
-            extra = sorted({t for path in paths for rb in path for t in rb.weights} - names)
-            if extra:
-                more = load_series(conn, extra, plan[0].session, now)
-                market = Market(
-                    {**market.opens, **more.opens},
-                    {**market.closes, **more.closes},
-                    {**market.dividends, **more.dividends},
-                    {**market.splits, **more.splits},
-                    {**market.delisted, **more.delisted},
-                )
+    def run(p: list[Rebalance]) -> Scored:
+        return simulate(p, market, days, cfg.start_cash, cfg.cost_bp)
 
-        def run(p: list[Rebalance]) -> Scored:
-            return simulate(p, market, days, cfg.start_cash, cfg.cost_bp)
-
-        book = run(plan)
-        typer.echo(
-            f"{len(lists)} lists, {plan[0].session} to {days[-1]}, ${cfg.start_cash:,.0f} start, "
-            f"{cfg.cost_bp:g} bp per traded dollar; models: {sorted({x.model for x in lists})}"
-        )
-        typer.echo(_line("book", book.equity, cfg.start_cash))
-        for t, n in sorted(book.carried.items()):
-            typer.echo(f"  flag: {t} had no price on {n} day(s); carried at its last close")
-        for t, d in sorted(book.delisted.items()):
-            typer.echo(f"  flag: {t} delisted, closed out on {d} (no recovery value in the store)")
-        spy_returns: dict[date, float] = {}
-        for name in cfg.benchmarks:
-            if name not in market.closes or plan[0].session not in market.opens.get(name, {}):
-                typer.echo(f"{name}: no open on {plan[0].session}; ingest first")
-                continue
-            bench = run([Rebalance(plan[0].session, {name: 1.0})])
-            typer.echo(_line(name, bench.equity, cfg.start_cash))
-            if name == cfg.benchmarks[0]:
-                spy_returns = daily_returns(bench.equity)
-        mine = daily_returns(book.equity)
-        shared = sorted(set(mine) & set(spy_returns))
-        b = beta([mine[d] for d in shared], [spy_returns[d] for d in shared])
-        typer.echo(f"beta to {cfg.benchmarks[0]}: {'n/a' if b is None else f'{b:.2f}'}")
-        if book.turnover:
-            mean_turnover = sum(book.turnover) / len(book.turnover)
-            typer.echo(f"mean one-way turnover per rebalance: {mean_turnover:.1%}")
-        if paths:
-            finals = [list(run(p).equity.values())[-1] for p in paths]
-            pct = percentile(list(book.equity.values())[-1], finals)
-            typer.echo(
-                f"random control ({len(paths)} paths, seed {cfg.control_seed}): "
-                f"book beats {pct:.0%}"
-            )
+    book = run(plan)
+    out(
+        f"{len(lists)} lists, {plan[0].session} to {days[-1]}, ${cfg.start_cash:,.0f} start, "
+        f"{cfg.cost_bp:g} bp per traded dollar; models: {sorted({x.model for x in lists})}"
+    )
+    out(_line("book", book.equity, cfg.start_cash))
+    for t, n in sorted(book.carried.items()):
+        out(f"  flag: {t} had no price on {n} day(s); carried at its last close")
+    for t, d in sorted(book.delisted.items()):
+        out(f"  flag: {t} delisted, closed out on {d} (no recovery value in the store)")
+    spy_returns: dict[date, float] = {}
+    for name in cfg.benchmarks:
+        if name not in market.closes or plan[0].session not in market.opens.get(name, {}):
+            out(f"{name}: no open on {plan[0].session}; ingest first")
+            continue
+        bench = run([Rebalance(plan[0].session, {name: 1.0})])
+        out(_line(name, bench.equity, cfg.start_cash))
+        if name == cfg.benchmarks[0]:
+            spy_returns = daily_returns(bench.equity)
+    mine = daily_returns(book.equity)
+    shared = sorted(set(mine) & set(spy_returns))
+    b = beta([mine[d] for d in shared], [spy_returns[d] for d in shared])
+    out(f"beta to {cfg.benchmarks[0]}: {'n/a' if b is None else f'{b:.2f}'}")
+    if book.turnover:
+        mean_turnover = sum(book.turnover) / len(book.turnover)
+        out(f"mean one-way turnover per rebalance: {mean_turnover:.1%}")
+    if paths:
+        finals = [list(run(p).equity.values())[-1] for p in paths]
+        pct = percentile(list(book.equity.values())[-1], finals)
+        out(f"random control ({len(paths)} paths, seed {cfg.control_seed}): book beats {pct:.0%}")
 
 
 def load_series(
@@ -394,34 +395,42 @@ def send_orders(
     book_id: str,
     *,
     dry_run: bool,
+    positions: Mapping[str, float] | None = None,
+    max_orders: int = 0,
+    quantity_decimals: int = 0,
 ) -> list[str]:
-    """Send each order once (a repeated client order id is never sent again); with
-    `dry_run` only describe them. Returns the lines to print."""
-    lines: list[str] = []
-    for o in orders:
-        r = o.request
-        size = f"${r.notional:.2f}" if r.notional is not None else f"{r.quantity} sh"
-        if dry_run:
-            lines.append(f"  would {o.note} {r.symbol} {size} [{r.client_order_id}]")
-        elif _exists(b, r.client_order_id):
-            lines.append(f"  already sent {r.client_order_id}")
-        else:
-            record.note_opened(directory, book_id, r.symbol, now)
-            try:
-                b.submit(r)
-            except DuplicateClientOrderIdError:
-                lines.append(f"  already sent {r.client_order_id}")
-                continue
-            lines.append(f"  sent {o.note} {r.symbol} {size}")
-    return lines
+    """Send each order once through the execution wrapper's supplied-order entry point (a
+    repeated client order id is never sent again); with `dry_run` only describe them.
+    Returns the lines to print."""
+    notes = {o.request.client_order_id: o.note for o in orders}
 
+    def size(r: OrderRequest) -> str:
+        return f"${r.notional:.2f}" if r.notional is not None else f"{r.quantity} sh"
 
-def _exists(b: Broker, client_order_id: str) -> bool:
+    if dry_run:
+        return [
+            f"  would {o.note} {o.request.symbol} {size(o.request)} [{o.request.client_order_id}]"
+            for o in orders
+        ]
+    requests = [o.request for o in orders]
+    for r in requests:  # remembered before any send, so a crash cannot lose it
+        record.note_opened(directory, book_id, r.symbol, now)
     try:
-        b.get_order(client_order_id)
-    except UnknownOrderError:
-        return False
-    return True
+        sent = submit_supplied_orders(
+            b,
+            requests,
+            positions=positions or {},
+            max_orders=max_orders or len(requests),
+            quantity_decimals=quantity_decimals,
+        )
+    except SuppliedOrderError as err:
+        raise Refused(f"refused: {err}") from None
+    return [
+        f"  sent {notes[r.client_order_id]} {r.symbol} {size(r)}"
+        if was_sent
+        else f"  already sent {r.client_order_id}"
+        for r, was_sent in sent
+    ]
 
 
 def _held_prices(

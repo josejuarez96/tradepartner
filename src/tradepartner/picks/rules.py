@@ -28,6 +28,14 @@ _DATE_LINE = re.compile(r"^list_date:\s*(\d{4}-\d{2}-\d{2})\s*$")
 _META_LINE = re.compile(r"^(model|prompt_version):\s*(.*?)\s*$")
 
 
+class Refused(Exception):
+    """A command is refused; each argument is one line for the user."""
+
+    def __init__(self, *lines: str) -> None:
+        super().__init__("\n".join(lines))
+        self.lines = lines
+
+
 class PicksConfig(BaseSettings):
     """The pick book's own knobs, from `PICKS_*` env vars. `book_id` is the Alpaca paper
     account token (owner 2026-12-02: the closed `daily` book's account)."""
