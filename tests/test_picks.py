@@ -555,3 +555,45 @@ def test_a_cancelled_or_redated_split_is_not_applied(settings: Settings) -> None
             )
         got = load_series(conn, ["AAA"], date(2026, 11, 6), datetime(2026, 12, 20, tzinfo=UTC))
     assert got.splits["AAA"] == {}
+
+
+def test_eligible_rows_has_one_row_per_security_with_a_revised_listing(settings: Settings) -> None:
+    import duckdb
+
+    from tradepartner.picks.commands import eligible_rows
+
+    _store_with_bars(settings, ["AAA"], days=36)
+    revised = datetime(2026, 12, 1, tzinfo=UTC)
+    with duckdb.connect(settings.store.path) as conn:
+        conn.execute(
+            "INSERT INTO listings (security_id, ticker, exchange, valid_from, known_at, "
+            "ingested_at, source, provenance) "
+            "VALUES ('AAA', 'AAB', 'NYSE', '2020-01-01', ?, ?, 'x', 'snapshot')",
+            [revised, revised],
+        )
+        rows = eligible_rows(conn, date(2026, 12, 4), datetime(2026, 12, 5, tzinfo=UTC), CFG)
+    assert [r[1] for r in rows] == ["AAB"]  # the revision known by then wins, once
+
+
+def test_holding_return_is_split_adjusted(settings: Settings, tmp_path: Path) -> None:
+    import duckdb
+
+    from tradepartner.picks import pack_cmd
+
+    _store_with_bars(settings, ["AAA"], days=36)
+    known = datetime(2026, 12, 1, tzinfo=UTC)
+    with duckdb.connect(settings.store.path) as conn:
+        conn.execute("UPDATE prices_daily SET open = 25, close = 25 WHERE session >= '2026-12-08'")
+        conn.execute(
+            "INSERT INTO corporate_actions (security_id, action_type, ex_date, ratio_or_amount, "
+            "known_at, ingested_at, source, provenance) "
+            "VALUES ('AAA', 'split', '2026-12-08', 2, ?, ?, 'x', 'action')",
+            [known, known],
+        )
+    cfg = PicksConfig(data_dir="picks")
+    record.store_list(tmp_path / "picks", parse_pick_file(listing("AAA,0.05,x")), NOW, 26)
+    with duckdb.connect(settings.store.path, read_only=True) as conn:
+        held = pack_cmd._holdings(
+            conn, settings, cfg, date(2026, 12, 11), datetime(2026, 12, 12, tzinfo=UTC)
+        )
+    assert held[0].ret == pytest.approx(0.0)  # 50 -> 25 across a 2:1 split is flat

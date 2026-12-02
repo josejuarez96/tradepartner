@@ -129,7 +129,7 @@ class Holding:
 
     @property
     def ret(self) -> float:
-        """Price return since entry (raw prices; a split in between is not adjusted here)."""
+        """Return since entry on the basis the caller passes (adjusted, dividends in)."""
         return self.last_price / self.entry_price - 1
 
 

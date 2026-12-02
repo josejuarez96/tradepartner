@@ -345,16 +345,14 @@ def eligible_rows(
         "max(session) AS last, max_by(close, session) AS close, "
         "median(close * volume) AS dv FROM b "
         "WHERE n <= ? GROUP BY security_id) a "
-        "JOIN listings l ON l.security_id = a.security_id AND l.known_at <= ? "
-        "AND l.valid_from <= ? AND l.valid_from = (SELECT max(valid_from) FROM listings m "
-        "WHERE m.security_id = l.security_id AND m.valid_from <= ? AND m.known_at <= ?) "
+        "JOIN (SELECT security_id, ticker FROM listings WHERE valid_from <= ? "
+        "AND known_at <= ? QUALIFY row_number() OVER (PARTITION BY security_id "
+        "ORDER BY valid_from DESC, known_at DESC) = 1) l ON l.security_id = a.security_id "
         "WHERE a.last = ? AND a.close > ? AND a.dv >= ?",
         [
             now,
             on,
             cfg.liquidity_window,
-            now,
-            on,
             on,
             now,
             on,

@@ -19,7 +19,7 @@ import typer
 from tradepartner.calendar import next_session
 from tradepartner.config import Settings
 from tradepartner.picks import record
-from tradepartner.picks.commands import eligible_rows, load_series, picks_dir, resolve_ids
+from tradepartner.picks.commands import eligible_rows, picks_dir, resolve_ids
 from tradepartner.picks.pack import (
     FACTS,
     WINDOWS,
@@ -271,9 +271,21 @@ def _holdings(
     if not lists:
         return []
     names = sorted({p.ticker for x in lists for p in x.picks})
-    mkt = load_series(conn, names, lists[0].list_date, t)
+    sid_of = {n: resolve_ids(conn, n, lists[0].list_date, t) for n in names}
+    ids = sorted({i for v in sid_of.values() for i in v})
+    since = lists[0].list_date
+    # the score's basis: split-adjusted, dividends included (adjusted open and close)
+    frame = adjusted_prices_as_of(
+        conn, t, ids, include_dividends=True, settings=s, sessions_from=since
+    )
+    opens: dict[str, dict[date, float]] = {}
+    closes: dict[str, dict[date, float]] = {}
+    ticker_of = {i: n for n, v in sid_of.items() for i in v}
+    for sid, session, o, c in frame.select("security_id", "session", "open", "close").iter_rows():
+        opens.setdefault(ticker_of[sid], {})[session] = o
+        closes.setdefault(ticker_of[sid], {})[session] = c
     return holdings(
-        lists, {x.list_date: next_session(x.list_date) for x in lists}, mkt.opens, mkt.closes, day
+        lists, {x.list_date: next_session(x.list_date) for x in lists}, opens, closes, day
     )
 
 
