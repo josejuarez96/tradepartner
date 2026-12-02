@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import statistics
 from collections.abc import Callable
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Annotated
 
@@ -12,7 +12,7 @@ import duckdb
 import typer
 
 from tradepartner.adapters.broker import Broker, DuplicateClientOrderIdError, UnknownOrderError
-from tradepartner.calendar import next_session, session_close
+from tradepartner.calendar import next_session, previous_session, session_close
 from tradepartner.config import RiskConfig, Settings
 from tradepartner.execution.lock import LockHeld, run_lock
 from tradepartner.picks import record
@@ -21,11 +21,19 @@ from tradepartner.picks.rules import (
     PicksConfig,
     PlannedOrder,
     account_guard,
-    benchmark_values,
-    max_drawdown,
     parse_pick_file,
     plan_orders,
     validate,
+)
+from tradepartner.picks.score import (
+    Rebalance,
+    Scored,
+    beta,
+    daily_returns,
+    draw_paths,
+    max_drawdown,
+    percentile,
+    simulate,
 )
 from tradepartner.store.journal import open_window
 
@@ -188,32 +196,135 @@ def add_picks_commands(
 
     @picks_app.command("report")
     def report() -> None:
-        """Book against the same cash in the benchmark, with each one's max drawdown."""
+        """Score the stored lists from stored prices against SPY, QQQ and a random control."""
         s, cfg, now = settings(), PicksConfig(), clock()
-        directory = picks_dir(s, cfg)
-        b = broker(s, clock, cfg.book_id)
-        record.note_equity(directory, now, b.account().equity)
-        snaps = record.equity_snapshots(directory)
-        start_at, start_cash = snaps[0]
-        days = [at.astimezone(UTC).date() for at, _ in snaps]
-        book = [v for _, v in snaps]
-        typer.echo(f"since {start_at.date()} from ${start_cash:,.2f}, {len(snaps)} snapshots")
-        typer.echo(_line("book", book, start_cash))
-        for name in cfg.benchmarks:
-            with duckdb.connect(s.store.path, read_only=True) as conn:
-                closes, divs = _benchmark_rows(conn, name, now, days[0])
-            if days[0] not in closes:
-                typer.echo(f"{name}: no close on {days[0]}; ingest first")
-                continue
-            vals = benchmark_values(start_cash, days[0], closes, divs, days)
-            typer.echo(_line(name, vals, start_cash))
+        lists = record.stored_lists(picks_dir(s, cfg))
+        if not lists:
+            raise _fail("no stored lists yet")
+        plan = [
+            Rebalance(next_session(x.list_date), {p.ticker: p.weight for p in x.picks})
+            for x in lists
+        ]
+        with duckdb.connect(s.store.path, read_only=True) as conn:
+            names = {t for rb in plan for t in rb.weights} | set(cfg.benchmarks)
+            opens, closes, divs = load_series(conn, sorted(names), plan[0].session, now)
+            days = sorted(set().union(*(set(v) for v in closes.values())))
+            days = [d for d in days if d >= plan[0].session]
+            universes = (
+                {rb.session: eligible(conn, previous_session(rb.session), now, cfg) for rb in plan}
+                if cfg.control_draws
+                else {}
+            )
+            paths = draw_paths(plan, universes, cfg.control_draws, cfg.control_seed)
+            extra = sorted({t for path in paths for rb in path for t in rb.weights} - names)
+            if extra:
+                o2, c2, d2 = load_series(conn, extra, plan[0].session, now)
+                opens, closes, divs = {**opens, **o2}, {**closes, **c2}, {**divs, **d2}
+
+        def run(p: list[Rebalance]) -> Scored:
+            return simulate(p, opens, closes, divs, days, cfg.start_cash, cfg.cost_bp)
+
+        book = run(plan)
         typer.echo(
-            "book is the account's equity (fills at the paper price, no fee model); "
-            "drawdown is over the snapshots taken, not every day"
+            f"{len(lists)} lists, {plan[0].session} to {days[-1]}, ${cfg.start_cash:,.0f} start, "
+            f"{cfg.cost_bp:g} bp per traded dollar; models: {sorted({x.model for x in lists})}"
         )
+        typer.echo(_line("book", book.equity, cfg.start_cash))
+        market: dict[date, float] = {}
+        for name in cfg.benchmarks:
+            if name not in closes or plan[0].session not in opens.get(name, {}):
+                typer.echo(f"{name}: no open on {plan[0].session}; ingest first")
+                continue
+            bench = run([Rebalance(plan[0].session, {name: 1.0})])
+            typer.echo(_line(name, bench.equity, cfg.start_cash))
+            if name == cfg.benchmarks[0]:
+                market = daily_returns(bench.equity)
+        mine = daily_returns(book.equity)
+        shared = sorted(set(mine) & set(market))
+        b = beta([mine[d] for d in shared], [market[d] for d in shared])
+        typer.echo(f"beta to {cfg.benchmarks[0]}: {'n/a' if b is None else f'{b:.2f}'}")
+        if book.turnover:
+            mean_turnover = sum(book.turnover) / len(book.turnover)
+            typer.echo(f"mean one-way turnover per rebalance: {mean_turnover:.1%}")
+        if paths:
+            finals = [list(run(p).equity.values())[-1] for p in paths]
+            pct = percentile(list(book.equity.values())[-1], finals)
+            typer.echo(
+                f"random control ({len(paths)} paths, seed {cfg.control_seed}): "
+                f"book beats {pct:.0%}"
+            )
 
 
-def _line(name: str, values: list[float], start_cash: float) -> str:
+def load_series(
+    conn: duckdb.DuckDBPyConnection, tickers: list[str], since: date, now: datetime
+) -> tuple[
+    dict[str, dict[date, float]], dict[str, dict[date, float]], dict[str, dict[date, float]]
+]:
+    """(opens, closes, cash dividends) per ticker from `since`, as known at `now`. A ticker
+    with several listings uses the one with the newest bar. Raw prices, as stored."""
+    opens: dict[str, dict[date, float]] = {}
+    closes: dict[str, dict[date, float]] = {}
+    divs: dict[str, dict[date, float]] = {}
+    for t in tickers:
+        best: tuple[date, str] | None = None
+        ids = conn.execute(
+            "SELECT DISTINCT security_id FROM listings WHERE ticker = ? AND known_at <= ?",
+            [t, now],
+        ).fetchall()
+        for (sid,) in ids:
+            row = conn.execute(
+                "SELECT max(session) FROM prices_daily WHERE security_id = ? AND known_at <= ?",
+                [sid, now],
+            ).fetchone()
+            if row and row[0] and (best is None or row[0] > best[0]):
+                best = (row[0], sid)
+        if best is None:
+            continue
+        sid = best[1]
+        bars = conn.execute(
+            "SELECT session, open, close FROM prices_daily WHERE security_id = ? AND known_at <= ? "
+            "AND session >= ? QUALIFY row_number() OVER "
+            "(PARTITION BY session ORDER BY known_at DESC) = 1",
+            [sid, now, since],
+        ).fetchall()
+        opens[t] = {d: o for d, o, _ in bars}
+        closes[t] = {d: c for d, _, c in bars}
+        divs[t] = dict(
+            conn.execute(
+                "SELECT ex_date, ratio_or_amount FROM corporate_actions WHERE security_id = ? "
+                "AND action_type = 'dividend' AND NOT cancelled AND known_at <= ? "
+                "AND ex_date >= ? QUALIFY row_number() OVER (PARTITION BY source_action_id, "
+                "ex_date ORDER BY known_at DESC) = 1",
+                [sid, now, since],
+            ).fetchall()
+        )
+    return opens, closes, divs
+
+
+def eligible(
+    conn: duckdb.DuckDBPyConnection, on: date, now: datetime, cfg: PicksConfig
+) -> list[str]:
+    """Tickers whose last close is `on`, above the price floor, with median dollar volume
+    over the liquidity window at or above the floor: the control's universe (the store's
+    view only; the broker's tradable flag is not applied)."""
+    rows = conn.execute(
+        "WITH b AS (SELECT security_id, session, close, volume, row_number() OVER ("
+        "PARTITION BY security_id ORDER BY session DESC) AS n FROM ("
+        "SELECT security_id, session, close, volume FROM prices_daily "
+        "WHERE known_at <= ? AND session <= ? QUALIFY row_number() OVER "
+        "(PARTITION BY security_id, session ORDER BY known_at DESC) = 1)) "
+        "SELECT DISTINCT l.ticker FROM (SELECT security_id, max(session) AS last, "
+        "max_by(close, session) AS close, median(close * volume) AS dv FROM b "
+        "WHERE n <= ? GROUP BY security_id) a "
+        "JOIN listings l ON l.security_id = a.security_id AND l.known_at <= ? "
+        "WHERE a.last = ? AND a.close > ? AND a.dv >= ?",
+        [now, on, cfg.liquidity_window, now, on, cfg.min_price, cfg.min_median_dollar_volume],
+    ).fetchall()
+    return sorted(r[0] for r in rows)
+
+
+def _line(name: str, equity: dict[date, float], start_cash: float) -> str:
+    values = [equity[d] for d in sorted(equity)]
     return (
         f"{name:<9} ${values[-1]:,.2f}  return {values[-1] / start_cash - 1:+.2%}  "
         f"max drawdown {max_drawdown(values):.2%}"
@@ -267,34 +378,3 @@ def _held_prices(
     with duckdb.connect(s.store.path, read_only=True) as conn:
         found = store_facts(conn, sorted(positions), now, 1)
     return {t: (v[0], v[1]) for t, v in found.items() if v[1] is not None}
-
-
-def _benchmark_rows(
-    conn: duckdb.DuckDBPyConnection, ticker: str, now: datetime, since: date
-) -> tuple[dict[date, float], dict[date, float]]:
-    ids = [
-        r[0]
-        for r in conn.execute(
-            "SELECT DISTINCT security_id FROM listings WHERE ticker = ? AND known_at <= ?",
-            [ticker, now],
-        ).fetchall()
-    ]
-    closes: dict[date, float] = {}
-    divs: dict[date, float] = {}
-    for sid in ids:
-        for d, c in conn.execute(
-            "SELECT session, close FROM prices_daily WHERE security_id = ? AND known_at <= ? "
-            "AND session >= ? QUALIFY row_number() OVER "
-            "(PARTITION BY session ORDER BY known_at DESC) = 1",
-            [sid, now, since],
-        ).fetchall():
-            closes[d] = c
-        for d, a in conn.execute(
-            "SELECT ex_date, ratio_or_amount FROM corporate_actions WHERE security_id = ? "
-            "AND action_type = 'dividend' AND NOT cancelled AND known_at <= ? AND ex_date >= ? "
-            "QUALIFY row_number() OVER (PARTITION BY source_action_id, ex_date "
-            "ORDER BY known_at DESC) = 1",
-            [sid, now, since],
-        ).fetchall():
-            divs[d] = a
-    return closes, divs

@@ -1,0 +1,131 @@
+"""Pure scoring of the pick book from stored prices (no broker, no I/O).
+
+The same engine scores the book, each benchmark and each random control path, so they
+share one basis: entries at the official open of the session after a list, exits and
+rebalances at that open too, a cost haircut in bp on every traded dollar, cash dividends
+credited to the holder on the ex-date (held as cash, not reinvested), marks at the close.
+Splits are not handled. A name with no open on an entry day is skipped (stays cash).
+"""
+
+from __future__ import annotations
+
+import random
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date
+from itertools import pairwise
+
+#: ticker -> session -> price
+Series = Mapping[str, Mapping[date, float]]
+
+
+@dataclass(frozen=True)
+class Rebalance:
+    """Target weights to hold from `session`'s open."""
+
+    session: date
+    weights: Mapping[str, float]
+
+
+@dataclass(frozen=True)
+class Scored:
+    """The daily close equity and each rebalance's one-way turnover (share of equity)."""
+
+    equity: dict[date, float]
+    turnover: list[float]
+
+
+def simulate(
+    plan: Sequence[Rebalance],
+    opens: Series,
+    closes: Series,
+    dividends: Series,
+    days: Sequence[date],
+    start_cash: float,
+    cost_bp: float,
+) -> Scored:
+    """Hold `plan` over `days` (sorted sessions). See the module docstring."""
+    cash = start_cash
+    shares: dict[str, float] = {}
+    last: dict[str, float] = {}
+    by_day = {r.session: r for r in plan}
+    equity: dict[date, float] = {}
+    turnover: list[float] = []
+    started = False
+    for day in days:
+        for t, qty in shares.items():
+            cash += qty * dividends.get(t, {}).get(day, 0.0)
+        if day in by_day:
+            started = True
+            wanted = by_day[day].weights
+            px = {t: opens.get(t, {}).get(day, last.get(t, 0.0)) for t in set(shares) | set(wanted)}
+            eq = cash + sum(q * px[t] for t, q in shares.items())
+            fit = eq * (1 - cost_bp / 1e4)  # leave room for the cost of the buys
+            new = {t: w * fit / px[t] for t, w in wanted.items() if px[t] > 0}
+            traded = 0.0
+            for t in set(shares) | set(new):
+                delta = (new.get(t, 0.0) - shares.get(t, 0.0)) * px[t]
+                traded += abs(delta)
+                cash -= delta
+            cash -= traded * cost_bp / 1e4
+            shares = new
+            turnover.append(traded / 2 / eq if eq else 0.0)
+        for t in shares:
+            if day in closes.get(t, {}):
+                last[t] = closes[t][day]
+        if started:
+            equity[day] = cash + sum(q * last.get(t, 0.0) for t, q in shares.items())
+    return Scored(equity, turnover)
+
+
+def max_drawdown(values: Sequence[float]) -> float:
+    """Largest peak-to-trough fall as a fraction of the peak."""
+    peak, worst = 0.0, 0.0
+    for v in values:
+        peak = max(peak, v)
+        if peak > 0:
+            worst = max(worst, (peak - v) / peak)
+    return worst
+
+
+def beta(returns: Sequence[float], market: Sequence[float]) -> float | None:
+    """Slope of `returns` on `market` (None when the market never moves or is too short)."""
+    n = len(returns)
+    if n != len(market) or n < 2:
+        return None
+    mr, mm = sum(returns) / n, sum(market) / n
+    var = sum((m - mm) ** 2 for m in market)
+    if var == 0:
+        return None
+    return sum((r - mr) * (m - mm) for r, m in zip(returns, market, strict=True)) / var
+
+
+def daily_returns(equity: Mapping[date, float]) -> dict[date, float]:
+    """Close-to-close returns by day."""
+    days = sorted(equity)
+    return {b: equity[b] / equity[a] - 1 for a, b in pairwise(days) if equity[a]}
+
+
+def draw_paths(
+    plan: Sequence[Rebalance],
+    universe_on: Mapping[date, Sequence[str]],
+    paths: int,
+    seed: int,
+) -> list[list[Rebalance]]:
+    """`paths` random plans: each week the same number of names and the same weights as the
+    book, on names drawn from that week's eligible universe. Reproducible from `seed` (each
+    week and path has its own generator)."""
+    out: list[list[Rebalance]] = [[] for _ in range(paths)]
+    for rb in plan:
+        pool = sorted(universe_on.get(rb.session, ()))
+        weights = list(rb.weights.values())
+        for k in range(paths):
+            rng = random.Random(f"{seed}|{rb.session.isoformat()}|{k}")
+            names = rng.sample(pool, min(len(weights), len(pool)))
+            out[k].append(Rebalance(rb.session, dict(zip(names, weights, strict=False))))
+    return out
+
+
+def percentile(value: float, sample: Sequence[float]) -> float:
+    """Share of `sample` strictly below `value` (0 to 1); 0.5 for an empty sample."""
+    return sum(1 for x in sample if x < value) / len(sample) if sample else 0.5

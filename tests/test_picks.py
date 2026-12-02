@@ -17,11 +17,17 @@ from tradepartner.picks.rules import (
     Facts,
     PicksConfig,
     account_guard,
-    benchmark_values,
-    max_drawdown,
     parse_pick_file,
     plan_orders,
     validate,
+)
+from tradepartner.picks.score import (
+    Rebalance,
+    beta,
+    draw_paths,
+    max_drawdown,
+    percentile,
+    simulate,
 )
 
 FRI, MON = date(2026, 12, 4), date(2026, 12, 7)
@@ -174,12 +180,32 @@ def test_stops_after_the_weeks(tmp_path: Path) -> None:
         record.store_list(tmp_path, later, NOW, 1)
 
 
-def test_benchmark_and_drawdown() -> None:
-    d = [date(2026, 12, 4), date(2026, 12, 7), date(2026, 12, 8)]
-    closes = dict(zip(d, [100.0, 110.0, 99.0], strict=True))
-    vals = benchmark_values(1000.0, d[0], closes, {d[1]: 1.1}, d)
-    assert vals[0] == 1000.0 and vals[1] == pytest.approx(1000 * 1.1 * 1.01)
+def test_simulate_costs_dividends_turnover() -> None:
+    d = [date(2026, 12, 7), date(2026, 12, 8), date(2026, 12, 9)]
+    opens = {"A": {d[0]: 100.0, d[1]: 100.0, d[2]: 100.0}}
+    closes = {"A": {d[0]: 100.0, d[1]: 110.0, d[2]: 99.0}}
+    divs = {"A": {d[1]: 1.0}}
+    out = simulate([Rebalance(d[0], {"A": 1.0})], opens, closes, divs, d, 1000.0, 10.0)
+    assert out.turnover == [pytest.approx(0.4995)]
+    shares = 1000.0 * (1 - 0.001) / 100.0  # room left for the 10 bp cost
+    spare = 1000.0 - shares * 100.0 - shares * 100.0 * 0.001
+    assert out.equity[d[0]] == pytest.approx(shares * 100.0 + spare)
+    assert out.equity[d[1]] == pytest.approx(shares * 110.0 + shares * 1.0 + spare)
+
+
+def test_drawdown_beta_percentile() -> None:
     assert max_drawdown([100, 120, 90, 130]) == pytest.approx(0.25)
+    assert beta([0.02, -0.02, 0.04], [0.01, -0.01, 0.02]) == pytest.approx(2.0)
+    assert percentile(5.0, [1.0, 2.0, 9.0, 3.0]) == 0.75
+
+
+def test_control_is_reproducible_and_matched() -> None:
+    plan = [Rebalance(MON, {"A": 0.05, "B": 0.03})]
+    pool = {MON: [f"T{i}" for i in range(30)]}
+    one, two = draw_paths(plan, pool, 5, seed=7), draw_paths(plan, pool, 5, seed=7)
+    assert one == two and one != draw_paths(plan, pool, 5, seed=8)
+    assert all(sorted(p[0].weights.values()) == [0.03, 0.05] for p in one)
+    assert len({tuple(p[0].weights) for p in one}) > 1
 
 
 def test_no_llm_import() -> None:
@@ -205,13 +231,13 @@ def test_opened_is_per_book(tmp_path: Path) -> None:
     assert record.opened_tickers(tmp_path, "other") == set()
 
 
-def _store_with_bars(settings: Settings, tickers: list[str]) -> None:
+def _store_with_bars(settings: Settings, tickers: list[str], days: int = 29) -> None:
     import duckdb
 
     from tradepartner.store.schema import init_schema
 
     path = settings.store.path
-    sessions = [date(2026, 11, 6) + timedelta(days=i) for i in range(29)]
+    sessions = [date(2026, 11, 6) + timedelta(days=i) for i in range(days)]
     sessions = [d for d in sessions if d.weekday() < 5]
     with duckdb.connect(path) as conn:
         init_schema(conn)
@@ -263,3 +289,21 @@ def test_run_end_to_end(settings: Settings, tmp_path: Path) -> None:
     again = CliRunner().invoke(app, [*run, "--no-dry-run"])
     assert "already sent" in again.output and len(broker.open_orders()) == 1
     assert len(record.stored_lists(tmp_path / "data" / "picks")) == 1
+
+
+def test_report_scores_book_benchmarks_and_control(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    from tradepartner import cli
+
+    monkeypatch.setenv("PICKS_CONTROL_DRAWS", "3")
+    _store_with_bars(settings, ["AAA", "BBB", "CCC", "SPY", "QQQ"], days=36)
+    record.store_list(tmp_path / "data" / "picks", parse_pick_file(listing("AAA,0.05,x")), NOW, 26)
+    later = datetime(2026, 12, 14, 12, 0, tzinfo=UTC)
+    app = cli.make_app(settings=lambda: settings, clock=lambda: later)
+    out = CliRunner().invoke(app, ["picks", "report"])
+    assert out.exit_code == 0, out.output
+    for word in ("book", "SPY", "QQQ", "beta to SPY", "random control (3 paths", "m1"):
+        assert word in out.output, out.output

@@ -42,6 +42,10 @@ class PicksConfig(BaseSettings):
     liquidity_window: int = Field(default=20, gt=0)
     weeks: int = Field(default=26, gt=0)
     benchmarks: tuple[str, ...] = ("SPY", "QQQ")
+    start_cash: float = Field(default=100_000.0, gt=0)
+    cost_bp: float = Field(default=5.0, ge=0)
+    control_draws: int = Field(default=200, ge=0)
+    control_seed: int = 0
     data_dir: str = "data/picks"
 
 
@@ -233,36 +237,3 @@ def plan_orders(
     if len(orders) > risk.max_orders_per_run:
         raise ValueError(f"{len(orders)} orders exceed max_orders_per_run")
     return orders
-
-
-def max_drawdown(values: Iterable[float]) -> float:
-    """Largest peak-to-trough fall as a fraction of the peak (0 for an empty or rising series)."""
-    peak, worst = 0.0, 0.0
-    for v in values:
-        peak = max(peak, v)
-        if peak > 0:
-            worst = max(worst, (peak - v) / peak)
-    return worst
-
-
-def benchmark_values(
-    start_cash: float,
-    start: date,
-    closes: Mapping[date, float],
-    dividends: Mapping[date, float],
-    days: Iterable[date],
-) -> list[float]:
-    """Value of `start_cash` bought in the benchmark at `start`'s close, dividends
-    reinvested at the ex-date close, on each of `days` (a day without a close uses the last)."""
-    shares = start_cash / closes[start]
-    value_on: dict[date, float] = {}
-    for day in sorted(d for d in closes if d >= start):
-        if day > start and day in dividends:
-            shares += shares * dividends[day] / closes[day]
-        value_on[day] = shares * closes[day]
-    out: list[float] = []
-    for day in sorted(days):
-        known = [d for d in value_on if d <= day]
-        if known:
-            out.append(value_on[max(known)])
-    return out
