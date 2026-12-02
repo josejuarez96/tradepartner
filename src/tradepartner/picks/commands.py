@@ -12,7 +12,7 @@ import duckdb
 import typer
 
 from tradepartner.adapters.broker import Broker, DuplicateClientOrderIdError, UnknownOrderError
-from tradepartner.calendar import next_session, previous_session, session_close
+from tradepartner.calendar import next_session, previous_session, session_close, session_open
 from tradepartner.config import RiskConfig, Settings
 from tradepartner.execution.lock import LockHeld, run_lock
 from tradepartner.picks import record
@@ -36,6 +36,7 @@ from tradepartner.picks.score import (
     percentile,
     simulate,
 )
+from tradepartner.store.asof import live_actions_as_of
 from tradepartner.store.journal import open_window
 
 BrokerFactory = Callable[[Settings, Callable[[], datetime], str], Broker]
@@ -51,17 +52,24 @@ def _fail(message: str) -> typer.Exit:
     return typer.Exit(1)
 
 
+def resolve_ids(conn: duckdb.DuckDBPyConnection, ticker: str, on: date, now: datetime) -> list[str]:
+    """The security that carried `ticker` on `on`: the listing with the latest `valid_from`
+    at or before it, known by `now`. A reused ticker never resolves to a later issuer."""
+    rows = conn.execute(
+        "SELECT security_id FROM listings WHERE ticker = ? AND valid_from <= ? AND known_at <= ? "
+        "ORDER BY valid_from DESC, known_at DESC LIMIT 1",
+        [ticker, on, now],
+    ).fetchall()
+    return [r[0] for r in rows]
+
+
 def _bars(
     conn: duckdb.DuckDBPyConnection, ticker: str, now: datetime, window: int
 ) -> list[tuple[date, float, float]]:
     """(session, close, volume) of the latest `window` bars of the listing with the newest
     bar, read as of `now` only (no look-ahead)."""
     best: list[tuple[date, float, float]] = []
-    ids = conn.execute(
-        "SELECT DISTINCT security_id FROM listings WHERE ticker = ? AND known_at <= ?",
-        [ticker, now],
-    ).fetchall()
-    for (sid,) in ids:
+    for sid in resolve_ids(conn, ticker, now.date(), now):
         rows = conn.execute(
             "SELECT session, close, volume FROM prices_daily WHERE security_id = ? "
             "AND known_at <= ? QUALIFY row_number() OVER "
@@ -127,13 +135,13 @@ def add_picks_commands(
         try:
             session = next_session(picks.list_date)
             closed = session_close(picks.list_date)
-            session_end = session_close(session)
+            opens_at = session_open(session)
         except ValueError as err:
             raise _fail(f"bad list date: {err}") from None
         if now < closed:
             raise _fail("the list is dated before its Friday close has passed")
-        if now >= session_end:
-            raise _fail(f"session {session} is over; this list is stale")
+        if now >= opens_at:
+            raise _fail(f"session {session} has opened; orders go before the open (stale list)")
         if not Path(s.store.path).exists():
             raise _fail(f"no store at {s.store.path}")
         tickers = [p.ticker for p in picks.picks]
@@ -283,11 +291,7 @@ def load_series(
     delisted: dict[str, tuple[date, bool]] = {}
     for t in tickers:
         best: tuple[date, str] | None = None
-        ids = conn.execute(
-            "SELECT DISTINCT security_id FROM listings WHERE ticker = ? AND known_at <= ?",
-            [t, now],
-        ).fetchall()
-        for (sid,) in ids:
+        for sid in resolve_ids(conn, t, since, now):
             row = conn.execute(
                 "SELECT max(session) FROM prices_daily WHERE security_id = ? AND known_at <= ?",
                 [sid, now],
@@ -305,16 +309,11 @@ def load_series(
         ).fetchall()
         opens[t] = {d: o for d, o, _ in bars}
         closes[t] = {d: c for d, _, c in bars}
-        for kind, into in (("dividend", divs), ("split", splits)):
-            into[t] = dict(
-                conn.execute(
-                    "SELECT ex_date, ratio_or_amount FROM corporate_actions "
-                    "WHERE security_id = ? AND action_type = ? AND NOT cancelled "
-                    "AND known_at <= ? AND ex_date >= ? QUALIFY row_number() OVER "
-                    "(PARTITION BY source_action_id, ex_date ORDER BY known_at DESC) = 1",
-                    [sid, kind, now, since],
-                ).fetchall()
-            )
+        divs[t], splits[t] = {}, {}
+        for r in live_actions_as_of(conn, now, [sid]).iter_rows(named=True):
+            if r["ex_date"] >= since and r["action_type"] in ("dividend", "split"):
+                into = divs if r["action_type"] == "dividend" else splits
+                into[t][r["ex_date"]] = r["ratio_or_amount"]
         end = conn.execute(
             "SELECT d.effective_on, "
             "coalesce(bool_or(r.reason = 'bankruptcy'), FALSE) FROM delistings d "
@@ -347,8 +346,21 @@ def eligible_rows(
         "median(close * volume) AS dv FROM b "
         "WHERE n <= ? GROUP BY security_id) a "
         "JOIN listings l ON l.security_id = a.security_id AND l.known_at <= ? "
+        "AND l.valid_from <= ? AND l.valid_from = (SELECT max(valid_from) FROM listings m "
+        "WHERE m.security_id = l.security_id AND m.valid_from <= ? AND m.known_at <= ?) "
         "WHERE a.last = ? AND a.close > ? AND a.dv >= ?",
-        [now, on, cfg.liquidity_window, now, on, cfg.min_price, cfg.min_median_dollar_volume],
+        [
+            now,
+            on,
+            cfg.liquidity_window,
+            now,
+            on,
+            on,
+            now,
+            on,
+            cfg.min_price,
+            cfg.min_median_dollar_volume,
+        ],
     ).fetchall()
     from tradepartner.universe import _assets_snapshot_known, _tradable_symbols
 

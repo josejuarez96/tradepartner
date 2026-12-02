@@ -390,8 +390,16 @@ def _pack_store(settings: Settings) -> None:
     import duckdb
 
     _store_with_bars(settings, ["AAA"], days=36)
-    early, late = datetime(2026, 11, 1, tzinfo=UTC), datetime(2026, 12, 20, tzinfo=UTC)
+    odd = datetime(2026, 12, 10, 8, tzinfo=UTC)
+    early, late = datetime(2026, 11, 1, tzinfo=UTC), datetime(2026, 12, 10, 8, tzinfo=UTC)
     with duckdb.connect(settings.store.path) as conn:
+        conn.execute("UPDATE prices_daily SET close = 99 WHERE session > '2026-12-08'")
+        conn.execute(
+            "INSERT INTO corporate_actions (security_id, action_type, ex_date, ratio_or_amount, "
+            "known_at, ingested_at, source, provenance) "
+            "VALUES ('AAA', 'split', '2026-12-09', 2, ?, ?, 'x', 'action')",
+            [odd, odd],
+        )
         conn.execute(
             "INSERT INTO securities (security_id, cik, name, known_at, ingested_at, source, "
             "provenance) VALUES ('AAA', '0001', 'Aaa Inc', ?, ?, 'x', 'snapshot')",
@@ -423,7 +431,7 @@ def test_pack_writes_file_and_never_shows_later_facts(settings: Settings, tmp_pa
     record.store_list(
         tmp_path / "data" / "picks", parse_pick_file(listing("AAA,0.05,why")), NOW, 26
     )
-    now = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
+    now = datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
     app = cli.make_app(settings=lambda: settings, clock=lambda: now)
     out = tmp_path / "pack.csv"
     res = CliRunner().invoke(app, ["picks", "pack", "--as-of", "2026-12-08", "--out", str(out)])
@@ -431,12 +439,16 @@ def test_pack_writes_file_and_never_shows_later_facts(settings: Settings, tmp_pa
     row = next(csv.DictReader(out.open()))
     assert row["ticker"] == "AAA" and row["name"] == "Aaa Inc"
     assert float(row["revenue"]) == 111.0 and row["last_filing_form"] == "10-Q"
-    assert "999" not in out.read_text() and "10-K" not in out.read_text()
+    text = out.read_text()
+    assert "999" not in text and "10-K" not in text and "split" not in text
+    assert float(row["close"]) == 50.0 and row["recent_actions"] == ""
     md = out.with_suffix(".md").read_text()
     assert "latest price session: 2026-12-08" in md, md
     assert "2026-11-01" in md, md
     assert "AAA" in md and "why" in md  # the book's holding with its reason
-    assert "not in the store at all" in md  # net_income etc. are not stored
+    assert (
+        "not in the store at all" in md and "sec_forms_read_enabled" in md
+    )  # net_income etc. are not stored
 
 
 def test_pack_detail_for_one_ticker(settings: Settings) -> None:
@@ -445,7 +457,7 @@ def test_pack_detail_for_one_ticker(settings: Settings) -> None:
     from tradepartner import cli
 
     _pack_store(settings)
-    now = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
+    now = datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
     app = cli.make_app(settings=lambda: settings, clock=lambda: now)
     res = CliRunner().invoke(app, ["picks", "pack", "--ticker", "aaa", "--as-of", "2026-12-08"])
     assert res.exit_code == 0, res.output
@@ -497,7 +509,7 @@ def test_pack_form4_only_known_by_as_of(tmp_path: Path) -> None:
                 "'x', 'filing')",
                 [acc, tdate, shares, known, known, known],
             )
-    now = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
+    now = datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
     app = cli.make_app(settings=lambda: st, clock=lambda: now)
     out = tmp_path / "p.csv"
     res = CliRunner().invoke(app, ["picks", "pack", "--as-of", "2026-12-08", "--out", str(out)])
@@ -505,3 +517,41 @@ def test_pack_form4_only_known_by_as_of(tmp_path: Path) -> None:
     row = next(csv.DictReader(out.open()))
     assert float(row["insider_net_shares_30d"]) == 100.0 and "7777" not in out.read_text()
     assert "sec_form4_transactions: 1 rows" in out.with_suffix(".md").read_text()
+
+
+def test_run_refuses_once_the_entry_session_has_opened(settings: Settings, tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    from tradepartner import cli
+
+    _store_with_bars(settings, ["AAA"])
+    midday = datetime(2026, 12, 7, 17, 0, tzinfo=UTC)  # Monday 12:00 New York
+    broker = FakeBroker(clock=lambda: midday, price_of=lambda s: 50.0, paper=True)
+    app = cli.make_app(
+        settings=lambda: settings, clock=lambda: midday, broker=lambda s, c, b: broker
+    )
+    f = tmp_path / "list.txt"
+    f.write_text(listing("AAA,0.05,x"))
+    res = CliRunner().invoke(app, ["picks", "run", "--file", str(f), "--no-dry-run"])
+    assert res.exit_code == 1 and "has opened" in res.output
+    assert broker.open_orders() == []
+
+
+def test_a_cancelled_or_redated_split_is_not_applied(settings: Settings) -> None:
+    import duckdb
+
+    from tradepartner.picks.commands import load_series
+
+    _store_with_bars(settings, ["AAA"], days=36)
+    t1, t2, t3 = (datetime(2026, 11, d, 12, tzinfo=UTC) for d in (10, 12, 14))
+    with duckdb.connect(settings.store.path) as conn:
+        rows = [("2026-12-02", t1, False), ("2026-12-03", t2, False), ("2026-12-03", t3, True)]
+        for ex, known, cancelled in rows:
+            conn.execute(
+                "INSERT INTO corporate_actions (security_id, action_type, ex_date, "
+                "ratio_or_amount, source_action_id, cancelled, known_at, ingested_at, source, "
+                "provenance) VALUES ('AAA', 'split', ?, 2, 'ev1', ?, ?, ?, 'x', 'action')",
+                [ex, cancelled, known, known],
+            )
+        got = load_series(conn, ["AAA"], date(2026, 11, 6), datetime(2026, 12, 20, tzinfo=UTC))
+    assert got.splits["AAA"] == {}

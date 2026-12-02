@@ -19,7 +19,7 @@ import typer
 from tradepartner.calendar import next_session
 from tradepartner.config import Settings
 from tradepartner.picks import record
-from tradepartner.picks.commands import eligible_rows, load_series, picks_dir
+from tradepartner.picks.commands import eligible_rows, load_series, picks_dir, resolve_ids
 from tradepartner.picks.pack import (
     FACTS,
     WINDOWS,
@@ -112,6 +112,8 @@ def register_pack(
                 except ValueError:
                     raise _fail("--as-of must be YYYY-MM-DD") from None
             t = _t(day, now)
+            if out is not None and out.suffix == ".md":
+                raise _fail("--out is the CSV path (the .md goes beside it)")
             if ticker is not None:
                 _detail(conn, ticker.upper(), t)
                 return
@@ -119,13 +121,7 @@ def register_pack(
 
 
 def _detail(conn: duckdb.DuckDBPyConnection, ticker: str, t: datetime) -> None:
-    ids = [
-        r[0]
-        for r in conn.execute(
-            "SELECT DISTINCT security_id FROM listings WHERE ticker = ? AND known_at <= ?",
-            [ticker, t],
-        ).fetchall()
-    ]
+    ids = resolve_ids(conn, ticker, t.date(), t)
     if not ids:
         raise _fail(f"{ticker}: not in the store as of {t.date()}")
     facts = statement_facts_as_of(conn, t, ids)
@@ -223,7 +219,11 @@ def _write_pack(
             }  # fmt: skip
             sh = shares.get(sid)
             if sh:
-                row["market_cap"], row["shares_as_of"] = sh[1] * close, sh[0]
+                moved = 1.0
+                for kind, ex, ratio in acts.get(sid, []):
+                    if kind == "split" and sh[0] < ex <= day:
+                        moved *= ratio
+                row["market_cap"], row["shares_as_of"] = sh[1] * moved * close, sh[0]
             latest = latest_facts(_facts(by_sec.get(sid, [])), t)
             for n, f in latest.items():
                 row[n], row[f"{n}_period_end"], row[f"{n}_known_at"] = (
