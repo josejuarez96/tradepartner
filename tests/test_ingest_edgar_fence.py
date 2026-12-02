@@ -273,11 +273,11 @@ def test_a_combined_filing_fences_every_cik_it_is_listed_under(
     assert _facts_by_cik(read) == before  # neither issuer got the new fact
 
 
-def test_a_restamp_run_does_not_move_a_fenced_ciks_stamps(
+def test_a_restamp_run_is_refused_while_a_cik_is_fenced(
     settings: Settings, read: Callable[[str], list[tuple[Any, ...]]]
 ) -> None:
-    """Greptile P1: the fence applies before the repair, so a restamp change for a
-    fenced CIK is dropped and its rows keep `known_at` and `ingested_at`."""
+    """Greptile P1: a repair never runs beside a fence (it would move or skip a fenced
+    CIK's stamps, #1382): the run fails, rolled back, and every stamp stays."""
     _seed(settings)
     query = f"SELECT known_at, ingested_at, * FROM facts WHERE {_OF_ACME['facts']} ORDER BY ALL"
     stored = read(query)
@@ -291,5 +291,5 @@ def test_a_restamp_run_does_not_move_a_fenced_ciks_stamps(
     )
     source = _failing()
     run = _run(settings, filings=source, source="edgar", now=LATER, restamp=[change]).runs[0]
-    assert run.status == OK and "edgar_fenced: 1 ciks" in run.message
+    assert run.status == FAILED and "restamp refused: 1 CIKs are fenced" in run.message
     assert read(query) == stored

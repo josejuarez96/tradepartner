@@ -3541,15 +3541,6 @@ def statement_backfill_session(
     return IngestResult((final,))
 
 
-def _without_fenced(
-    changes: Sequence[ManifestRow], fenced: Container[str], delistings: Iterable[DelistingFiling]
-) -> list[ManifestRow]:
-    """The restamp `changes` that touch no fenced CIK (#3550): neither the change's
-    own CIK nor, for a Form 25 / 25-NSE accession, that filing's subject."""
-    subject = {d.accession: d.cik for d in delistings}
-    return [c for c in changes if c.cik not in fenced and subject.get(c.accession) not in fenced]
-
-
 def _fence_set(recorded: _Recorded) -> tuple[frozenset[str], int, int]:
     """The CIKs to fence, how many accessions failed this run, and how many of
     those map to no CIK (#3550). Only this run's pending failures and filename
@@ -4884,7 +4875,12 @@ def _ingest_filings(
     restamped = ""
     if restamp is not None:
         if fenced:
-            restamp = _without_fenced(restamp, fenced, recorded.delistings())
+            # A repair that skipped a fenced CIK would leave it on its old stamps and
+            # the next run would write its rows beside them (#1382): refuse instead.
+            raise ValueError(
+                f"restamp refused: {len(fenced)} CIKs are fenced by failing filings "
+                f"({'; '.join(fence_pass.fenced_reasons)}); repair on a night nothing is fenced"
+            )
         # The moves are an ingest of their own, one tick before the day's
         # rows: at `now` itself a moved fact accession would be part of this
         # run's ingest (`facts_as_of`'s latest-ingest rule), so a revision of
