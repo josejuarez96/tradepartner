@@ -1,0 +1,182 @@
+"""The pick book's rules, record and send path (spike, owner word 2026-12-02)."""
+
+from __future__ import annotations
+
+import ast
+from datetime import UTC, date, datetime
+from pathlib import Path
+
+import pytest
+
+from tradepartner.adapters.broker import Asset, Side
+from tradepartner.adapters.fake_broker import FakeBroker
+from tradepartner.config import RiskConfig
+from tradepartner.picks import record
+from tradepartner.picks.commands import send_orders
+from tradepartner.picks.rules import (
+    Facts,
+    PicksConfig,
+    account_guard,
+    benchmark_values,
+    max_drawdown,
+    parse_pick_file,
+    plan_orders,
+    validate,
+)
+
+FRI, MON = date(2026, 12, 4), date(2026, 12, 7)
+NOW = datetime(2026, 12, 4, 22, 0, tzinfo=UTC)
+CFG, RISK = PicksConfig(), RiskConfig()
+OK = Asset(tradable=True, fractionable=True, status="active", cusip=None)
+
+
+def listing(*rows: str) -> str:
+    return "list_date: 2026-12-04\nticker,weight,reason\n" + "\n".join(rows) + "\n"
+
+
+def good(close: float = 50.0, dv: float = 9e6, asset: Asset | None = OK) -> Facts:
+    return Facts(asset, close, FRI, dv)
+
+
+def check(text: str, facts: dict[str, Facts]) -> list[str]:
+    return validate(parse_pick_file(text), facts, CFG, RISK, order_session=MON)
+
+
+def test_good_list_passes() -> None:
+    assert check(listing('AAA,0.05,"cheap, good"'), {"AAA": good()}) == []
+
+
+@pytest.mark.parametrize(
+    ("row", "fact", "word"),
+    [
+        ("AAA,0.05,x", good(close=5.0), "not above"),
+        ("AAA,0.05,x", good(dv=1.0), "illiquid"),
+        ("AAA,0.05,x", good(asset=None), "unknown"),
+        ("AAA,0.05,x", good(asset=Asset(False, False, "active", None)), "not tradable"),
+        ("AAA,-0.05,x", good(), "long only"),
+        ("AAA,0.06,x", good(), "over cap"),
+        ("AAA,0.05,", good(), "no reason"),
+        ("AAA,0.05,x", Facts(OK, 50.0, date(2026, 12, 3), 9e6), "last close"),
+    ],
+)
+def test_each_refusal(row: str, fact: Facts, word: str) -> None:
+    assert any(word in p for p in check(listing(row), {"AAA": fact}))
+
+
+def test_too_many_names_and_sum_over_one() -> None:
+    names = [f"T{i:02d}" for i in range(21)]
+    problems = check(listing(*(f"{n},0.05,x" for n in names)), {n: good() for n in names})
+    assert any("max_names" in p for p in problems)
+    assert any("weights sum" in p for p in problems)
+
+
+def test_duplicate_and_bad_file() -> None:
+    assert any(
+        "more than once" in p for p in check(listing("AAA,0.05,x", "AAA,0.01,y"), {"AAA": good()})
+    )
+    with pytest.raises(ValueError):
+        parse_pick_file("ticker,weight,reason\nAAA,0.05,x\n")
+
+
+def test_guard() -> None:
+    assert account_guard(strategy_window_open=False, positions={}, opened_by_picks=[]) == []
+    assert account_guard(strategy_window_open=True, positions={}, opened_by_picks=[])
+    assert account_guard(
+        strategy_window_open=False, positions={"ZZZ": 1.0}, opened_by_picks=["AAA"]
+    )
+    assert not account_guard(
+        strategy_window_open=False, positions={"AAA": 1.0}, opened_by_picks=["AAA"]
+    )
+
+
+def test_plan_trims_exits_and_buys() -> None:
+    picks = parse_pick_file(listing("AAA,0.05,x", "BBB,0.05,y"))
+    orders = plan_orders(
+        picks,
+        {"AAA": 200.0, "OLD": 10.0},
+        {"AAA": 50.0, "OLD": 10.0, "BBB": 20.0},
+        100_000.0,
+        50_000.0,
+        RISK,
+        CFG,
+        9,
+        MON,
+    )
+    got = {(o.request.symbol, o.request.side): o.request for o in orders}
+    assert got[("OLD", Side.SELL)].quantity == 10.0
+    assert got[("AAA", Side.SELL)].quantity == pytest.approx(100.0)  # 10000 held, 5000 target
+    assert got[("BBB", Side.BUY)].notional == 5000.0
+    assert [o.note for o in orders] == ["sell", "sell", "buy"]
+
+
+def test_plan_refuses_overspend() -> None:
+    picks = parse_pick_file(listing("AAA,0.05,x"))
+    with pytest.raises(ValueError, match="exceed cash"):
+        plan_orders(picks, {}, {"AAA": 50.0}, 100_000.0, 100.0, RISK, CFG, 9, MON)
+
+
+def test_running_twice_sends_nothing_new(tmp_path: Path) -> None:
+    broker = FakeBroker(
+        clock=lambda: NOW,
+        price_of=lambda s: 50.0,
+        auto_fill=False,
+        assets=FakeBroker.active_assets("AAA"),
+    )
+    picks = parse_pick_file(listing("AAA,0.05,x"))
+    orders = plan_orders(picks, {}, {"AAA": 50.0}, 100_000.0, 100_000.0, RISK, CFG, 9, MON)
+    first = send_orders(broker, orders, tmp_path, NOW, dry_run=False)
+    second = send_orders(broker, orders, tmp_path, NOW, dry_run=False)
+    assert first[0].startswith("  sent") and second[0].startswith("  already sent")
+    assert len(broker.open_orders()) == 1
+
+
+def test_dry_run_sends_nothing(tmp_path: Path) -> None:
+    broker = FakeBroker(
+        clock=lambda: NOW,
+        price_of=lambda s: 50.0,
+        auto_fill=False,
+        assets=FakeBroker.active_assets("AAA"),
+    )
+    picks = parse_pick_file(listing("AAA,0.05,x"))
+    orders = plan_orders(picks, {}, {"AAA": 50.0}, 100_000.0, 100_000.0, RISK, CFG, 9, MON)
+    assert send_orders(broker, orders, tmp_path, NOW, dry_run=True)[0].startswith("  would")
+    assert broker.open_orders() == [] and not record.opened_tickers(tmp_path)
+
+
+def test_record_is_append_only(tmp_path: Path) -> None:
+    picks = parse_pick_file(listing("AAA,0.05,x"))
+    assert record.store_list(tmp_path, picks, NOW, 26) is True
+    assert record.store_list(tmp_path, picks, NOW, 26) is False
+    other = parse_pick_file(listing("AAA,0.04,x"))
+    with pytest.raises(record.RecordError, match="not edited"):
+        record.store_list(tmp_path, other, NOW, 26)
+    with pytest.raises(record.RecordError, match="tz-aware"):
+        record.store_list(tmp_path, picks, datetime(2026, 12, 4), 26)  # noqa: DTZ001
+    path = tmp_path / record.LISTS
+    path.write_text(path.read_text().replace("0.05", "0.04"))
+    with pytest.raises(record.RecordError, match="verify"):
+        record.stored_lists(tmp_path)
+
+
+def test_stops_after_the_weeks(tmp_path: Path) -> None:
+    record.store_list(tmp_path, parse_pick_file(listing("AAA,0.05,x")), NOW, 1)
+    later = parse_pick_file(listing("AAA,0.05,x").replace("12-04", "12-11"))
+    with pytest.raises(record.RecordError, match="stops"):
+        record.store_list(tmp_path, later, NOW, 1)
+
+
+def test_benchmark_and_drawdown() -> None:
+    d = [date(2026, 12, 4), date(2026, 12, 7), date(2026, 12, 8)]
+    closes = dict(zip(d, [100.0, 110.0, 99.0], strict=True))
+    vals = benchmark_values(1000.0, d[0], closes, {d[1]: 1.1}, d)
+    assert vals[0] == 1000.0 and vals[1] == pytest.approx(1000 * 1.1 * 1.01)
+    assert max_drawdown([100, 120, 90, 130]) == pytest.approx(0.25)
+
+
+def test_no_llm_import() -> None:
+    for path in Path(__file__).resolve().parents[1].glob("src/tradepartner/picks/*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            names = [a.name for a in node.names] if isinstance(node, ast.Import) else []
+            if isinstance(node, ast.ImportFrom):
+                names = [node.module or "", *(a.name for a in node.names)]
+            assert not any("research" in n.split(".") or "llm" in n for n in names), path

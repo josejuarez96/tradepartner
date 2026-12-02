@@ -576,6 +576,7 @@ from tradepartner.ingest import (
     statement_backfill_refusal,
 )
 from tradepartner.netwait import wait_for_hosts
+from tradepartner.picks.commands import add_picks_commands
 from tradepartner.repair import (
     HeaderLookup,
     RepairRefused,
@@ -7327,6 +7328,8 @@ def make_app(
             )
         if gaps.height:
             raise typer.Exit(1)
+
+    add_picks_commands(app, settings=settings, clock=clock, broker=broker)
 
     return app
 
