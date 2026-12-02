@@ -2746,6 +2746,7 @@ def submit_supplied_orders(
     positions: Mapping[str, float],
     max_orders: int,
     quantity_decimals: int,
+    before_submit: Callable[[OrderRequest], None] | None = None,
 ) -> list[tuple[OrderRequest, bool]]:
     """Send a book's already-sized orders, for a book whose targets are supplied (the pick
     book, spike #3767) and that keeps no journal window. Strategy books never use it.
@@ -2755,7 +2756,9 @@ def submit_supplied_orders(
     side; a sell by quantity, never above the held `positions` rounded down to
     `quantity_decimals` (no short, ever); a buy by notional. Orders go sells first. A
     client order id the broker already knows (`get_order`, or `DuplicateClientOrderIdError`)
-    is not sent again. Any other broker error propagates and stops the batch.
+    is not sent again. `before_submit`, when given, runs just before each order that is
+    actually sent, never for a refused batch or an order already placed. A cap below one
+    refuses every order. Any other broker error propagates and stops the batch.
 
     Returns each request with whether this call sent it."""
     if broker.paper is not True:
@@ -2784,6 +2787,8 @@ def submit_supplied_orders(
         else:
             result.append((request, False))
             continue
+        if before_submit is not None:
+            before_submit(request)  # only for an order about to be sent
         try:
             broker.submit(request)
         except DuplicateClientOrderIdError:

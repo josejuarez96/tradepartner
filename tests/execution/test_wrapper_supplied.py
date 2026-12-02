@@ -73,3 +73,43 @@ def test_a_non_paper_broker_is_refused() -> None:
     with pytest.raises(SuppliedOrderError, match="paper"):
         send(b, [buy("AAA")])
     assert b.open_orders() == []
+
+
+def test_a_non_positive_cap_refuses_every_order() -> None:
+    b = broker()
+    for cap in (0, -1):
+        with pytest.raises(SuppliedOrderError, match="cap"):
+            send(b, [buy("AAA")], cap=cap)
+    assert b.open_orders() == []
+
+
+def test_before_submit_runs_only_for_orders_actually_sent() -> None:
+    b = broker()
+    seen: list[str] = []
+    submit_supplied_orders(
+        b,
+        [buy("AAA")],
+        positions={},
+        max_orders=5,
+        quantity_decimals=9,
+        before_submit=lambda r: seen.append(r.symbol),
+    )
+    submit_supplied_orders(
+        b,
+        [buy("AAA")],
+        positions={},
+        max_orders=5,
+        quantity_decimals=9,
+        before_submit=lambda r: seen.append("again"),
+    )
+    assert seen == ["AAA"]
+    with pytest.raises(SuppliedOrderError):
+        submit_supplied_orders(
+            b,
+            [buy("BBB")],
+            positions={},
+            max_orders=0,
+            quantity_decimals=9,
+            before_submit=lambda r: seen.append("refused"),
+        )
+    assert seen == ["AAA"]

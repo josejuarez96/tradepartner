@@ -139,8 +139,12 @@ def test_running_twice_sends_nothing_new(tmp_path: Path) -> None:
     )
     picks = parse_pick_file(listing("AAA,0.05,x"))
     orders = plan_orders(picks, {}, {"AAA": 50.0}, 100_000.0, 100_000.0, RISK, CFG, 9, MON)
-    first = send_orders(broker, orders, tmp_path, NOW, "daily", dry_run=False)
-    second = send_orders(broker, orders, tmp_path, NOW, "daily", dry_run=False)
+    first = send_orders(
+        broker, orders, tmp_path, NOW, "daily", dry_run=False, positions={}, max_orders=5
+    )
+    second = send_orders(
+        broker, orders, tmp_path, NOW, "daily", dry_run=False, positions={}, max_orders=5
+    )
     assert first[0].startswith("  sent") and second[0].startswith("  already sent")
     assert len(broker.open_orders()) == 1
 
@@ -155,9 +159,9 @@ def test_dry_run_sends_nothing(tmp_path: Path) -> None:
     )
     picks = parse_pick_file(listing("AAA,0.05,x"))
     orders = plan_orders(picks, {}, {"AAA": 50.0}, 100_000.0, 100_000.0, RISK, CFG, 9, MON)
-    assert send_orders(broker, orders, tmp_path, NOW, "daily", dry_run=True)[0].startswith(
-        "  would"
-    )
+    assert send_orders(
+        broker, orders, tmp_path, NOW, "daily", dry_run=True, positions={}, max_orders=5
+    )[0].startswith("  would")
     assert broker.open_orders() == [] and not record.opened_tickers(tmp_path, "daily")
 
 
@@ -599,3 +603,39 @@ def test_holding_return_is_split_adjusted(settings: Settings, tmp_path: Path) ->
             conn, settings, cfg, date(2026, 12, 11), datetime(2026, 12, 12, tzinfo=UTC)
         )
     assert held[0].ret == pytest.approx(0.0)  # 50 -> 25 across a 2:1 split is flat
+
+
+def _one_buy(tmp_path: Path) -> tuple[FakeBroker, list]:  # type: ignore[type-arg]
+    broker = FakeBroker(
+        clock=lambda: NOW,
+        price_of=lambda s: 50.0,
+        auto_fill=False,
+        assets=FakeBroker.active_assets("AAA"),
+        paper=True,
+    )
+    picks = parse_pick_file(listing("AAA,0.05,x"))
+    return broker, plan_orders(picks, {}, {"AAA": 50.0}, 100_000.0, 100_000.0, RISK, CFG, 9, MON)
+
+
+def test_a_zero_cap_refuses_every_order(tmp_path: Path) -> None:
+    from tradepartner.picks.rules import Refused
+
+    broker, orders = _one_buy(tmp_path)
+    with pytest.raises(Refused, match="cap"):
+        send_orders(
+            broker, orders, tmp_path, NOW, "daily", dry_run=False, positions={}, max_orders=0
+        )
+    assert broker.open_orders() == []
+
+
+def test_a_refused_batch_marks_nothing_opened(tmp_path: Path) -> None:
+    from tradepartner.picks.rules import Refused
+
+    broker, orders = _one_buy(tmp_path)
+    with pytest.raises(Refused):
+        send_orders(
+            broker, orders, tmp_path, NOW, "daily", dry_run=False, positions={}, max_orders=0
+        )
+    assert record.opened_tickers(tmp_path, "daily") == set()
+    send_orders(broker, orders, tmp_path, NOW, "daily", dry_run=False, positions={}, max_orders=5)
+    assert record.opened_tickers(tmp_path, "daily") == {"AAA"}

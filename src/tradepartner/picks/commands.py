@@ -395,8 +395,8 @@ def send_orders(
     book_id: str,
     *,
     dry_run: bool,
-    positions: Mapping[str, float] | None = None,
-    max_orders: int = 0,
+    positions: Mapping[str, float],
+    max_orders: int,
     quantity_decimals: int = 0,
 ) -> list[str]:
     """Send each order once through the execution wrapper's supplied-order entry point (a
@@ -413,15 +413,16 @@ def send_orders(
             for o in orders
         ]
     requests = [o.request for o in orders]
-    for r in requests:  # remembered before any send, so a crash cannot lose it
-        record.note_opened(directory, book_id, r.symbol, now)
     try:
         sent = submit_supplied_orders(
             b,
             requests,
-            positions=positions or {},
-            max_orders=max_orders or len(requests),
+            positions=positions,
+            max_orders=max_orders,
             quantity_decimals=quantity_decimals,
+            # remembered just before each real send, so a crash cannot lose it and a
+            # refused batch marks nothing
+            before_submit=lambda r: record.note_opened(directory, book_id, r.symbol, now),
         )
     except SuppliedOrderError as err:
         raise Refused(f"refused: {err}") from None
