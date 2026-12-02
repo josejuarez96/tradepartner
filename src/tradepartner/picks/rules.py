@@ -20,10 +20,12 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from tradepartner.adapters.broker import Asset, OrderRequest, Side, canonical_symbol
+from tradepartner.calendar import last_session_of_week
 from tradepartner.config import RiskConfig
 from tradepartner.execution.risk import round_down
 
 _DATE_LINE = re.compile(r"^list_date:\s*(\d{4}-\d{2}-\d{2})\s*$")
+_META_LINE = re.compile(r"^(model|prompt_version):\s*(.*?)\s*$")
 
 
 class PicksConfig(BaseSettings):
@@ -33,13 +35,13 @@ class PicksConfig(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="PICKS_", extra="ignore")
 
     book_id: str = "daily"
-    guarded_strategy_book: str = "daily"
+    weight_tolerance: float = Field(default=1e-9, ge=0)
     max_names: int = Field(default=20, gt=0)
     min_price: float = Field(default=5.0, gt=0)
     min_median_dollar_volume: float = Field(default=5_000_000.0, ge=0)
     liquidity_window: int = Field(default=20, gt=0)
     weeks: int = Field(default=26, gt=0)
-    benchmark: str = "SPY"
+    benchmarks: tuple[str, ...] = ("SPY", "QQQ")
     data_dir: str = "data/picks"
 
 
@@ -69,17 +71,28 @@ class PickList:
 
     list_date: date
     picks: tuple[Pick, ...]
+    model: str = ""
+    prompt_version: str = ""
 
 
 def parse_pick_file(text: str) -> PickList:
-    """Parse `list_date: YYYY-MM-DD` then CSV `ticker,weight,reason` (header row required).
+    """Parse `list_date: YYYY-MM-DD`, `model: ...`, `prompt_version: ...` (both required),
+    then CSV `ticker,weight,reason` (header row required).
     Raises ValueError on any malformed line."""
     lines = [ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
     if not lines or (m := _DATE_LINE.match(lines[0])) is None:
         raise ValueError("first line must be `list_date: YYYY-MM-DD`")
-    rows = list(csv.reader(io.StringIO("\n".join(lines[1:]))))
+    meta: dict[str, str] = {}
+    body = lines[1:]
+    while body and (mm := _META_LINE.match(body[0])) is not None:
+        meta[mm.group(1)] = mm.group(2)
+        body = body[1:]
+    for key in ("model", "prompt_version"):
+        if not meta.get(key):
+            raise ValueError(f"`{key}: ...` line is required and must not be empty")
+    rows = list(csv.reader(io.StringIO("\n".join(body))))
     if not rows or [c.strip().lower() for c in rows[0]] != ["ticker", "weight", "reason"]:
-        raise ValueError("second line must be the header `ticker,weight,reason`")
+        raise ValueError("the header `ticker,weight,reason` must follow the model lines")
     picks: list[Pick] = []
     for n, row in enumerate(rows[1:], start=1):
         if len(row) != 3:
@@ -89,7 +102,9 @@ def parse_pick_file(text: str) -> PickList:
         except ValueError:
             raise ValueError(f"pick {n} ({row[0]}): weight {row[1]!r} is not a number") from None
         picks.append(Pick(canonical_symbol(row[0].strip()), weight, row[2].strip()))
-    return PickList(date.fromisoformat(m.group(1)), tuple(picks))
+    return PickList(
+        date.fromisoformat(m.group(1)), tuple(picks), meta["model"], meta["prompt_version"]
+    )
 
 
 def validate(
@@ -134,8 +149,10 @@ def validate(
             out.append(f"{p.ticker}: close {f.close} not above {cfg.min_price}")
         if f.median_dollar_volume is None or f.median_dollar_volume < cfg.min_median_dollar_volume:
             out.append(f"{p.ticker}: illiquid (median dollar volume {f.median_dollar_volume})")
-    if total > risk.max_gross_exposure + risk.reconcile_quantity_tolerance:
+    if total > risk.max_gross_exposure + cfg.weight_tolerance:
         out.append(f"weights sum {total:.4f} over {risk.max_gross_exposure}")
+    if picks.list_date != last_session_of_week(*picks.list_date.isocalendar()[:2]):
+        out.append("the list must be dated the last session of its week")
     if order_session <= picks.list_date:
         out.append("orders must go on a session after the list date")
     return out

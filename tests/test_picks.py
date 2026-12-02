@@ -31,7 +31,11 @@ OK = Asset(tradable=True, fractionable=True, status="active", cusip=None)
 
 
 def listing(*rows: str) -> str:
-    return "list_date: 2026-12-04\nticker,weight,reason\n" + "\n".join(rows) + "\n"
+    return (
+        "list_date: 2026-12-04\nmodel: m1\nprompt_version: p1\nticker,weight,reason\n"
+        + "\n".join(rows)
+        + "\n"
+    )
 
 
 def good(close: float = 50.0, dv: float = 9e6, asset: Asset | None = OK) -> Facts:
@@ -76,6 +80,9 @@ def test_duplicate_and_bad_file() -> None:
     )
     with pytest.raises(ValueError):
         parse_pick_file("ticker,weight,reason\nAAA,0.05,x\n")
+    with pytest.raises(ValueError, match="model"):
+        parse_pick_file("list_date: 2026-12-04\nmodel:\nprompt_version: p\nticker,weight,reason\n")
+    assert parse_pick_file(listing("AAA,0.05,x")).model == "m1"
 
 
 def test_guard() -> None:
@@ -124,8 +131,8 @@ def test_running_twice_sends_nothing_new(tmp_path: Path) -> None:
     )
     picks = parse_pick_file(listing("AAA,0.05,x"))
     orders = plan_orders(picks, {}, {"AAA": 50.0}, 100_000.0, 100_000.0, RISK, CFG, 9, MON)
-    first = send_orders(broker, orders, tmp_path, NOW, dry_run=False)
-    second = send_orders(broker, orders, tmp_path, NOW, dry_run=False)
+    first = send_orders(broker, orders, tmp_path, NOW, "daily", dry_run=False)
+    second = send_orders(broker, orders, tmp_path, NOW, "daily", dry_run=False)
     assert first[0].startswith("  sent") and second[0].startswith("  already sent")
     assert len(broker.open_orders()) == 1
 
@@ -139,8 +146,10 @@ def test_dry_run_sends_nothing(tmp_path: Path) -> None:
     )
     picks = parse_pick_file(listing("AAA,0.05,x"))
     orders = plan_orders(picks, {}, {"AAA": 50.0}, 100_000.0, 100_000.0, RISK, CFG, 9, MON)
-    assert send_orders(broker, orders, tmp_path, NOW, dry_run=True)[0].startswith("  would")
-    assert broker.open_orders() == [] and not record.opened_tickers(tmp_path)
+    assert send_orders(broker, orders, tmp_path, NOW, "daily", dry_run=True)[0].startswith(
+        "  would"
+    )
+    assert broker.open_orders() == [] and not record.opened_tickers(tmp_path, "daily")
 
 
 def test_record_is_append_only(tmp_path: Path) -> None:
@@ -180,3 +189,17 @@ def test_no_llm_import() -> None:
             if isinstance(node, ast.ImportFrom):
                 names = [node.module or "", *(a.name for a in node.names)]
             assert not any("research" in n.split(".") or "llm" in n for n in names), path
+
+
+def test_one_list_per_week_and_last_session(tmp_path: Path) -> None:
+    record.store_list(tmp_path, parse_pick_file(listing("AAA,0.05,x")), NOW, 26)
+    thu = parse_pick_file(listing("AAA,0.05,x").replace("12-04", "12-03"))
+    with pytest.raises(record.RecordError, match="one list per week"):
+        record.store_list(tmp_path, thu, NOW, 26)
+    assert any("last session" in p for p in validate(thu, {}, CFG, RISK, order_session=FRI))
+
+
+def test_opened_is_per_book(tmp_path: Path) -> None:
+    record.note_opened(tmp_path, "daily", "AAA", NOW)
+    assert record.opened_tickers(tmp_path, "daily") == {"AAA"}
+    assert record.opened_tickers(tmp_path, "other") == set()

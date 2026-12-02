@@ -40,12 +40,19 @@ def stored_lists(directory: Path) -> list[PickList]:
     """Every stored list in order, after checking the hash chain."""
     prev, out = "", []
     for row in _rows(directory / LISTS):
-        body = {k: row[k] for k in ("list_date", "known_at", "picks")}
+        body = {k: row[k] for k in ("list_date", "known_at", "picks", "model", "prompt_version")}
         if row["prev"] != prev or row["hash"] != _digest(prev, body):
             raise RecordError("the list record does not verify (edited or reordered)")
         prev = str(row["hash"])
         picks = tuple(Pick(str(p[0]), float(p[1]), str(p[2])) for p in row["picks"])  # type: ignore[attr-defined]
-        out.append(PickList(datetime.fromisoformat(str(row["list_date"])).date(), picks))
+        out.append(
+            PickList(
+                datetime.fromisoformat(str(row["list_date"])).date(),
+                picks,
+                str(row["model"]),
+                str(row["prompt_version"]),
+            )
+        )
     return out
 
 
@@ -61,6 +68,9 @@ def store_list(directory: Path, picks: PickList, known_at: datetime, weeks: int)
             if old == picks:
                 return False
             raise RecordError(f"a list for {picks.list_date} is stored; lists are not edited")
+    week = picks.list_date.isocalendar()[:2]
+    if any(old.list_date.isocalendar()[:2] == week for old in have):
+        raise RecordError("a list for this week is already stored; one list per week")
     if have and picks.list_date < have[-1].list_date:
         raise RecordError("older than the last stored list")
     if len(have) >= weeks:
@@ -71,19 +81,26 @@ def store_list(directory: Path, picks: PickList, known_at: datetime, weeks: int)
         "list_date": picks.list_date.isoformat(),
         "known_at": known_at.astimezone(UTC).isoformat(),
         "picks": [[p.ticker, p.weight, p.reason] for p in picks.picks],
+        "model": picks.model,
+        "prompt_version": picks.prompt_version,
     }
     _append(directory / LISTS, {**body, "prev": prev, "hash": _digest(prev, body)})
     return True
 
 
-def note_opened(directory: Path, ticker: str, at: datetime) -> None:
-    """Remember the pick book sent an order for `ticker`."""
-    _append(directory / OPENED, {"ticker": ticker, "at": at.astimezone(UTC).isoformat()})
+def note_opened(directory: Path, book_id: str, ticker: str, at: datetime) -> None:
+    """Remember the pick book sent an order for `ticker` on `book_id`'s account."""
+    row: dict[str, object] = {
+        "book": book_id,
+        "ticker": ticker,
+        "at": at.astimezone(UTC).isoformat(),
+    }
+    _append(directory / OPENED, row)
 
 
-def opened_tickers(directory: Path) -> set[str]:
-    """Every ticker the pick book has ever sent an order for."""
-    return {str(r["ticker"]) for r in _rows(directory / OPENED)}
+def opened_tickers(directory: Path, book_id: str) -> set[str]:
+    """Every ticker the pick book has sent an order for on `book_id`'s account."""
+    return {str(r["ticker"]) for r in _rows(directory / OPENED) if r.get("book") == book_id}
 
 
 def note_equity(directory: Path, at: datetime, equity: float) -> None:

@@ -14,6 +14,7 @@ import typer
 from tradepartner.adapters.broker import Broker, DuplicateClientOrderIdError, UnknownOrderError
 from tradepartner.calendar import next_session, session_close
 from tradepartner.config import RiskConfig, Settings
+from tradepartner.execution.lock import LockHeld, run_lock
 from tradepartner.picks import record
 from tradepartner.picks.rules import (
     Facts,
@@ -91,7 +92,15 @@ def add_picks_commands(
             bool, typer.Option("--dry-run/--no-dry-run", help="print orders, send none")
         ] = True,
     ) -> None:
-        """Validate the list, store it, and send (or with --dry-run only print) the orders."""
+        """Validate the list, store it, and send (or with --dry-run only print) the orders.
+        Holds the book's run lock, so `paper start` and a second run cannot race it."""
+        try:
+            with run_lock(settings(), PicksConfig().book_id):
+                _run(file, dry_run)
+        except LockHeld as err:
+            raise _fail(f"refused: {err}") from None
+
+    def _run(file: Path, dry_run: bool) -> None:
         s, cfg, risk, now = settings(), PicksConfig(), RiskConfig(), clock()
         directory = Path(cfg.data_dir)
         try:
@@ -107,14 +116,14 @@ def add_picks_commands(
             raise _fail(f"no store at {s.store.path}")
         tickers = [p.ticker for p in picks.picks]
         with duckdb.connect(s.store.path, read_only=True) as conn:
-            window_open = open_window(conn, cfg.guarded_strategy_book) is not None
+            window_open = open_window(conn, cfg.book_id) is not None
             raw = store_facts(conn, tickers, now, cfg.liquidity_window)
         b = broker(s, clock, cfg.book_id)
         positions = {sym: p.quantity for sym, p in b.positions().items()}
         problems = account_guard(
             strategy_window_open=window_open,
             positions=positions,
-            opened_by_picks=record.opened_tickers(directory),
+            opened_by_picks=record.opened_tickers(directory, cfg.book_id),
         )
         assets = b.assets(sorted({*tickers, *positions}))
         facts = {t: Facts(assets.get(t), raw[t][1], raw[t][0], raw[t][2]) for t in tickers}
@@ -123,7 +132,18 @@ def add_picks_commands(
             for line in problems:
                 typer.echo(f"refused: {line}", err=True)
             raise typer.Exit(1)
-        prices = {sym: raw_p for sym, raw_p in _held_prices(s, positions, now, cfg).items()}
+        held = _held_prices(s, positions, now)
+        stale = [
+            f"{t}: held, last close {d} is older than the list"
+            for t, (d, _) in sorted(held.items())
+            if d is None or d < picks.list_date
+        ]
+        stale += [f"{t}: held, no price" for t in sorted(set(positions) - set(held))]
+        if stale:
+            for line in stale:
+                typer.echo(f"refused: {line}", err=True)
+            raise typer.Exit(1)
+        prices = {sym: p for sym, (_, p) in held.items()}
         prices.update({t: f.close for t, f in facts.items() if f.close is not None})
         account = b.account()
         try:
@@ -149,7 +169,7 @@ def add_picks_commands(
                 record.store_list(directory, picks, now, cfg.weeks)
             except record.RecordError as err:
                 raise _fail(f"refused: {err}") from None
-        for line in send_orders(b, orders, directory, now, dry_run=dry_run):
+        for line in send_orders(b, orders, directory, now, cfg.book_id, dry_run=dry_run):
             typer.echo(line)
         if not dry_run:
             record.note_equity(directory, now, account.equity)
@@ -166,31 +186,38 @@ def add_picks_commands(
         snaps = record.equity_snapshots(directory)
         start_at, start_cash = snaps[0]
         days = [at.astimezone(UTC).date() for at, _ in snaps]
-        with duckdb.connect(s.store.path, read_only=True) as conn:
-            closes, divs = _benchmark_rows(conn, cfg.benchmark, now, days[0])
-        if days[0] not in closes:
-            raise _fail(f"no {cfg.benchmark} close on {days[0]}; ingest first")
-        spy = benchmark_values(start_cash, days[0], closes, divs, days)
         book = [v for _, v in snaps]
         typer.echo(f"since {start_at.date()} from ${start_cash:,.2f}, {len(snaps)} snapshots")
-        typer.echo(
-            f"book      ${book[-1]:,.2f}  return {book[-1] / start_cash - 1:+.2%}  "
-            f"max drawdown {max_drawdown(book):.2%}"
-        )
-        typer.echo(
-            f"{cfg.benchmark:<9} ${spy[-1]:,.2f}  return {spy[-1] / start_cash - 1:+.2%}  "
-            f"max drawdown {max_drawdown(spy):.2%}"
-            if spy
-            else f"{cfg.benchmark}: no value"
-        )
+        typer.echo(_line("book", book, start_cash))
+        for name in cfg.benchmarks:
+            with duckdb.connect(s.store.path, read_only=True) as conn:
+                closes, divs = _benchmark_rows(conn, name, now, days[0])
+            if days[0] not in closes:
+                typer.echo(f"{name}: no close on {days[0]}; ingest first")
+                continue
+            vals = benchmark_values(start_cash, days[0], closes, divs, days)
+            typer.echo(_line(name, vals, start_cash))
         typer.echo(
             "book is the account's equity (fills at the paper price, no fee model); "
             "drawdown is over the snapshots taken, not every day"
         )
 
 
+def _line(name: str, values: list[float], start_cash: float) -> str:
+    return (
+        f"{name:<9} ${values[-1]:,.2f}  return {values[-1] / start_cash - 1:+.2%}  "
+        f"max drawdown {max_drawdown(values):.2%}"
+    )
+
+
 def send_orders(
-    b: Broker, orders: list[PlannedOrder], directory: Path, now: datetime, *, dry_run: bool
+    b: Broker,
+    orders: list[PlannedOrder],
+    directory: Path,
+    now: datetime,
+    book_id: str,
+    *,
+    dry_run: bool,
 ) -> list[str]:
     """Send each order once (a repeated client order id is never sent again); with
     `dry_run` only describe them. Returns the lines to print."""
@@ -203,7 +230,7 @@ def send_orders(
         elif _exists(b, r.client_order_id):
             lines.append(f"  already sent {r.client_order_id}")
         else:
-            record.note_opened(directory, r.symbol, now)
+            record.note_opened(directory, book_id, r.symbol, now)
             try:
                 b.submit(r)
             except DuplicateClientOrderIdError:
@@ -222,14 +249,14 @@ def _exists(b: Broker, client_order_id: str) -> bool:
 
 
 def _held_prices(
-    s: Settings, positions: dict[str, float], now: datetime, cfg: PicksConfig
-) -> dict[str, float]:
-    """Last close of each held name (to value sells)."""
+    s: Settings, positions: dict[str, float], now: datetime
+) -> dict[str, tuple[date | None, float]]:
+    """(session, close) of each held name's last bar, to value sells."""
     if not positions:
         return {}
     with duckdb.connect(s.store.path, read_only=True) as conn:
         found = store_facts(conn, sorted(positions), now, 1)
-    return {t: v[1] for t, v in found.items() if v[1] is not None}
+    return {t: (v[0], v[1]) for t, v in found.items() if v[1] is not None}
 
 
 def _benchmark_rows(
