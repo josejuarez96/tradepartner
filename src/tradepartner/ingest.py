@@ -1588,6 +1588,7 @@ class _Recorded(FilingSource):
         self.fenced_reasons: tuple[str, ...] = ()
         self.fenced: frozenset[str] = frozenset()
         self.fenced_accessions = 0
+        self.fenced_unmapped = 0
 
     def _ask(self, method: str, *args: Any) -> Any:
         key = (method, *(tuple(a) if isinstance(a, list) else a for a in args))
@@ -1783,8 +1784,7 @@ def _prefetch(recorded: _Recorded, settings: Settings, *, dry_run: bool) -> None
         recorded.fenced_reasons = fenced
         # This run's failed accessions only: an earlier day's stored failures
         # keep their CIKs' rows as stored already (#3550).
-        recorded.fenced = _unjudged_ciks(recorded).ciks
-        recorded.fenced_accessions = _failed_accessions(_unwrap(recorded))
+        recorded.fenced, recorded.fenced_accessions, recorded.fenced_unmapped = _fence_set(recorded)
     recorded.frozen = True
 
 
@@ -3541,11 +3541,20 @@ def statement_backfill_session(
     return IngestResult((final,))
 
 
-def _failed_accessions(source: object) -> int:
-    """How many accessions failed or were quarantined this run (#3550)."""
+def _fence_set(recorded: _Recorded) -> tuple[frozenset[str], int, int]:
+    """The CIKs to fence, how many accessions failed this run, and how many of
+    those map to no CIK (#3550). Only this run's pending failures and filename
+    fetch failures count: a quarantined failure of an earlier day (accepted or
+    not) already keeps its CIK's rows as stored and must not freeze them again."""
+    source = _unwrap(recorded)
     pending: Mapping[str, Any] = getattr(source, "_pending_failures", {})
-    quarantined: Iterable[str] = getattr(source, "_quarantined_this_run", set())
-    return len(set(pending) | set(quarantined))
+    fetch_failed = set(getattr(source, "filename_fetch_failed_ciks", ()))
+    by_accession = (
+        {entry.accession: entry.cik for entry in recorded.filing_index(None)} if pending else {}
+    )
+    mapped = {by_accession[a] for a in pending if a in by_accession}
+    unmapped = sum(1 for a in pending if a not in by_accession)
+    return frozenset(mapped | fetch_failed), len(pending), unmapped
 
 
 def _check_source_failures(source: object, *, dry_run: bool, fence: bool) -> tuple[str, ...]:
@@ -4999,9 +5008,12 @@ def _fence_clause(recorded: _Recorded) -> str:
     count, ahead of the long clauses, so `ingest.max_message_chars` cannot cut it."""
     if not recorded.fenced_reasons:
         return ""
+    n = recorded.fenced_unmapped
+    unmapped = f"; {n} unmapped accessions" if n else ""
     return (
         f"; edgar_fenced: {len(recorded.fenced)} ciks, {recorded.fenced_accessions} accessions "
-        f"({'; '.join(recorded.fenced_reasons)})"
+        f"({'; '.join(recorded.fenced_reasons)}"
+        f"{unmapped})"
     )
 
 

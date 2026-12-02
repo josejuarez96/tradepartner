@@ -238,3 +238,18 @@ def test_no_fence_clause_when_no_filing_rule_fires(settings: Settings) -> None:
     result = _run(settings, filings=_failing(), source="edgar")
     assert result.runs[0].status == OK
     assert "edgar_fenced" not in result.runs[0].message
+
+
+def test_a_quarantined_earlier_failure_is_not_fenced_again(
+    settings: Settings, read: Callable[[str], list[tuple[Any, ...]]]
+) -> None:
+    """Only this run's pending failures fence; a quarantined one keeps its CIK as before."""
+    _seed(settings)
+    source = _failing(extra_facts=_second_day_facts())
+    source._pending_failures = {}
+    source._quarantined_this_run = {BAD_ACCESSION}
+    before = _facts_by_cik(read)
+    run = _run(settings, filings=source, source="edgar", now=LATER).runs[0]
+    assert run.status == OK
+    assert "edgar_fenced: 0 ciks" in run.message
+    assert _facts_by_cik(read)[ACME] == before[ACME] + 1
