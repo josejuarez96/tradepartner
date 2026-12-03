@@ -359,3 +359,27 @@ def test_a_book_never_started_writes_no_file(settings: Settings) -> None:
     wrote, line = journal_cmd.write_snapshot(settings, BOOK, NOW)
     assert not wrote and "not started" in line
     assert not journal.journal_path(_dir(settings)).exists()
+
+
+@pytest.mark.parametrize("junk", ['"x"', "[1]", "null", "{not json"])
+def test_junk_in_the_journal_never_stops_the_run_path(tmp_path: Path, junk: str) -> None:
+    journal.journal_path(tmp_path).write_text(junk + "\n")
+    assert journal.note(tmp_path, BOOK, "x", T) is False
+    assert journal.note_plan(tmp_path, BOOK, T, list_date=FRI, session=FRI, picks=[], cuts=["A"],
+                             closes=[], aged=[]) == 0  # fmt: skip
+    guard.append(tmp_path, BOOK, "stop", T, reason="r")
+    guard.append(tmp_path, BOOK, "engage", T, cause="drawdown", reason="r")
+    assert [r["type"] for r in guard.rows(tmp_path, BOOK)] == ["stop", "engage"]
+    assert journal.note_guard(tmp_path, BOOK, "stop", T, {}) is False
+
+
+def test_a_late_rerun_does_not_count_the_next_sessions_fills(settings: Settings) -> None:
+    _book_with_one_buy(settings)
+    _buy(settings, "o2", "AAA", Side.BUY, 100.0, 50.0, datetime(2026, 12, 7, 14, 35, tzinfo=UTC))
+    late = datetime(2026, 12, 7, 15, 0, tzinfo=UTC)
+    with duckdb.connect(settings.store.path) as conn:  # the Dec 4 bars exist; nothing newer
+        assert conn.execute("select max(session) from prices_daily").fetchone()[0] == FRI  # type: ignore[index]
+    journal_cmd.write_snapshot(settings, BOOK, late)
+    (row,) = journal.rows(_dir(settings))
+    assert row["session"] == "2026-12-04" and row["positions"][0]["shares"] == 20.0  # type: ignore[index]
+    assert row["cash"] == pytest.approx(10_000 - 980)

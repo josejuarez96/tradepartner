@@ -25,6 +25,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 
 from tradepartner.discovery.records import _append, verified_rows
 from tradepartner.picks.reconcile import NEW_YORK, RecordedFill, _split_factor
@@ -110,13 +111,9 @@ def note(
 ) -> bool:
     """Record one intervention; never raises. True when a row was appended, False when it
     was a rerun or the write failed (the nightly `journal` step reports a damaged file)."""
-    return _write(directory, intervention_body(book, code, at, **fields), key)
-
-
-def _write(directory: Path, body: dict[str, object], key: str | None) -> bool:
     try:
-        return append_row(directory, body, key) is not None
-    except (RecordError, OSError, ValueError, TypeError):
+        return append_row(directory, intervention_body(book, code, at, **fields), key) is not None
+    except Exception:  # records only: nothing here may stop a stop, a liquidation or an order
         return False
 
 
@@ -133,17 +130,20 @@ def note_guard(
     the reason code. Never raises."""
     if kind not in GUARD_KINDS:
         return False
-    cause = {"engage": str(fields.get("cause", "")), "stop": "manual", "resume": "resume"}.get(
-        kind, kind
-    )
-    extra = {k: v for k, v in fields.items() if k in ("reason", "symbol", "attempts", "equity")}
-    if "reason" in extra:
-        extra["reason"] = str(extra["reason"])[:MAX_LINE_CHARS]
-    body = intervention_body(book, f"{GUARD_PREFIX}{cause}", at, guard_kind=kind, **extra)
-    return _write(directory, body, None)
+    try:
+        cause = {"engage": str(fields.get("cause", "")), "stop": "manual", "resume": "resume"}.get(
+            kind, kind
+        )
+        extra = {k: v for k, v in fields.items() if k in ("reason", "symbol", "attempts", "equity")}
+        if "reason" in extra:
+            extra["reason"] = str(extra["reason"])[:MAX_LINE_CHARS]
+        body = intervention_body(book, f"{GUARD_PREFIX}{cause}", at, guard_kind=kind, **extra)
+        return append_row(directory, body) is not None
+    except Exception:  # records only: a stop or resume must always land
+        return False
 
 
-def note_plan(
+def _note_plan(
     directory: Path,
     book: str,
     at: datetime,
@@ -178,6 +178,14 @@ def note_plan(
             order=how,
         )  # fmt: skip
     return n
+
+
+def note_plan(*args: Any, **kwargs: Any) -> int:
+    """`_note_plan` that never raises (records only)."""
+    try:
+        return _note_plan(*args, **kwargs)
+    except Exception:
+        return 0
 
 
 # ---- positions from fills (pure) --------------------------------------------------------

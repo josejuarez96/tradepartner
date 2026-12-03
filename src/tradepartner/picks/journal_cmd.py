@@ -11,7 +11,7 @@ from pathlib import Path
 
 import duckdb
 
-from tradepartner.calendar import all_sessions, last_completed_session
+from tradepartner.calendar import all_sessions, last_completed_session, session_close
 from tradepartner.config import Settings
 from tradepartner.picks import guard, journal, reconcile
 from tradepartner.picks.commands import picks_dir, resolve_ids, store_facts, store_splits
@@ -65,14 +65,15 @@ def write_snapshot(s: Settings, book: str, at: datetime) -> tuple[bool, str]:
         raise RecordError(f"{book}: {problem}")
     sent = {x.client_order_id: x.symbol for x in reconcile.sent_orders(directory, book)}
     fills = journal.fill_rows(reconcile.recorded_fills(directory, book, at), sent)
-    fills = [f for f in fills if f.filled_at <= at]
+    cutoff = min(at, session_close(session))  # a late rerun never counts the next session
+    fills = [f for f in fills if f.filled_at <= cutoff]
     symbols = sorted({f.symbol for f in fills})
     splits = store_splits(s, symbols, at)
     held = journal.holdings(fills, splits, session)
     guard_rows = guard.rows(directory, book)
     if not fills and not any(r["type"] == "equity" for r in guard_rows):
         return False, f"{book}: not started (no fills, no equity reading); no snapshot"
-    start, basis = _start_equity(guard_rows, fills[0].filled_at if fills else None, at)
+    start, basis = _start_equity(guard_rows, fills[0].filled_at if fills else None, cutoff)
     cash = None if start is None else journal.cash_from_fills(start, fills)
     marks: dict[str, tuple[date, float]] = {}
     sectors: dict[str, str] = {}
@@ -94,7 +95,7 @@ def write_snapshot(s: Settings, book: str, at: datetime) -> tuple[bool, str]:
     equity_rows = [
         r
         for r in guard_rows
-        if r["type"] == "equity" and datetime.fromisoformat(str(r["at"])) <= at
+        if r["type"] == "equity" and datetime.fromisoformat(str(r["at"])) <= cutoff
     ]
     last_eq = equity_rows[-1] if equity_rows else None
     body = journal.snapshot_body(
