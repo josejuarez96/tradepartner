@@ -11,20 +11,20 @@ How to read the numbers: excess is how much a pick beat what it was compared wit
 
 ## Predictions
 ### Book slow: 140 predictions, 12 made this week, 52 resolved (9 this week), 3 unresolvable
-- analyst: mean excess +0.0040 (95% interval -0.0019 to +0.0099; n=40, n_independent=11)
+- analyst: mean excess +0.0040 (95% interval -0.0027 to +0.0107; n=40, n_independent=11)
 - screen: mean excess held back (n=12, n_independent=5; under the display floor of 30)
-- Analyst picks minus the unpicked screen candidates (same screen and date): +0.0030 (95% interval -0.0048 to +0.0108; n=78 rows (analyst 40, unpicked 38), n_independent=14 dates). Can't tell yet: the gap is under 2 standard errors.
-- Analyst and skeptic agreement: the skeptic kept 40 of 60 drafted names (67%; n=60 drafted names, n_independent=12 dates). That is how often two agents agree, not how often either is right.
+- Analyst picks minus the unpicked screen candidates (same screen and date): +0.0030 (95% interval -0.0056 to +0.0116; n=78 rows (analyst 40, unpicked 38), n_independent=14). Can't tell yet: the gap is under 2.2 standard errors.
+- Analyst and skeptic agreement: the skeptic kept 40 of 60 drafted names (67%; n=60 drafted names, n_independent=12). That is how often two agents agree, not how often either is right.
 
 ## Learned this week
-- f-1 [null, null, target return] "insider buys: no effect" (n_events=400, n_independent=90)
+- f-1 [null, null, target return, explore] "insider buys: no effect" (n_events=400, n_independent=90)
 - Register to date: 1 lead, 1 null.
 - Data sources that added information: f-2.
 
 ## Where the shortfall came from
 ### Book slow: 52 attributed, 80 not resolved, 5 without price data
-- total (direction-adjusted return): +0.0060 (95% interval -0.0018 to +0.0138; n=52, n_independent=12)
-- market: +0.0040 (95% interval -0.0019 to +0.0099; n=52, n_independent=12)
+- total (direction-adjusted return): +0.0060 (95% interval -0.0028 to +0.0148; n=52, n_independent=12)
+- market: +0.0040 (95% interval -0.0026 to +0.0106; n=52, n_independent=12)
 - Questions for the researcher (not findings):
   - source=analyst pick vs market: +0.0021 (t=+2.1; n=40, n_independent=11)
 

@@ -17,10 +17,12 @@ Rules the text keeps (plan amendment C and D):
 from __future__ import annotations
 
 import math
+import re
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from functools import lru_cache
 from statistics import NormalDist
 
 from pydantic import Field
@@ -49,10 +51,38 @@ class NoteConfig(BaseSettings):
     #: characters of a finding's statement shown
     statement_chars: int = Field(default=160, gt=0)
 
-    @property
-    def z(self) -> float:
-        """The normal quantile of the interval."""
-        return NormalDist().inv_cdf((1 + self.interval_level) / 2)
+    def crit(self, n_clusters: int) -> float | None:
+        """The two-sided critical value of the interval for `n_clusters` independent
+        clusters: Student's t with n_clusters - 1 degrees of freedom (the normal value would
+        be too narrow with few clusters). None below two clusters."""
+        if n_clusters < 2:
+            return None
+        return t_quantile((1 + self.interval_level) / 2, n_clusters - 1)
+
+
+def _t_cdf(x: float, df: int) -> float:
+    """Student's t CDF for x >= 0 by Simpson integration of the density."""
+    c = math.exp(math.lgamma((df + 1) / 2) - math.lgamma(df / 2)) / math.sqrt(df * math.pi)
+    steps = max(2000, int(x * 100) // 2 * 2)
+
+    def pdf(u: float) -> float:
+        return float(c * (1 + u * u / df) ** (-(df + 1) / 2))
+
+    h = x / steps
+    acc = pdf(0.0) + pdf(x) + sum((4 if i % 2 else 2) * pdf(i * h) for i in range(1, steps))
+    return 0.5 + acc * h / 3
+
+
+@lru_cache(maxsize=256)
+def t_quantile(p: float, df: int) -> float:
+    """Upper quantile of Student's t (p > 0.5) by bisection; the normal's for df > 200."""
+    if df > 200:
+        return NormalDist().inv_cdf(p)
+    lo, hi = 0.0, 1e3
+    for _ in range(80):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if _t_cdf(mid, df) < p else (lo, mid)
+    return (lo + hi) / 2
 
 
 @dataclass(frozen=True)
@@ -79,7 +109,7 @@ def show(f: Figure, cfg: NoteConfig, spec: str = "+.4f") -> str:
         return f"held back ({counts}; under the display floor of {cfg.min_group_n})"
     if f.se is None:
         return f"{f.mean:{spec}} (no interval, fewer than two independent clusters; {counts})"
-    half = cfg.z * f.se
+    half = (cfg.crit(f.n_independent) or 0.0) * f.se
     return (
         f"{f.mean:{spec}} ({cfg.interval_level:.0%} interval {f.mean - half:{spec}} to "
         f"{f.mean + half:{spec}}; {counts})"
@@ -89,7 +119,8 @@ def show(f: Figure, cfg: NoteConfig, spec: str = "+.4f") -> str:
 @dataclass(frozen=True)
 class Paired:
     """The ledger's paired difference: analyst picks minus the unpicked screen candidates
-    over the same (screen, date) cells. `n_independent` is the number of entry dates."""
+    over the same (screen, date) cells. `n_independent` is the number of independent clusters
+    among the rows used (the ledger's dependence rule), not the number of dates."""
 
     diff: float | None
     se: float | None
@@ -104,7 +135,7 @@ def lead_line(p: Paired, cfg: NoteConfig) -> str:
     n = p.n_analyst + p.n_unpicked
     counts = (
         f"n={n} rows (analyst {p.n_analyst}, unpicked {p.n_unpicked}), "
-        f"n_independent={p.n_independent} dates"
+        f"n_independent={p.n_independent}"
     )
     if p.diff is None:
         return f"{head}: no matching pairs yet. Can't tell yet."
@@ -118,31 +149,39 @@ def lead_line(p: Paired, cfg: NoteConfig) -> str:
             f"{head}: {p.diff:+.4f}, no interval (fewer than two independent clusters; "
             f"{counts}). Can't tell yet."
         )
-    half = cfg.z * p.se
+    crit = cfg.crit(p.n_independent)
+    if crit is None:
+        return (
+            f"{head}: {p.diff:+.4f}, no interval (fewer than two independent clusters; "
+            f"{counts}). Can't tell yet."
+        )
+    half = crit * p.se
     interval = f"{cfg.interval_level:.0%} interval {p.diff - half:+.4f} to {p.diff + half:+.4f}"
     base = f"{head}: {p.diff:+.4f} ({interval}; {counts})."
-    if abs(p.diff) < cfg.tell_se * p.se:
-        return f"{base} Can't tell yet: the gap is under {cfg.tell_se:g} standard errors."
+    # few clusters need more than 2 standard errors: the bar is the larger of the two
+    bar = max(cfg.tell_se, crit)
+    if abs(p.diff) < bar * p.se:
+        return f"{base} Can't tell yet: the gap is under {bar:.1f} standard errors."
     word = "ahead of" if p.diff > 0 else "behind"
     return (
         f"{base} The analyst is {word} the unpicked candidates by more than "
-        f"{cfg.tell_se:g} standard errors."
+        f"{bar:.1f} standard errors."
     )
 
 
 @dataclass(frozen=True)
 class Agreement:
-    """Names the analyst drafted and how many the skeptic kept, across `dates` entry dates."""
+    """Names the analyst drafted and how many the skeptic kept, across `n_independent` clusters."""
 
     kept: int
     cut: int
-    dates: int
+    n_independent: int
 
 
 def agreement_line(a: Agreement, cfg: NoteConfig) -> str:
     """Agreement between the analyst and the skeptic, said as agreement."""
     total = a.kept + a.cut
-    counts = f"n={total} drafted names, n_independent={a.dates} dates"
+    counts = f"n={total} drafted names, n_independent={a.n_independent}"
     if total == 0:
         return "Analyst and skeptic agreement: no drafted names recorded yet."
     if total < cfg.min_group_n:
@@ -207,6 +246,7 @@ class FindingLine:
     n_independent: int | None
     known_at: datetime
     looks_total: int
+    engine: str = "explore"
 
 
 @dataclass(frozen=True)
@@ -234,6 +274,12 @@ def chance_passes(looks: int, bar_t: float) -> float:
     return looks * math.erfc(bar_t / math.sqrt(2))
 
 
+def _tok(text: str) -> str:
+    """A short identifier made safe to print: anything but letters, digits, `_`, `-` and `.`
+    becomes `?`, and it is cut at 24 characters."""
+    return re.sub(r"[^\w.-]", "?", text)[:24]
+
+
 def _plural(n: int, word: str) -> str:
     return f"{n} {word}{'' if n == 1 else 's'}"
 
@@ -242,7 +288,7 @@ def first_line(d: NoteData, cfg: NoteConfig) -> str:
     """One sentence on what changed this week."""
     since = d.now.timestamp() - cfg.look_back_days * 86400
     new = [f for f in d.findings if f.known_at.timestamp() > since]
-    passed = sum(1 for f in new if f.kind != "null")
+    passed = sum(1 for f in new if f.kind != "null" and f.engine == "explore")
     made = sum(v.made for v in d.ledgers)
     resolved = sum(v.resolved_week for v in d.ledgers)
     health = "the nightly job is healthy" if d.status_ok else "the nightly job needs attention"
@@ -321,7 +367,7 @@ def render(d: NoteData, cfg: NoteConfig) -> str:
         + (", ".join(f"{n} {s}" for s, n in sorted(status.items())) or "empty")
         + "."
     )
-    added = [f.id for f in d.findings if f.kind == "information_value"]
+    added = [_tok(f.id) for f in d.findings if f.kind == "information_value"]
     out.append(
         "- Data sources that added information: "
         + (", ".join(added) if added else "none recorded yet")
@@ -348,8 +394,12 @@ def render(d: NoteData, cfg: NoteConfig) -> str:
     items = [*d.extra_questions, *needs[1:], *d.unread, *d.data_gaps]
     out += [f"- {i}" for i in dict.fromkeys(items)] or ["- None recorded."]
 
-    looks = max((f.looks_total for f in d.findings), default=0)
-    passes = sum(1 for f in d.findings if f.kind != "null")
+    # a look count belongs to its engine's log: sum the latest of each, never mix them
+    looks = sum(
+        max(f.looks_total for f in d.findings if f.engine == e)
+        for e in {f.engine for f in d.findings}
+    )
+    passes = sum(1 for f in d.findings if f.kind != "null" and f.engine == "explore")
     out += [
         "",
         "## Machine",
@@ -364,6 +414,7 @@ def _finding_line(f: FindingLine, cfg: NoteConfig) -> str:
     n = "n/a" if f.n_events is None else str(f.n_events)
     ni = "n/a" if f.n_independent is None else str(f.n_independent)
     return (
-        f"- {f.id} [{f.status}, {f.kind}, target {f.target}] "
+        f"- {_tok(f.id)} [{_tok(f.status)}, {_tok(f.kind)}, target {_tok(f.target)}, "
+        f"{_tok(f.engine)}] "
         f"{inert(f.statement, cfg.statement_chars)} (n_events={n}, n_independent={ni})"
     )

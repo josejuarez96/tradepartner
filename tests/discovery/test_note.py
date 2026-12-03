@@ -13,6 +13,7 @@ import pytest
 from typer.testing import CliRunner
 
 from tradepartner.config import Settings
+from tradepartner.discovery import attribution as at
 from tradepartner.discovery import note, note_cmd, records
 from tradepartner.picks import ledger as lg
 
@@ -77,7 +78,7 @@ def test_golden_note() -> None:
 def test_cant_tell_yet_under_two_standard_errors_and_at_or_above() -> None:
     cfg = note.NoteConfig()
     under = note.lead_line(note.Paired(0.03, 0.02, 20, 40, 40), cfg)
-    assert "Can't tell yet" in under and "n_independent=20 dates" in under
+    assert "Can't tell yet" in under and "n_independent=20" in under
     over = note.lead_line(note.Paired(0.05, 0.02, 20, 40, 40), cfg)
     assert "Can't tell yet" not in over and "ahead of" in over
     behind = note.lead_line(note.Paired(-0.05, 0.02, 20, 40, 40), cfg)
@@ -91,7 +92,7 @@ def test_a_number_under_the_floor_is_held_back_but_still_shows_both_counts() -> 
     few = note.show(note.Figure(29, 6, 0.5, 0.1), cfg)
     assert "held back" in few and "n=29" in few and "n_independent=6" in few and "0.5" not in few
     enough = note.show(note.Figure(30, 6, 0.5, 0.1), cfg)
-    assert "95% interval +0.3040 to +0.6960" in enough and "n=30, n_independent=6" in enough
+    assert "95% interval +0.2429 to +0.7571" in enough and "n=30, n_independent=6" in enough
     assert "no interval" in note.show(note.Figure(30, 1, 0.5, None), cfg)
     held = note.lead_line(note.Paired(0.5, 0.01, 20, 29, 40), cfg)
     assert "held back" in held and "Can't tell yet" in held  # a big gap on few rows says nothing
@@ -246,3 +247,45 @@ def test_the_write_is_atomic_and_unique(tmp_path: Path, monkeypatch: pytest.Monk
     note_cmd.write_note(tmp_path, "n.md", "three")
     note_cmd.write_note(tmp_path, "n.md", "four")
     assert len(set(names)) == 2  # each run its own temporary file
+
+
+def test_few_clusters_need_more_than_two_standard_errors() -> None:
+    cfg = note.NoteConfig()
+    assert note.t_quantile(0.975, 1) == pytest.approx(12.706, abs=0.01)
+    assert note.t_quantile(0.975, 19) == pytest.approx(2.093, abs=0.005)
+    # 2.5 se is plenty with 20 clusters, nothing with 3 (t crit 4.3)
+    assert "Can't tell yet" not in note.lead_line(note.Paired(0.05, 0.02, 20, 40, 40), cfg)
+    few = note.lead_line(note.Paired(0.05, 0.02, 3, 40, 40), cfg)
+    assert "Can't tell yet" in few and "n_independent=3" in few
+    wide = note.show(note.Figure(40, 3, 0.5, 0.1), cfg)
+    assert "+0.0697 to +0.9303" in wide  # 0.5 -/+ 4.303 * 0.1
+
+
+def test_campaign_findings_are_not_passes_and_looks_are_not_mixed() -> None:
+    d = _data()
+    camp = note.FindingLine(
+        "f-3", "lead", "effect", "return", "outside", 10, 5, RUN - timedelta(days=1), 9, "campaign"
+    )
+    d = note.NoteData(**{**d.__dict__, "findings": (*d.findings, camp)})
+    text = note.render(d, note.NoteConfig())
+    assert "2 new findings (0 passed the code's rule)" in text.splitlines()[0]
+    assert "49 looks to date, 1 passed" in text  # 40 explore + 9 campaign, summed by engine
+
+
+def test_the_all_tag_is_a_hotspot_group_and_hostile_errors_are_inert(
+    settings: Settings, tmp_path: Path
+) -> None:
+    rows = [
+        at.attribute_one(_pred(asof=ASOF - timedelta(days=30 * i)), 0.1 + i * 1e-3, 0.0, 0.0, 0.0)
+        for i in range(8)
+    ]
+    view = note_cmd.attribution_view(
+        rows, {"unresolved": 0, "unattributable": 0}, "slow", note.NoteConfig(min_group_n=4)
+    )
+    assert view.parts and any("n_independent=" in h for h in view.hotspots)
+    _store(settings, {})
+    d = tmp_path / "data" / "picks"
+    d.mkdir(parents=True)
+    (d / lg.PREDICTIONS).write_text("\x1b[31m<script>x</script>\n")
+    _, text = _note(settings, LATER)
+    assert "<script>" not in text and "\x1b" not in text

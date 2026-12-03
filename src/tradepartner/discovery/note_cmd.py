@@ -27,7 +27,16 @@ from tradepartner.picks.record import RecordError
 from tradepartner.picks.rules import PicksConfig, Refused
 
 NOTES_DIR = "notes"
-_READ_ERRORS = (RecordError, Refused, OSError, ValueError, KeyError, duckdb.Error)
+_READ_ERRORS = (
+    RecordError,
+    Refused,
+    OSError,
+    ValueError,
+    KeyError,
+    TypeError,
+    AttributeError,
+    duckdb.Error,
+)
 
 
 def notes_dir(s: Settings) -> Path:
@@ -70,7 +79,7 @@ def read_ledger(
             by_source.append((src, note.Figure(st.n, st.clusters, st.mean_excess or 0.0, st.se)))
     analyst = [r for r in scored if r.pred.source == "analyst"]
     unpicked = [r for r in scored if r.pred.source == "screen"]
-    diff, se, dates, n_a, n_b = lg.paired_difference(analyst, unpicked)
+    diff, se, _dates, n_a, n_b = lg.paired_difference(analyst, unpicked)
     kept = [p for p in live if p.source == "analyst"]
     cut = [p for p in live if p.source == "skeptic_cut"]
     return note.LedgerView(
@@ -81,8 +90,12 @@ def read_ledger(
         resolved_week=resolved_week,
         unresolvable=unresolvable,
         by_source=tuple(by_source),
-        paired=note.Paired(diff, se, dates, n_a, n_b) if diff is not None else None,
-        agreement=note.Agreement(len(kept), len(cut), len({p.asof for p in [*kept, *cut]})),
+        paired=(
+            note.Paired(diff, se, note.clusters([r.pred for r in [*analyst, *unpicked]]), n_a, n_b)
+            if diff is not None
+            else None
+        ),
+        agreement=note.Agreement(len(kept), len(cut), note.clusters([*kept, *cut])),
     )
 
 
@@ -109,7 +122,7 @@ def attribution_view(
             have = [r.pred for r in rows if any(s.label == label for s in r.steps)]
             parts.append((label, note.Figure(m.n, note.clusters(have), m.mean, m.se)))
     groups, _ = at.attribute(rows, acfg)
-    tag_of = at.tags(acfg)
+    tag_of = {"all": lambda _p: "all", **at.tags(acfg)}
     spots: list[str] = []
     for h in at.hotspots(groups, acfg):
         members = [
@@ -145,6 +158,7 @@ def read_findings(path: Path, now: datetime) -> list[note.FindingLine]:
                 n_independent=int(n_ind) if isinstance(n_ind, int | float) else None,
                 known_at=datetime.fromisoformat(str(r["known_at"])),
                 looks_total=int(r.get("looks_total") or 0),  # type: ignore[call-overload]
+                engine=str(r.get("engine", "explore")),
             )
         )
     return out
@@ -170,7 +184,7 @@ def gather(
     gaps: list[str] = []
 
     def failed(what: str, err: Exception, *, broken: bool = False) -> None:
-        text = f"{what} could not be read: {err}"
+        text = f"{what} could not be read: {lg.inert(str(err), 200)}"
         (needs if broken else unread).append(text)
 
     ledgers, attributions = [], []
@@ -189,7 +203,10 @@ def gather(
             continue
         ledgers.append(view)
         if not Path(s.store.path).exists():
-            unread.append(f"no store at {s.store.path}, so attribution of book {book} is not read")
+            unread.append(
+                f"no store at {lg.inert(s.store.path, 200)}, so attribution of book {book} "
+                "is not read"
+            )
             continue
         try:
             with duckdb.connect(s.store.path, read_only=True) as conn:
@@ -218,7 +235,9 @@ def gather(
         except _READ_ERRORS as err:
             failed("the picks scoreboard", err)
     else:
-        unread.append(f"no store at {s.store.path}, so the picks scoreboard is not read")
+        unread.append(
+            f"no store at {lg.inert(s.store.path, 200)}, so the picks scoreboard is not read"
+        )
 
     findings: list[note.FindingLine] = []
     path = records.findings_path(s.store.path)
@@ -233,7 +252,10 @@ def gather(
     else:
         unread.append("no findings register yet")
 
-    ok, text = nightly.status_line(s, lambda: now)
+    try:
+        ok, text = nightly.status_line(s, lambda: now)
+    except Exception as exc:  # a status that cannot be computed is itself the news
+        ok, text = False, f"discovery status failed: {lg.inert(str(exc), 200)}"
     return note.NoteData(
         now=now,
         session=now.astimezone(nightly.NEW_YORK).date(),
@@ -258,7 +280,7 @@ def _switch(s: Settings, view_book: str) -> str:
     try:
         return nightly._guard_step(s, name).split(": ", 1)[-1]
     except Exception as exc:  # a reconcile break or broken chain is the answer, not a crash
-        return f"ATTENTION ({exc})"
+        return f"ATTENTION ({lg.inert(str(exc), 200)})"
 
 
 def write_note(directory: Path, name: str, text: str) -> Path:
