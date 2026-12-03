@@ -1294,56 +1294,53 @@ def test_events_never_show_a_filing_known_after_as_of(settings: Settings) -> Non
 
 def test_a_split_is_not_a_volume_spike(settings: Settings, tmp_path: Path) -> None:
     """BBB splits 3:1 on its last (39th) session, known only on the 40th: its 39th session
-    trades 8000000 shares against a 1500000 median (raw 5.3x, a spike), and the sessions before
-    it 500000, so restated to the prior share count it reads 16x. A split must restate only
-    the bars before it, never the session on its ex-date itself."""
+    trades 8000000 shares against a 1500000 median, raw 16.0x over the sessions before it, but
+    restated to their 500000 pre-split shares it is 5.3x, still a spike, and never the 16x."""
     _store_with_bars(settings, ["BBB"], days=57)
-    last, before = date(2026, 12, 31), date(2026, 12, 30)
-    known = datetime(last.year, last.month, last.day, 21, 30, tzinfo=UTC)
-    late = datetime(before.year, before.month, before.day, tzinfo=UTC)
     import duckdb
 
-    with duckdb.connect(settings.store.path) as conn:
-        conn.execute(
-            "UPDATE prices_daily SET volume = 8000000, known_at = ?, ingested_at = ? "
-            "WHERE security_id = 'BBB' AND session = ?",
-            [known + timedelta(hours=1), known + timedelta(hours=2), last],
-        )
-        conn.execute(
-            "UPDATE prices_daily SET volume = 1500000, close = 20 WHERE security_id = 'BBB' "
-            "AND session < '2026-12-24'"
-        )
-        conn.execute(
-            "UPDATE prices_daily SET volume = 500000, known_at = ?, ingested_at = ? "
-            "WHERE security_id = 'BBB' AND session < ?",
-            [late + timedelta(hours=1), late + timedelta(hours=2), before],
-        )
-        conn.execute(
-            "INSERT INTO corporate_actions (security_id, action_type, ex_date, ratio_or_amount, "
-            "announced_at, known_at, ingested_at, source, provenance, cancelled) "
-            "VALUES ('BBB', 'split', ?, 3.0, ?, ?, ?, 'x', 'action', false)",
-            [
-                last,
-                known + timedelta(hours=3),
-                known + timedelta(hours=3),
-                known + timedelta(hours=3),
-            ],
-        )
-    from tradepartner.picks import pack_cmd
+    def split(known: datetime) -> None:
+        with duckdb.connect(settings.store.path) as conn:
+            conn.execute(
+                "INSERT INTO corporate_actions (security_id, action_type, ex_date, "
+                "ratio_or_amount, announced_at, known_at, ingested_at, source, provenance, "
+                "cancelled) VALUES ('BBB', 'split', '2026-12-31', 3.0, ?, ?, ?, 'x', 'action', "
+                "false)",
+                [known, known, known],
+            )
 
     with duckdb.connect(settings.store.path) as conn:
-        pack_cmd._write_pack(
-            conn,
-            settings,
-            PicksConfig().select("fast"),
-            last,
-            known + timedelta(hours=3),
-            tmp_path / "pack.csv",
-            lambda _: None,
+        conn.execute(
+            "UPDATE prices_daily SET volume = 1500000, close = 20 WHERE security_id = 'BBB'"
         )
-    text = (tmp_path / "pack.md").read_text()
-    spikes = text.split("### Volume spikes")[1]
-    assert spikes.splitlines()[1] == "BBB 5.3x"
+        conn.execute(
+            "UPDATE prices_daily SET volume = 500000 WHERE security_id = 'BBB' "
+            "AND session < '2026-12-31'"
+        )
+        conn.execute(
+            "UPDATE prices_daily SET volume = 8000000, known_at = '2026-12-31 21:30:00+00', "
+            "ingested_at = '2026-12-31 22:30:00+00' WHERE security_id = 'BBB' "
+            "AND session = '2026-12-31'"
+        )
+    split(datetime(2026, 12, 31, 23, 30, tzinfo=UTC))
+    from tradepartner.picks import pack_cmd
+
+    def spikes_at(day: date, at: datetime) -> str:
+        with duckdb.connect(settings.store.path) as conn:
+            pack_cmd._write_pack(
+                conn,
+                settings,
+                PicksConfig().select("fast"),
+                day,
+                at,
+                tmp_path / "pack.csv",
+                lambda _: None,
+            )
+        return (tmp_path / "pack.md").read_text().split("### Volume spikes")[1].splitlines()[1]
+
+    assert spikes_at(date(2026, 12, 31), datetime(2026, 12, 31, 23, 30, tzinfo=UTC)) == "BBB 5.3x"
+    # not known at the close: the bar is hidden, so the day has no spike to restate
+    assert spikes_at(date(2026, 12, 30), datetime(2026, 12, 30, 23, 30, tzinfo=UTC)) == "none"
 
 
 def test_the_slow_pack_has_no_event_section(settings: Settings) -> None:
