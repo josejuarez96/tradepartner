@@ -216,5 +216,12 @@ def test_timing_reads_only_sessions_closed_by_the_read_time_and_execution_only_k
     _resolve(settings)
     out = _attribute(settings, LATER, monkeypatch)
     # filled at 51 against a 50 open: -2% of the position given up; the 99 fill is unknown yet
-    assert "fill vs next open, traded rows): -0.0200" in out
+    assert "fill vs next open, traded rows): -0.0200" in out  # floor set to 1 here
     assert "1: " in out and "20: " not in out  # only sessions closed by the read time
+
+
+def test_a_part_below_the_floor_prints_n_a() -> None:
+    from tradepartner.discovery.attribution_cmd import _m
+
+    assert "n/a (only 2 rows" in _m(at.Mean(2, 0.01, 0.01), 30)
+    assert _m(at.Mean(30, 0.01, 0.01), 30).startswith("+0.0100")

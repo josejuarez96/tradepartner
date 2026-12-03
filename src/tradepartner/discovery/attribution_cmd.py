@@ -66,7 +66,9 @@ def read_rows(
     out (unresolved, unattributable)."""
     lcfg = lg.LedgerConfig()
     preds = [p for p in lg.predictions(directory) if p.known_at <= now]
-    known = [r for r in lg.resolutions(directory) if str(r["known_at"]) <= now.isoformat()]
+    known = [
+        r for r in lg.resolutions(directory) if datetime.fromisoformat(str(r["known_at"])) <= now
+    ]
     last = lg.latest_resolution(known)
     replaced = {p.corrects for p in preds if p.corrects}
     live = [p for p in preds if p.id not in replaced]
@@ -158,7 +160,9 @@ def _f(x: float | None, spec: str = "+.4f") -> str:
     return "n/a" if x is None else format(x, spec)
 
 
-def _m(m: at.Mean | None) -> str:
+def _m(m: at.Mean | None, floor: int = 1) -> str:
+    if m is not None and m.n < floor:
+        return f"n/a (only {m.n} rows, below {floor})"
     return "n/a" if m is None else f"{m.mean:+.4f} (se {_f(m.se, '.4f')}, n={m.n})"
 
 
@@ -175,8 +179,9 @@ def render(
         f"attribution {book} as of {now.date()}: {left['live']} predictions, "
         f"{len(rows)} attributed, {left['unresolved']} not resolved by now, "
         f"{left['unattributable']} without price data",
-        f"parts are direction-adjusted returns over the horizon and sum to the total; a group "
-        f"prints at n >= {acfg.min_group_n}",
+        f"parts are direction-adjusted returns over the horizon and sum to the total row by row; "
+        f"a group prints at n >= {acfg.min_group_n}, and so does each part's mean (a part "
+        f"averages the rows that have that level, so means of a mixed group need not add up)",
         "forecast: market | sector vs market | screen vs sector | pick vs screen (a missing level "
         "is skipped and the step spans it, named so)",
         "falsifier fired: n/a (sell conditions are free text, not machine-checkable yet)",
@@ -185,13 +190,16 @@ def render(
         out.append(f"{g.tag} = {lg.inert(g.value, 24)}: n={g.n} total {_m(g.total)}")
         out.append("  forecast quality")
         for label, m in g.forecast.items():
-            out.append(f"    {label:<20} {_m(m)}")
+            out.append(f"    {label:<20} {_m(m, acfg.min_group_n)}")
         if g.timing:
             out.append(
                 "  timing (excess after k sessions): "
-                + "; ".join(f"{k}: {_m(m)}" for k, m in g.timing.items())
+                + "; ".join(f"{k}: {_m(m, acfg.min_group_n)}" for k, m in g.timing.items())
             )
-        out.append(f"  decision quality (fill vs next open, traded rows): {_m(g.execution)}")
+        out.append(
+            "  decision quality (fill vs next open, traded rows): "
+            f"{_m(g.execution, acfg.min_group_n)}"
+        )
     if held:
         out.append(
             "held back below the floor (groups): "
