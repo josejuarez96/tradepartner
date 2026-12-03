@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import duckdb
@@ -221,6 +221,21 @@ def test_insider_filing_known_after_the_event_day_never_triggers() -> None:
     assert not any(sell.to_list())
 
 
+def test_insider_filing_known_before_the_panel_starts_never_triggers() -> None:
+    f4 = pl.DataFrame(
+        {
+            "issuer_cik": ["CIK_A"],
+            "transaction_code": ["P"],
+            "shares": [1000.0],
+            "known_at": [session_close(S[0]) - timedelta(days=2000)],
+            "date_of_original_submission": [None],
+        },
+        schema_overrides={"date_of_original_submission": pl.Date},
+    )
+    flag = CONDITIONS["insider_net"].build(_ctx(f4=f4), {"n": 5, "side": "buy", "min_shares": 0.0})
+    assert not any(flag.to_list())
+
+
 def test_fundamental_known_after_the_event_day_never_triggers() -> None:
     def fact(end: date, days: int, value: float, known: datetime) -> dict[str, object]:
         return {
@@ -339,6 +354,21 @@ def test_development_boundary_and_sealed_periods_also_set_the_limit() -> None:
     registry.write_development_boundary(conn, boundary=S[40], reason="test boundary")
     res = run_question(conn, _settings(), parse_question(_q(BELOW)), NOW)
     assert res.last_session == S[40] and "development boundary" in res.notes[0]
+
+
+def test_sealed_research_period_sets_the_limit() -> None:
+    conn = duckdb.connect(":memory:")
+    configure_connection(conn)
+    schema.init_schema(conn)
+    _populate(conn)
+    conn.execute(
+        "INSERT INTO research_datasets VALUES (1, 'd', 'v', 'p', 's', 1, ?, ?, NULL, NULL, NULL, "
+        "'{}', '[]', ?, FALSE, NULL, 'c', FALSE, NULL, now())",
+        [S[0], S[59], json.dumps([[S[40].isoformat(), S[59].isoformat()]])],
+    )
+    res = run_question(conn, _settings(), parse_question(_q(BELOW)), NOW)
+    assert "sealed research period" in res.notes[0]
+    assert res.last_session < S[40]
 
 
 def test_flags_do_not_change_when_later_bars_are_removed() -> None:

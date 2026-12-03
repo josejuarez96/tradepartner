@@ -132,6 +132,9 @@ def _insider(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
             pl.col("known_at").dt.convert_time_zone("UTC").dt.cast_time_unit("us").alias("ka"),
         )
         .join(ctx.ciks, on="cik")
+        # A filing known before the panel's first close has no session to count from (a forward
+        # as-of would pin it to the first one and fake a fresh purchase); it is old, drop it.
+        .filter(pl.col("ka") >= ctx.cal["cl"].min())
         .sort("ka")
         .join_asof(
             ctx.cal.select("cl", pl.col("si").alias("asi")),
