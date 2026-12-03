@@ -79,10 +79,11 @@ def extract_result(transcript: str) -> str:
 
 
 def read_paths(transcript: str) -> list[str]:
-    """Paths the agent opened with the Read tool that succeeded, in first-use order, no repeats.
-    A Read whose result is an error (denied, missing) is left out."""
+    """Paths the agent opened with the Read tool, in first-use order, no repeats. A read counts
+    only when its tool_result arrived without an error: a denied, missing or unanswered
+    (run cut short) read is not evidence the agent saw the file."""
     asked: dict[str, str] = {}  # tool_use id -> path
-    failed: set[str] = set()
+    answered: set[str] = set()
     for ev in _events(transcript):
         msg = ev.get("message")
         content = msg.get("content") if isinstance(msg, dict) else None
@@ -91,18 +92,25 @@ def read_paths(transcript: str) -> list[str]:
         for block in content:
             if not isinstance(block, dict):
                 continue
-            if (
-                ev.get("type") == "assistant"
-                and block.get("type") == "tool_use"
-                and block.get("name") == "Read"
-            ):
+            kind = block.get("type")
+            if ev.get("type") == "assistant" and kind == "tool_use" and block.get("name") == "Read":
                 inp = block.get("input")
                 path = inp.get("file_path") if isinstance(inp, dict) else None
                 if isinstance(path, str) and path and isinstance(block.get("id"), str):
                     asked.setdefault(block["id"], path)
-            elif block.get("type") == "tool_result" and block.get("is_error"):
-                failed.add(str(block.get("tool_use_id")))
-    return list(dict.fromkeys(p for i, p in asked.items() if i not in failed))
+            elif kind == "tool_result" and not block.get("is_error"):
+                answered.add(str(block.get("tool_use_id")))
+    return list(dict.fromkeys(p for i, p in asked.items() if i in answered))
+
+
+def read_rules(root: Path, records: Path) -> str:
+    """The `--allowedTools` Read, Grep and Glob rules: `data/` and `docs/` of the checkout plus
+    the book's records folder (which `DESK_PICKS_DIR` can move outside `data/`)."""
+    dirs = [root / d for d in SOURCE_DIRS]
+    real = records.resolve()
+    if not any(real.is_relative_to(d.resolve()) for d in dirs):
+        dirs.append(real)
+    return " ".join(f"{t}(/{d}/**)" for d in dirs for t in ("Read", "Grep", "Glob"))
 
 
 def under_allowed_roots(path: Path, roots: Iterable[Path]) -> bool:
@@ -289,6 +297,11 @@ def seal(
         json.dump(manifest, f, indent=2, sort_keys=True)
         f.write("\n")
     manifest_path.chmod(0o444)
+    # Folders last, deepest first, so the files cannot be deleted or swapped by accident.
+    # This guards against accidents, not tampering: the owner can chmod it back.
+    for d in sorted((p for p in run_dir.rglob("*") if p.is_dir()), key=lambda p: -len(p.parts)):
+        d.chmod(0o555)
+    run_dir.chmod(0o555)
     return manifest_path
 
 
@@ -298,6 +311,8 @@ def main(argv: list[str]) -> int:
     try:
         if argv[:1] == ["begin"] and len(argv) == 2:
             begin(Path(argv[1]))
+        elif argv[:1] == ["read-rules"] and len(argv) == 3:
+            sys.stdout.write(read_rules(Path(argv[1]), Path(argv[2])))
         elif argv[:1] == ["result"] and len(argv) == 2:
             sys.stdout.write(extract_result(Path(argv[1]).read_text(encoding="utf-8")))
         elif argv[:1] == ["seal"] and len(argv) == 4:

@@ -72,7 +72,10 @@ files = {"pack": pack, "pack_md": packmd, "analyst_notes": notes, "draft": draft
 print(json.dumps({"meta": meta, "files": files}))
 PY
 )" || spec=""
-  [[ -n "$spec" ]] && printf '%s' "$spec" | "${ARCHIVE[@]}" seal "$ARCH" "$ROOT" "exit $rc" >&2 || echo "archive: could not seal $ARCH" >&2
+  if [[ -z "$spec" ]] || ! printf '%s' "$spec" | "${ARCHIVE[@]}" seal "$ARCH" "$ROOT" "exit $rc" >&2; then
+    echo "archive: could not seal $ARCH; the run fails (an unsealed archive is not a record)" >&2
+    [[ "$rc" -ne 0 ]] || rc=1   # keep an earlier failure status; a clean run becomes a failure
+  fi
   exit "$rc"
 }
 trap seal_archive EXIT
@@ -132,6 +135,9 @@ CLAUDE=(claude -p --model "$DESK_MODEL" --permission-mode dontAsk --no-session-p
   --agents "$AGENTS_JSON"
   --output-format stream-json --verbose --max-budget-usd "$BUDGET")
 
+# Read, Grep and Glob: data/ and docs/ of the checkout, plus the records folder when DESK_PICKS_DIR moves it.
+READ_RULES="$("${ARCHIVE[@]}" read-rules "$ROOT" "$REC")"
+
 # File writes are governed by Edit rules; an absolute path needs the "//" prefix (verified 2026-12-03).
 if [[ "$DRAFT" == /* ]]; then DRAFT_ABS="$DRAFT"; else DRAFT_ABS="$PWD/$DRAFT"; fi
 
@@ -139,7 +145,7 @@ echo "2/4 analyst"
 MARK="$(mktemp "${TMPDIR:-/tmp}/desk-mark.XXXXXX")"   # outside the repo, mtime pinned below
 MARK_MTIME="$(mtime_of "$MARK")"
 "${CLAUDE[@]}" --agent desk-analyst \
-  --allowedTools "Read(/$ROOT/data/**) Read(/$ROOT/docs/**) Grep(/$ROOT/data/**) Grep(/$ROOT/docs/**) Glob(/$ROOT/data/**) Glob(/$ROOT/docs/**) Edit(/$DRAFT_ABS) Bash(uv run tradepartner picks pack:*) Bash(uv run tradepartner analyst:*)" \
+  --allowedTools "$READ_RULES Edit(/$DRAFT_ABS) Bash(uv run tradepartner picks pack:*) Bash(uv run tradepartner analyst:*)" \
   -- "$BRIEF Draft path: $DRAFT. prompt_version line: $AP." \
   | tee "$ARCH/analyst.stream.jsonl" >/dev/null
 "${ARCHIVE[@]}" result "$ARCH/analyst.stream.jsonl" > "$WORK/$P.analyst-notes.md"
@@ -157,7 +163,7 @@ PY
 
 echo "3/4 skeptic"
 "${CLAUDE[@]}" --agent desk-skeptic \
-  --allowedTools "Read(/$ROOT/data/**) Read(/$ROOT/docs/**) Grep(/$ROOT/data/**) Grep(/$ROOT/docs/**) Glob(/$ROOT/data/**) Glob(/$ROOT/docs/**) Bash(uv run tradepartner picks pack:*) Bash(uv run tradepartner analyst:*)" \
+  --allowedTools "$READ_RULES Bash(uv run tradepartner picks pack:*) Bash(uv run tradepartner analyst:*)" \
   -- "$BRIEF Draft path: $DRAFT. Analyst notes: $WORK/$P.analyst-notes.md. prompt_version line: $VERSION." \
   | tee "$ARCH/skeptic.stream.jsonl" >/dev/null
 "${ARCHIVE[@]}" result "$ARCH/skeptic.stream.jsonl" > "$WORK/$P.skeptic-out.md"

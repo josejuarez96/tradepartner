@@ -34,7 +34,11 @@ def _stream(reads: list[str], result: str = "final text") -> str:
                 },
             }
         )
-    ev.append({"type": "user", "message": {"content": "tool output"}})
+    answers = [
+        {"type": "tool_result", "tool_use_id": f"id{n}", "content": "text"}
+        for n in range(1, len(reads) + 1)
+    ]
+    ev.append({"type": "user", "message": {"content": answers}})
     ev.append({"type": "result", "result": result})
     return "\n".join(json.dumps(e) for e in ev) + "\n"
 
@@ -190,7 +194,10 @@ def test_denied_read_and_outside_roots_never_copied(tmp_path: Path) -> None:
                         "tool_use_id": "t1",
                         "is_error": True,
                         "content": "denied",
-                    }
+                    },
+                    {"type": "tool_result", "tool_use_id": "t2", "content": "x"},
+                    {"type": "tool_result", "tool_use_id": "t3", "content": "x"},
+                    {"type": "tool_result", "tool_use_id": "t4", "content": "x"},
                 ]
             },
         },
@@ -243,3 +250,76 @@ def test_store_stamp_back_dated_cutoff(tmp_path: Path) -> None:
         )
     st = ar.store_stamp(str(db), datetime(2026, 12, 1, 23, 59, 59, tzinfo=UTC))
     assert st["last_ingest"].startswith("2026-11-30T22:00")
+
+
+def test_read_without_a_result_is_not_a_read() -> None:
+    ev = [
+        {
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "a",
+                        "name": "Read",
+                        "input": {"file_path": "/x/ok.txt"},
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "b",
+                        "name": "Read",
+                        "input": {"file_path": "/x/cut.txt"},
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "c",
+                        "name": "Read",
+                        "input": {"file_path": "/x/bad.txt"},
+                    },
+                ]
+            },
+        },
+        {
+            "type": "user",
+            "message": {
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "a", "content": "text"},
+                    {"type": "tool_result", "tool_use_id": "c", "is_error": True, "content": "no"},
+                ]
+            },
+        },
+    ]
+    assert ar.read_paths("\n".join(json.dumps(e) for e in ev)) == ["/x/ok.txt"]
+
+
+def test_sealed_run_folders_are_read_only(tmp_path: Path) -> None:
+    import os
+    import stat
+
+    root, run, files, meta = _fixture(tmp_path)
+    ar.seal(
+        run,
+        root=root,
+        files=files,
+        meta=meta,
+        sealed_at=datetime(2026, 12, 3, tzinfo=UTC),
+        status="ok",
+    )
+    try:
+        for d in [run, *[p for p in run.rglob("*") if p.is_dir()]]:
+            assert not d.stat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH), d
+    finally:  # let pytest clean up
+        for d in [run, *[p for p in run.rglob("*") if p.is_dir()]]:
+            os.chmod(d, 0o755)
+
+
+def test_read_rules_cover_data_docs_and_a_custom_records_folder(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    rec = tmp_path / "elsewhere" / "picks"
+    rec.mkdir(parents=True)
+    rules = ar.read_rules(root, rec)
+    for tool in ("Read", "Grep", "Glob"):
+        assert f"{tool}(/{root}/data/**)" in rules and f"{tool}(/{root}/docs/**)" in rules
+        assert f"{tool}(/{rec.resolve()}/**)" in rules
+    inside = ar.read_rules(root, root / "data" / "picks")
+    assert inside.count("Read(") == 2  # a records folder under data/ adds nothing
