@@ -99,6 +99,29 @@ def _run(store: duckdb.DuckDBPyConnection, text: str, **kw: object):  # type: ig
     return run_question(store, _settings(**kw), parse_question(text), NOW)  # type: ignore[arg-type]
 
 
+def test_store_is_released_before_computing(store: duckdb.DuckDBPyConnection) -> None:
+    """The file lock is not held while the statistics run: release comes after the reads,
+    and nothing touches the connection afterwards."""
+    expected = (
+        _run(store, _q(BELOW, ALL_OTHER, extra="[universe]\ncommon_only = true\n")).rows[0].events
+    )
+    released: list[bool] = []
+
+    def release() -> None:
+        released.append(True)
+        store.close()
+
+    res = run_question(
+        store,
+        _settings(),
+        parse_question(_q(BELOW, ALL_OTHER, extra="[universe]\ncommon_only = true\n")),
+        NOW,
+        release=release,
+    )
+    assert released == [True]
+    assert res.rows[0].events == expected
+
+
 def test_price_condition_counts_and_hand_computed_outcome(
     store: duckdb.DuckDBPyConnection,
 ) -> None:

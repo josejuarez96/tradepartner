@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
@@ -232,8 +233,13 @@ def run_question(
     q: Question,
     now: datetime,
     cost_bp: float | None = None,
+    release: Callable[[], None] | None = None,
 ) -> Result:
-    """Answer `q` from the store behind `conn` as of `now`, clipped at the holdout."""
+    """Answer `q` from the store behind `conn` as of `now`, clipped at the holdout.
+
+    `release`, when given, is called once every store read is done and before any
+    computing, so a long run does not hold the store's file lock (paper run, ingest).
+    """
     needs = q.needs()
     if "f4" in needs and not settings.events.sec_forms_read_enabled:
         raise QuestionError(
@@ -255,6 +261,12 @@ def run_question(
     ciks = secs.select("security_id", "cik").drop_nulls()
     f4 = sec_form4_transactions_as_of(conn, t, settings=settings) if "f4" in needs else None
     facts = statement_facts_as_of(conn, t) if "facts" in needs else None
+    common_ids: list[str] | None = None
+    if q.universe.common_only:
+        common = classifications_as_of(conn, t).filter(pl.col("security_type") == "common")
+        common_ids = common["security_id"].to_list()
+    if release is not None:
+        release()
     ctx = Ctx(p, cal, spy_id, ciks, f4, facts)
 
     ev, ev_known = _flags(ctx, q.event)
@@ -270,9 +282,8 @@ def run_question(
     u = q.universe
     elig = (pl.col("rclose") >= u.min_price) & (pl.col("dv20") >= u.min_median_dollar_volume)
     elig = elig & ~pl.col("security_id").is_in(bench)
-    if u.common_only:
-        common = classifications_as_of(conn, t).filter(pl.col("security_type") == "common")
-        elig = elig & pl.col("security_id").is_in(common["security_id"].to_list())
+    if common_ids is not None:
+        elig = elig & pl.col("security_id").is_in(common_ids)
     d = p.with_columns(ev.alias("ev"), cmp_.alias("cmp")).filter(
         elig & (pl.col("ev") | pl.col("cmp"))
     )

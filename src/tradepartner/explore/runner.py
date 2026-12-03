@@ -20,7 +20,7 @@ def run_file(path: Path, settings: Settings, now: datetime, cost_bp: float | Non
     """
     q, file_hash = load_question(path)
     with open_read_only(settings) as conn:
-        result = run_question(conn, settings, q, now, cost_bp)
+        result = run_question(conn, settings, q, now, cost_bp, release=conn.close)
     log = log_path(settings.store.path)
     prior = append_log(log, now=now, file_hash=file_hash, q=q, result=result, cost_bp=cost_bp)
     return format_result(result, prior_runs=prior, cost_bp=cost_bp)
