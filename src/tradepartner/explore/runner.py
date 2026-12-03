@@ -7,6 +7,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from tradepartner.config import Settings
+from tradepartner.discovery.records import (
+    append_finding,
+    finding_from_look,
+    findings_path,
+    verified_rows,
+)
 from tradepartner.explore.engine import run_question
 from tradepartner.explore.log import (
     append_plan,
@@ -36,6 +42,8 @@ def run_file(path: Path, settings: Settings, now: datetime, cost_bp: float | Non
     cfg = settings.explore
     rule = PassRule.from_config(cfg)
     log = log_path(settings.store.path)
+    verified_rows(findings_path(settings.store.path))  # a broken register costs no look
+    _backfill_findings(log, settings)
     plan = append_plan(
         log,
         now=now,
@@ -51,9 +59,25 @@ def run_file(path: Path, settings: Settings, now: datetime, cost_bp: float | Non
     assert q.expected_sign is not None  # require_registration ran in append_plan
     verdict = evaluate(result.rows, q.expected_sign, rule)
     append_result(log, now=now, plan=plan, q=q, result=result, verdict=verdict)
+    _backfill_findings(log, settings)
     return format_result(
         result, prior_runs=plan.prior_runs, cost_bp=cost_bp, look_id=plan.look_id, verdict=verdict
     )
+
+
+def _backfill_findings(log: Path, settings: Settings) -> None:
+    """Every answered look has exactly one finding row, pass or null (#3784 PR 2).
+
+    Run after each result, and before each plan so a look whose finding write failed gets
+    its row on the next run.
+    """
+    rows = read_log(log)
+    path = findings_path(settings.store.path)
+    have = {str(i) for r in verified_rows(path) if r["row"] == "finding" for i in r["look_ids"]}  # type: ignore[attr-defined]
+    plans = {str(r["look_id"]): r for r in rows if r.get("kind") == "plan"}
+    for res in rows:
+        if res.get("kind") == "result" and str(res["look_id"]) not in have:
+            append_finding(path, finding_from_look(plans[str(res["look_id"])], res, rows))
 
 
 def format_log(settings: Settings, now: datetime | None = None) -> str:

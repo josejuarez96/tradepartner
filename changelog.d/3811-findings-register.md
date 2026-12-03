@@ -1,0 +1,3 @@
+- Findings register: every explore look writes one hash-chained finding row, pass or null; discovery findings and record-campaign (engine PR 2, #3784, PR #3813)
+### Added
+- Findings register: every `explore run` look writes exactly one row, pass or null, to the hash-chained `discovery/findings.jsonl` beside the store (target kind return/risk/business, look counts, status derived from rows: null, lead, screen, retired); `discovery findings` lists them and refuses on a broken chain; `discovery record-campaign` enters an outside campaign's aggregates with its folder path and LOOKLOG hash (#3811).
