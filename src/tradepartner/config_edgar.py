@@ -73,6 +73,57 @@ _STATEMENT_TAGS: dict[str, tuple[str, ...]] = {
     # #1556: the constituents of the financial-revenue sum above.
     "net_interest_income": ("us-gaap:InterestIncomeExpenseNet",),
     "noninterest_income": ("us-gaap:NoninterestIncome",),
+    # #2826 / #3792: the lists T363 froze (spec amendment 2026-11-01, "The
+    # names"): each the concept itself, no alias found, a broader or narrower
+    # concept never joining a list. First vintage, no derived rows.
+    "net_income": ("us-gaap:NetIncomeLoss",),
+    "eps_basic": ("us-gaap:EarningsPerShareBasic", "us-gaap:EarningsPerShareBasicAndDiluted"),
+    "eps_diluted": ("us-gaap:EarningsPerShareDiluted", "us-gaap:EarningsPerShareBasicAndDiluted"),
+    "operating_income": ("us-gaap:OperatingIncomeLoss",),
+    "book_equity": ("us-gaap:StockholdersEquity",),
+    "total_liabilities": ("us-gaap:Liabilities",),
+    "current_assets": ("us-gaap:AssetsCurrent",),
+    "current_liabilities": ("us-gaap:LiabilitiesCurrent",),
+    "cash": ("us-gaap:CashAndCashEquivalentsAtCarryingValue",),
+    "capex": ("us-gaap:PaymentsToAcquirePropertyPlantAndEquipment",),
+    "depreciation": ("us-gaap:DepreciationDepletionAndAmortization",),
+    "income_tax": ("us-gaap:IncomeTaxExpenseBenefit",),
+    "buybacks": ("us-gaap:PaymentsForRepurchaseOfCommonStock",),
+    "dividends_paid": ("us-gaap:PaymentsOfDividendsCommonStock",),
+    "stock_issued": ("us-gaap:ProceedsFromIssuanceOfCommonStock",),
+    "debt_issued": ("us-gaap:ProceedsFromIssuanceOfDebt",),
+    "debt_repaid": ("us-gaap:RepaymentsOfDebt",),
+    # T363's separately labelled one-tag names (each a different concept from
+    # the name it is gapped against, never an alias of it).
+    "debt_issued_long_term": ("us-gaap:ProceedsFromIssuanceOfLongTermDebt",),
+    "debt_issued_short_term": ("us-gaap:ProceedsFromShortTermDebt",),
+    "debt_repaid_long_term": ("us-gaap:RepaymentsOfLongTermDebt",),
+    "debt_repaid_short_term": ("us-gaap:RepaymentsOfShortTermDebt",),
+    "debt_short_term_net": ("us-gaap:ProceedsFromRepaymentsOfShortTermDebt",),
+    "dividends_paid_total": ("us-gaap:PaymentsOfDividends",),
+    "dividends_paid_noncontrolling": ("us-gaap:PaymentsOfDividendsMinorityInterest",),
+    "buybacks_total": ("us-gaap:PaymentsForRepurchaseOfEquity",),
+    "stock_issued_total": ("us-gaap:ProceedsFromIssuanceOrSaleOfEquity",),
+    "cash_incl_restricted": (
+        "us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
+    ),
+    "depreciation_nonproduction": ("us-gaap:DepreciationAndAmortization",),
+    # #3792: debt balances (instants). The frozen list held flows only, so debt
+    # load had no stored fact. Each is one `us-gaap` tag, labelled by what it is
+    # and never coalesced: no total is stored (a sum is a read-time computation,
+    # spec question 5), and `DebtCurrent` / `ShortTermBorrowings` /
+    # `LongTermDebt` overlap in some filings, so a reader must not add them
+    # blindly.
+    "long_term_debt": ("us-gaap:LongTermDebt",),
+    "long_term_debt_noncurrent": ("us-gaap:LongTermDebtNoncurrent",),
+    "debt_current": ("us-gaap:DebtCurrent",),
+    "short_term_borrowings": ("us-gaap:ShortTermBorrowings",),
+}
+
+#: Names read in a unit other than `edgar.statement_units` (#2826: EPS).
+_STATEMENT_FACT_UNITS: dict[str, tuple[str, ...]] = {
+    "eps_basic": ("USD/shares",),
+    "eps_diluted": ("USD/shares",),
 }
 
 # The eight names held before #2826 (spec amendment 2026-11-01): the base set
@@ -259,11 +310,11 @@ class EdgarConfig(BaseModel):
         min_length=1,
     )
     statement_units: list[str] = Field(default_factory=lambda: ["USD"], min_length=1)
-    # #2826: a fact's own ordered unit list (EPS reads `USD/shares`). Empty by
-    # default; a name it does not list reads `statement_units`. A key must name
+    # #2826: a fact's own ordered unit list (EPS reads `USD/shares`, the
+    # default since #3792); a name it does not list reads `statement_units`. A key must name
     # a fact in `statement_tags`, and no list is empty.
     statement_fact_units: dict[str, Annotated[list[str], Field(min_length=1)]] = Field(
-        default_factory=dict
+        default_factory=lambda: {n: list(u) for n, u in _STATEMENT_FACT_UNITS.items()}
     )
     # T164e (#1358, spec amendment 2026-10-09): filing events. While the
     # switch is off the ingest never asks `filing_events`, so the adapter makes
@@ -415,7 +466,13 @@ class EdgarConfig(BaseModel):
     @model_validator(mode="after")
     def _statement_fact_units_name_known_facts(self) -> Self:
         """A `statement_fact_units` key names a fact in `statement_tags` (#2826),
-        so a typo cannot silently read nothing."""
+        so a typo cannot silently read nothing. The default EPS units (#3792)
+        follow `statement_tags` when only that is overridden: an unset
+        `statement_fact_units` keeps just the names the tags still hold."""
+        if "statement_fact_units" not in self.model_fields_set:
+            self.statement_fact_units = {
+                n: u for n, u in self.statement_fact_units.items() if n in self.statement_tags
+            }
         unknown = sorted(set(self.statement_fact_units) - set(self.statement_tags))
         if unknown:
             raise ValueError(f"edgar.statement_fact_units: {unknown} not in statement_tags")
