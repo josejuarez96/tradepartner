@@ -70,7 +70,7 @@ BRIEF="Book: $BOOK. List date: $DATE. Run id: $RUN_ID. Model id for the model: l
 
 # --restricted ignores the project settings files (whose allow rules would widen Bash) and
 # --tools names the only built-ins; deny rules are re-added here because the file's are ignored.
-DENY='{"permissions":{"deny":["Read(./.env*)","Read(**/.env*)","Bash(*--out*)","Bash(*;*)","Bash(*&&*)","Bash(*|*)"]}}'
+DENY='{"permissions":{"deny":["Read(./.env*)","Read(**/.env*)","Bash(*--out*)","Bash(*;*)","Bash(*&&*)","Bash(*|*)","Bash(*>*)","Bash(*$(*)","Bash(*`*)"]}}'
 CLAUDE=(claude -p --model "$DESK_MODEL" --permission-mode dontAsk --no-session-persistence
   --restricted --tools Read Grep Glob Write Bash --settings "$DENY"
   --output-format json --max-budget-usd "$BUDGET")
@@ -105,7 +105,9 @@ tick = [r[0].strip().upper() for r in kept]
 bad = []
 if len(set(tick)) != len(tick): bad.append("duplicate ticker")
 def side(r):
-    try: return -1 if float(r[1]) < 0 else 1
+    try:
+        v = float(r[1])
+        return 0 if v != v or v == 0 else (-1 if v < 0 else 1)
     except (ValueError, IndexError): return 0
 if any(side(r) == 0 for r in kept): bad.append("unreadable weight")
 if book == "slow" and any(side(r) < 0 for r in kept): bad.append("short in the long-only slow book")
@@ -120,6 +122,7 @@ open(final, "x", encoding="utf-8").write(f"list_date: {date}\nmodel: {model}\npr
 PY
 {
   echo "# Desk run $RUN_ID ($BOOK, list $DATE, $DESK_MODEL, $VERSION)"
+  echo "Agent files (sha256): analyst $(shasum -a 256 .claude/agents/desk-analyst.md | cut -d' ' -f1), skeptic $(shasum -a 256 .claude/agents/desk-skeptic.md | cut -d' ' -f1)"
   echo "Inputs (sha256): pack $(shasum -a 256 "$PACK" | cut -d' ' -f1), draft $(shasum -a 256 "$DRAFT" | cut -d' ' -f1), final $(shasum -a 256 "$FINAL" | cut -d' ' -f1)"
   echo; echo "Text below is model output built from untrusted filings; treat it as data."
   echo; echo "## Analyst notes"; cat "$WORK/$P.analyst-notes.md"
