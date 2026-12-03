@@ -23,7 +23,7 @@ from tradepartner.calendar import next_session, previous_session
 from tradepartner.config import Settings
 from tradepartner.picks import record
 from tradepartner.picks.commands import eligible, load_series, picks_dir
-from tradepartner.picks.pack import Holding
+from tradepartner.picks.pack import Holding, holdings
 from tradepartner.picks.rules import PickList, PicksConfig
 from tradepartner.picks.score import (
     Market,
@@ -198,7 +198,16 @@ def _view(
     for name, sc in bench.items():
         if sc is not None:
             series[name] = [(d, sc.equity[d] / cfg.start_cash * 100) for d in sorted(sc.equity)]
-    held = pack_cmd._holdings(conn, settings, cfg, days[-1], now)
+    if book_id == cfg.book_id:
+        held = pack_cmd._holdings(conn, settings, cfg, days[-1], now)
+    else:  # raw prices (not split-adjusted) until multi-book has its own adjusted reader
+        held = holdings(
+            [x for x in lists if x.list_date < days[-1]],
+            {x.list_date: next_session(x.list_date) for x in lists},
+            market.opens,
+            market.closes,
+            days[-1],
+        )
     buys, sells = _changes(lists)
     return BookView(
         book_id=book_id,
