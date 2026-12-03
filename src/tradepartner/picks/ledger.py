@@ -212,12 +212,12 @@ def check(
     *,
     have: set[str],
     now: datetime,
-    known_ids: set[str],
+    known_ids: Mapping[str, Prediction],
 ) -> list[str]:
     """Refusals for one prediction, as lines. `have` holds the stored ids plus those of the
     batch so far; `known_ids` the stored ids a correction may name."""
     bad: list[str] = []
-    who = f"{p.ticker} ({p.source})"
+    who = f"{p.ticker} ({inert(p.source, 20)})"
     if p.source not in SOURCES:
         bad.append(f"{who}: source must be one of {', '.join(SOURCES)}")
     if p.direction not in DIRECTIONS:
@@ -240,8 +240,11 @@ def check(
         bad.append(f"{who}: {p.asof} is not a trading session")
     elif now >= session_open(next_session(p.asof)):
         bad.append(f"{who}: known_at {now.isoformat()} is not before the next session open")
-    if p.corrects and p.corrects not in known_ids:
+    old = known_ids.get(p.corrects) if p.corrects else None
+    if p.corrects and old is None:
         bad.append(f"{who}: corrects {p.corrects}, which is not a stored prediction")
+    elif old is not None and (old.asof, old.ticker, old.book) != (p.asof, p.ticker, p.book):
+        bad.append(f"{who}: a correction must keep the old row's date, ticker and book")
     if p.id in have:
         bad.append(f"{who}: already recorded for {p.asof} (id {p.id})")
     return bad

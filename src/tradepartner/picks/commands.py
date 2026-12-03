@@ -274,6 +274,13 @@ def _run(
         f"{mode}: book {cfg.book}, list {picks.list_date}, orders for session {session}, "
         f"account {cfg.book_id}"
     )
+    from tradepartner.picks.ledger_cmd import record_run
+
+    text = file.read_text(encoding="utf-8")
+    # check the ledger rows first (a refusal must come before the list is stored)
+    record_run(
+        s, cfg, picks, text, now, placed, write=False, out=out if dry_run else lambda _: None
+    )
     if not dry_run:
         try:
             record.store_list(
@@ -281,12 +288,9 @@ def _run(
             )
         except record.RecordError as err:
             raise _fail(f"refused: {err}") from None
-    from tradepartner.picks.ledger_cmd import record_run
-
-    # the predictions are written before any order goes, so none can be observed first
-    record_run(
-        s, cfg, picks, file.read_text(encoding="utf-8"), now, placed, write=not dry_run, out=out
-    )
+    if not dry_run:
+        # written before any order goes, so no outcome can be observed first
+        record_run(s, cfg, picks, text, now, placed, write=True, out=out)
     sent_lines = send_orders(
         b,
         orders,

@@ -151,8 +151,8 @@ def test_a_correction_is_a_new_row_naming_the_old_id() -> None:
     fix = _pred(probability=0.4, corrects=old.id)
     cfg = lg.LedgerConfig()
     assert fix.id != old.id
-    assert lg.check(fix, cfg, have={old.id}, now=NOW, known_ids={old.id}) == []
-    bad = lg.check(fix, cfg, have={old.id}, now=NOW, known_ids=set())
+    assert lg.check(fix, cfg, have={old.id}, now=NOW, known_ids={old.id: old}) == []
+    bad = lg.check(fix, cfg, have={old.id}, now=NOW, known_ids={})
     assert any("not a stored prediction" in line for line in bad)
 
 
@@ -514,3 +514,90 @@ def test_reason_text_renders_inert_in_the_report(settings: Settings, tmp_path: P
     assert r.exit_code == 0 and "\x1b" not in r.output and "VERDICT" in r.output
     assert all(len(line) < 400 for line in r.output.splitlines())
     assert "<b>" not in r.output and "`" not in r.output
+
+
+# ---- review fixes ---------------------------------------------------------------------
+
+
+def test_resolution_refuses_a_ticker_that_no_longer_maps_to_the_stored_security(
+    settings: Settings, tmp_path: Path
+) -> None:
+    _store(settings, SECTOR, {"AAA": UP})
+    lg.append_chain(
+        _dir(tmp_path) / lg.PREDICTIONS, [_pred(security_id="SOMEONE_ELSE", asof=ASOF).body()]
+    )
+    _, res = _resolve(settings, tmp_path)
+    assert res["AAA"]["status"] == "unresolvable" and "no longer maps" in str(res["AAA"]["reason"])
+
+
+def test_the_sector_peer_universe_is_as_of_the_predictions_known_at(
+    settings: Settings, tmp_path: Path
+) -> None:
+    _store(settings, SECTOR, {"AAA": UP})
+    late = datetime(2026, 12, 10, tzinfo=UTC)  # a peer the store learned after the prediction
+    with duckdb.connect(settings.store.path) as conn:
+        for t, sic in (("LATE", 3599),):
+            conn.execute(
+                "INSERT INTO listings (security_id, ticker, exchange, valid_from, known_at, "
+                "ingested_at, source, provenance) VALUES (?, ?, 'NYSE', '2020-01-01', ?, ?, 'x', "
+                "'snapshot')",
+                [t, t, late, late],
+            )
+            conn.execute(
+                "INSERT INTO classifications (security_id, sic, security_type, rule, known_at, "
+                "ingested_at, source, provenance) VALUES (?, ?, 'common', 'r', ?, ?, 'x', "
+                "'snapshot')",
+                [t, sic, late, late],
+            )
+            for d in DAYS:
+                px = 50.0 if d < E else 500.0
+                conn.execute(
+                    "INSERT INTO prices_daily VALUES (?, ?, ?, ?, ?, ?, 1000000, ?, ?, 'x', 'bar')",
+                    [t, d, px, px, px, px, late, late],
+                )
+    text = HEAD.replace("SPY", "sector") + "ticker,weight,reason\nAAA,0.05,x\n"
+    assert _predict(settings, tmp_path, text).exit_code == 0
+    _, res = _resolve(settings, tmp_path)
+    assert float(str(res["AAA"]["excess"])) == pytest.approx(COST, abs=1e-4)  # LATE never a peer
+
+
+def test_a_pick_row_cannot_relabel_its_source_or_direction(
+    settings: Settings, tmp_path: Path
+) -> None:
+    _store(settings, SECTOR)
+    r = _predict(settings, tmp_path, HEAD + "ticker,weight,reason,source\nAAA,0.05,x,screen\n")
+    assert r.exit_code == 1 and "cannot be source" in r.output
+    r = _predict(settings, tmp_path, HEAD + "ticker,weight,reason,direction\nAAA,0.05,x,short\n")
+    assert r.exit_code == 1 and "direction disagrees" in r.output
+
+
+def test_a_dry_run_refuses_what_the_live_run_would_and_nothing_is_stored(
+    settings: Settings, tmp_path: Path
+) -> None:
+    _store(settings, SECTOR)
+    f = tmp_path / "bad.txt"
+    f.write_text(HEAD + "ticker,weight,reason,probability\nAAA,0.05,x,1.7\n")
+    for extra in ([], ["--no-dry-run"]):
+        r = CliRunner().invoke(
+            _app(settings, broker=_broker()), ["picks", "run", "--file", str(f), *extra]
+        )
+        assert r.exit_code == 1 and "probability must be" in r.output, r.output
+    assert not (_dir(tmp_path) / "lists.jsonl").exists()  # refused before the list was stored
+
+
+def test_a_correction_must_keep_the_date_and_ticker() -> None:
+    old = _pred()
+    cfg = lg.LedgerConfig()
+    later = _pred(
+        asof=date(2026, 12, 11), known_at=datetime(2026, 12, 11, 22, tzinfo=UTC), corrects=old.id
+    )
+    bad = lg.check(later, cfg, have={old.id}, now=later.known_at, known_ids={old.id: old})
+    assert any("must keep the old row's date" in line for line in bad)
+
+
+def test_the_report_counts_unresolvable_by_source(settings: Settings, tmp_path: Path) -> None:
+    _store(settings, SECTOR, skip={"AAA": {D2}})
+    _one(tmp_path, settings)
+    _resolve(settings, tmp_path)
+    r = CliRunner().invoke(_app(settings, LATER), ["picks", "ledger-report"])
+    assert "unresolvable=1" in r.output and "not adjusted" in r.output, r.output
