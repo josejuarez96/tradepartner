@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -47,6 +48,39 @@ class Question:
     outcome: str
     horizons: tuple[int, ...]
     universe: Universe = field(default_factory=Universe)
+    # pre-registration fields (#3784): `explore run` refuses a file without them
+    question_id: str | None = None
+    expected_sign: int | None = None  # +1 or -1: the sign the same-date effect is expected to take
+    proposer: str | None = None
+    prompted_by: str | None = None  # set on a follow-up: what (look, finding, residual) prompted it
+
+    def fingerprint(self, cost_bp: float | None) -> str:
+        """sha256 of the canonical spec: what is measured, not how the file is spelt.
+
+        The name, the registration fields and the expected sign are left out, so the
+        same look under a new name or a flipped sign is still the same look.
+        """
+        import hashlib
+
+        body = json.dumps({**self.params(), "cost_bp": cost_bp}, sort_keys=True)
+        return hashlib.sha256(body.encode()).hexdigest()
+
+    def require_registration(self) -> None:
+        """Refuse a question that did not say, before the read, what it expects and who asks."""
+        missing = [
+            k
+            for k, v in (
+                ("question_id", self.question_id),
+                ("expected_sign", self.expected_sign),
+                ("proposer", self.proposer),
+            )
+            if v is None
+        ]
+        if missing:
+            raise QuestionError(
+                f"a question must be pre-registered: missing {', '.join(missing)} "
+                '(top-level keys; expected_sign is "+" or "-")'
+            )
 
     def params(self) -> dict[str, Any]:
         """The parsed question as plain JSON-able data (what the log records)."""
@@ -147,6 +181,15 @@ def parse_question(text: str) -> Question:
     common_only = u.get("common_only", False)
     if not isinstance(common_only, bool):
         raise QuestionError("universe.common_only must be true or false")
+    sign = d.get("expected_sign")
+    if sign is not None and sign not in ("+", "-"):
+        raise QuestionError('expected_sign must be "+" or "-"')
+    reg = {}
+    for key in ("question_id", "proposer", "prompted_by"):
+        v = d.get(key)
+        if v is not None and (not isinstance(v, str) or not v.strip()):
+            raise QuestionError(f"`{key}` must be a non-empty string")
+        reg[key] = None if v is None else v.strip()
     return Question(
         name=name.strip(),
         event=event,
@@ -161,6 +204,10 @@ def parse_question(text: str) -> Question:
             start=_day(u, "start"),
             end=_day(u, "end"),
         ),
+        question_id=reg["question_id"],
+        expected_sign=None if sign is None else (1 if sign == "+" else -1),
+        proposer=reg["proposer"],
+        prompted_by=reg["prompted_by"],
     )
 
 
