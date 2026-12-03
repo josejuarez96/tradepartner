@@ -15,7 +15,7 @@
         <string>-i</string>
         <string>/bin/zsh</string>
         <string>-c</string>
-        <string>DESK_MODEL=MODEL_ID scripts/desk_run.sh --book slow --date $(date +%F) --send --unattended &amp;&amp; /opt/homebrew/bin/uv run --frozen tradepartner discovery ping desk || /opt/homebrew/bin/uv run --frozen tradepartner discovery ping desk --fail</string>
+        <string>/opt/homebrew/bin/uv run --frozen tradepartner discovery trading-day; rc=$?; if [ $rc -eq 3 ]; then /opt/homebrew/bin/uv run --frozen tradepartner discovery ping desk; elif [ $rc -eq 0 ]; then (DESK_MODEL=MODEL_ID scripts/desk_run.sh --book slow --date $(date +%F) --send --unattended) &amp;&amp; /opt/homebrew/bin/uv run --frozen tradepartner discovery ping desk || /opt/homebrew/bin/uv run --frozen tradepartner discovery ping desk --fail; else /opt/homebrew/bin/uv run --frozen tradepartner discovery ping desk --fail; fi</string>
     </array>
 
     <key>WorkingDirectory</key>

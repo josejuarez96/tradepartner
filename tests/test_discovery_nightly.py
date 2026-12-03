@@ -166,3 +166,43 @@ def test_cli_ping_and_status_and_nightly(tmp_path: Path, pings: list[str]) -> No
     assert runner.invoke(app, ["discovery", "status"]).exit_code == 1  # never ran
     assert runner.invoke(app, ["discovery", "nightly"]).exit_code == 0
     assert runner.invoke(app, ["discovery", "status"]).exit_code == 1  # backup empty: nothing held
+
+
+def test_a_failure_line_is_scrubbed_of_secrets(tmp_path: Path, pings: list[str]) -> None:
+    s = _hb(tmp_path, alert_heartbeat_url_discovery=URL)
+    _store(s)
+
+    def leak() -> str:
+        raise RuntimeError(f"bad call to {URL}")
+
+    out: list[str] = []
+    nt.nightly(s, lambda: NOW, out.append, steps=[("resolve slow", leak)])
+    assert out and all("discovery-secret" not in line for line in out)
+
+
+def test_a_corrupt_state_file_never_stops_the_ping_or_status(
+    tmp_path: Path, pings: list[str]
+) -> None:
+    s = _hb(tmp_path, alert_heartbeat_url_discovery=URL)
+    _store(s)
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / nt.STATE_NAME).write_text("{not json")
+    healthy, line = nt.status_line(s, lambda: NOW)
+    assert not healthy and "unreadable" in line
+    nt.nightly(s, lambda: NOW, lambda _: None, steps=[("a", lambda: "ok")])
+    assert pings == [URL]
+    assert _alert_count(s, "state file") == 1
+    nt.nightly(s, lambda: NOW, lambda _: None, steps=[("a", lambda: "ok")])
+    assert _alert_count(s, "state file") == 1  # the state was rewritten; no second alert
+
+
+def test_trading_day_command_exits_0_on_a_session_and_3_on_a_holiday(tmp_path: Path) -> None:
+    s = _hb(tmp_path)
+    runner = CliRunner()
+    for now, code in (
+        (NOW, 0),  # Friday 2026-12-04
+        (datetime(2026, 12, 25, 23, 30, tzinfo=UTC), 3),  # Christmas
+        (datetime(2026, 12, 5, 23, 30, tzinfo=UTC), 3),  # Saturday
+    ):
+        app = cli.make_app(settings=lambda: s, clock=lambda now=now: now)
+        assert runner.invoke(app, ["discovery", "trading-day"]).exit_code == code

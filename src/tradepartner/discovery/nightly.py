@@ -24,6 +24,8 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from tradepartner import heartbeat
+from tradepartner.calendar import is_session
+from tradepartner.cli_record import _configured_secrets, scrub_text
 from tradepartner.config import Settings
 from tradepartner.discovery import records_backup
 from tradepartner.execution.alerts import Alerter
@@ -189,8 +191,12 @@ def _write_state(s: Settings, session: date, failed: list[str]) -> None:
     """The last nightly's outcome by day, rewritten only when it changes."""
     path = store_folder(s) / "data" / STATE_NAME
     body = {"session": session.isoformat(), "failed": failed}
-    if path.is_file() and json.loads(path.read_text(encoding="utf-8")) == body:
-        return
+    if path.is_file():
+        try:
+            if json.loads(path.read_text(encoding="utf-8")) == body:
+                return
+        except ValueError:
+            pass  # corrupt: rewritten below (the caller has alerted)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(body) + "\n", encoding="utf-8")
 
@@ -203,18 +209,29 @@ def nightly(
     steps: Sequence[Step] | None = None,
 ) -> list[StepResult]:
     """Run the nightly steps, alert each failure, ping the heartbeat, record the outcome."""
+    secrets = _configured_secrets(s)
+
+    def safe_out(line: str) -> None:
+        out(scrub_text(line, secrets=secrets)[0])
+
     chosen = steps if steps is not None else default_steps(s, clock)
 
     def on_failure(name: str, text: str) -> None:
         if not alert_failure(s, clock, name, text):
-            out(f"alert for {name} could not be written; the heartbeat /fail is the signal")
+            safe_out(f"alert for {name} could not be written; the heartbeat /fail is the signal")
 
-    results = run_steps(chosen, on_failure=on_failure, out=out)
+    results = run_steps(chosen, on_failure=on_failure, out=safe_out)
     failed = [r.name for r in results if not r.ok]
+    state_path = store_folder(s) / "data" / STATE_NAME
+    try:
+        if state_path.is_file():
+            json.loads(state_path.read_text(encoding="utf-8"))
+    except ValueError:
+        on_failure("state file", "the last-nightly state file is unreadable; it is rewritten")
     try:
         _write_state(s, _session_date(clock()), failed)
     except OSError as exc:
-        out(f"could not record the outcome: {type(exc).__name__}")
+        safe_out(f"could not record the outcome: {type(exc).__name__}")
     heartbeat.ping(s, "discovery", ok=not failed)
     return results
 
@@ -230,11 +247,19 @@ def status_line(s: Settings, clock: Callable[[], datetime]) -> tuple[bool, str]:
         healthy = False
         parts.append("nightly never ran")
     else:
-        state = json.loads(state_path.read_text(encoding="utf-8"))
-        age = (today - date.fromisoformat(state["session"])).days
-        if state["failed"]:
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            age = (today - date.fromisoformat(state["session"])).days
+            failed_steps = list(state["failed"])
+        except (ValueError, KeyError, TypeError):
+            state, age, failed_steps = None, 0, []
             healthy = False
-            parts.append(f"nightly {state['session']} FAILED ({', '.join(state['failed'])})")
+            parts.append("nightly state file unreadable")
+        if state is None:
+            pass
+        elif failed_steps:
+            healthy = False
+            parts.append(f"nightly {state['session']} FAILED ({', '.join(failed_steps)})")
         elif age > dcfg.max_nightly_age_days:
             healthy = False
             parts.append(f"nightly {state['session']} is {age} days old")
@@ -251,6 +276,11 @@ def status_line(s: Settings, clock: Callable[[], datetime]) -> tuple[bool, str]:
         healthy = False
     parts.append(f"records backup {held} file(s)")
     return healthy, f"discovery {'OK' if healthy else 'ATTENTION'}: " + " | ".join(parts)
+
+
+def is_trading_day(clock: Callable[[], datetime]) -> bool:
+    """Whether today (US Eastern) is an XNYS session, by the trading calendar."""
+    return is_session(_session_date(clock()))
 
 
 JOBS: tuple[heartbeat.Job, ...] = ("discovery", "desk", "note")

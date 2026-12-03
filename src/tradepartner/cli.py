@@ -5962,6 +5962,11 @@ def make_app(
         typer.echo(line)
         raise typer.Exit(0 if healthy else 1)
 
+    @discovery_app.command("trading-day")
+    def discovery_trading_day_cmd() -> None:
+        """Exit 0 on a trading day (US Eastern), 3 on a non-trading day; used by the desk plists."""
+        raise typer.Exit(0 if discovery_nightly.is_trading_day(clock) else 3)
+
     @discovery_app.command("ping")
     def discovery_ping_cmd(
         job: Annotated[str, typer.Argument(help="discovery, desk or note")],
