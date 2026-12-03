@@ -1585,6 +1585,12 @@ class _Recorded(FilingSource):
         self.filename_incomplete_ciks: set[str] = set()
         self.limited_ciks: frozenset[str] | None = None
         self.benchmark_tickers: frozenset[str] = frozenset()
+        #: #3550: the filing-rule reasons a fenced run committed past, and the CIKs
+        #: fenced with the accessions behind them (both empty when nothing is fenced).
+        self.fenced_reasons: tuple[str, ...] = ()
+        self.fenced: frozenset[str] = frozenset()
+        self.fenced_accessions = 0
+        self.fenced_unmapped = 0
 
     def _ask(self, method: str, *args: Any) -> Any:
         key = (method, *(tuple(a) if isinstance(a, list) else a for a in args))
@@ -1773,7 +1779,14 @@ def _prefetch(recorded: _Recorded, settings: Settings, *, dry_run: bool) -> None
         release = getattr(_unwrap(recorded), "release_index", None)
         if callable(release):
             release()
-    _check_source_failures(_unwrap(recorded), dry_run=dry_run)
+    fenced = _check_source_failures(
+        _unwrap(recorded), dry_run=dry_run, fence=settings.edgar.fence_failed_filings
+    )
+    if fenced:
+        recorded.fenced_reasons = fenced
+        # This run's failed accessions only: an earlier day's stored failures
+        # keep their CIKs' rows as stored already (#3550).
+        recorded.fenced, recorded.fenced_accessions, recorded.fenced_unmapped = _fence_set(recorded)
     recorded.frozen = True
 
 
@@ -3530,24 +3543,56 @@ def statement_backfill_session(
     return IngestResult((final,))
 
 
-def _check_source_failures(source: object, *, dry_run: bool) -> None:
+def _fence_set(recorded: _Recorded) -> tuple[frozenset[str], int, int]:
+    """The CIKs to fence, how many accessions failed this run, and how many of
+    those map to no CIK (#3550). Only this run's pending failures and filename
+    fetch failures count: a quarantined failure of an earlier day (accepted or
+    not) already keeps its CIK's rows as stored and must not freeze them again."""
+    source = _unwrap(recorded)
+    pending: Mapping[str, Any] = getattr(source, "_pending_failures", {})
+    fetch_failed = set(getattr(source, "filename_fetch_failed_ciks", ()))
+    # A combined filing is listed under several issuer CIKs: every one is fenced.
+    by_accession: dict[str, set[str]] = defaultdict(set)
+    for entry in recorded.filing_index(None) if pending else ():
+        by_accession[entry.accession].add(entry.cik)
+    mapped = {cik for a in pending for cik in by_accession.get(a, ())}
+    unmapped = sum(1 for a in pending if a not in by_accession)
+    return frozenset(mapped | fetch_failed), len(pending), unmapped
+
+
+def _check_source_failures(source: object, *, dry_run: bool, fence: bool) -> tuple[str, ...]:
     """T11h's failure check on `source` (`check_failures`, when it has one), before
-    the lock; on a failed non-dry check, `record_failed_check` first (see `_prefetch`)."""
+    the lock; on a failed non-dry check, `record_failed_check` first (see `_prefetch`).
+
+    With `fence` on and a source that splits its reasons (`outage_reasons`,
+    `filing_reasons`, #3550): an outage reason still fails the run, as does
+    any other failure of the check; filing-rule reasons alone do not raise,
+    they are returned for the caller to fence the failed filings' CIKs, and
+    `record_failed_check` is not called (`record_failures` runs after the
+    commit, as on any ok run). Returns `()` when nothing is fenced."""
     check_failures = getattr(source, "check_failures", None)
-    if check_failures is not None:
-        try:
-            check_failures()
-        except Exception as check_error:
-            record = getattr(source, "record_failed_check", None)
-            if record is not None and not dry_run:
-                try:
-                    record()
-                except Exception as record_error:
-                    raise RuntimeError(
-                        f"{check_error}; recording the failures also failed: "
-                        f"{type(record_error).__name__}: {record_error}"
-                    ) from record_error
-            raise
+    if check_failures is None:
+        return ()
+    outage = getattr(source, "outage_reasons", None)
+    filing = getattr(source, "filing_reasons", None)
+    if fence and callable(outage) and callable(filing) and not outage():
+        reasons = tuple(filing())
+        if reasons:
+            return reasons
+    try:
+        check_failures()
+    except Exception as check_error:
+        record = getattr(source, "record_failed_check", None)
+        if record is not None and not dry_run:
+            try:
+                record()
+            except Exception as record_error:
+                raise RuntimeError(
+                    f"{check_error}; recording the failures also failed: "
+                    f"{type(record_error).__name__}: {record_error}"
+                ) from record_error
+        raise
+    return ()
 
 
 def _fetch_and_gate(recorded: _Recorded, settings: Settings) -> None:
@@ -4740,7 +4785,7 @@ def ingest_sec_forms(
         if _SEC_13D_FORMS & frozenset(settings.events.sec_forms):
             held.extend(filings.sec_forms_13d(subjects))
         gate()
-        _check_source_failures(filings, dry_run=False)
+        _check_source_failures(filings, dry_run=False, fence=False)
 
     def work(conn: duckdb.DuckDBPyConnection, run_id: str) -> tuple[int, str]:
         subjects = frozenset(
@@ -4824,8 +4869,20 @@ def _ingest_filings(
         renames=stored_rename_changes(conn, now, touched_ciks),
     )
     record_snapshot_sightings(conn, recorded.companies_snapshot(), now, master.listings)
+    # #3550: the CIKs of this run's failed filings, fenced by `_prefetch`: their
+    # stored rows stay as stored and nothing new is written for them. Decided before
+    # the repair below, so a restamp cannot move a fenced CIK's stamps either.
+    fence_pass = filings if isinstance(filings, _Recorded) else recorded
+    fenced = fence_pass.fenced
     restamped = ""
     if restamp is not None:
+        if fenced:
+            # A repair that skipped a fenced CIK would leave it on its old stamps and
+            # the next run would write its rows beside them (#1382): refuse instead.
+            raise ValueError(
+                f"restamp refused: {len(fenced)} CIKs are fenced by failing filings "
+                f"({'; '.join(fence_pass.fenced_reasons)}); repair on a night nothing is fenced"
+            )
         # The moves are an ingest of their own, one tick before the day's
         # rows: at `now` itself a moved fact accession would be part of this
         # run's ingest (`facts_as_of`'s latest-ingest rule), so a revision of
@@ -4847,6 +4904,10 @@ def _ingest_filings(
         }
     else:
         skipped = frozenset()
+    if fenced:
+        skipped = frozenset(skipped) | {
+            row["security_id"] for row in master.securities if row["cik"] in fenced
+        }
     rebuilt = ""
     unjudged_ciks = _unjudged_ciks(recorded).ciks
     if rebuild_classifications:
@@ -4875,7 +4936,7 @@ def _ingest_filings(
     statements = ""
     if settings.edgar.statement_facts_enabled:
         tally = _write_statement_facts(
-            conn, recorded, _issuer_ciks(master), now, rebuild=rebuild_statement_facts
+            conn, recorded, _issuer_ciks(master, fenced), now, rebuild=rebuild_statement_facts
         )
         added += tally.added
         statements = tally.message(_unwrap(filings))
@@ -4886,7 +4947,7 @@ def _ingest_filings(
         event_tally = _write_filing_events(
             conn,
             recorded,
-            _issuer_ciks(master),
+            _issuer_ciks(master, fenced),
             now,
             frozenset(settings.edgar.event_forms),
             rebuild=rebuild_filing_events,
@@ -4903,8 +4964,11 @@ def _ingest_filings(
             form4_provenance = _Form4Provenance.start(
                 settings, run_id=run_id, writer="edgar", mode="backfill"
             )
-        subjects = frozenset(
-            cik for (cik,) in conn.execute("SELECT DISTINCT cik FROM securities").fetchall()
+        subjects = (
+            frozenset(
+                cik for (cik,) in conn.execute("SELECT DISTINCT cik FROM securities").fetchall()
+            )
+            - fenced
         )
         prefetch_subjects = (
             filings.sec_forms_subjects
@@ -4937,7 +5001,8 @@ def _ingest_filings(
         found, _ = split_kept(complete, keep, derived)
     record_underived(conn, run_id, now, found)
     message = (
-        f"{len(master.securities)} securities{_provenance_clause(form4_provenance)}; "
+        f"{len(master.securities)} securities{_provenance_clause(form4_provenance)}"
+        f"{_fence_clause(fence_pass)}; "
         f"unmatched: {len(master.unmatched_snapshot)} "
         f"snapshot, {len(delistings.unmatched)} delistings, {len(unmatched)} facts"
         f"{statements}{events}{sec_forms}{rebuilt}{restamped}{_source_counts(filings)}"
@@ -4946,6 +5011,21 @@ def _ingest_filings(
         f"missing benchmarks: {', '.join(master.missing_benchmarks) or 'none'}"
     )
     return added, message
+
+
+def _fence_clause(recorded: _Recorded) -> str:
+    """The #3550 clause of the EDGAR run row: `"; edgar_fenced: N ciks, M accessions
+    (reasons)"`, empty when nothing was fenced. It sits right after the securities
+    count, ahead of the long clauses, so `ingest.max_message_chars` cannot cut it."""
+    if not recorded.fenced_reasons:
+        return ""
+    n = recorded.fenced_unmapped
+    unmapped = f"; {n} unmapped accessions" if n else ""
+    return (
+        f"; edgar_fenced: {len(recorded.fenced)} ciks, {recorded.fenced_accessions} accessions "
+        f"({'; '.join(recorded.fenced_reasons)}"
+        f"{unmapped})"
+    )
 
 
 def _rename_clause(master: MasterBuild) -> str:
@@ -5225,9 +5305,16 @@ def _listing_pages(
     return out
 
 
-def _issuer_ciks(master: MasterBuild) -> list[str]:
-    """The issuer CIKs the facts and statement facts are asked for, sorted."""
-    return sorted({row["cik"] for row in master.securities if not row["benchmark"]})
+def _issuer_ciks(master: MasterBuild, fenced: Container[str] = frozenset()) -> list[str]:
+    """The issuer CIKs the facts and statement facts are asked for, sorted,
+    without the `fenced` ones (#3550)."""
+    return sorted(
+        {
+            row["cik"]
+            for row in master.securities
+            if not row["benchmark"] and row["cik"] not in fenced
+        }
+    )
 
 
 # --- The store restamp from a stamps-repair manifest (#1382, plan T166b) ---
