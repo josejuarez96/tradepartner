@@ -1,4 +1,4 @@
-"""Read-only research commands for an LLM analyst (`tradepartner research ...`).
+"""Read-only research commands for an LLM analyst (`tradepartner analyst ...`).
 
 Each function fetches one primary source (EDGAR, Alpaca data, FRED) through the
 existing raw adapters and returns bounded, cleaned plain text. Boundaries, held by
@@ -15,6 +15,7 @@ tests:
 """
 
 from tradepartner.research_tools.log import append as append_log
+from tradepartner.research_tools.log import append_quietly as append_log_quietly
 from tradepartner.research_tools.log import log_path
 from tradepartner.research_tools.tools import (
     ResearchToolError,
@@ -33,6 +34,7 @@ __all__ = [
     "ResearchToolError",
     "ToolResult",
     "append_log",
+    "append_log_quietly",
     "filing",
     "filings",
     "log_path",

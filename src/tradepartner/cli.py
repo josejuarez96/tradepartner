@@ -443,7 +443,6 @@ script over the real ones.
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import json
 import re
@@ -5936,15 +5935,14 @@ def make_app(
         except (httpx.HTTPError, OSError, ValueError, RuntimeError, KeyError) as exc:
             out = f"research {command} failed: {type(exc).__name__}"
         out = _scrubbed(out, s)
-        with contextlib.suppress(OSError):
-            research_tools.append_log(
-                research_tools.log_path(s),
-                command=command,
-                args=args,
-                run_id=run_id,
-                status=status,
-                text=out,
-            )
+        research_tools.append_log_quietly(
+            research_tools.log_path(s),
+            command=command,
+            args=args,
+            run_id=run_id,
+            status=status,
+            text=out,
+        )
         if out.startswith(f"research {command} failed"):
             raise _fail(out, 1)
         typer.echo(out)

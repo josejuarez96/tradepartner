@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -52,3 +53,9 @@ def append(
         os.write(fd, (line + "\n").encode())
     finally:
         os.close(fd)
+
+
+def append_quietly(path: Path, **fields: Any) -> None:
+    """`append`, but an unwritable log never fails the read (a record, not a gate)."""
+    with contextlib.suppress(OSError):
+        append(path, **fields)
