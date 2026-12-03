@@ -188,12 +188,14 @@ def test_ended_listings_keeps_delisted_current_rows_only() -> None:
             "end_session": [END, END, None, END],
             "valid_from": [date(2020, 1, 2)] * 3 + [date(2025, 1, 2)],
             "exchange": ["NYSE"] * 4,
+            "effective_on": [date(2024, 3, 1)] * 4,
         }
     )
     out = dv.ended_listings(frame, date(2024, 3, 1))
     assert out == {
         "A": {
             "end_session": END,
+            "effective_on": date(2024, 3, 1),
             "exchange": "NYSE",
             "delisting_form": None,
             "delisting_filed_at": None,

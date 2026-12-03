@@ -22,6 +22,7 @@ Rules (stated once, they are the caveats the output prints):
 
 from __future__ import annotations
 
+import bisect
 import json
 import math
 from collections import defaultdict
@@ -183,11 +184,12 @@ def _outcome(
 ) -> pl.DataFrame:
     """`rid, y, dl, nr, xsi` for the rows whose whole window `si+1 .. si+h` is readable.
 
-    `stops` (`security_id, last_si, ended`) holds the names whose bars stop before
+    `stops` (`security_id, last_si, ended, end_si`) holds the names whose bars stop before
     the last readable session. A row that exits after its name's last bar is `dl` when
     the listing is delisted by the read limit (its exit is the
     last close times the delisting value from `factors`, `security_id, factor`, one
-    per name; 1.0 when none is given) and `nr` otherwise (the last close).
+    per name; 1.0 when none is given) and `nr` otherwise (the last close). A record with
+    no filing time is `dl` only at or after its `end_si` (its effective/delisted date).
     `xsi` is the exit session index (null for `vol_change`)."""
     if kind == "vol_change":
         lr = (pl.col("close") / pl.col("close").shift(1)).log().over("security_id")
@@ -230,8 +232,13 @@ def _outcome(
         )
         .with_columns(
             # outcome measurement: delisted by the read limit, whenever the filing came;
-            # evidence after the limit leaves the last close (counted)
-            (pl.col("past") & pl.col("ended").fill_null(False)).alias("dl"),
+            # evidence after the limit leaves the last close (counted). A record with no
+            # filing time is dated by its effective/delisted date, never before it.
+            (
+                pl.col("past")
+                & pl.col("ended").fill_null(False)
+                & (pl.col("end_si").is_null() | (pl.col("xsi") >= pl.col("end_si")))
+            ).alias("dl"),
         )
         .with_columns(
             (pl.col("past") & ~pl.col("dl")).alias("nr"),
@@ -330,21 +337,41 @@ def _read_stops(
     return _StopReads(stopped, ended, dict(reasons), dict(mergers), closes)
 
 
-def _stops_frame(reads: _StopReads) -> pl.DataFrame:
-    """`_outcome`'s `stops` frame: each stopped name's last bar and whether its listing is
-    delisted by the read limit."""
-    rows = [
-        {
-            "security_id": str(r["security_id"]),
-            "last_si": r["last_si"],
-            "ended": str(r["security_id"]) in reads.ended,
-        }
-        for r in reads.stopped.iter_rows(named=True)
-    ]
+def _stops_frame(reads: _StopReads, cal: pl.DataFrame) -> pl.DataFrame:
+    """`_outcome`'s `stops` frame: each stopped name's last bar, whether its listing is
+    delisted by the read limit, and, for a delisted listing with no filing time, the
+    first session index at or after its effective/delisted date (`end_si`; null when the
+    record has a filing time, so every exit past the last bar is valued). A record with
+    neither a filing time nor an effective/delisted date cannot be dated, so it keeps
+    the last close (not `ended`)."""
+    sessions = cal["session"].to_list()
+    rows = []
+    for r in reads.stopped.iter_rows(named=True):
+        sid = str(r["security_id"])
+        listing = reads.ended.get(sid)
+        ended = listing is not None
+        end_si: int | None = None
+        if listing is not None and not isinstance(listing.get("delisting_filed_at"), datetime):
+            when = listing.get("effective_on")
+            if not isinstance(when, date):
+                when = listing.get("end_session")
+            if isinstance(when, date):
+                end_si = bisect.bisect_left(sessions, when)
+            else:
+                ended = False
+        rows.append(
+            {
+                "security_id": sid,
+                "last_si": r["last_si"],
+                "ended": ended,
+                "end_si": end_si,
+            }
+        )
     schema = {
         "security_id": pl.Utf8,
         "last_si": pl.Int32,
         "ended": pl.Boolean,
+        "end_si": pl.Int32,
     }
     return pl.DataFrame(rows, schema=schema)
 
@@ -608,7 +635,7 @@ def run_question(
         days = d.filter(pl.col("ev"))["si"].unique()
         d = d.filter(pl.col("ev") | pl.col("si").is_in(days.to_list()))
 
-    stops = _stops_frame(stop_reads)
+    stops = _stops_frame(stop_reads, cal)
     values = _ExitValues(stop_reads, settings)
     rows: list[Row] = []
     for h in q.horizons:

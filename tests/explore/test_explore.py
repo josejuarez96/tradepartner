@@ -1089,6 +1089,40 @@ def test_a_reason_learned_after_an_exit_still_values_that_exit(
     assert r.mean_event == pytest.approx((1.5 + 0.0 - 0.3 * 3) / 8)
 
 
+def test_a_delisting_record_without_a_filing_time_is_dated_by_its_effective_date(
+    store: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A read that carries no filing time must not default to "shock every exit past the
+    # last bar": its effective date dates it, so the exits at S[66..68] are before S[110].
+    filed = session_close(S[110])
+    store.execute(
+        "INSERT INTO delistings (security_id, form, class_title, exchange, filed_at, "
+        "effective_on, known_at, ingested_at, source, provenance) VALUES "
+        "('SEC_C', '25', 'Common Stock', 'NYSE', ?, ?, ?, ?, 'edgar', 'filing')",
+        [filed, S[110], filed, filed],
+    )
+    store.execute(
+        "INSERT INTO delisting_reasons VALUES ('SEC_C','25','Common Stock','NYSE',?,"
+        "'performance_failure','8-K','acc','eightk_item',?,?,?,'edgar','filing')",
+        [filed, filed, filed, filed],
+    )
+    from tradepartner.explore import engine
+
+    real = engine.listing_ends_as_of
+
+    def without_filing_times(*args: object, **kwargs: object) -> pl.DataFrame:
+        frame = real(*args, **kwargs)  # type: ignore[arg-type]
+        return frame.with_columns(
+            pl.lit(None, dtype=frame.schema["delisting_filed_at"]).alias("delisting_filed_at")
+        )
+
+    monkeypatch.setattr(engine, "listing_ends_as_of", without_filing_times)
+    severe = Settings(_env_file=None, explore={"delisting_failure_return": "severe_v1"})
+    r = run_question(store, severe, parse_question(_q(BELOW)), NOW).rows[0]
+    assert r.delisted == 0 and r.stopped_no_record == 3
+    assert r.mean_event == pytest.approx(1.5 / 8)
+
+
 def test_merger_terms_known_by_the_limit_value_every_exit(
     store: duckdb.DuckDBPyConnection,
 ) -> None:

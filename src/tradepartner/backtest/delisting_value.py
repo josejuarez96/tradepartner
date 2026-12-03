@@ -50,8 +50,8 @@ _ACQUIRER_KEY: Final = "_acquirer_key"
 
 def ended_listings(listing_ends: pl.DataFrame, session: date) -> dict[str, dict[str, object]]:
     """Securities whose current listing at the read is `delisted`, each with that row's
-    `end_session`, `exchange`, `delisting_form` and `delisting_filed_at` (None for a
-    column the frame lacks).
+    `end_session`, `effective_on`, `exchange`, `delisting_form` and `delisting_filed_at`
+    (None for a column the frame lacks).
 
     The current listing has the latest `valid_from` on or before `session`. On a
     same-day tie, a delisted line wins so a stale listed sibling cannot hide a real
@@ -69,6 +69,7 @@ def ended_listings(listing_ends: pl.DataFrame, session: date) -> dict[str, dict[
     return {
         sid: {
             "end_session": row["end_session"],
+            "effective_on": row.get("effective_on"),
             **{name: row.get(name) for name in LISTING_EXIT_FIELDS},
         }
         for sid, (_, row) in current.items()
