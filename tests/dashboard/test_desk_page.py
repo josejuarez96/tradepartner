@@ -208,9 +208,7 @@ def test_random_control_uses_each_lists_own_time(
     _bars(
         store,
         ["LATE"],
-        listed="2026-12-15",
         known=datetime(2026, 12, 15, 12, tzinfo=UTC),
-        since=date(2026, 12, 15),
     )
     _lists(store)
     seen = _spy(monkeypatch)
@@ -265,3 +263,15 @@ def test_fresh_bars_show_within_the_hour(store: Settings, monkeypatch: pytest.Mo
     at.run()
     text = "\n".join(t.value for t in at.get("text"))  # type: ignore[attr-defined]
     assert "prices_daily: 2026-12-16 21:30 UTC" in text
+
+
+def test_an_unknown_folder_is_not_scored_as_another_book(store: Settings) -> None:
+    _lists(store)
+    stray = Path(store.store.path).parent / "data" / "picks" / "stray"
+    record.store_list(
+        stray,
+        parse_pick_file(_listing("2026-12-04", "BBB,0.05,x")),
+        datetime(2026, 12, 4, 22, tzinfo=UTC),
+        26,
+    )
+    assert [v.book_id for v in _build(store)] == ["daily"]

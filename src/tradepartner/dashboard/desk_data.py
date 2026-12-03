@@ -224,20 +224,23 @@ def build_desk(
         lists = record.stored_lists(directory)
         if not lists:
             continue
-        view = _view(conn, settings, _book_cfg(base, book_id), book_id, lists, now)
+        cfg = _book_cfg(base, book_id)
+        if cfg is None or picks_dir(settings, cfg) != directory:
+            continue
+        view = _view(conn, settings, cfg, book_id, lists, now)
         if view is not None:
             out.append(view)
     return out
 
 
-def _book_cfg(base: PicksConfig, book_id: str) -> PicksConfig:
-    """The config selected to the book whose records folder `book_id` names (the default
-    book's own folder when `book_id` is its account token; an unknown folder uses the default
-    book's rules)."""
+def _book_cfg(base: PicksConfig, book_id: str) -> PicksConfig | None:
+    """The config selected to the book whose records folder `book_id` names: the default
+    book's own folder (its account token) or a configured book's subfolder. None for any
+    other folder, which is not a book and is not scored."""
     for name, prof in base.books.items():
         if book_id in (prof.account, prof.subdir):
             return base.select(name)
-    return base
+    return None
 
 
 def pct(value: float | None, signed: bool = True) -> str:
