@@ -1,6 +1,6 @@
 # Runbook: the desk routine (two agents write each pick book's list)
 
-Status: spike, unverified end to end. Direction: issue #3768. Interfaces: `picks` (PR #3767, guard PR #3774, multi-book PR #3775), `analyst` (PR #3773). None is merged; paths and flags follow those PRs.
+Status: spike, unverified end to end. Direction: issue #3768. Interfaces: `picks` (PR #3767, guard PR #3774, multi-book PR #3775), `analyst` (PR #3773). All merged (#3767, #3773, #3774, #3775, #3776, #3777, #3772, #3796).
 
 Two agents produce a list; neither places an order. The analyst proposes about 30 names, the skeptic re-checks and cuts. Then `picks run` applies the deterministic rules (long-only cap, weight cap, price, liquidity, tradable, one list per week, kill switch). **Those rules, not the agents, are the last word on every order.** A refusal there is final; do not edit a list to slip past it without reading why.
 
