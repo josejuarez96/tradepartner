@@ -535,6 +535,33 @@ def _whole(value: float) -> float:
     return float(math.floor(value))
 
 
+_CAP_EPS = 1e-6
+
+
+def _check_short_cap(
+    positions: Mapping[str, float],
+    prices: Mapping[str, float],
+    orders: Sequence[PlannedOrder],
+    cap_value: float,
+) -> None:
+    """Every short's held value after the orders is within `max_short_weight` of equity
+    (the strategy path's `max_short_weight` rule, on held value, not list weight)."""
+    after = dict(positions)
+    for o in orders:
+        r = o.request
+        if r.quantity is not None:
+            after[r.symbol] = after.get(r.symbol, 0.0) + (
+                r.quantity if r.side is Side.BUY else -r.quantity
+            )
+    for sym, qty in sorted(after.items()):
+        held = -qty * prices[sym]
+        if qty < 0 and held > cap_value + _CAP_EPS:
+            raise ValueError(
+                f"max_short_weight: {sym} held short {held:.2f} after the orders "
+                f"over the cap {cap_value:.2f}"
+            )
+
+
 def plan_orders(
     picks: PickList,
     positions: Mapping[str, float],
@@ -554,7 +581,11 @@ def plan_orders(
     name in `aged` is closed whatever the list says. Deltas under `risk.min_order_notional`
     are left. Raises ValueError if buys and covers exceed cash plus the long sells' proceeds
     (short proceeds are not counted), or more than `max_orders_per_run`."""
-    target = {p.ticker: p.weight * equity for p in picks.picks if p.ticker not in aged}
+    cap_value = risk.max_short_weight * equity
+    # a short is held to the cap in value, whatever tolerance the list check allowed
+    target = {
+        p.ticker: max(p.weight * equity, -cap_value) for p in picks.picks if p.ticker not in aged
+    }
     floor = risk.min_order_notional
     closes: list[PlannedOrder] = []
     opens: list[PlannedOrder] = []
@@ -598,6 +629,13 @@ def plan_orders(
                     closes.append(
                         order(Side.BUY, sym, PositionIntent.BUY_TO_CLOSE, "cover", qty=-qty)
                     )
+            elif have > cap_value + _CAP_EPS:
+                # over the cap now (the price rose): cover down to the target, rounding the
+                # cover up so the held value after the order is within the cap, and not
+                # held back by the order floor
+                n = min(-qty, float(math.ceil(round((have - want) / price, 9))))
+                spend += n * price
+                closes.append(order(Side.BUY, sym, PositionIntent.BUY_TO_CLOSE, "cover", qty=n))
             elif have - want >= floor and (n := _whole((have - want) / price)) >= 1:
                 spend += n * price
                 closes.append(order(Side.BUY, sym, PositionIntent.BUY_TO_CLOSE, "cover", qty=n))
@@ -614,6 +652,7 @@ def plan_orders(
         notional = float(Decimal(repr(delta)).quantize(Decimal("0.01"), rounding=ROUND_DOWN))
         spend += notional
         opens.append(order(Side.BUY, sym, PositionIntent.BUY_TO_OPEN, "buy", notional=notional))
+    _check_short_cap(positions, prices, closes + opens, cap_value)
     if any(o.note == "short" for o in opens) and equity < risk.min_short_equity:
         raise ValueError(f"equity {equity:.2f} under min_short_equity {risk.min_short_equity}")
     if spend > cash + proceeds:
