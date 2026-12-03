@@ -1293,9 +1293,10 @@ def test_events_never_show_a_filing_known_after_as_of(settings: Settings) -> Non
 
 
 def test_a_split_is_not_a_volume_spike(settings: Settings, tmp_path: Path) -> None:
-    """BBB splits 3:1 on its last (39th) session, known only on the 40th: its 39th session
+    """BBB splits 3:1 on its last (39th) session, known at 23:30 that day: its 39th session
     trades 8000000 shares against a 1500000 median, raw 16.0x over the sessions before it, but
-    restated to their 500000 pre-split shares it is 5.3x, still a spike, and never the 16x."""
+    restated to their 500000 pre-split shares it is 5.3x. A split known later than the pack's
+    as-of time never restates it: at 23:00 the raw 16.0x is the answer."""
     _store_with_bars(settings, ["BBB"], days=57)
     import duckdb
 
@@ -1339,8 +1340,11 @@ def test_a_split_is_not_a_volume_spike(settings: Settings, tmp_path: Path) -> No
         return (tmp_path / "pack.md").read_text().split("### Volume spikes")[1].splitlines()[1]
 
     assert spikes_at(date(2026, 12, 31), datetime(2026, 12, 31, 23, 30, tzinfo=UTC)) == "BBB 5.3x"
-    # not known at the close: the bar is hidden, so the day has no spike to restate
+    # after the 30th's close, the 31st's bar and the split are both in the future
     assert spikes_at(date(2026, 12, 30), datetime(2026, 12, 30, 23, 30, tzinfo=UTC)) == "none"
+    # as of a time after the 31st but before the split is known, the bar is in the data but
+    # the split is not: no restatement, so the raw 16x shows instead
+    assert spikes_at(date(2026, 12, 31), datetime(2026, 12, 31, 23, 0, tzinfo=UTC)) == "BBB 16.0x"
 
 
 def test_the_slow_pack_has_no_event_section(settings: Settings) -> None:
