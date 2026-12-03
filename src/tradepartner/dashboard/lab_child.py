@@ -178,7 +178,7 @@ def register_argv(path: Path) -> list[str]:
 
 def store_refusal(settings: Settings, live: Settings) -> str | None:
     """None when the page reads the live store with no backup manifest beside it."""
-    page = Path(settings.store.path).resolve()
+    page = Path(settings.store.path).expanduser().resolve()
     try:
         same = os.path.samefile(page, book_actions.live_store_path(live))
     except (ValueError, OSError):

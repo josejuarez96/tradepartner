@@ -141,20 +141,23 @@ def test_the_live_file_with_a_backup_manifest_beside_it_refuses(live: Settings) 
     assert refusal is not None and "backup" in refusal
 
 
-def test_a_home_named_store_is_expanded_so_the_kill_passes(
+def test_a_home_named_page_store_is_expanded_so_the_kill_passes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     home = tmp_path / "home"
     (home / "data").mkdir(parents=True)
     store = _store(home / "data" / "live.duckdb")
-    monkeypatch.setattr(book_actions, "PROJECT_ROOT", tmp_path / "root")
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(book_actions, "PROJECT_ROOT", home)
     monkeypatch.delenv("STORE__PATH", raising=False)
     monkeypatch.delenv("TRADEPARTNER_ENV_FILE", raising=False)
+    (home / ".env").write_text("STORE__PATH=~/data/live.duckdb\n")
     named = Settings(_env_file=None, store={"path": "~/data/live.duckdb"})
     assert book_actions.live_store_path(named) == store
-    page = Settings(_env_file=None, store={"path": str(store)})
-    assert book_actions.store_refusal(page, named) is None
+    fake = _fake(monkeypatch, _Fake(0))
+    monkeypatch.setattr(book_actions, "_entry_point", lambda: Path(sys.executable))
+    book_actions.kill(named, "main", _REASON)
+    assert fake.calls[0]["env"]["STORE__PATH"] == str(store)
 
 
 def test_a_relative_home_named_store_expands_before_resolving(

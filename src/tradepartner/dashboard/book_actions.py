@@ -160,7 +160,7 @@ def store_refusal(
     """None when the page reads the live store and no backup manifest sits
     beside it; otherwise one plain sentence saying why, with the desk command
     for `book`."""
-    page = Path(settings.store.path).resolve()
+    page = Path(settings.store.path).expanduser().resolve()
     try:
         live_path = live_store_path(live)
     except (ValueError, OSError):  # the live config itself does not load
@@ -244,7 +244,7 @@ def kill(settings: Settings, book: str, reason: str) -> KillResult:
         )
     dropped = (_STORE_PATH_VAR, _ENV_FILE_VAR, "STORE")
     env = {k: v for k, v in os.environ.items() if k.upper() not in dropped}
-    env[_STORE_PATH_VAR] = str(Path(settings.store.path).resolve())
+    env[_STORE_PATH_VAR] = str(Path(settings.store.path).expanduser().resolve())
     argv = [
         sys.executable,
         str(entry),
