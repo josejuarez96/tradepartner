@@ -63,6 +63,14 @@ AP=$(grep -m1 '^prompt_version:' .claude/agents/desk-analyst.md | sed 's/^prompt
 SP=$(grep -m1 '^prompt_version:' .claude/agents/desk-skeptic.md | sed 's/^prompt_version: *\([^ ]*\).*/\1/')
 VERSION="${AP}+${SP}"
 
+# The agents read untrusted filing text. Whatever the tool rules did or did not hold, refuse to
+# go on if either run changed any tracked file or left a new file outside the desk folders.
+check_tree() {
+  local dirty
+  dirty="$(git status --porcelain --untracked-files=all | grep -v -E " \"?$REC/(drafts|journal|files)/" || true)"
+  [[ -z "$dirty" ]] || { echo "tree changed outside the desk folders after $1; stop and read:" >&2; echo "$dirty" >&2; exit 1; }
+}
+
 echo "1/4 pack"
 uv run tradepartner picks pack "${BOOKFLAG[@]}" --as-of "$DATE" --out "$PACK"
 
@@ -77,9 +85,10 @@ CLAUDE=(claude -p --model "$DESK_MODEL" --permission-mode dontAsk --no-session-p
 
 echo "2/4 analyst"
 "${CLAUDE[@]}" --agent desk-analyst \
-  --allowedTools "Read Grep Glob Write($DRAFT) Bash(uv run tradepartner picks pack:*) Bash(uv run tradepartner analyst:*)" \
+  --allowedTools "Read Grep Glob Write($DRAFT) Edit($DRAFT) Bash(uv run tradepartner picks pack:*) Bash(uv run tradepartner analyst:*)" \
   "$BRIEF Draft path: $DRAFT. prompt_version line: $AP." \
   | jq -r '.result' > "$WORK/$P.analyst-notes.md"
+check_tree analyst
 [[ -s "$DRAFT" ]] || { echo "analyst wrote no draft at $DRAFT; stop (runbook: when a step fails)" >&2; exit 1; }
 
 echo "3/4 skeptic"
@@ -87,6 +96,7 @@ echo "3/4 skeptic"
   --allowedTools "Read Grep Glob Bash(uv run tradepartner picks pack:*) Bash(uv run tradepartner analyst:*)" \
   "$BRIEF Draft path: $DRAFT. Analyst notes: $WORK/$P.analyst-notes.md. prompt_version line: $VERSION." \
   | jq -r '.result' > "$WORK/$P.skeptic-out.md"
+check_tree skeptic
 set -o noclobber
 awk '/^=== PICKFILE ===$/{f=1;next} /^=== JOURNAL ===$/{f=0} f' "$WORK/$P.skeptic-out.md" > "$WORK/$P.skeptic.csv"
 [[ -s "$WORK/$P.skeptic.csv" ]] || { echo "skeptic returned no pick file; see $WORK/$P.skeptic-out.md" >&2; exit 1; }
@@ -117,7 +127,7 @@ bad += [f"{t}: not in the pack" for t in tick if t not in packed]
 if bad:
     print("desk check failed: " + "; ".join(bad), file=sys.stderr); sys.exit(1)
 out = io.StringIO(); w = csv.writer(out, lineterminator="\n"); w.writerow(["ticker", "weight", "reason"])
-for r in kept: w.writerow([r[0].strip(), f"{side(r) * float(weight):g}", ",".join(r[2:])])
+for r in kept: w.writerow([r[0].strip(), f"{side(r) * float(weight):g}", " ".join(",".join(r[2:]).split())])
 open(final, "x", encoding="utf-8").write(f"list_date: {date}\nmodel: {model}\nprompt_version: {version}\n" + out.getvalue())
 PY
 {
