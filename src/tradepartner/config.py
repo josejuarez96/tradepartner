@@ -1525,6 +1525,11 @@ class Settings(BaseSettings):
     # covers them. Env `ALERT_HEARTBEAT_URL_PAPER` / `ALERT_HEARTBEAT_URL_INGEST`.
     alert_heartbeat_url_paper: SecretStr | None = Field(default=None)
     alert_heartbeat_url_ingest: SecretStr | None = Field(default=None)
+    # The discovery engine's jobs (#3784 section 3): the nightly run, the desk run and the
+    # weekly note. A missing note ping is what the service alerts on.
+    alert_heartbeat_url_discovery: SecretStr | None = Field(default=None)
+    alert_heartbeat_url_desk: SecretStr | None = Field(default=None)
+    alert_heartbeat_url_note: SecretStr | None = Field(default=None)
     # Research labeling (docs/specs/research-labeling.md req 17): the vendor key, read
     # only by `research/models.py`, redacted by `secret_values`; with it absent the
     # real model client cannot be built (ADR 0013 point 3 (e)).
