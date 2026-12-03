@@ -266,6 +266,9 @@ def _run(
         )
     except (ValueError, KeyError) as err:
         raise _fail(f"refused: {err}") from None
+    placed: dict[str, list[str]] = {}
+    for o in orders:
+        placed.setdefault(o.request.symbol, []).append(o.request.client_order_id)
     mode = "DRY RUN" if dry_run else "SENDING"
     out(
         f"{mode}: book {cfg.book}, list {picks.list_date}, orders for session {session}, "
@@ -278,6 +281,12 @@ def _run(
             )
         except record.RecordError as err:
             raise _fail(f"refused: {err}") from None
+    from tradepartner.picks.ledger_cmd import record_run
+
+    # the predictions are written before any order goes, so none can be observed first
+    record_run(
+        s, cfg, picks, file.read_text(encoding="utf-8"), now, placed, write=not dry_run, out=out
+    )
     sent_lines = send_orders(
         b,
         orders,
