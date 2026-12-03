@@ -221,7 +221,10 @@ def _run(
     }
     prior = [x for x in record.stored_lists(directory) if x.list_date < picks.list_date]
     aged = aged_out(prior, picks, session, prof.max_hold_sessions)
-    problems += validate(picks, facts, cfg, risk, order_session=session, sectors=sectors, aged=aged)
+    problems += validate(
+        picks, facts, cfg, risk, order_session=session, sectors=sectors, aged=aged,
+        positions=positions,
+    )  # fmt: skip
     if problems:
         raise Refused(*[f"refused: {line}" for line in problems])
     held = _held_prices(s, positions, now)

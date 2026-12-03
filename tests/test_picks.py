@@ -1697,3 +1697,38 @@ def test_the_report_does_not_draw_control_shorts_without_a_borrow_snapshot(
     out = CliRunner().invoke(app, ["picks", "report", "--book", "fast"])
     assert out.exit_code == 0, out.output
     assert "no borrow snapshot" in out.output and "random control (" not in out.output
+
+
+def test_a_flip_is_not_counted_in_net_and_a_short_obeys_the_risk_caps() -> None:
+    from tradepartner.picks.rules import plan_orders
+
+    names = [f"S{i}" for i in range(7)]
+    facts = {**{n: short_facts() for n in names}, "BBB": good()}
+    text = listing(*(f"{n},-0.05,x" for n in names), "BBB,0.05,up")  # net -0.30 as listed
+    assert check_fast(text, facts) == []
+    # BBB is held short: the long only closes it, so the book is -0.35 after
+    got = check_fast(text, facts, positions={"BBB": -10.0})
+    assert any("net exposure" in p and "under" in p for p in got)
+    tight = RiskConfig.model_validate({**RISK.model_dump(), "max_short_weight": 0.03})
+    got = validate(
+        parse_pick_file(listing("S0,-0.05,x")), {"S0": short_facts()}, fast_cfg(), tight,
+        order_session=MON,
+    )  # fmt: skip
+    assert any("max_short_weight" in p for p in got)
+    poor = RiskConfig.model_validate({**RISK.model_dump(), "min_short_equity": 1e9})
+    with pytest.raises(ValueError, match="min_short_equity"):
+        plan_orders(
+            parse_pick_file(listing("S0,-0.05,x")), {}, {"S0": 50.0}, 100_000.0, 100_000.0,
+            poor, fast_cfg(), 0, MON,
+        )  # fmt: skip
+
+
+def test_a_records_folder_cannot_leave_the_picks_folder() -> None:
+    from pydantic import ValidationError
+
+    from tradepartner.picks.rules import BookProfile
+
+    for sub in ("/tmp/x", "../x", ".."):
+        bad = BookProfile(account="daily", cadence="daily", max_names=5, max_lists=5, subdir=sub)
+        with pytest.raises(ValidationError, match="inside the picks folder"):
+            PicksConfig(books={"x": bad}, book="x")
