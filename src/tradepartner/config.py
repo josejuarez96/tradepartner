@@ -33,6 +33,7 @@ explicitly, e.g. for an alternate environment or a test fixture.
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
@@ -1351,6 +1352,19 @@ def _nested_paths(model: type[BaseModel], prefix: tuple[str, ...]) -> list[tuple
     return paths
 
 
+_log = logging.getLogger(__name__)
+
+# The only settings whose misspelt env name warns instead of being refused (#3589,
+# #3790), keyed by the correct `__` form. A misspelt name in any other known section is
+# refused: silently ignoring it would leave a default in force that changes results or
+# state (`STORE_PATH` opened the default store; a misspelt `risk` limit, `COSTS_*` or
+# `ALPACA_HISTORICAL_FEED` keeps the default, and registrations freeze those values).
+# `ALPACA__PAPER` can never matter: `alpaca.paper` is forced True, so a leftover
+# `ALPACA_PAPER` line once stopped a production update for nothing. A name whose first
+# part is no section at all also warns.
+_WARN_ONLY_ENV_KEYS: frozenset[str] = frozenset({"ALPACA__PAPER"})
+
+
 @cache
 def _misspelt_key_forms() -> dict[str, str]:
     """Map each upper-cased single-underscore spelling of a nested setting to its
@@ -1508,17 +1522,26 @@ class Settings(BaseSettings):
 
     @staticmethod
     def _validate_no_misspelt_env_keys(env_file: Path | str | None) -> None:
-        """Refuse env names that misspell a nested setting (#3589). Names only,
-        never values (same reason as the notes above). `.env.example`-only names
+        """Warn about env names that misspell a nested setting (#3589, #3790); refuse
+        a misspelt setting outside `_WARN_ONLY_ENV_KEYS`. Names only, never values
+        (same reason as the notes above). `.env.example`-only names
         (`ANTHROPIC_API_KEY`, ...) match no nested form and still load."""
         forms = _misspelt_key_forms()
         sections = sorted(name.upper() for name in Settings.model_fields)
         problems: list[str] = []
+        warnings: list[str] = []
+
+        def note(message: str, correct: str | None) -> None:
+            refused = correct is not None and correct not in _WARN_ONLY_ENV_KEYS
+            (problems if refused else warnings).append(message)
+
         for name in sorted(os.environ):
             if name.upper() in forms:
-                problems.append(
+                correct = forms[name.upper()]
+                note(
                     f"{name} in the process environment matches no setting; "
-                    f"did you mean {forms[name.upper()]}?"
+                    f"did you mean {correct}?",
+                    correct,
                 )
         if env_file is not None:
             source = DotEnvSettingsSource(Settings, env_file=env_file, env_file_encoding="utf-8")
@@ -1529,14 +1552,18 @@ class Settings(BaseSettings):
                 if name.startswith("_") or not re.fullmatch(r"[A-Z0-9_]+", name):
                     continue
                 if name in forms:
-                    problems.append(
-                        f"{name} in the env file matches no setting; did you mean {forms[name]}?"
+                    note(
+                        f"{name} in the env file matches no setting; did you mean {forms[name]}?",
+                        forms[name],
                     )
                 elif "__" in name and name.split("__", 1)[0].lower() not in Settings.model_fields:
-                    problems.append(
+                    note(
                         f"{name} in the env file matches no setting; its first part must "
-                        f"be one of {', '.join(sections)}"
+                        f"be one of {', '.join(sections)}",
+                        None,
                     )
+        for message in warnings:
+            _log.warning("%s (ignored)", message)
         if problems:
             raise ValueError("; ".join(problems))
 

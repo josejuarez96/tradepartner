@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import statistics
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 
@@ -514,11 +515,22 @@ def _run(
         )
     except (ValueError, KeyError) as err:
         raise _fail(f"refused: {err}") from None
+    placed: dict[str, list[str]] = {}
+    for o in orders:
+        placed.setdefault(o.request.symbol, []).append(o.request.client_order_id)
     mode = "DRY RUN" if dry_run else "SENDING"
     out(
         f"{mode}: book {cfg.book}, list {picks.list_date}, orders for session {session}, "
         f"account {cfg.book_id}"
     )
+    from tradepartner.picks.ledger_cmd import record_run
+
+    text = file.read_text(encoding="utf-8")
+    # check the ledger rows first (a refusal must come before the list is stored)
+    record_run(
+        s, cfg, picks, text, now, placed, write=False, out=out if dry_run else lambda _: None,
+        aged=frozenset(aged),
+    )  # fmt: skip
     if not dry_run:
         try:
             record.store_list(
@@ -526,6 +538,9 @@ def _run(
             )
         except record.RecordError as err:
             raise _fail(f"refused: {err}") from None
+    if not dry_run:
+        # written before any order goes, so no outcome can be observed first
+        record_run(s, cfg, picks, text, now, placed, write=True, out=out, aged=frozenset(aged))
     sent_lines = send_orders(
         b,
         orders,
@@ -550,6 +565,73 @@ def _run(
         out("  nothing to do")
 
 
+@dataclass(frozen=True)
+class BookScoring:
+    """What scoring one book needs: the plan (after the book's own hold limit), the prices
+    for it and the random-control paths, and the list dates whose control was skipped for
+    want of a borrow snapshot."""
+
+    plan: list[Rebalance]
+    market: Market
+    days: list[date]
+    paths: list[list[Rebalance]]
+    blind: list[date]
+
+
+def prepare_scoring(
+    conn: duckdb.DuckDBPyConnection, cfg: PicksConfig, lists: list[PickList], now: datetime
+) -> BookScoring:
+    """The plan, prices and random-control paths `report_picks` scores, for the selected
+    book `cfg`: effective targets under the book's hold limit, names resolved as of the
+    session they first appear, each draw's universe as of its own list's recorded time, and
+    shorts only in names shortable at that time. Raises `Refused` with no stored close."""
+    prof = cfg.profile
+    plan = [
+        Rebalance(next_session(x.list_date), w)
+        for x, w in zip(lists, effective_targets(lists, prof.max_hold_sessions), strict=True)
+    ]
+    names = {t for rb in plan for t in rb.weights} | set(cfg.benchmarks)
+    market = load_series(conn, sorted(names), plan[0].session, now, resolve_on=first_sessions(plan))
+    days = sorted(set().union(*(set(v) for v in market.closes.values())))
+    days = [d for d in days if d >= plan[0].session]
+    if not days:
+        raise _fail("no stored closes from the first entry session; ingest first")
+    universes = control_universes(conn, lists, plan, cfg) if cfg.control_draws else {}
+    skip_control = False
+    blind: list[date] = []
+    short_universes: dict[date, list[str]] | None = None
+    if universes and prof.allow_short:
+        short_universes = {}
+        for x, rb in zip(lists, plan, strict=True):
+            # the borrow snapshot as of the list's own decision time, as `run` read it
+            known = x.known_at or datetime.max.replace(tzinfo=UTC)
+            ok = shortable_symbols(conn, known)
+            if ok is not None:
+                short_universes[rb.session] = [
+                    t for t in universes[rb.session] if alpaca_symbol(t) in ok
+                ]
+            elif any(w < 0 for w in rb.weights.values()):
+                blind.append(x.list_date)
+        skip_control = bool(blind)
+        short_universes = short_universes or None
+    paths = (
+        []
+        if skip_control
+        else draw_paths(plan, universes, cfg.control_draws, cfg.control_seed, short_universes)
+    )
+    extra = sorted({t for path in paths for rb in path for t in rb.weights} - names)
+    if extra:
+        more = load_series(conn, extra, plan[0].session, now, resolve_on=first_sessions(*paths))
+        market = Market(
+            {**market.opens, **more.opens},
+            {**market.closes, **more.closes},
+            {**market.dividends, **more.dividends},
+            {**market.splits, **more.splits},
+            {**market.delisted, **more.delisted},
+        )
+    return BookScoring(plan, market, days, paths, blind)
+
+
 def report_picks(
     *,
     settings: Callable[[], Settings],
@@ -564,58 +646,15 @@ def report_picks(
     lists = record.stored_lists(picks_dir(s, cfg))
     if not lists:
         raise _fail("no stored lists yet")
-    plan = [
-        Rebalance(next_session(x.list_date), w)
-        for x, w in zip(lists, effective_targets(lists, prof.max_hold_sessions), strict=True)
-    ]
     with duckdb.connect(s.store.path, read_only=True) as conn:
-        names = {t for rb in plan for t in rb.weights} | set(cfg.benchmarks)
-        market = load_series(
-            conn, sorted(names), plan[0].session, now, resolve_on=first_sessions(plan)
+        sc = prepare_scoring(conn, cfg, lists, now)
+    plan, market, days, paths = sc.plan, sc.market, sc.days, sc.paths
+    if sc.blind:
+        out(
+            "  flag: no borrow snapshot stored by the decision time of the lists dated "
+            f"{', '.join(map(str, sc.blind))}; the random control is skipped, not drawn "
+            "from a different short universe"
         )
-        days = sorted(set().union(*(set(v) for v in market.closes.values())))
-        days = [d for d in days if d >= plan[0].session]
-        if not days:
-            raise _fail("no stored closes from the first entry session; ingest first")
-        universes = control_universes(conn, lists, plan, cfg) if cfg.control_draws else {}
-        skip_control = False
-        short_universes: dict[date, list[str]] | None = None
-        if universes and prof.allow_short:
-            short_universes = {}
-            blind: list[date] = []
-            for x, rb in zip(lists, plan, strict=True):
-                # the borrow snapshot as of the list's own decision time, as `run` read it
-                known = x.known_at or datetime.max.replace(tzinfo=UTC)
-                ok = shortable_symbols(conn, known)
-                if ok is not None:
-                    short_universes[rb.session] = [
-                        t for t in universes[rb.session] if alpaca_symbol(t) in ok
-                    ]
-                elif any(w < 0 for w in rb.weights.values()):
-                    blind.append(x.list_date)
-            if blind:
-                out(
-                    "  flag: no borrow snapshot stored by the decision time of the lists dated "
-                    f"{', '.join(map(str, blind))}; the random control is skipped, not drawn "
-                    "from a different short universe"
-                )
-                skip_control = True
-            short_universes = short_universes or None
-        paths = (
-            []
-            if skip_control
-            else draw_paths(plan, universes, cfg.control_draws, cfg.control_seed, short_universes)
-        )
-        extra = sorted({t for path in paths for rb in path for t in rb.weights} - names)
-        if extra:
-            more = load_series(conn, extra, plan[0].session, now, resolve_on=first_sessions(*paths))
-            market = Market(
-                {**market.opens, **more.opens},
-                {**market.closes, **more.closes},
-                {**market.dividends, **more.dividends},
-                {**market.splits, **more.splits},
-                {**market.delisted, **more.delisted},
-            )
 
     cost_bp = cfg.book_cost_bp
 
