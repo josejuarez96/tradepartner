@@ -54,15 +54,19 @@ class Question:
     proposer: str | None = None
     prompted_by: str | None = None  # set on a follow-up: what (look, finding, residual) prompted it
 
-    def fingerprint(self, cost_bp: float | None) -> str:
+    def fingerprint(self, cost_bp: float | None, delisting_policy: str | None = None) -> str:
         """sha256 of the canonical spec: what is measured, not how the file is spelt.
 
         The name, the registration fields and the expected sign are left out, so the
-        same look under a new name or a flipped sign is still the same look.
+        same look under a new name or a flipped sign is still the same look. The delisting
+        policy version changes the measured returns, so a run under another version is
+        another look (`None`: a caller that does not name one, as before).
         """
         import hashlib
 
         p = _canonical({**self.params(), "cost_bp": cost_bp or None})  # 0bp is no cost
+        if delisting_policy is not None:
+            p["delisting_failure_return"] = delisting_policy
         for key in (
             "event",
             "comparison_conditions",

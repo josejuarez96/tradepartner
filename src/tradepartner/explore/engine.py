@@ -6,7 +6,16 @@ Rules (stated once, they are the caveats the output prints):
   oracle family aside), so nothing known at or after that boundary is read. With neither
   the run is refused (#3784).
 * Entry is the next session's open after the event day; exit is the close `h` sessions
-  after the event day (a name whose bars stop keeps its last close).
+  after the event day.
+* `common_only` classifies each name as of its event's close (the revision known by then,
+  never a later one); a name with none known is not common and is counted.
+* A name whose bars stop inside the window and whose listing is delisted exits at its
+  last close times the delisting value (`backtest.delisting_value`, version
+  `explore.delisting_failure_return`). That is outcome measurement, so it uses everything
+  known by the read limit (the Form 25, reason revisions, merger terms), as a holder
+  bears the loss whenever it becomes public; event selection and features stay as of the
+  event. A name whose bars stop with no delisting record by the limit keeps its last
+  close. Both are counted.
 * An event whose exit would fall after the last readable session is dropped, not
   truncated, so no outcome mixes full and partial windows.
 """
@@ -15,15 +24,23 @@ from __future__ import annotations
 
 import json
 import math
+from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 
 import duckdb
 import polars as pl
 
+from tradepartner.backtest.delisting_value import (
+    delisting_exit_factor,
+    delisting_exit_valuation,
+    ended_listings,
+    merger_exit_frame,
+)
 from tradepartner.calendar import all_sessions, last_completed_session, session_close
 from tradepartner.config import Settings
+from tradepartner.config_backtest import DELISTING_POLICIES
 from tradepartner.explore import stats
 from tradepartner.explore.conditions import CONDITIONS, Ctx
 from tradepartner.explore.spec import Condition, Question, QuestionError
@@ -32,10 +49,12 @@ from tradepartner.store.asof import (
     adjusted_prices_as_of,
     packaged_dividend_reviews,
     prices_as_of,
+    refuse_forked_chains,
     sec_form4_transactions_as_of,
     statement_facts_as_of,
 )
-from tradepartner.store.classify import classifications_as_of
+from tradepartner.store.classify import classification_revisions_as_of, classifications_as_of
+from tradepartner.store.delistings import listing_ends_as_of
 from tradepartner.store.master import securities_as_of
 
 BLOCK_MIN = 21  # sessions in a month
@@ -66,6 +85,14 @@ class Row:
     block: int = 21
     # same-date mean difference inside each configured era (None: no dates there)
     era_diffs: tuple[float | None, ...] = ()
+    # events of this horizon that exit after a delisted name's last bar (valued by the policy)
+    delisted: int = 0
+    # events dropped from a common-only universe for want of a classification known by then
+    unclassified: int = 0
+    # events that exit after the last bar of a name with no delisting record (last close kept)
+    stopped_no_record: int = 0
+    # comparison rows of this horizon valued as delisted exits (same policy as the events)
+    comparison_delisted: int = 0
 
 
 @dataclass(frozen=True)
@@ -145,8 +172,23 @@ def _cut(limit: date | None, now: datetime) -> date:
     return min(before[-1], last)
 
 
-def _outcome(p: pl.DataFrame, max_si: int, h: int, kind: str, spy_id: str | None) -> pl.DataFrame:
-    """`rid, y` for the rows whose whole window `si+1 .. si+h` is readable."""
+def _outcome(
+    p: pl.DataFrame,
+    max_si: int,
+    h: int,
+    kind: str,
+    spy_id: str | None,
+    stops: pl.DataFrame,
+    factors: pl.DataFrame | None = None,
+) -> pl.DataFrame:
+    """`rid, y, dl, nr, xsi` for the rows whose whole window `si+1 .. si+h` is readable.
+
+    `stops` (`security_id, last_si, ended`) holds the names whose bars stop before
+    the last readable session. A row that exits after its name's last bar is `dl` when
+    the listing is delisted by the read limit (its exit is the
+    last close times the delisting value from `factors`, `security_id, factor`, one
+    per name; 1.0 when none is given) and `nr` otherwise (the last close).
+    `xsi` is the exit session index (null for `vol_change`)."""
     if kind == "vol_change":
         lr = (pl.col("close") / pl.col("close").shift(1)).log().over("security_id")
         d = p.with_columns(lr.alias("lr")).with_columns(
@@ -157,7 +199,13 @@ def _outcome(p: pl.DataFrame, max_si: int, h: int, kind: str, spy_id: str | None
             pl.col("si").shift(-h).over("security_id").alias("sih"),
         )
         d = d.filter((pl.col("sih") == pl.col("si") + h) & (pl.col("sih") <= max_si))
-        return d.select("rid", ((pl.col("fv") - pl.col("pv")) * math.sqrt(252)).alias("y"))
+        return d.select(
+            "rid",
+            ((pl.col("fv") - pl.col("pv")) * math.sqrt(252)).alias("y"),
+            pl.lit(False).alias("dl"),
+            pl.lit(False).alias("nr"),
+            pl.lit(None, dtype=pl.Int32).alias("xsi"),
+        )
     bars = p.select("security_id", "si", "open", "close").sort("si")
     e = (
         p.select("rid", "security_id", "si")
@@ -176,14 +224,203 @@ def _outcome(p: pl.DataFrame, max_si: int, h: int, kind: str, spy_id: str | None
             strategy="backward",
             check_sortedness=False,
         )
-        .with_columns((pl.col("xclose") / pl.col("eopen") - 1).alias("r"))
+        .join(stops, on="security_id", how="left")
+        .with_columns(
+            (pl.col("xsi") > pl.col("last_si")).fill_null(False).alias("past"),
+        )
+        .with_columns(
+            # outcome measurement: delisted by the read limit, whenever the filing came;
+            # evidence after the limit leaves the last close (counted)
+            (pl.col("past") & pl.col("ended").fill_null(False)).alias("dl"),
+        )
+        .with_columns(
+            (pl.col("past") & ~pl.col("dl")).alias("nr"),
+        )
+    )
+    if factors is not None:
+        e = e.join(factors, on="security_id", how="left")
+    else:
+        e = e.with_columns(pl.lit(None, dtype=pl.Float64).alias("factor"))
+    e = e.with_columns(
+        (
+            pl.col("xclose")
+            * pl.when(pl.col("dl")).then(pl.col("factor").fill_null(1.0)).otherwise(1.0)
+            / pl.col("eopen")
+            - 1
+        ).alias("r")
     )
     if kind == "excess_spy":
         if spy_id is None:
             raise QuestionError("excess over SPY needs the SPY benchmark in the store")
         spy = e.filter(pl.col("security_id") == spy_id).select("si", pl.col("r").alias("rspy"))
         e = e.join(spy, on="si").with_columns((pl.col("r") - pl.col("rspy")).alias("r"))
-    return e.select("rid", pl.col("r").alias("y"))
+    return e.select("rid", pl.col("r").alias("y"), "dl", "nr", "xsi")
+
+
+@dataclass(frozen=True)
+class _StopReads:
+    """What valuing delisting exits needs, read from the store at the cut (before it is
+    released): the names whose bars stop early and, for those with an ended listing, the
+    listing, every reason revision and every merger revision known by the cut (each exit
+    later picks the revisions known by its own close)."""
+
+    stopped: pl.DataFrame  # security_id, last_si, last_session, last_rclose
+    ended: dict[str, dict[str, object]]
+    reasons: dict[str, list[dict[str, object]]]
+    mergers: dict[str, list[dict[str, object]]]
+    # (security_id, source_action_id, effective_date) -> the acquirer's raw close that day
+    acquirer_close: dict[tuple[str, str, date], float | None]
+
+
+def _read_stops(
+    conn: duckdb.DuckDBPyConnection,
+    settings: Settings,
+    t: datetime,
+    cut: date,
+    p: pl.DataFrame,
+    max_si: int,
+) -> _StopReads:
+    """The names whose last bar is before `max_si`, with delisting facts known at `t`."""
+    stopped = (
+        p.sort("security_id", "si")
+        .group_by("security_id")
+        .agg(
+            pl.col("si").last().alias("last_si"),
+            pl.col("session").last().alias("last_session"),
+            pl.col("rclose").last().alias("last_rclose"),
+        )
+        .filter(pl.col("last_si") < max_si)
+    )
+    ids = stopped["security_id"].to_list()
+    if not ids:
+        return _StopReads(stopped, {}, {}, {}, {})
+    ends = listing_ends_as_of(conn, t, settings, ids)
+    ended = ended_listings(ends, cut)
+    wanted = sorted(ended)
+    reasons: dict[str, list[dict[str, object]]] = defaultdict(list)
+    mergers: dict[str, list[dict[str, object]]] = defaultdict(list)
+    closes: dict[tuple[str, str, date], float | None] = {}
+    if wanted and settings.explore.delisting_failure_return != "none":
+        marks = ", ".join("?" for _ in wanted)
+        # every revision known by `t`; the latest of each is used for every exit of the name
+        for row in (
+            conn.execute(
+                f"SELECT * FROM delisting_reasons WHERE known_at <= ? AND security_id IN ({marks})",
+                [t, *wanted],
+            )
+            .pl()
+            .iter_rows(named=True)
+        ):
+            reasons[str(row["security_id"])].append(row)
+        for row in (
+            conn.execute(
+                f"SELECT * FROM mergers WHERE known_at <= ? AND security_id IN ({marks})",
+                [t, *wanted],
+            )
+            .pl()
+            .iter_rows(named=True)
+        ):
+            mergers[str(row["security_id"])].append(row)
+        frame = merger_exit_frame(
+            conn, t, wanted, lambda at, sids: refuse_forked_chains(conn, at, sids)
+        )
+        for row in frame.iter_rows(named=True):
+            key = (str(row["security_id"]), str(row["source_action_id"]), row["effective_date"])
+            closes[key] = row["acquirer_raw_close"]
+    return _StopReads(stopped, ended, dict(reasons), dict(mergers), closes)
+
+
+def _stops_frame(reads: _StopReads) -> pl.DataFrame:
+    """`_outcome`'s `stops` frame: each stopped name's last bar and whether its listing is
+    delisted by the read limit."""
+    rows = [
+        {
+            "security_id": str(r["security_id"]),
+            "last_si": r["last_si"],
+            "ended": str(r["security_id"]) in reads.ended,
+        }
+        for r in reads.stopped.iter_rows(named=True)
+    ]
+    schema = {
+        "security_id": pl.Utf8,
+        "last_si": pl.Int32,
+        "ended": pl.Boolean,
+    }
+    return pl.DataFrame(rows, schema=schema)
+
+
+def _latest_by(rows: list[dict[str, object]], key: tuple[str, ...]) -> list[dict[str, object]]:
+    """The latest revision per `key` (every row was read as known by the read limit)."""
+    best: dict[tuple[object, ...], dict[str, object]] = {}
+    for row in rows:
+        known = row["known_at"]
+        assert isinstance(known, datetime)
+        k = tuple(row[c] for c in key)
+        held = best.get(k)
+        if held is None or known > held["known_at"]:  # type: ignore[operator]
+            best[k] = row
+    return list(best.values())
+
+
+class _ExitValues:
+    """The delisting value of a name's exit after its last bar, memoised, from everything
+    known by the read limit (the Form 25, the reason revisions, the merger terms). This
+    measures what a holder realised, not what a decision could know at the exit, so it
+    reads the whole record up to the limit; event selection and features stay as-of the
+    event. A name whose evidence arrives only after the limit is not delisted here and
+    keeps its last close. Counts every valuation."""
+
+    def __init__(self, reads: _StopReads, settings: Settings) -> None:
+        self.reads = reads
+        self.policy = settings.explore.delisting_failure_return
+        self.terms = DELISTING_POLICIES[self.policy]
+        self.counts: dict[str, int] = defaultdict(int)
+        self._memo: dict[str, float] = {}
+        self._rclose = dict(
+            zip(
+                reads.stopped["security_id"].to_list(),
+                reads.stopped["last_rclose"].to_list(),
+                strict=True,
+            )
+        )
+
+    def factor(self, sid: str) -> float:
+        """The factor on `sid`'s last close for an exit after its last bar."""
+        if sid in self._memo:
+            return self._memo[sid]
+        listing = self.reads.ended[sid]
+        reasons = _latest_by(
+            self.reads.reasons.get(sid, []),
+            (
+                "delisting_form",
+                "delisting_class_title",
+                "delisting_exchange",
+                "delisting_filed_at",
+            ),
+        )
+        mergers: list[dict[str, object]] = []
+        for m in _latest_by(self.reads.mergers.get(sid, []), ("source_action_id",)):
+            eff = m["effective_date"]
+            assert isinstance(eff, date)
+            close = self.reads.acquirer_close.get((sid, str(m["source_action_id"]), eff))
+            mergers.append({**m, "acquirer_raw_close": close})
+        final = listing.get("end_session")
+        try:
+            valuation = delisting_exit_valuation(
+                sid,
+                listing,
+                reasons,
+                mergers,
+                final if isinstance(final, date) else None,
+                self.terms,
+                self.policy,
+                self.counts,
+            )
+        except ValueError as err:
+            raise QuestionError(str(err)) from err
+        out = delisting_exit_factor(valuation, float(self._rclose[sid]))
+        self._memo[sid] = out
+        return out
 
 
 def _flags(ctx: Ctx, conds: tuple[Condition, ...]) -> tuple[pl.Series, pl.Series]:
@@ -252,6 +489,10 @@ class Loaded:
     ctx: Ctx
     bench: list[str]
     common_ids: list[str] | None
+    # set by `load(..., outcomes=True)`: classification revisions (each event is classified
+    # as of its own close) and the delisting reads that value outcomes after a last bar
+    revisions: pl.DataFrame | None = None
+    stop_reads: _StopReads | None = None
 
 
 def load(
@@ -261,10 +502,15 @@ def load(
     t: datetime,
     cut: date,
     release: Callable[[], None] | None = None,
+    outcomes: bool = False,
 ) -> Loaded:
     """Read the panel and the extra tables `q` needs, as of `t`, sessions up to `cut`.
 
-    `release`, when given, is called once every store read is done."""
+    `release`, when given, is called once every store read is done. With `outcomes` (an
+    event study) a common-only universe is read as classification revisions, to classify
+    each event as of its own close, and the delisting reads that value exits after a last
+    bar are taken; without it (a screen on one date) `common_ids` are the types known
+    at `t`."""
     needs = q.needs()
     if "f4" in needs and not settings.events.sec_forms_read_enabled:
         raise QuestionError(
@@ -280,12 +526,20 @@ def load(
     f4 = sec_form4_transactions_as_of(conn, t, settings=settings) if "f4" in needs else None
     facts = statement_facts_as_of(conn, t) if "facts" in needs else None
     common_ids: list[str] | None = None
-    if q.universe.common_only:
+    revisions: pl.DataFrame | None = None
+    stop_reads: _StopReads | None = None
+    if outcomes:
+        if q.universe.common_only:
+            revisions = classification_revisions_as_of(conn, t)
+        max_si = min(int(cal["si"].max()), int(p["si"].max()))  # type: ignore[arg-type]
+        stop_reads = _read_stops(conn, settings, t, cut, p, max_si)
+    elif q.universe.common_only:
         common = classifications_as_of(conn, t).filter(pl.col("security_type") == "common")
         common_ids = common["security_id"].to_list()
     if release is not None:
         release()
-    return Loaded(p, cal, spy_id, Ctx(p, cal, spy_id, ciks, f4, facts), bench, common_ids)
+    ctx = Ctx(p, cal, spy_id, ciks, f4, facts)
+    return Loaded(p, cal, spy_id, ctx, bench, common_ids, revisions, stop_reads)
 
 
 def eligibility(q: Question, bench: list[str], common_ids: list[str] | None) -> pl.Expr:
@@ -322,11 +576,13 @@ def run_question(
     boundary = edge[0]
     cut = _cut(boundary, now)
     t = session_close(cut)
-    ld = load(conn, settings, q, t, cut, release)
+    ld = load(conn, settings, q, t, cut, release, outcomes=True)
     p, cal, spy_id, ctx = ld.p, ld.cal, ld.spy_id, ld.ctx
     # the last session an outcome window may reach: the cut, and never beyond the last bar
     # actually read (an unfinished ingest must not make every name look delisted)
     max_si = min(int(cal["si"].max()), int(p["si"].max()))  # type: ignore[arg-type]
+    revisions, stop_reads = ld.revisions, ld.stop_reads
+    assert stop_reads is not None
 
     ev, ev_known = event_flags(ld, q)
     if q.comparison_kind == "conditions":
@@ -342,15 +598,40 @@ def run_question(
     d = p.with_columns(ev.alias("ev"), cmp_.alias("cmp")).filter(
         elig & (pl.col("ev") | pl.col("cmp"))
     )
+    if u.end is not None:
+        d = d.filter(pl.col("session") <= u.end)
+    unclassified = d.clear().select("rid")
+    if revisions is not None:
+        # each row's type is the revision known by ITS event close, never a later one
+        d, unclassified = _classified_as_of_event(d, revisions)
     if q.comparison_kind == "same_date_fail":
         days = d.filter(pl.col("ev"))["si"].unique()
         d = d.filter(pl.col("ev") | pl.col("si").is_in(days.to_list()))
-    if u.end is not None:
-        d = d.filter(pl.col("session") <= u.end)
 
+    stops = _stops_frame(stop_reads)
+    values = _ExitValues(stop_reads, settings)
     rows: list[Row] = []
     for h in q.horizons:
-        y = _outcome(p, max_si, h, q.outcome, spy_id)
+        y = _outcome(p, max_si, h, q.outcome, spy_id, stops)
+        if settings.explore.delisting_failure_return != "none" and q.outcome != "vol_change":
+            # value only the exits this outcome keeps (a row in the study with a retained
+            # window that crosses its delisted name's last bar); nothing else can refuse
+            used = (
+                d.select("rid")
+                .join(y.drop_nulls("y").filter(pl.col("dl")), on="rid")
+                .join(p.select("rid", "security_id"), on="rid")
+                .select("security_id")
+                .unique()
+            )
+            if used.height:
+                fac = pl.DataFrame(
+                    [
+                        {"security_id": sid, "factor": values.factor(sid)}
+                        for sid in sorted(used["security_id"].to_list())
+                    ],
+                    schema={"security_id": pl.Utf8, "factor": pl.Float64},
+                )
+                y = _outcome(p, max_si, h, q.outcome, spy_id, stops, fac)
         if cost_bp and q.outcome != "vol_change":
             y = y.with_columns(pl.col("y") - cost_bp / 1e4)  # round trip, every row alike
         dh = d.join(y, on="rid").drop_nulls("y")
@@ -364,7 +645,16 @@ def run_question(
         if q.outcome == "excess_comparison":
             m = dh.filter(pl.col("cmp")).group_by("si").agg(pl.col("y").mean().alias("m"))
             dh = dh.join(m, on="si").with_columns((pl.col("y") - pl.col("m")).alias("y"))
-        rows.append(_row(dh, h, q.comparison_kind is not None, settings.explore.eras))
+        row = _row(dh, h, q.comparison_kind is not None, settings.explore.eras)
+        ev_h = dh.filter(pl.col("ev"))
+        row = replace(
+            row,
+            delisted=int(ev_h["dl"].sum()),
+            stopped_no_record=int(ev_h["nr"].sum()),
+            comparison_delisted=int(dh.filter(pl.col("cmp"))["dl"].sum()),
+            unclassified=unclassified.join(y.drop_nulls("y"), on="rid").height,
+        )
+        rows.append(row)
     notes = []
     notes.append(f"{edge[1]} {edge[0]} sets the limit; reads stop at the close of {cut}")
     notes.append(
@@ -373,6 +663,14 @@ def run_question(
         "in every earlier flag. The store stamps bulk-loaded history with its load time, so a "
         "per-event-day read is not available here."
     )
+    notes += _exit_notes(rows, settings.explore.delisting_failure_return, dict(values.counts))
+    if revisions is not None:
+        notes.append(
+            "events with no classification known at the event close are not common stock and "
+            "are dropped from this universe (no classification known at the event: "
+            + ", ".join(f"h{r.horizon} {r.unclassified}" for r in rows)
+            + ")"
+        )
     return Result(
         q.name,
         q.outcome,
@@ -382,6 +680,46 @@ def run_question(
         (p["session"].min(), cut),  # type: ignore[arg-type]
         notes,
     )
+
+
+def _classified_as_of_event(
+    d: pl.DataFrame, revisions: pl.DataFrame
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """`d` kept to the rows whose name was `common` by the close of the row's own session
+    (the latest classification revision with `known_at` at or before it), and the `rid`s
+    of the event rows with no revision known by then at all."""
+    rev = revisions.select(
+        "security_id",
+        pl.col("security_type").alias("stype"),
+        pl.col("known_at").dt.convert_time_zone("UTC").dt.cast_time_unit("us").alias("rev_at"),
+    ).sort("rev_at")
+    left = d.with_columns(pl.col("cl").dt.cast_time_unit("us")).sort("cl")
+    typed = left.join_asof(
+        rev, left_on="cl", right_on="rev_at", by="security_id", check_sortedness=False
+    )
+    unknown = typed.filter(pl.col("ev") & pl.col("stype").is_null()).select("rid")
+    common = typed.filter(pl.col("stype") == "common").drop("stype", "rev_at")
+    return common, unknown
+
+
+def _exit_notes(rows: list[Row], policy: str, counts: dict[str, int]) -> list[str]:
+    """The delisting-exit lines of a result: how many events were affected."""
+    per = ", ".join(
+        f"h{r.horizon} delisted {r.delisted} (comparison {r.comparison_delisted}) / "
+        f"bars stop with no delisting record {r.stopped_no_record}"
+        for r in rows
+    )
+    out = [
+        f"events exiting after their name's last bar ({per}): a delisted name exits at its "
+        f"last close times the delisting value (policy {policy}), valued from everything "
+        "known by the read limit; a name whose bars stop with no delisting record by then "
+        "keeps its last close"
+    ]
+    if counts:
+        out.append(
+            "delisting valuation: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
+        )
+    return out
 
 
 def _row(
