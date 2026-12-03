@@ -8,6 +8,11 @@ A split multiplies the held shares by its ratio on the ex-date. A held name with
 on a day is carried at its last close and flagged; one the store records as delisted is
 closed out at its effective date (zero for a bankruptcy, else the last close: the store
 holds no recovery value). A name with no open on an entry day is skipped (stays cash).
+
+Weights are signed: a negative weight is a short. Held shares go negative, so a short earns
+the negative of the price move, pays the dividend on the ex-date, and a split scales it like
+a long. A daily book is the same engine with a rebalance on most sessions. Borrow fees and
+the rebate on short proceeds are not modelled (the cost haircut is the only friction).
 """
 
 from __future__ import annotations
@@ -50,12 +55,15 @@ class Market:
 @dataclass(frozen=True)
 class Scored:
     """The daily close equity, each rebalance's one-way turnover (share of equity), and
-    the held names carried without a price: ticker -> days carried."""
+    the held names carried without a price: ticker -> days carried. `gross` and `net` are the
+    day's close exposure as a share of equity (sum of absolute values, and signed sum)."""
 
     equity: dict[date, float]
     turnover: list[float]
     carried: dict[str, int]
     delisted: dict[str, date]
+    gross: dict[date, float]
+    net: dict[date, float]
     no_open: dict[str, int] = field(default_factory=dict)
     min_cash: float = 0.0
 
@@ -76,6 +84,8 @@ def simulate(
     turnover: list[float] = []
     carried: dict[str, int] = {}
     gone: dict[str, date] = {}
+    gross: dict[date, float] = {}
+    net: dict[date, float] = {}
     no_open: dict[str, int] = {}
     min_cash = 0.0
     opens, closes = market.opens, market.closes
@@ -106,11 +116,12 @@ def simulate(
             fit = eq
             new: dict[str, float] = {}
             traded = 0.0
-            kept = sum(shares[t] * px[t] for t in locked)  # a kept holding uses up its value
+            kept = sum(abs(shares[t] * px[t]) for t in locked)  # a kept holding uses up its value
             for _ in range(_COST_PASSES):  # size against the two-sided cost of the trade itself
                 want = {t: w * fit for t, w in free.items() if day in opens.get(t, {})}
                 room = max(fit - kept, 0.0)
-                scale = min(1.0, room / sum(want.values())) if sum(want.values()) > 0 else 1.0
+                gross_want = sum(abs(v) for v in want.values())
+                scale = min(1.0, room / gross_want) if gross_want > 0 else 1.0
                 new = {t: v * scale / px[t] for t, v in want.items()}
                 new.update({t: shares[t] for t in locked})
                 traded = sum(
@@ -133,8 +144,12 @@ def simulate(
             else:
                 carried[t] = carried.get(t, 0) + 1
         if started:
-            equity[day] = cash + sum(q * last.get(t, 0.0) for t, q in shares.items())
-    return Scored(equity, turnover, carried, gone, no_open, min_cash)
+            value = sum(q * last.get(t, 0.0) for t, q in shares.items())
+            equity[day] = cash + value
+            if equity[day] > 0:
+                gross[day] = sum(abs(q * last.get(t, 0.0)) for t, q in shares.items()) / equity[day]
+                net[day] = value / equity[day]
+    return Scored(equity, turnover, carried, gone, gross, net, no_open, min_cash)
 
 
 def max_drawdown(values: Sequence[float]) -> float:
@@ -170,18 +185,34 @@ def draw_paths(
     universe_on: Mapping[date, Sequence[str]],
     paths: int,
     seed: int,
+    short_universe_on: Mapping[date, Sequence[str]] | None = None,
 ) -> list[list[Rebalance]]:
-    """`paths` random plans: each week the same number of names and the same weights as the
-    book, on names drawn from that week's eligible universe. Reproducible from `seed` (each
-    week and path has its own generator)."""
+    """`paths` random plans: each rebalance the same number of long and short names and the
+    same signed weights as the book, on names drawn from that session's eligible universe
+    (shorts from `short_universe_on` when given, else the same pool; a name is never both).
+    Reproducible from `seed` (each session and path has its own generator)."""
     out: list[list[Rebalance]] = [[] for _ in range(paths)]
     for rb in plan:
         pool = sorted(universe_on.get(rb.session, ()))
         weights = list(rb.weights.values())
+        n_short = sum(1 for w in weights if w < 0)
+        short_pool = (
+            pool
+            if short_universe_on is None
+            else sorted(set(short_universe_on.get(rb.session, ())) & set(pool))
+        )
         for k in range(paths):
             rng = random.Random(f"{seed}|{rb.session.isoformat()}|{k}")
-            names = rng.sample(pool, min(len(weights), len(pool)))
-            out[k].append(Rebalance(rb.session, dict(zip(names, weights, strict=False))))
+            shorts = rng.sample(short_pool, min(n_short, len(short_pool))) if n_short else []
+            rest = [t for t in pool if t not in set(shorts)]
+            longs = rng.sample(rest, min(len(weights) - n_short, len(rest)))
+            long_names, short_names = iter(longs), iter(shorts)
+            chosen: dict[str, float] = {}
+            for w in weights:
+                name = next(short_names if w < 0 else long_names, None)
+                if name is not None:
+                    chosen[name] = w
+            out[k].append(Rebalance(rb.session, chosen))
     return out
 
 
