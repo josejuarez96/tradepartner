@@ -44,6 +44,7 @@ def _headline(r: Row) -> dict[str, object]:
         # #3831: the same look's headline under the other delisting policy (one look, both)
         "other_policy": r.other_policy,
         "mean_event_other": r.mean_event_other,
+        "median_event_other": r.median_event_other,
         "mean_comparison_other": r.mean_comparison_other,
         "same_date_diff_other": r.same_date_diff_other,
         "same_date_t_other": r.same_date_t_other,
@@ -211,6 +212,16 @@ def format_result(
             f"non-overlapping) {r.independent}  date blocks {r.blocks}",
             f"  event: mean {fmt(r.mean_event)}  median {fmt(r.median_event)}",
         ]
+        if r.other_policy is not None:
+            other = (
+                f"  under {r.other_policy}: mean {fmt(r.mean_event_other)}  median "
+                f"{fmt(r.median_event_other)}"
+            )
+            if r.same_date_diff_other is not None and r.same_date_t_other is not None:
+                tv = r.same_date_t_other
+                t = "n/a" if tv != tv else f"{tv:.2f}"
+                other += f"  same-date difference {fmt(r.same_date_diff_other)}  t {t}"
+            lines.append(other)
         if r.comparison_n:
             lines.append(
                 f"  comparison (n {r.comparison_n}): mean {fmt(r.mean_comparison)}  "

@@ -40,7 +40,7 @@ from tradepartner.backtest.delisting_value import (
 )
 from tradepartner.calendar import all_sessions, last_completed_session, session_close
 from tradepartner.config import Settings
-from tradepartner.config_backtest import DELISTING_POLICIES
+from tradepartner.config_backtest import DELISTING_POLICIES, DelistingFailureReturn
 from tradepartner.explore import stats
 from tradepartner.explore.conditions import CONDITIONS, Ctx
 from tradepartner.explore.spec import Condition, Question, QuestionError
@@ -93,8 +93,9 @@ class Row:
     stopped_no_record: int = 0
     # comparison rows of this horizon valued as delisted exits (same policy as the events)
     comparison_delisted: int = 0
-    # #3831: the same look's headline under the OTHER delisting policy (never None for a
-    # forward-return outcome); the event count is unchanged, only the valued exits differ
+    # #3831: the same look's headline under the OTHER delisting policy (None only when the
+    # configured policy is `none`, or when the other policy could not value an exit); the
+    # event count is unchanged, only the valued exits differ
     other_policy: str | None = None
     mean_event_other: float | None = None
     median_event_other: float | None = None
@@ -382,10 +383,17 @@ class _ExitValues:
     event. A name whose evidence arrives only after the limit is not delisted here and
     keeps its last close. Counts every valuation."""
 
-    def __init__(self, reads: _StopReads, settings: Settings, policy: str | None = None) -> None:
+    def __init__(
+        self,
+        reads: _StopReads,
+        settings: Settings,
+        policy: DelistingFailureReturn | None = None,
+    ) -> None:
         self.reads = reads
-        self.policy = policy if policy is not None else settings.explore.delisting_failure_return
-        self.terms = DELISTING_POLICIES[self.policy]  # type: ignore[index]
+        self.policy: DelistingFailureReturn = (
+            policy if policy is not None else settings.explore.delisting_failure_return
+        )
+        self.terms = DELISTING_POLICIES[self.policy]
         self.counts: dict[str, int] = defaultdict(int)
         self._memo: dict[str, float] = {}
         self._rclose = dict(
@@ -771,7 +779,7 @@ def _exit_notes(rows: list[Row], policy: str, counts: dict[str, int]) -> list[st
     return out
 
 
-def _other_delisting_policy(policy: str) -> str | None:
+def _other_delisting_policy(policy: DelistingFailureReturn) -> DelistingFailureReturn | None:
     """The other of the two frozen forward-return policies a look also reports (#3831).
 
     `none` is the last-close convention, not one of the pair, so it has no other."""
@@ -782,20 +790,25 @@ def _other_delisting_policy(policy: str) -> str | None:
     return None
 
 
-def _opt(x: float | None) -> str:
-    return "n/a" if x is None or x != x else f"{x:+.4f}"
+def _bp(x: float | None) -> str:
+    return "n/a" if x is None or x != x else f"{x * 1e4:+.1f}bp"
+
+
+def _t(x: float | None) -> str:
+    return "n/a" if x is None or x != x else f"{x:.2f}"
 
 
 def _other_policy_notes(rows: list[Row], policy: str, counts: dict[str, int]) -> list[str]:
     """The caveat lines for the same look valued under the other delisting policy (#3831)."""
     heads = "; ".join(
-        f"h{r.horizon} mean {_opt(r.mean_event)} same-date difference "
-        f"{_opt(r.same_date_diff)} t {_opt(r.same_date_t)}"
+        f"h{r.horizon} mean {_bp(r.mean_event)} same-date difference "
+        f"{_bp(r.same_date_diff)} t {_t(r.same_date_t)}"
         for r in rows
     )
     out = [
-        f"the same look valued under the other delisting policy ({policy}), as a caveat: "
-        f"{heads}; the events, the counts above and the pass use the configured policy"
+        f"the same look valued under the other delisting policy ({policy}), as a caveat "
+        f"(same units as the table): {heads}; the events, the counts above and the pass use "
+        "the configured policy"
     ]
     if counts:
         out.append(
