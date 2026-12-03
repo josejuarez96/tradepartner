@@ -11,8 +11,8 @@ import pytest
 from tradepartner.adapters.broker import Asset, OrderRequest, Side
 from tradepartner.adapters.fake_broker import FakeBroker
 from tradepartner.config import RiskConfig, Settings
-from tradepartner.picks import reconcile, record
-from tradepartner.picks.commands import send_orders
+from tradepartner.picks import guard, reconcile, record
+from tradepartner.picks.commands import send_orders as _send_orders
 from tradepartner.picks.rules import (
     Facts,
     PickList,
@@ -31,6 +31,14 @@ from tradepartner.picks.score import (
     percentile,
     simulate,
 )
+
+
+def send_orders(b, orders, directory, now, book_id, **kw):  # type: ignore[no-untyped-def]
+    """`commands.send_orders` as `run_picks` calls it: inside a started, unended run."""
+    if not kw.get("dry_run"):
+        guard.append(directory, kw.get("book") or book_id, "run_start", now, run_id="t")
+    return _send_orders(b, orders, directory, now, book_id, **kw)
+
 
 FRI, MON = date(2026, 12, 4), date(2026, 12, 7)
 NOW = datetime(2026, 12, 4, 22, 0, tzinfo=UTC)

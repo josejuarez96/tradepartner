@@ -7,11 +7,11 @@ import ast
 from pathlib import Path
 
 import pytest
-from test_picks import MON, NOW, RISK, fast_cfg, listing
+from test_picks import MON, NOW, RISK, SHORT_OK, fast_cfg, listing
 
 from tradepartner.adapters.broker import Side
 from tradepartner.adapters.fake_broker import FakeBroker
-from tradepartner.picks import commands
+from tradepartner.picks import commands, guard
 from tradepartner.picks.rules import PlannedOrder, parse_pick_file, plan_orders
 from tradepartner.picks.rules import Refused as PicksRefused
 
@@ -143,3 +143,34 @@ def test_commands_sends_only_through_the_guarded_run() -> None:
     assert callers["_run"] == {"run_picks"}
     assert callers["_liquidate"] == {"_gate"}
     assert callers["submit_supplied_orders"] == {"_liquidate", "send_orders"}
+
+
+def _send(tmp_path: Path, run_id: str) -> None:
+    commands.send_orders(
+        FakeBroker(
+            clock=lambda: NOW, price_of=lambda s: 50.0, paper=True, assets={"AAA": SHORT_OK}
+        ),
+        plan("AAA,-0.05,x", {}, {"AAA": 50.0}), tmp_path, NOW, "main",
+        dry_run=False, positions={}, max_orders=10, allow_short=True, book="fast",
+        run_id=run_id,
+    )  # fmt: skip
+
+
+def test_a_run_id_the_guard_never_started_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(PicksRefused, match="not an open guarded run"):
+        _send(tmp_path, "made-up")  # empty guard record
+    guard.append(tmp_path, "fast", "run_start", NOW, run_id="other")
+    with pytest.raises(PicksRefused, match="not an open guarded run"):
+        _send(tmp_path, "made-up")  # a different run is open, not this one
+
+
+def test_a_run_that_already_ended_cannot_send(tmp_path: Path) -> None:
+    guard.append(tmp_path, "fast", "run_start", NOW, run_id="r1")
+    guard.append(tmp_path, "fast", "run_end", NOW, outcome="ok")
+    with pytest.raises(PicksRefused, match="not an open guarded run"):
+        _send(tmp_path, "r1")
+
+
+def test_an_open_run_sends(tmp_path: Path) -> None:
+    guard.append(tmp_path, "fast", "run_start", NOW, run_id="r1")
+    _send(tmp_path, "r1")

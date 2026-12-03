@@ -878,6 +878,9 @@ def send_orders(
     if run_id is None:
         # every real send belongs to a `run_picks` run that passed the guard (#3794)
         raise Refused("refused: a real send needs a guarded run (no run id); nothing sent")
+    if not guard.run_is_open(guard.rows(directory, book or book_id), run_id):
+        # the id must be a run `run_picks` started and has not ended (#3794, Greptile)
+        raise Refused(f"refused: run {run_id} is not an open guarded run; nothing sent")
     requests = [o.request for o in orders]
 
     def before(r: OrderRequest) -> None:
