@@ -26,6 +26,7 @@ from tradepartner.execution.wrapper import SuppliedOrderError, submit_supplied_o
 from tradepartner.picks import guard, journal, reconcile, record
 from tradepartner.picks.rules import (
     Facts,
+    LedgerRefused,
     PickList,
     PicksConfig,
     PlannedOrder,
@@ -231,6 +232,8 @@ def run_picks(
                             lines=journal.clip(err.lines),
                         )  # fmt: skip
                     guard.append(directory, book, "run_end", clock(), outcome="failed")
+                if isinstance(err, LedgerRefused):
+                    raise  # refused before the list was stored or any order went: no switch
                 _engage_failed(directory, book, clock(), dry_run, f"run {run_id}: {err}")
                 if isinstance(err, Refused) and not dry_run:
                     raise Refused(
