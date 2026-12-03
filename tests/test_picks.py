@@ -1349,4 +1349,5 @@ def test_a_filing_correction_row_is_not_a_recent_earnings_filing(settings: Setti
             [old, new, new],
         )  # an old filing re-stamped (a correction) inside the window
     earn = _pack(settings, "fast").split("### Earnings-related filings")[1]
-    assert "AAA: 10-Q" not in earn
+    line = next(x for x in earn.splitlines() if x.startswith("- AAA:"))
+    assert "10-Q" not in line
