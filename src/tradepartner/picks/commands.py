@@ -875,15 +875,16 @@ def send_orders(
             f"  would {o.note} {o.request.symbol} {size(o.request)} [{o.request.client_order_id}]"
             for o in orders
         ]
+    if run_id is None:
+        # every real send belongs to a `run_picks` run that passed the guard (#3794)
+        raise Refused("refused: a real send needs a guarded run (no run id); nothing sent")
     requests = [o.request for o in orders]
 
     def before(r: OrderRequest) -> None:
         # the clock is read again before every real send: a slow run must not cross the open
         if clock is not None and stop_at is not None and clock() >= stop_at:
             raise Refused("the session opened mid-batch; the remaining orders were not sent")
-        if run_id is not None and guard.engaged_apart_from(
-            guard.rows(directory, book or book_id), run_id
-        ):
+        if guard.engaged_apart_from(guard.rows(directory, book or book_id), run_id):
             # `picks stop` writes without the run lock: re-read the switch before every send
             raise Refused("the kill switch was engaged mid-run; the remaining orders were not sent")
         reconcile.note_sent(directory, book or book_id, r, now)
