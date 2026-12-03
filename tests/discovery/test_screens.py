@@ -19,7 +19,7 @@ from tradepartner.config import RiskConfig, Settings
 from tradepartner.discovery import screens
 from tradepartner.explore.engine import run_question
 from tradepartner.explore.spec import parse_question
-from tradepartner.picks import pack_cmd, record
+from tradepartner.picks import pack_cmd, reconcile, record
 from tradepartner.picks.rules import PicksConfig, parse_pick_file
 from tradepartner.store import schema
 from tradepartner.store.db import configure_connection
@@ -479,3 +479,122 @@ def test_the_control_book_runs_only_the_control_list_output(
     for f in (bad, other, unrecorded):
         res = CliRunner().invoke(app, [*run, str(f)])
         assert res.exit_code != 0 and "bad pick file" in res.output, (f.name, res.output)
+
+
+def test_a_verified_empty_control_list_sells_the_holdings(
+    settings: Settings, tmp_path: Path
+) -> None:
+    """A no-hit night is a real list: the control book closes what it holds and saves it."""
+    from test_picks import NOW as PNOW
+    from test_picks import OK, _app, _store_with_bars
+
+    from tradepartner.adapters.broker import OrderRequest, Side
+    from tradepartner.adapters.fake_broker import FakeBroker
+    from tradepartner.picks.commands import picks_dir
+
+    _store_with_bars(settings, ["AAA"], days=29)
+    screens.record_screen(screens.screens_path(settings.store.path), spec(), FRI, [], PNOW)
+    broker = FakeBroker(
+        clock=lambda: PNOW, price_of=lambda s: 50.0, auto_fill=True, paper=True,
+        assets={"AAA": OK},
+    )  # fmt: skip
+    seed = OrderRequest("seed-1", "AAA", Side.BUY, quantity=10.0)
+    directory = picks_dir(settings, PicksConfig().select("control"))
+    reconcile.note_sent(directory, "control", seed, PNOW)
+    broker.submit(seed)
+    record.note_opened(directory, "control", "AAA", PNOW)
+    assert "AAA" in broker.positions()
+    app = _app(settings, broker, [], PNOW)
+    good = tmp_path / "empty.txt"
+    out = CliRunner().invoke(app, ["discovery", "control-list", "below-5", "--out", str(good)])
+    assert out.exit_code == 0, out.output
+    run = ["picks", "run", "--book", "control", "--file", str(good)]
+    res = CliRunner().invoke(app, [*run, "--no-dry-run"])
+    assert res.exit_code == 0, res.output
+    assert "AAA" not in broker.positions()
+    assert record.stored_lists(directory)[-1].picks == ()
+
+
+def test_an_empty_list_from_a_person_is_still_refused(settings: Settings, tmp_path: Path) -> None:
+    from test_picks import NOW as PNOW
+    from test_picks import OK, _app, _store_with_bars
+
+    from tradepartner.adapters.fake_broker import FakeBroker
+
+    _store_with_bars(settings, ["AAA"], days=29)
+    broker = FakeBroker(clock=lambda: PNOW, price_of=lambda s: 50.0, paper=True, assets={"AAA": OK})
+    app = _app(settings, broker, [], PNOW)
+    f = tmp_path / "e.txt"
+    f.write_text("list_date: 2026-12-04\nmodel: m1\nprompt_version: p1\nticker,weight,reason\n")
+    res = CliRunner().invoke(app, ["picks", "run", "--book", "slow", "--file", str(f)])
+    assert res.exit_code != 0 and "empty list" in res.output
+
+
+def test_a_gap_longer_than_the_margin_does_not_drop_a_name(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    """A name back from a long halt has its own 6 bars inside the window; sessions are not bars."""
+    sp = spec()
+    # SEC_B trades on the first 30 sessions and the last 8 (an 82-session halt between): 38
+    # bars in all, but only 8 inside the sessions the screen's window spans
+    keep = set(S[:30]) | set(S[-8:])
+    drops = [d for d in S if d not in keep]
+    store.execute(
+        "DELETE FROM prices_daily WHERE security_id = 'SEC_B' AND session = ANY(?)", [drops]
+    )
+    # price falls below its 5-bar mean on the 7th bar of the return
+    store.execute(
+        "UPDATE prices_daily SET close = 5, open = 5, high = 5, low = 5 "
+        "WHERE security_id = 'SEC_B' AND session = ?",
+        [S[-1]],
+    )
+    found = screens.evaluate(store, SETTINGS, sp, S[119], at(S[119]))
+    assert "B" in tickers(found)
+
+
+def test_concurrent_record_screen_appends_keep_one_chain(tmp_path: Path) -> None:
+    import threading
+
+    path = tmp_path / "screens.jsonl"
+    errors: list[BaseException] = []
+
+    def go(n: int) -> None:
+        try:
+            screens.record_screen(path, spec(body=BODY.replace("below-5", f"s{n}")), FRI, [], NIGHT)
+        except BaseException as exc:
+            errors.append(exc)
+
+    ts = [threading.Thread(target=go, args=(n,)) for n in range(8)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert not errors
+    assert len(screens.recorded(path, FRI)) == 8
+
+
+def test_weights_round_down_and_verify_the_same_way() -> None:
+    risk = RiskConfig(max_position_weight=0.0123457)
+    cfg = PicksConfig().select("control")
+    row = {
+        "screen_id": "s", "spec_sha256": "ab" * 32, "list_date": "2026-12-04",
+        "spec": {"top_n": 1, "rank": {"by": "dollar_volume", "order": "highest", "n": None}},
+        "candidates": [["AAA", "AAA", 1.0, 1]],
+    }  # fmt: skip
+    from tradepartner.picks.rules import weight_cap
+
+    picks = screens.control_list(row, cfg, risk)
+    text = screens.pick_file_text(picks)
+    written = float(text.splitlines()[-1].split(",")[1])
+    assert written <= weight_cap(cfg, risk)
+    assert written == 0.012345
+
+
+def test_no_bars_on_the_night_is_refused_even_without_a_baseline(tmp_path: Path) -> None:
+    s = _file_store(tmp_path)
+    with duckdb.connect(s.store.path) as conn:
+        conn.execute("DELETE FROM prices_daily WHERE session >= ?", [S[118]])
+    f = tmp_path / "s.toml"
+    f.write_text(f'name = "t"\n{BODY}')
+    app = make_app(settings=lambda: s, clock=lambda: NOW)
+    res = CliRunner().invoke(app, ["discovery", "screen", str(f)])
+    assert res.exit_code != 0 and "have not landed" in res.output
+    assert not screens.screens_path(s.store.path).exists()

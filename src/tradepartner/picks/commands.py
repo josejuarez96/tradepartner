@@ -478,6 +478,10 @@ def _run(
         picks, facts, cfg, risk, order_session=session, sectors=sectors, aged=aged,
         positions=positions,
     )  # fmt: skip
+    if prof.list_source == "screen":
+        # verified above as the recorded screen list: a night with no hit is a real, empty
+        # list, and the book sells what it holds (any other book's empty list stays refused)
+        problems = [x for x in problems if x != "empty list"]
     if problems:
         raise Refused(*[f"refused: {line}" for line in problems])
     held = _held_prices(s, positions, now)

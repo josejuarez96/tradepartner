@@ -48,8 +48,8 @@ def run_screen(
             if not save and day != last_completed_session(now):
                 # a preview of a past date stops at the same edge as `explore run`; only the
                 # forward night reads beyond it, and that one is recorded
-                edge = read_limit(conn)
-                if edge is not None and day >= edge[0]:
+                edge = read_limit(conn, settings.explore.fence_date)
+                if day >= edge[0]:
                     raise Refused(
                         f"screen: {day} is at or past the {edge[1]} {edge[0]}; "
                         "only the latest completed session may be screened there"
@@ -57,7 +57,7 @@ def run_screen(
             if save:
                 have, before = screens.bar_coverage(conn, day, now)
                 floor = PicksConfig().screen_min_coverage
-                if before and have < floor * before:
+                if have == 0 or (before and have < floor * before):
                     raise Refused(
                         f"screen: {have} securities have a bar on {day} against {before} the "
                         "session before; the night's prices have not landed, nothing recorded"

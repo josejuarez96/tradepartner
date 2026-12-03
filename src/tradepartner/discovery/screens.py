@@ -30,11 +30,13 @@ record already carries the spec hash, which becomes the finding's spec hash.
 from __future__ import annotations
 
 import csv
+import fcntl
 import hashlib
 import io
 import tomllib
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time
+from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
 from typing import Any
 
@@ -52,8 +54,8 @@ DIRNAME = "discovery"
 FILENAME = "screens.jsonl"
 RANKS = ("return", "dollar_volume")
 ORDERS = ("highest", "lowest")
-#: bars before the date the panel keeps beyond the longest condition window (the 20-bar
-#: median dollar volume needs 20; the margin covers a name's gaps)
+#: bars per name before the date the panel keeps beyond the longest condition window (the
+#: 20-bar median dollar volume needs 20; the margin covers a day a bar is missing)
 MARGIN_SESSIONS = 30
 #: the control book's `model` field: its picks come from code, never a model
 CONTROL_MODEL = "mechanical"
@@ -147,17 +149,30 @@ def screens_path(store_path: str | Path) -> Path:
     return Path(store_path).parent / DIRNAME / FILENAME
 
 
-def _lookback_start(spec: ScreenSpec, day: date) -> date | None:
-    """The first session the panel needs so every window ending on `day` is complete."""
+def _lookback_start(
+    conn: duckdb.DuckDBPyConnection, spec: ScreenSpec, day: date, t: datetime
+) -> date | None:
+    """The first session the panel needs so every name's windows ending on `day` are complete.
+
+    Conditions count each stock's own bars, not calendar sessions, so a name back from a
+    halt needs its last `widest + MARGIN_SESSIONS` bars: the start is the earliest session
+    of that many bars over every name with a bar on `day`. None (read all) when no name has
+    that many bars."""
     widest = 1
     for c in (*spec.question.event, *spec.question.comparison):
         n = c.params.get("n")
         widest = max(widest, (n + 1) if isinstance(n, int) else 1)
     if spec.rank.n is not None:
         widest = max(widest, spec.rank.n + 1)
-    sessions = [s for s in all_sessions() if s <= day]
-    back = widest + MARGIN_SESSIONS
-    return sessions[-back] if len(sessions) >= back else None
+    row = conn.execute(
+        "WITH b AS (SELECT security_id, session, row_number() OVER ("
+        "PARTITION BY security_id ORDER BY session DESC) AS rn FROM prices_daily "
+        "WHERE session <= ? AND known_at <= ?) "
+        "SELECT min(session) FROM b WHERE rn = ? AND security_id IN "
+        "(SELECT security_id FROM b WHERE rn = 1 AND session = ?)",
+        [day, t, widest + MARGIN_SESSIONS, day],
+    ).fetchone()
+    return None if row is None or row[0] is None else row[0]
 
 
 def known_by(day: date, now: datetime) -> datetime:
@@ -176,7 +191,7 @@ def evaluate(
         raise ScreenError(f"{day} is not a trading session")
     if day > last_completed_session(now):
         raise ScreenError(f"{day} has not closed yet")
-    start = _lookback_start(spec, day)
+    start = _lookback_start(conn, spec, day, known_by(day, now))
     q = replace(spec.question, universe=replace(spec.question.universe, start=start))
     ld = load(conn, settings, q, known_by(day, now), day)
     ev, _ = event_flags(ld, q)
@@ -256,16 +271,27 @@ def record_screen(
         "recorded_at": recorded_at.astimezone(UTC).isoformat(),
         "candidates": [[c.ticker, c.security_id, c.rank_value, c.position] for c in candidates],
     }
-    for old in record.read_chained(path):
-        if old["screen_id"] == spec.screen_id and old["list_date"] == body["list_date"]:
-            same = old["spec_sha256"] == spec.sha256 and old["candidates"] == body["candidates"]
-            if same:
-                return False
-            raise record.RecordError(
-                f"a different list for screen {spec.screen_id} on {day} is stored; "
-                "records are not edited"
-            )
-    record.append_chained(path, body)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # one lock over the duplicate check and the append: two overlapping runs cannot both
+    # read the same last hash (every screen shares this chain)
+    with path.open("a+", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            for old in record.read_chained(path):
+                if old["screen_id"] == spec.screen_id and old["list_date"] == body["list_date"]:
+                    same = (
+                        old["spec_sha256"] == spec.sha256
+                        and old["candidates"] == body["candidates"]
+                    )
+                    if same:
+                        return False
+                    raise record.RecordError(
+                        f"a different list for screen {spec.screen_id} on {day} is stored; "
+                        "records are not edited"
+                    )
+            record.append_chained(path, body)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
     return True
 
 
@@ -287,6 +313,12 @@ def candidates_by_security(rows: list[dict[str, object]]) -> dict[str, list[str]
     return out
 
 
+def round_weight(weight: float) -> float:
+    """`weight` cut DOWN to the six decimals a pick file carries, so a written weight never
+    passes the cap the unrounded one met (the writer and the verifier both use this)."""
+    return float(Decimal(repr(weight)).quantize(Decimal("0.000001"), rounding=ROUND_DOWN))
+
+
 def control_list(row: dict[str, object], cfg: PicksConfig, risk: RiskConfig) -> PickList:
     """The control book's list from one recorded screen row: the top `top_n` candidates in
     the recorded rank order, equal weight (never over the book's cap). Mechanical: no model.
@@ -294,7 +326,7 @@ def control_list(row: dict[str, object], cfg: PicksConfig, risk: RiskConfig) -> 
     top_n = int(row["spec"]["top_n"])  # type: ignore[index]
     if top_n > cfg.profile.max_names:
         raise ScreenError(f"top_n {top_n} exceeds the book's max_names {cfg.profile.max_names}")
-    weight = min(1.0 / top_n, weight_cap(cfg, risk))
+    weight = round_weight(min(1.0 / top_n, weight_cap(cfg, risk)))
     by = row["spec"]["rank"]  # type: ignore[index]
     picks = []
     for tick, _sid, value, pos in row["candidates"][:top_n]:  # type: ignore[index]
@@ -324,8 +356,8 @@ def verify_control_list(
         if not str(row["spec_sha256"]).startswith(parts[2]):
             continue
         want = control_list(row, cfg, risk)
-        got = [(p.ticker, round(p.weight, 6)) for p in picks.picks]
-        if got == [(p.ticker, round(p.weight, 6)) for p in want.picks]:
+        got = [(p.ticker, round_weight(p.weight)) for p in picks.picks]
+        if got == [(p.ticker, round_weight(p.weight)) for p in want.picks]:
             return
         raise ScreenError(f"the list differs from the recorded screen list of {picks.list_date}")
     raise ScreenError(f"no recorded list of screen {parts[1]} on {picks.list_date}")
@@ -337,7 +369,7 @@ def pick_file_text(picks: PickList) -> str:
     w = csv.writer(buf, lineterminator="\n")
     w.writerow(["ticker", "weight", "reason"])
     for p in picks.picks:
-        w.writerow([p.ticker, f"{p.weight:.6f}", p.reason])
+        w.writerow([p.ticker, f"{round_weight(p.weight):.6f}", p.reason])
     return (
         f"list_date: {picks.list_date}\nmodel: {picks.model}\n"
         f"prompt_version: {picks.prompt_version}\n{buf.getvalue()}"
