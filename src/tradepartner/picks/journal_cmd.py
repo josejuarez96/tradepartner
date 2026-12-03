@@ -84,7 +84,12 @@ def write_snapshot(s: Settings, book: str, at: datetime) -> tuple[bool, str]:
             for sym in held:
                 last, close, _ = store_facts(conn, [sym], at, 1)[sym]
                 if last is not None and close is not None and last <= session:
-                    marks[sym] = (last, close)
+                    # a split that went ex after the last bar: shares are already adjusted
+                    gap = 1.0
+                    for ex, ratio in splits.get(sym, ()):
+                        if last < ex <= session:
+                            gap *= ratio
+                    marks[sym] = (last, close / gap)
             ids = {sym: (resolve_ids(conn, sym, session, at) or [""])[0] for sym in held}
             by_id = sectors_of(conn, [i for i in ids.values() if i], at)
             sectors = {sym: by_id[i] for sym, i in ids.items() if i in by_id}

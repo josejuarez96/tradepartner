@@ -41,6 +41,7 @@ REFUSED_LIST = "refused_list"  # the list or the plan was refused
 REFUSED_LOCK = "refused_lock"  # another run held the book's lock
 SKEPTIC_CUT = "skeptic_cut"
 AGED_OUT = "aged_out"  # closed at the hold limit whatever the list says
+SIDE_FLIP = "side_flip"  # held on one side, the list now names it on the other: closed in full
 DROPPED_FROM_LIST = "dropped_from_list"  # held, no longer on the list: closed in full
 REBALANCE_TRIM = "rebalance_trim"  # held and still on the list: cut back to weight
 LIQUIDATION = "liquidation"  # a hard-loss liquidation order
@@ -161,6 +162,7 @@ def _note_plan(
     rows were appended. Never raises."""
     n = 0
     on_list = {t for t, w in picks if w != 0}
+    weight = dict(picks)
     for t in sorted(set(cuts) - {t for t, _ in picks}):
         n += note(directory, book, SKEPTIC_CUT, at, f"cut:{book}:{list_date}:{t}", symbol=t,
                   list_date=list_date.isoformat())  # fmt: skip
@@ -170,6 +172,8 @@ def _note_plan(
             code = AGED_OUT
         elif sym not in on_list:
             code = DROPPED_FROM_LIST
+        elif (how == "sell" and weight[sym] < 0) or (how == "cover" and weight[sym] > 0):
+            code = SIDE_FLIP
         else:
             code = REBALANCE_TRIM
         n += note(

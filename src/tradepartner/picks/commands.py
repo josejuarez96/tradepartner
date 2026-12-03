@@ -192,6 +192,7 @@ def run_picks(
     cfg = PicksConfig().select(book)
     s = settings()
     directory = picks_dir(s, cfg)
+    journaled = False  # a refusal gets exactly one journal row, from the nearest handler
     try:
         with run_lock(s, cfg.book_id):
             with _refusing_missing_paper_keys():
@@ -201,6 +202,7 @@ def run_picks(
                     return
             except Refused as err:
                 if not dry_run:
+                    journaled = True
                     journal.note(
                         directory, book, journal.REFUSED_GATE, clock(),
                         lines=journal.clip(err.lines),
@@ -223,6 +225,7 @@ def run_picks(
             except Exception as err:
                 if not dry_run:
                     if isinstance(err, Refused):
+                        journaled = True
                         journal.note(
                             directory, book, journal.REFUSED_LIST, clock(), run_id=run_id,
                             lines=journal.clip(err.lines),
@@ -240,6 +243,12 @@ def run_picks(
         if not dry_run:
             journal.note(directory, book, journal.REFUSED_LOCK, clock(), lines=[str(err)[:300]])
         raise _fail(f"refused: {err}") from None
+    except Refused as err:  # missing paper keys, a stop between the gate and the run start
+        if not dry_run and not journaled:
+            journal.note(
+                directory, book, journal.REFUSED_GATE, clock(), lines=journal.clip(err.lines)
+            )
+        raise
 
 
 def _engage_failed(directory: Path, book: str, at: datetime, dry_run: bool, why: str) -> None:

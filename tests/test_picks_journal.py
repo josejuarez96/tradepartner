@@ -267,12 +267,19 @@ def test_note_plan_codes_each_exit_and_cut_once(tmp_path: Path) -> None:
     kw = dict(
         list_date=FRI,
         session=date(2026, 12, 7),
-        picks=[("KEEP", 0.1), ("OLD", 0.1), ("ZERO", 0.0)],
+        picks=[("KEEP", 0.1), ("OLD", 0.1), ("ZERO", 0.0), ("FLIP", -0.1), ("FLIP2", 0.1)],
         cuts=["CUT", "KEEP"],
         aged=["OLD"],
-        closes=[("KEEP", "sell"), ("OLD", "sell"), ("GONE", "sell"), ("ZERO", "cover")],
+        closes=[
+            ("KEEP", "sell"),
+            ("OLD", "sell"),
+            ("GONE", "sell"),
+            ("ZERO", "cover"),
+            ("FLIP", "sell"),
+            ("FLIP2", "cover"),
+        ],
     )
-    assert journal.note_plan(tmp_path, BOOK, NOW, **kw) == 5  # type: ignore[arg-type]
+    assert journal.note_plan(tmp_path, BOOK, NOW, **kw) == 7  # type: ignore[arg-type]
     assert journal.note_plan(tmp_path, BOOK, NOW, **kw) == 0  # type: ignore[arg-type]
     codes = {(r.get("symbol"), r["code"]) for r in journal.rows(tmp_path)}
     assert codes == {
@@ -281,6 +288,8 @@ def test_note_plan_codes_each_exit_and_cut_once(tmp_path: Path) -> None:
         ("OLD", "aged_out"),
         ("GONE", "dropped_from_list"),
         ("ZERO", "dropped_from_list"),
+        ("FLIP", "side_flip"),
+        ("FLIP2", "side_flip"),
     }
 
 
@@ -383,3 +392,52 @@ def test_a_late_rerun_does_not_count_the_next_sessions_fills(settings: Settings)
     (row,) = journal.rows(_dir(settings))
     assert row["session"] == "2026-12-04" and row["positions"][0]["shares"] == 20.0  # type: ignore[index]
     assert row["cash"] == pytest.approx(10_000 - 980)
+
+
+def test_a_missing_bar_on_a_split_day_does_not_double_the_value(settings: Settings) -> None:
+    """The mark is the last close before the ex-date; shares are already split-adjusted."""
+    _book_with_one_buy(settings)
+    stamp = datetime(2026, 12, 1, tzinfo=UTC)
+    with duckdb.connect(settings.store.path) as conn:
+        conn.execute("DELETE FROM prices_daily WHERE session = '2026-12-04'")
+        cols = [r[0] for r in conn.execute("DESCRIBE corporate_actions").fetchall()]
+        row = {
+            "security_id": "AAA", "action_type": "split", "ex_date": FRI, "ratio_or_amount": 2.0,
+            "known_at": stamp, "ingested_at": stamp, "source": "x", "provenance": "action",
+        }  # fmt: skip
+        have = {c: row[c] for c in cols if c in row}
+        marks = ", ".join("?" * len(have))
+        conn.execute(
+            f"INSERT INTO corporate_actions ({', '.join(have)}) VALUES ({marks})",
+            list(have.values()),
+        )
+    journal_cmd.write_snapshot(settings, BOOK, NOW)
+    (row_,) = journal.rows(_dir(settings))
+    (pos,) = row_["positions"]  # type: ignore[misc]
+    assert pos["shares"] == 40.0 and pos["mark"] == 25.0 and pos["mark_session"] == "2026-12-03"
+    assert row_["equity"] == pytest.approx(10_000 - 980 + 40 * 25.0)
+
+
+def test_a_refusal_before_the_gate_and_a_stop_before_the_run_start_are_journaled(
+    settings: Settings, tmp_path: Path
+) -> None:
+    from tradepartner.picks import commands
+
+    _store_with_bars(settings, ["AAA"])
+    f = tmp_path / "list.txt"
+    f.write_text(listing("AAA,0.05,x"))
+
+    class AlpacaPaperCredentialsError(Exception):
+        pass
+
+    def no_keys(s: Settings, c: object, b: str) -> object:
+        raise AlpacaPaperCredentialsError("missing ALPACA_PAPER_API_KEY")
+
+    app = cli.make_app(settings=lambda: settings, clock=lambda: NOW, broker=no_keys)  # type: ignore[arg-type]
+    run = ["picks", "run", "--file", str(f)]
+    assert CliRunner().invoke(app, [*run, "--no-dry-run"]).exit_code != 0
+    (r1,) = journal.rows(_dir(settings))
+    assert r1["code"] == "refused_gate" and "ALPACA_PAPER_API_KEY" in str(r1["lines"])
+    assert CliRunner().invoke(app, run).exit_code != 0  # a dry run adds nothing
+    assert len(journal.rows(_dir(settings))) == 1
+    assert commands is not None
