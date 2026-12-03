@@ -406,8 +406,28 @@ def test_a_malformed_older_page_is_a_clean_error_and_the_call_is_logged(
     monkeypatch.setattr(edgar_raw, "submissions_page", lambda name, **k: malformed)
     out = run("filing", "--accession", "0000320193-15-000001")
     assert out.exit_code == 1
-    assert not isinstance(out.exception, tools.ResearchToolError)
+    assert isinstance(out.exception, SystemExit)
+    assert "malformed" in out.output
     assert "Traceback" not in out.output
+    assert out.output.startswith("research filing failed:")
+    assert log_lines(tmp_path)[-1]["command"] == "filing"
+    assert log_lines(tmp_path)[-1]["status"] == 0
+
+
+def test_a_malformed_files_list_is_a_clean_error_and_the_call_is_logged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paged = {
+        "filings": {
+            "recent": SUBMISSIONS["filings"]["recent"],
+            "files": "CIK0000320193-submissions-001.json",
+        }
+    }
+    monkeypatch.setattr(edgar_raw, "submissions_status", lambda *a, **k: (200, paged))
+    out = run("filing", "--accession", "0000320193-15-000001")
+    assert out.exit_code == 1
+    assert isinstance(out.exception, SystemExit)
+    assert "malformed" in out.output
     assert out.output.startswith("research filing failed:")
     assert log_lines(tmp_path)[-1]["command"] == "filing"
 

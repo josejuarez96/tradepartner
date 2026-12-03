@@ -153,6 +153,17 @@ def _filings_block(payload: dict[str, Any]) -> dict[str, Any]:
     return block
 
 
+def _page_names(block: dict[str, Any]) -> list[str]:
+    """The older-page names of a `filings` block; a malformed `files` list is a clean refusal."""
+    files = block.get("files", [])
+    try:
+        return [str(page["name"]) for page in files][:MAX_OLDER_PAGES]
+    except (KeyError, TypeError) as exc:
+        raise ResearchToolError(
+            f"EDGAR returned a malformed submissions page (files, {type(exc).__name__})"
+        ) from None
+
+
 def _recent(cik: str, settings: Settings, client: httpx.Client | None) -> list[dict[str, str]]:
     return _rows(_filings_block(_submissions(cik, settings, client))["recent"])
 
@@ -167,8 +178,8 @@ def _find_filing(
     for row in _rows(filings["recent"]):
         if row["accessionNumber"] == accession:
             return row
-    for page in filings.get("files", [])[:MAX_OLDER_PAGES]:
-        older = edgar_raw.submissions_page(str(page["name"]), settings=settings, client=client)
+    for name in _page_names(filings):
+        older = edgar_raw.submissions_page(name, settings=settings, client=client)
         for row in _rows(older):
             if row["accessionNumber"] == accession:
                 return row
@@ -240,8 +251,8 @@ def filing(
     row = _find_filing(cik, accession, settings, client)
     if row is None:
         raise ResearchToolError(
-            f"{accession} is not among CIK {cik}'s filings; "
-            "pass --ticker of the issuer if it was filed by an agent"
+            f"{accession} is not among CIK {cik}'s recent filings or newest {MAX_OLDER_PAGES} "
+            "older pages; pass --ticker of the issuer if it was filed by an agent"
         )
     seen: list[int] = []
     raw = edgar_raw.filing_document_head(
