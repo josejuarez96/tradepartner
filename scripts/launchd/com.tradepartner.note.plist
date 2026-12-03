@@ -15,7 +15,7 @@
         <string>-i</string>
         <string>/bin/zsh</string>
         <string>-c</string>
-        <string>/opt/homebrew/bin/uv run --frozen tradepartner discovery note &amp;&amp; /opt/homebrew/bin/uv run --frozen tradepartner discovery ping note || /opt/homebrew/bin/uv run --frozen tradepartner discovery ping note --fail</string>
+        <string>/opt/homebrew/bin/uv run --frozen tradepartner discovery weekly-note &amp;&amp; /opt/homebrew/bin/uv run --frozen tradepartner discovery ping note || /opt/homebrew/bin/uv run --frozen tradepartner discovery ping note --fail</string>
     </array>
 
     <key>WorkingDirectory</key>
