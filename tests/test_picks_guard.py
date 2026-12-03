@@ -857,3 +857,27 @@ def test_holdings_with_no_order_log_are_refused_with_a_clear_message(
     assert code == 1 and "before the order log" in out and "AAA" in out, out
     assert d.broker.open_orders() == []
     assert not guard.derive(d.rows(), guard.GuardConfig()).engaged  # no switch to release
+
+
+def test_a_filled_liquidation_is_never_retried(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tradepartner.picks.commands import _closed_attempts
+
+    d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="150000")
+    hold(d, "AAA", 10.0)
+    assert d.run()[0] == 0
+    (first,) = d.broker.open_orders()
+    d.broker.simulate_fill(first.client_order_id)  # filled after the holdings read
+    assert _closed_attempts(d.broker, NOW, "slow", "AAA", 10.0, 0) == 0
+
+
+def test_a_dry_run_on_a_stopped_book_writes_no_engage_row(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="150000")
+    hold(d, "AAA", 10.0)
+    assert d.do("stop", "--book", "slow", "--reason", "away")[0] == 0
+    before = len(d.rows())
+    assert d.run(send=False)[0] == 0
+    assert len(d.rows()) == before

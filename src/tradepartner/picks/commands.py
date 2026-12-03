@@ -11,9 +11,9 @@ import duckdb
 
 from tradepartner.adapters.alpaca_prices import alpaca_symbol
 from tradepartner.adapters.broker import (
-    TERMINAL_STATUSES,
     Broker,
     OrderRequest,
+    OrderStatus,
     UnknownOrderError,
 )
 from tradepartner.calendar import next_session, previous_session, session_close, session_open
@@ -270,7 +270,8 @@ def _gate(
             return True
         if _hard_loss_while_stopped(b, state, gcfg, risk):
             reason = f"equity below the hard loss line while stopped ({guard.explain(state)})"
-            guard.append(directory, book, "engage", now, cause=guard.HARD_LOSS, reason=reason)
+            if not dry_run:
+                guard.append(directory, book, "engage", now, cause=guard.HARD_LOSS, reason=reason)
             out("hard loss line crossed while stopped; liquidating, nothing else")
             _liquidate(s, directory, cfg, b, now, dry_run, out)
             return True
@@ -397,6 +398,9 @@ def _liquidate(
         raise Refused(f"refused: {err}") from None
 
 
+_ENDED_UNFILLED = frozenset({OrderStatus.CANCELLED, OrderStatus.EXPIRED, OrderStatus.REJECTED})
+
+
 def _closed_attempts(
     b: Broker, now: datetime, book: str, sym: str, qty: float, decimals: int
 ) -> int:
@@ -409,10 +413,10 @@ def _closed_attempts(
             order = b.get_order(probe.client_order_id)
         except UnknownOrderError:
             return n
-        if order.status not in TERMINAL_STATUSES:
-            return n
+        if order.status not in _ENDED_UNFILLED:
+            return n  # open, or filled (a fill that raced the holdings read is not a failure)
         n += 1
-    return n
+    raise Refused(f"refused: {sym}: 20 liquidation orders ended without closing it; check by hand")
 
 
 def _run(
