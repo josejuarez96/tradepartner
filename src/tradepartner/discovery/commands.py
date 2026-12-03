@@ -12,6 +12,7 @@ import duckdb
 from tradepartner.calendar import last_completed_session
 from tradepartner.config import Settings
 from tradepartner.discovery import screens
+from tradepartner.explore.engine import read_limit
 from tradepartner.picks import record
 from tradepartner.picks.rules import PicksConfig, Refused
 
@@ -44,6 +45,23 @@ def run_screen(
         if save and day != last_completed_session(now):
             raise Refused("only the latest completed session is recorded; use no --as-of")
         with duckdb.connect(settings.store.path, read_only=True) as conn:
+            if not save and day != last_completed_session(now):
+                # a preview of a past date stops at the same edge as `explore run`; only the
+                # forward night reads beyond it, and that one is recorded
+                edge = read_limit(conn)
+                if edge is not None and day >= edge[0]:
+                    raise Refused(
+                        f"screen: {day} is at or past the {edge[1]} {edge[0]}; "
+                        "only the latest completed session may be screened there"
+                    )
+            if save:
+                have, before = screens.bar_coverage(conn, day, now)
+                floor = PicksConfig().screen_min_coverage
+                if before and have < floor * before:
+                    raise Refused(
+                        f"screen: {have} securities have a bar on {day} against {before} the "
+                        "session before; the night's prices have not landed, nothing recorded"
+                    )
             found = screens.evaluate(conn, settings, spec, day, now)
         text = _show(spec, day, found)
         if save:

@@ -206,6 +206,22 @@ def evaluate(
     ]
 
 
+def bar_coverage(conn: duckdb.DuckDBPyConnection, day: date, now: datetime) -> tuple[int, int]:
+    """(securities with a bar on `day`, with a bar on the session before), both as known at
+    the read instant. A night whose bars have not landed shows a short first number."""
+    prev = [s for s in all_sessions() if s < day][-1]
+    t = known_by(day, now)
+    counts = []
+    for d in (day, prev):
+        row = conn.execute(
+            "SELECT count(DISTINCT security_id) FROM prices_daily WHERE session = ? "
+            "AND known_at <= ?",
+            [d, t],
+        ).fetchone()
+        counts.append(int(row[0]) if row else 0)
+    return counts[0], counts[1]
+
+
 def _tickers(
     conn: duckdb.DuckDBPyConnection, ids: list[str], day: date, t: datetime
 ) -> dict[str, str]:

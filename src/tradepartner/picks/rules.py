@@ -134,6 +134,9 @@ class PicksConfig(BaseSettings):
     benchmarks: tuple[str, ...] = ("SPY", "QQQ")
     start_cash: float = Field(default=100_000.0, gt=0)
     cost_bp: float = Field(default=10.0, ge=0)
+    #: a screen is recorded only when the day's bars cover at least this share of the
+    #: previous session's names (a night whose ingest has not landed is not recorded)
+    screen_min_coverage: float = Field(default=0.9, gt=0, le=1)
     control_draws: int = Field(default=200, ge=0)
     control_seed: int = 0
     data_dir: str = "data/picks"

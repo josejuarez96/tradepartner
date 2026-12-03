@@ -406,3 +406,35 @@ def test_pack_says_when_no_list_was_recorded_and_refuses_a_broken_chain(
     with pytest.raises(Refused, match="screen record is refused"):
         _pack(settings, "2026-12-10")
     assert json.loads(path.read_text().splitlines()[0])["screen_id"] == "below-5"
+
+
+def test_a_night_whose_bars_have_not_landed_is_not_recorded(tmp_path: Path) -> None:
+    s = _file_store(tmp_path)
+    with duckdb.connect(s.store.path) as conn:
+        conn.execute(
+            "DELETE FROM prices_daily WHERE session = ? AND security_id <> 'SEC_B'", [S[119]]
+        )
+    f = tmp_path / "s.toml"
+    f.write_text(f'name = "t"\n{BODY}')
+    app = make_app(settings=lambda: s, clock=lambda: NOW)
+    res = CliRunner().invoke(app, ["discovery", "screen", str(f)])
+    assert res.exit_code != 0 and "have not landed" in res.output
+    assert not screens.screens_path(s.store.path).exists()
+
+
+def test_a_preview_stops_at_the_read_limit_but_the_forward_night_does_not(tmp_path: Path) -> None:
+    s = _file_store(tmp_path)
+    with duckdb.connect(s.store.path) as conn:
+        conn.execute(
+            "INSERT INTO hypotheses VALUES (1,'h','momentum','t','d','x','{}','y',?,?,?,?,'t')",
+            [S[0], S[60], date(2030, 1, 1), KNOWN],
+        )
+    f = tmp_path / "s.toml"
+    f.write_text(f'name = "t"\n{BODY}')
+    app = make_app(settings=lambda: s, clock=lambda: NOW)
+    runner = CliRunner()
+    ok = runner.invoke(app, ["discovery", "screen", str(f), "--as-of", S[50].isoformat()])
+    assert ok.exit_code == 0
+    late = runner.invoke(app, ["discovery", "screen", str(f), "--as-of", S[70].isoformat()])
+    assert late.exit_code != 0 and "holdout start" in late.output
+    assert runner.invoke(app, ["discovery", "screen", str(f)]).exit_code == 0
