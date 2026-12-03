@@ -2669,7 +2669,7 @@ def _index_touch_state(
     failures = {
         accession: [
             accession[:10],
-            entry.get("kind") != "collision"
+            entry.get("kind") not in ("collision", "transient")
             and int(entry.get("count", 0)) >= settings.edgar.max_filing_failures,
             bool(entry.get("accepted", False)),
         ]
@@ -3095,7 +3095,7 @@ def _touch_after_build(
         out["failures"] = {
             accession: [
                 accession[:10],
-                entry.get("kind") != "collision"
+                entry.get("kind") not in ("collision", "transient")
                 and int(entry.get("count", 0)) >= settings.edgar.max_filing_failures,
                 bool(entry.get("accepted", False)),
             ]
