@@ -76,11 +76,16 @@ class BookProfile(BaseModel):
     max_lists: int = Field(gt=0)
     subdir: str = ""
     event_section: bool = False
+    #: `screen`: `picks run` takes only the list a recorded screen produces (the control book)
+    list_source: Literal["any", "screen"] = "any"
 
 
 def _default_books() -> dict[str, BookProfile]:
     """`slow`: the weekly long-only book on the `daily` account (owner 2026-12-02). `fast`:
-    daily lists on the `main` account, shorts allowed (owner 2026-12-02)."""
+    daily lists on the `main` account, shorts allowed (owner 2026-12-02). `control`: the
+    mechanical comparison book (#3784): the top N of a recorded screen, equal weight, long
+    only, on its own `control` account token; it holds what the fast book may hold, minus
+    shorts, so the analyst's picks are compared with the screen's, not with a different risk."""
     return {
         "slow": BookProfile(account="daily", cadence="weekly", max_names=20, max_lists=26),
         "fast": BookProfile(
@@ -97,6 +102,18 @@ def _default_books() -> dict[str, BookProfile]:
             max_lists=130,
             subdir="fast",
             event_section=True,
+        ),
+        "control": BookProfile(
+            account="control",
+            cadence="daily",
+            max_names=20,
+            max_weight=0.05,
+            max_gross=1.0,
+            max_hold_sessions=5,
+            cost_bp=15.0,
+            max_lists=130,
+            subdir="control",
+            list_source="screen",
         ),
     }
 
@@ -125,6 +142,9 @@ class PicksConfig(BaseSettings):
     benchmarks: tuple[str, ...] = ("SPY", "QQQ")
     start_cash: float = Field(default=100_000.0, gt=0)
     cost_bp: float = Field(default=10.0, ge=0)
+    #: a screen is recorded only when the day's bars cover at least this share of the
+    #: previous session's names (a night whose ingest has not landed is not recorded)
+    screen_min_coverage: float = Field(default=0.9, gt=0, le=1)
     control_draws: int = Field(default=200, ge=0)
     control_seed: int = 0
     data_dir: str = "data/picks"
@@ -515,6 +535,33 @@ def _whole(value: float) -> float:
     return float(math.floor(value))
 
 
+_CAP_EPS = 1e-6
+
+
+def _check_short_cap(
+    positions: Mapping[str, float],
+    prices: Mapping[str, float],
+    orders: Sequence[PlannedOrder],
+    cap_value: float,
+) -> None:
+    """Every short's held value after the orders is within `max_short_weight` of equity
+    (the strategy path's `max_short_weight` rule, on held value, not list weight)."""
+    after = dict(positions)
+    for o in orders:
+        r = o.request
+        if r.quantity is not None:
+            after[r.symbol] = after.get(r.symbol, 0.0) + (
+                r.quantity if r.side is Side.BUY else -r.quantity
+            )
+    for sym, qty in sorted(after.items()):
+        held = -qty * prices[sym]
+        if qty < 0 and held > cap_value + _CAP_EPS:
+            raise ValueError(
+                f"max_short_weight: {sym} held short {held:.2f} after the orders "
+                f"over the cap {cap_value:.2f}"
+            )
+
+
 def plan_orders(
     picks: PickList,
     positions: Mapping[str, float],
@@ -534,7 +581,11 @@ def plan_orders(
     name in `aged` is closed whatever the list says. Deltas under `risk.min_order_notional`
     are left. Raises ValueError if buys and covers exceed cash plus the long sells' proceeds
     (short proceeds are not counted), or more than `max_orders_per_run`."""
-    target = {p.ticker: p.weight * equity for p in picks.picks if p.ticker not in aged}
+    cap_value = risk.max_short_weight * equity
+    # a short is held to the cap in value, whatever tolerance the list check allowed
+    target = {
+        p.ticker: max(p.weight * equity, -cap_value) for p in picks.picks if p.ticker not in aged
+    }
     floor = risk.min_order_notional
     closes: list[PlannedOrder] = []
     opens: list[PlannedOrder] = []
@@ -578,6 +629,13 @@ def plan_orders(
                     closes.append(
                         order(Side.BUY, sym, PositionIntent.BUY_TO_CLOSE, "cover", qty=-qty)
                     )
+            elif have > cap_value + _CAP_EPS:
+                # over the cap now (the price rose): cover down to the target, rounding the
+                # cover up so the held value after the order is within the cap, and not
+                # held back by the order floor
+                n = min(-qty, float(math.ceil(round((have - want) / price, 9))))
+                spend += n * price
+                closes.append(order(Side.BUY, sym, PositionIntent.BUY_TO_CLOSE, "cover", qty=n))
             elif have - want >= floor and (n := _whole((have - want) / price)) >= 1:
                 spend += n * price
                 closes.append(order(Side.BUY, sym, PositionIntent.BUY_TO_CLOSE, "cover", qty=n))
@@ -594,6 +652,7 @@ def plan_orders(
         notional = float(Decimal(repr(delta)).quantize(Decimal("0.01"), rounding=ROUND_DOWN))
         spend += notional
         opens.append(order(Side.BUY, sym, PositionIntent.BUY_TO_OPEN, "buy", notional=notional))
+    _check_short_cap(positions, prices, closes + opens, cap_value)
     if any(o.note == "short" for o in opens) and equity < risk.min_short_equity:
         raise ValueError(f"equity {equity:.2f} under min_short_equity {risk.min_short_equity}")
     if spend > cash + proceeds:

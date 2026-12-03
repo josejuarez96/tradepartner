@@ -18,7 +18,7 @@ Retry policy (#554, research #572 pitfalls P1/P2/P10), decided in one
 place, `_RetryPolicy`, which every request consults: `_execute_with_retry`
 (`_get`, `fsn_validators`'s `HEAD`) and `_stream_to_with_headers`'s
 streamed `GET`, each attempt and retry still behind `_RateLimiter`:
-- **`429`/`503`, and a transport error** (a dropped connection, a timeout,
+- **`429`/`500`/`502`/`503`/`504`, and a transport error** (a dropped connection, a timeout,
   or any other `httpx.TransportError`): capped exponential backoff,
   `edgar.retry_backoff_seconds * 2 ** attempt` up to
   `edgar.retry_backoff_cap_seconds`, up to `edgar.retry_max_attempts` tries
@@ -95,7 +95,7 @@ from tradepartner.config import Settings, get_settings
 
 #: `429`/`503`: SEC's standard "back off" statuses, retried with capped
 #: exponential backoff (see module docstring).
-_TRANSIENT_STATUS_CODES = frozenset({429, 503})
+_TRANSIENT_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 #: SEC's rate-limit block, which it also signals with a plain `403`: waited
 #: out once (`edgar.rate_limit_wait_seconds`), never retried a second time.
 _RATE_LIMIT_STATUS_CODE = 403

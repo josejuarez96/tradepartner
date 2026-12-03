@@ -19,6 +19,7 @@ from tradepartner.adapters.broker import (
 )
 from tradepartner.calendar import next_session, previous_session, session_close, session_open
 from tradepartner.config import RiskConfig, Settings
+from tradepartner.discovery import screens
 from tradepartner.execution.lock import LockHeld, run_lock
 from tradepartner.execution.wrapper import SuppliedOrderError, submit_supplied_orders
 from tradepartner.picks import guard, reconcile, record
@@ -438,6 +439,11 @@ def _run(
         picks = parse_pick_file(file.read_text(encoding="utf-8"))
     except (OSError, ValueError) as err:
         raise _fail(f"bad pick file: {err}") from None
+    if prof.list_source == "screen":
+        try:
+            screens.verify_control_list(picks, s.store.path, cfg, risk)
+        except (screens.ScreenError, record.RecordError) as err:
+            raise _fail(f"bad pick file: {err}") from None
     try:
         session = next_session(picks.list_date)
         closed = session_close(picks.list_date)
@@ -472,6 +478,10 @@ def _run(
         picks, facts, cfg, risk, order_session=session, sectors=sectors, aged=aged,
         positions=positions,
     )  # fmt: skip
+    if prof.list_source == "screen":
+        # verified above as the recorded screen list: a night with no hit is a real, empty
+        # list, and the book sells what it holds (any other book's empty list stays refused)
+        problems = [x for x in problems if x != "empty list"]
     if problems:
         raise Refused(*[f"refused: {line}" for line in problems])
     held = _held_prices(s, positions, now)
@@ -889,15 +899,19 @@ def send_orders(
             f"  would {o.note} {o.request.symbol} {size(o.request)} [{o.request.client_order_id}]"
             for o in orders
         ]
+    if run_id is None:
+        # every real send belongs to a `run_picks` run that passed the guard (#3794)
+        raise Refused("refused: a real send needs a guarded run (no run id); nothing sent")
+    if not guard.run_is_open(guard.rows(directory, book or book_id), run_id):
+        # the id must be a run `run_picks` started and has not ended (#3794, Greptile)
+        raise Refused(f"refused: run {run_id} is not an open guarded run; nothing sent")
     requests = [o.request for o in orders]
 
     def before(r: OrderRequest) -> None:
         # the clock is read again before every real send: a slow run must not cross the open
         if clock is not None and stop_at is not None and clock() >= stop_at:
             raise Refused("the session opened mid-batch; the remaining orders were not sent")
-        if run_id is not None and guard.engaged_apart_from(
-            guard.rows(directory, book or book_id), run_id
-        ):
+        if guard.engaged_apart_from(guard.rows(directory, book or book_id), run_id):
             # `picks stop` writes without the run lock: re-read the switch before every send
             raise Refused("the kill switch was engaged mid-run; the remaining orders were not sent")
         reconcile.note_sent(directory, book or book_id, r, now)
