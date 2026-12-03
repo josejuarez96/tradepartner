@@ -141,8 +141,9 @@ def live_settings() -> Settings:
 
 
 def live_store_path(live: Settings | None = None) -> Path:
-    """The live store (`live_settings`' `store.path`), resolved under `PROJECT_ROOT`."""
-    path = Path((live or live_settings()).store.path)
+    """The live store (`live_settings`' `store.path`), with a leading `~` expanded
+    and a relative path resolved under `PROJECT_ROOT`."""
+    path = Path((live or live_settings()).store.path).expanduser()
     return (path if path.is_absolute() else PROJECT_ROOT / path).resolve()
 
 
