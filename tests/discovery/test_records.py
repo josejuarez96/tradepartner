@@ -158,3 +158,17 @@ def test_record_campaign_cli(tmp_path: Path) -> None:
     assert "f-1" in out and "campaign" in out and "target=business" in out
     line = json.loads((tmp_path / "data" / "discovery" / "findings.jsonl").read_text())
     assert line["era_signs"] == [1, -1]
+
+
+def test_a_campaign_finding_cannot_be_promoted(tmp_path: Path) -> None:
+    folder = tmp_path / "c"
+    folder.mkdir()
+    (folder / "LOOKLOG.txt").write_text("x")
+    p = tmp_path / "findings.jsonl"
+    record_campaign(
+        p, known_at=T, folder=folder, question_id="c", statement="s", kind="effect",
+        target="return", window=("a", "b"), effect=0.1, t=9.0, n_events=1, n_independent=1,
+        era_signs=[], looks_in_question=1, looks_total=1,
+    )  # fmt: skip
+    with pytest.raises(RecordError, match="campaign"):
+        append_status(p, "f-1", "promote", "x", T)

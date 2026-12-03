@@ -73,3 +73,23 @@ def test_discovery_findings_lists_status(tmp_path: Path) -> None:
     )
     assert out.exit_code == 0, out.output
     assert out.output.startswith("1 finding(s); chain verified") and "f-1" in out.output
+
+
+def test_broken_register_costs_no_look_and_a_missing_finding_is_backfilled(
+    tmp_path: Path,
+) -> None:
+    db = _file_store(tmp_path)
+    s = _settings(path=str(db))
+    q = tmp_path / "q.toml"
+    q.write_text(REG + _q(BELOW, ALL_OTHER))
+    run_file(q, s, NOW, None)
+    path = findings_path(db)
+    good = path.read_text()
+    path.write_text(good.replace("did not", "did"))
+    before = len(read_log(log_path(db)))
+    with pytest.raises(Exception, match="chain"):
+        run_file(q, s, NOW, 5.0)
+    assert len(read_log(log_path(db))) == before  # no plan row was spent
+    path.unlink()  # the look is answered, its finding is missing
+    run_file(q, s, NOW, 5.0)
+    assert [r["look_ids"] for r in verified_rows(path)] == [["look-1"], ["look-2"]]

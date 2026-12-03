@@ -162,7 +162,13 @@ def append_status(
     """Append a `promote` (lead to screen) or `retire` event; an invalid move is refused."""
     if event not in ("promote", "retire") or not reason.strip():
         raise RecordError("a status event is promote or retire, with a reason")
-    now = derive_status(verified_rows(path), finding_id)
+    rows = verified_rows(path)
+    now = derive_status(rows, finding_id)
+    if (
+        event == "promote"
+        and next(r for r in rows if r.get("id") == finding_id)["engine"] != "explore"
+    ):
+        raise RecordError("a campaign finding cannot be promoted: it did not pass the code's rule")
     allowed = {"promote": ("lead",), "retire": ("lead", "screen")}[event]
     if now not in allowed:
         raise RecordError(f"cannot {event} {finding_id}: it is {now}")
@@ -197,7 +203,7 @@ def finding_from_look(
     def strength(h: dict[str, object]) -> float:
         t = h["same_date_t"]
         if not isinstance(t, int | float) or math.isnan(t):
-            return math.inf
+            return 0.0  # no t is the weakest horizon, never the strongest
         return abs(t)
 
     weak = min(heads, key=strength) if heads else {}
@@ -218,7 +224,7 @@ def finding_from_look(
         f"t {weak.get('same_date_t')}, {weak.get('independent')} independent events; {verdict}"
     )
     return {
-        "known_at": result["at"],
+        "known_at": datetime.fromisoformat(str(result["at"])).astimezone(UTC).isoformat(),
         "question_id": plan["question_id"],
         "look_ids": [plan["look_id"]],
         "kind": "effect" if passed else "null",
