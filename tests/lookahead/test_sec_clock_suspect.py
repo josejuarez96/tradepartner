@@ -4,7 +4,6 @@ from datetime import UTC, date, datetime, timedelta
 
 import duckdb
 
-from tradepartner.calendar import session_close
 from tradepartner.config import EventsConfig, Settings
 from tradepartner.store import asof, schema
 from tradepartner.store.sec_clock import effective_known_at
@@ -36,18 +35,20 @@ def _store(accepted: datetime, filed: date, accession: str = "a1") -> duckdb.Duc
 
 
 def test_effective_known_at_rules() -> None:
-    close = session_close(FILED)
+    close = datetime(2026, 10, 29, 2, 0, tzinfo=UTC)  # 22:00 New York (EDT) on FILED
     assert effective_known_at(SUSPECT_AT, FILED) == close
     assert effective_known_at(SUSPECT_AT, date(2026, 10, 27)) == SUSPECT_AT  # not suspect
     late = datetime(2026, 10, 29, 3, 0, tzinfo=UTC)  # 23:00 NY on 10-28, dated 10-27: late
     assert effective_known_at(late, date(2026, 10, 27)) == late  # close of 10-27 is earlier
     sat = date(2026, 10, 31)  # a filing date that is not a session: next session's close
-    assert effective_known_at(SUSPECT_AT, sat) == session_close(date(2026, 11, 2))
+    assert effective_known_at(SUSPECT_AT, sat) == datetime(
+        2026, 11, 3, 3, 0, tzinfo=UTC
+    )  # 22:00 EST
 
 
 def test_suspect_rows_invisible_before_filing_date_close() -> None:
     conn = _store(SUSPECT_AT, FILED)
-    close = session_close(FILED)
+    close = datetime(2026, 10, 29, 2, 0, tzinfo=UTC)  # 22:00 New York (EDT) on FILED
     before = close - timedelta(minutes=1)
     for t in (SUSPECT_AT, before):
         assert asof.sec_filing_events_as_of(conn, t, ["4"], settings=SETTINGS).is_empty()

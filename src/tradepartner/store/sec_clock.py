@@ -9,10 +9,10 @@ rewritten. Pure functions, no I/O; `health` and the EDGAR adapter import from he
 
 from __future__ import annotations
 
-from datetime import date, datetime, time
+from datetime import UTC, date, datetime, time
 from zoneinfo import ZoneInfo
 
-from tradepartner.calendar import is_session, next_session, session_close
+from tradepartner.calendar import is_session, next_session
 from tradepartner.timeutil import ensure_tz_aware_utc
 
 #: EDGAR's filing-date rule: a submission accepted on a business day after
@@ -20,6 +20,8 @@ from tradepartner.timeutil import ensure_tz_aware_utc
 #: (#1358, "The clock"; T164's count found the cutoff holds for 8-Ks). A
 #: rule of the source, not a tunable threshold.
 EDGAR_FILING_DATE_CUTOFF = time(17, 30)
+#: The last moment EDGAR accepts a filing carrying the same day's filing date.
+EDGAR_LAST_ACCEPTANCE = time(22, 0)
 _NEW_YORK = ZoneInfo("America/New_York")
 
 
@@ -39,10 +41,13 @@ def clock_suspect(accepted_at: datetime, filed: date) -> bool:
 
 def effective_known_at(accepted_at: datetime, filed: date) -> datetime:
     """When a filing's reads may first see it: `accepted_at`, and for a clock-suspect
-    stamp the later of `accepted_at` and the official close of the filing date (the
-    next session's close when the filing date is not a session). Tz-aware UTC."""
+    stamp the later of `accepted_at` and `EDGAR_LAST_ACCEPTANCE` (22:00 New York) on the
+    filing date, the last moment EDGAR accepts a filing dated that day (the next
+    session's when the filing date is not a session). The official close would be too
+    early: a filing dated that day can be accepted after it (quant-auditor, #3864)."""
     accepted = ensure_tz_aware_utc(accepted_at, field_name="accepted_at")
     if not clock_suspect(accepted, filed):
         return accepted
     day = filed if is_session(filed) else next_session(filed)
-    return max(accepted, session_close(day))
+    last = datetime.combine(day, EDGAR_LAST_ACCEPTANCE, tzinfo=_NEW_YORK).astimezone(UTC)
+    return max(accepted, last)

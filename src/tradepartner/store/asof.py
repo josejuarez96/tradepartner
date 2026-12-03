@@ -1556,8 +1556,9 @@ def _clock_suspect_overrides(
     Both ownership tables read their filing date from `sec_filing_events` (the Form 4
     transaction rows carry none; a Form 4 filing is keyed by its issuer, the subject).
     The SQL keeps only rows whose New York acceptance date differs from the filing date,
-    a handful in a store of millions, then `clock_suspect` decides. Stored rows are never
-    rewritten, and a Form 4 row with no `sec_filing_events` row is read at `accepted_at`.
+    which keeps every after-17:30 and weekend filing; `clock_suspect` then decides on each.
+    Stored rows are never rewritten, and a Form 4 row with no `sec_filing_events` row is
+    read at `accepted_at`.
     """
     rows = conn.execute(
         "SELECT accession, subject_cik, accepted_at, filed_date FROM sec_filing_events "
@@ -1567,7 +1568,7 @@ def _clock_suspect_overrides(
     for accession, subject, accepted, filed in rows:
         effective = effective_known_at(accepted, filed)
         if effective > ensure_tz_aware_utc(accepted, field_name="accepted_at"):
-            out[(accession, subject)] = effective
+            out[(accession, subject)] = max(effective, out.get((accession, subject), effective))
     return out
 
 
