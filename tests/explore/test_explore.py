@@ -812,3 +812,10 @@ def test_bad_era_config_is_refused() -> None:
         Settings(
             _env_file=None, explore={"max_looks_per_question": 2, "max_followups_per_question": 3}
         )
+
+
+def test_fingerprint_ignores_order_of_conditions_horizons_and_zero_cost() -> None:
+    a = parse_question(_q(BELOW + BIG_DROP, ALL_OTHER, horizons="5, 20"))
+    b = parse_question(_q(BIG_DROP + BELOW, ALL_OTHER, horizons="20, 5"))
+    assert a.fingerprint(None) == b.fingerprint(0.0)
+    assert a.fingerprint(None) != a.fingerprint(5.0)

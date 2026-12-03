@@ -62,7 +62,11 @@ class Question:
         """
         import hashlib
 
-        body = json.dumps({**self.params(), "cost_bp": cost_bp}, sort_keys=True)
+        p = self.params()
+        for key in ("event", "comparison_conditions"):  # AND sets: order is not a new look
+            p[key] = sorted(p[key], key=lambda c: json.dumps(c, sort_keys=True))
+        p["horizons"] = sorted(p["horizons"])
+        body = json.dumps({**p, "cost_bp": cost_bp or None}, sort_keys=True)  # 0bp is no cost
         return hashlib.sha256(body.encode()).hexdigest()
 
     def require_registration(self) -> None:
