@@ -19,9 +19,13 @@ from __future__ import annotations
 
 import random
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from itertools import pairwise
+
+#: Fixed passes sizing a rebalance against its own two-sided cost; each shrinks the error by
+#: the cost rate, so a few leave it far below a cent.
+_COST_PASSES = 4
 
 #: ticker -> session -> price
 Series = Mapping[str, Mapping[date, float]]
@@ -60,6 +64,8 @@ class Scored:
     delisted: dict[str, date]
     gross: dict[date, float]
     net: dict[date, float]
+    no_open: dict[str, int] = field(default_factory=dict)
+    min_cash: float = 0.0
 
 
 def simulate(
@@ -80,6 +86,8 @@ def simulate(
     gone: dict[str, date] = {}
     gross: dict[date, float] = {}
     net: dict[date, float] = {}
+    no_open: dict[str, int] = {}
+    min_cash = 0.0
     opens, closes = market.opens, market.closes
     started = False
     for day in days:
@@ -97,16 +105,34 @@ def simulate(
         if day in by_day:
             started = True
             wanted = by_day[day].weights
+            # a held name with no open cannot be traded: it is kept as it is and flagged,
+            # never sold or resized at a stale close
+            locked = {t for t in shares if day not in opens.get(t, {})}
+            for t in locked:
+                no_open[t] = no_open.get(t, 0) + 1
             px = {t: opens.get(t, {}).get(day, last.get(t, 0.0)) for t in set(shares) | set(wanted)}
             eq = cash + sum(q * px[t] for t, q in shares.items())
-            fit = eq * (1 - cost_bp / 1e4)  # leave room for the cost of the buys
-            new = {t: w * fit / px[t] for t, w in wanted.items() if px[t] > 0}
+            free = {t: w for t, w in wanted.items() if t not in locked}
+            fit = eq
+            new: dict[str, float] = {}
             traded = 0.0
+            kept = sum(abs(shares[t] * px[t]) for t in locked)  # a kept holding uses up its value
+            for _ in range(_COST_PASSES):  # size against the two-sided cost of the trade itself
+                want = {t: w * fit for t, w in free.items() if day in opens.get(t, {})}
+                room = max(fit - kept, 0.0)
+                gross_want = sum(abs(v) for v in want.values())
+                scale = min(1.0, room / gross_want) if gross_want > 0 else 1.0
+                new = {t: v * scale / px[t] for t, v in want.items()}
+                new.update({t: shares[t] for t in locked})
+                traded = sum(
+                    abs((new.get(t, 0.0) - shares.get(t, 0.0)) * px[t])
+                    for t in set(shares) | set(new)
+                )
+                fit = eq - traded * cost_bp / 1e4
             for t in set(shares) | set(new):
-                delta = (new.get(t, 0.0) - shares.get(t, 0.0)) * px[t]
-                traded += abs(delta)
-                cash -= delta
+                cash -= (new.get(t, 0.0) - shares.get(t, 0.0)) * px[t]
             cash -= traded * cost_bp / 1e4
+            min_cash = min(min_cash, cash)
             for t in new:
                 if t not in shares:
                     last[t] = px[t]
@@ -123,7 +149,7 @@ def simulate(
             if equity[day] > 0:
                 gross[day] = sum(abs(q * last.get(t, 0.0)) for t, q in shares.items()) / equity[day]
                 net[day] = value / equity[day]
-    return Scored(equity, turnover, carried, gone, gross, net)
+    return Scored(equity, turnover, carried, gone, gross, net, no_open, min_cash)
 
 
 def max_drawdown(values: Sequence[float]) -> float:

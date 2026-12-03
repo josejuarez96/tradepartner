@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -54,6 +55,7 @@ def stored_lists(directory: Path) -> list[PickList]:
                 picks,
                 str(row["model"]),
                 str(row["prompt_version"]),
+                datetime.fromisoformat(str(row["known_at"])),
             )
         )
     return out
@@ -71,7 +73,7 @@ def store_list(
     have = stored_lists(directory)
     for old in have:
         if old.list_date == picks.list_date:
-            if old == picks:
+            if replace(old, known_at=None) == replace(picks, known_at=None):
                 return False
             raise RecordError(f"a list for {picks.list_date} is stored; lists are not edited")
     week = picks.list_date.isocalendar()[:2]

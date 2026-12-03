@@ -667,7 +667,9 @@ def test_ingest_session_halts_when_check_failures_raises(tmp_path: Path) -> None
         Settings(
             _env_file=None,
             store={"path": str(tmp_path / "store.duckdb"), "lock_retry_seconds": 1},
-            edgar=settings.edgar.model_dump(exclude={"requests_per_second"}),
+            # #3550: a filing rule fences by default; this test is the refusal (fence off).
+            edgar=settings.edgar.model_dump(exclude={"requests_per_second"})
+            | {"fence_failed_filings": False},
             sec_edgar_user_agent=settings.sec_edgar_user_agent,
         )
     )
@@ -832,3 +834,83 @@ def test_an_accession_that_now_succeeds_is_pruned(tmp_path: Path) -> None:
     source.record_failures()
     entries = json.loads(path.read_text())["entries"]
     assert APPLE_ACCESSION not in entries and "OTHER" in entries
+
+
+# --- #3550: the reasons `check_failures` raises, split by who may excuse them ---
+
+
+def _fsn_failures(source: EdgarFilingSource) -> None:
+    source._save_fsn_manifest(
+        "2025_10",
+        {
+            "version": FSN_VERSION,
+            "period": "2025_10",
+            "content_hash": "x",
+            "validators": {},
+            "accessions_extracted": [],
+            "accessions_served": [f"served-{n}" for n in range(5)],
+            "incomplete_listings": 0,
+            "accessions_failed": [
+                {"accession": f"failed-{n}", "error_class": "ValueError", "base_form": "10-K"}
+                for n in range(5)
+            ],
+            "committed": False,
+        },
+    )
+
+
+def _filename_failures(source: EdgarFilingSource) -> None:
+    source._filename_ciks_asked = {f"{n:010d}" for n in range(4)}
+    source.filename_fetch_failed_ciks = {f"{n:010d}": "503" for n in range(4)}
+
+
+def _per_document_failures(source: EdgarFilingSource) -> None:
+    names = [f"000032019326-000{n:03d}" for n in range(5)]
+    source._pending_failures = {name: ("ValueError", "10-K", "x") for name in names}
+    source._per_document_attempted = set(names)
+
+
+def _cross_day_failures(source: EdgarFilingSource) -> None:
+    source._failed_filings_cache = {
+        f"a-{n}": {
+            "error_class": "ValueError",
+            "base_form": "10-Q",
+            "message_hash": "h",
+            "count": 1,
+            "last_counted_day": "2026-06-01",
+            "accepted": False,
+        }
+        for n in range(5)
+    }
+
+
+@pytest.mark.parametrize(
+    ("drive", "outage", "match"),
+    [
+        (_filename_failures, True, "filename fetch incomplete"),
+        (_fsn_failures, True, "FSN extraction"),
+        (_per_document_failures, False, "per-document"),
+        (_cross_day_failures, False, "ValueError/10-Q: 5 accessions across days"),
+    ],
+)
+def test_outage_and_filing_reasons_partition_what_check_failures_raises(
+    tmp_path: Path, drive: object, outage: bool, match: str
+) -> None:
+    source = _bare_source(tmp_path)
+    drive(source)  # type: ignore[operator]
+    own, other = (
+        (source.outage_reasons(), source.filing_reasons())
+        if outage
+        else (source.filing_reasons(), source.outage_reasons())
+    )
+    assert any(match in reason for reason in own)
+    assert other == []
+    with pytest.raises(FilingFailuresError) as raised:
+        source.check_failures()
+    assert all(reason in str(raised.value) for reason in own)
+
+
+def test_no_reasons_when_nothing_fails(tmp_path: Path) -> None:
+    source = _bare_source(tmp_path)
+    assert source.outage_reasons() == [] and source.filing_reasons() == []
+    source.check_failures()

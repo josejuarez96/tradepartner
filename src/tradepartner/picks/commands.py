@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import statistics
 from collections.abc import Callable, Mapping
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import duckdb
@@ -12,12 +12,13 @@ import duckdb
 from tradepartner.adapters.alpaca_prices import alpaca_symbol
 from tradepartner.adapters.broker import Broker, OrderRequest
 from tradepartner.calendar import next_session, previous_session, session_close, session_open
-from tradepartner.config import RiskConfig, Settings
+from tradepartner.config import Settings
 from tradepartner.execution.lock import LockHeld, run_lock
 from tradepartner.execution.wrapper import SuppliedOrderError, submit_supplied_orders
 from tradepartner.picks import record
 from tradepartner.picks.rules import (
     Facts,
+    PickList,
     PicksConfig,
     PlannedOrder,
     Refused,
@@ -182,7 +183,8 @@ def _run(
     out: Callable[[str], None],
     cfg: PicksConfig,
 ) -> None:
-    s, risk, now = settings(), RiskConfig(), clock()
+    s, now = settings(), clock()
+    risk = s.risk
     prof = cfg.profile
     directory = picks_dir(s, cfg)
     try:
@@ -232,6 +234,18 @@ def _run(
         raise Refused(*[f"refused: {line}" for line in stale])
     prices = {sym: p for sym, (_, p) in held.items()}
     prices.update({t: f.close for t, f in facts.items() if f.close is not None})
+    with duckdb.connect(s.store.path, read_only=True) as conn:
+        factors = split_factors(conn, sorted(prices), picks.list_date, session, now)
+    # whether the broker has applied a split yet is unknowable here: such a list is refused
+    splitting = sorted(t for t, f in factors.items() if f != 1.0)
+    if splitting:
+        raise Refused(
+            *[
+                f"refused: {t}: a split takes effect by the entry session; drop the name or "
+                "run after it is applied and the store knows it"
+                for t in splitting
+            ]
+        )
     account = b.account()
     prior = [x for x in record.stored_lists(directory) if x.list_date < picks.list_date]
     aged = aged_out(prior, picks, session, prof.max_hold_sessions)
@@ -275,6 +289,8 @@ def _run(
         max_orders=risk.max_orders_per_run,
         quantity_decimals=s.alpaca.quantity_decimals or 0,
         allow_short=prof.allow_short,
+        clock=clock,
+        stop_at=opens_at,
     )
     for line in sent_lines:
         out(line)
@@ -304,16 +320,14 @@ def report_picks(
     ]
     with duckdb.connect(s.store.path, read_only=True) as conn:
         names = {t for rb in plan for t in rb.weights} | set(cfg.benchmarks)
-        market = load_series(conn, sorted(names), plan[0].session, now)
+        market = load_series(
+            conn, sorted(names), plan[0].session, now, resolve_on=first_sessions(plan)
+        )
         days = sorted(set().union(*(set(v) for v in market.closes.values())))
         days = [d for d in days if d >= plan[0].session]
         if not days:
             raise _fail("no stored closes from the first entry session; ingest first")
-        universes = (
-            {rb.session: eligible(conn, previous_session(rb.session), now, cfg) for rb in plan}
-            if cfg.control_draws
-            else {}
-        )
+        universes = control_universes(conn, lists, plan, cfg) if cfg.control_draws else {}
         short_universes: dict[date, list[str]] | None = None
         if universes and prof.allow_short:
             short_universes = {}
@@ -327,7 +341,7 @@ def report_picks(
         paths = draw_paths(plan, universes, cfg.control_draws, cfg.control_seed, short_universes)
         extra = sorted({t for path in paths for rb in path for t in rb.weights} - names)
         if extra:
-            more = load_series(conn, extra, plan[0].session, now)
+            more = load_series(conn, extra, plan[0].session, now, resolve_on=first_sessions(*paths))
             market = Market(
                 {**market.opens, **more.opens},
                 {**market.closes, **more.closes},
@@ -348,6 +362,8 @@ def report_picks(
         f"models: {sorted({x.model for x in lists})}"
     )
     out(_line("book", result.equity, cfg.start_cash))
+    if result.min_cash < -1e-6:
+        out(f"  flag: cash went negative (lowest {result.min_cash:,.2f})")
     if prof.allow_short:
         out(
             "  note: borrow fees and the short-proceeds rebate are not scored: shorts are limited "
@@ -359,6 +375,8 @@ def report_picks(
             f"exposure: gross mean {sum(g) / len(g):.2f} max {max(g):.2f} last {g[-1]:.2f}; "
             f"net mean {sum(n) / len(n):+.2f} min {min(n):+.2f} max {max(n):+.2f} last {n[-1]:+.2f}"
         )
+    for t, c in sorted(result.no_open.items()):
+        out(f"  flag: {t} had no open at {c} rebalance(s); the holding was kept, not traded")
     for t, c in sorted(result.carried.items()):
         out(f"  flag: {t} had no price on {c} day(s); carried at its last close")
     for t, d in sorted(result.delisted.items()):
@@ -385,8 +403,53 @@ def report_picks(
         out(f"random control ({len(paths)} paths, seed {cfg.control_seed}): book beats {pct:.0%}")
 
 
+def split_factors(
+    conn: duckdb.DuckDBPyConnection, tickers: list[str], after: date, upto: date, now: datetime
+) -> dict[str, float]:
+    """Per ticker the product of the split ratios with an ex-date after `after` up to and
+    including `upto`, known at `now`: how many new shares one old share became."""
+    out: dict[str, float] = {}
+    for t in tickers:
+        for sid in resolve_ids(conn, t, upto, now):
+            factor = 1.0
+            for r in live_actions_as_of(conn, now, [sid]).iter_rows(named=True):
+                if r["action_type"] == "split" and after < r["ex_date"] <= upto:
+                    factor *= r["ratio_or_amount"]
+            out[t] = factor
+    return out
+
+
+def control_universes(
+    conn: duckdb.DuckDBPyConnection,
+    lists: list[PickList],
+    plan: list[Rebalance],
+    cfg: PicksConfig,
+) -> dict[date, list[str]]:
+    """Each week's control universe as of that list's own recorded decision time, so a fact
+    learned later never changes an earlier draw."""
+    out: dict[date, list[str]] = {}
+    for x, rb in zip(lists, plan, strict=True):
+        known = x.known_at or datetime.max.replace(tzinfo=UTC)
+        out[rb.session] = eligible(conn, previous_session(rb.session), known, cfg)
+    return out
+
+
+def first_sessions(*plans: list[Rebalance]) -> dict[str, date]:
+    """The first rebalance session each name appears in, over every plan given."""
+    out: dict[str, date] = {}
+    for plan in plans:
+        for rb in plan:
+            for t in rb.weights:
+                out[t] = min(out.get(t, rb.session), rb.session)
+    return out
+
+
 def load_series(
-    conn: duckdb.DuckDBPyConnection, tickers: list[str], since: date, now: datetime
+    conn: duckdb.DuckDBPyConnection,
+    tickers: list[str],
+    since: date,
+    now: datetime,
+    resolve_on: Mapping[str, date] | None = None,
 ) -> Market:
     """Raw opens and closes, cash dividends, splits and delistings per ticker from `since`,
     as known at `now`. A ticker with several listings uses the one with the newest bar."""
@@ -397,7 +460,7 @@ def load_series(
     delisted: dict[str, tuple[date, bool]] = {}
     for t in tickers:
         best: tuple[date, str] | None = None
-        for sid in resolve_ids(conn, t, since, now):
+        for sid in resolve_ids(conn, t, (resolve_on or {}).get(t, since), now):
             row = conn.execute(
                 "SELECT max(session) FROM prices_daily WHERE security_id = ? AND known_at <= ?",
                 [sid, now],
@@ -502,6 +565,8 @@ def send_orders(
     max_orders: int,
     quantity_decimals: int = 0,
     allow_short: bool = False,
+    clock: Callable[[], datetime] | None = None,
+    stop_at: datetime | None = None,
 ) -> list[str]:
     """Send each order once through the execution wrapper's supplied-order entry point (a
     repeated client order id is never sent again); with `dry_run` only describe them.
@@ -517,6 +582,13 @@ def send_orders(
             for o in orders
         ]
     requests = [o.request for o in orders]
+
+    def before(r: OrderRequest) -> None:
+        # the clock is read again before every real send: a slow run must not cross the open
+        if clock is not None and stop_at is not None and clock() >= stop_at:
+            raise Refused("the session opened mid-batch; the remaining orders were not sent")
+        record.note_opened(directory, book_id, r.symbol, now)
+
     try:
         sent = submit_supplied_orders(
             b,
@@ -527,7 +599,7 @@ def send_orders(
             allow_short=allow_short,
             # remembered just before each real send, so a crash cannot lose it and a
             # refused batch marks nothing
-            before_submit=lambda r: record.note_opened(directory, book_id, r.symbol, now),
+            before_submit=before,
         )
     except SuppliedOrderError as err:
         raise Refused(f"refused: {err}") from None

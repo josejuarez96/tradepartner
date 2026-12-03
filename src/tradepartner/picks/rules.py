@@ -14,7 +14,7 @@ import os
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from decimal import ROUND_DOWN, Decimal
 from typing import Any, Literal
 
@@ -216,6 +216,7 @@ class PickList:
     picks: tuple[Pick, ...]
     model: str = ""
     prompt_version: str = ""
+    known_at: datetime | None = None
 
 
 def parse_pick_file(text: str) -> PickList:
@@ -305,6 +306,8 @@ def validate(
                 out.append(f"{p.ticker}: not marked shortable and easy to borrow in the store")
             if not (f.asset.shortable and f.asset.easy_to_borrow):
                 out.append(f"{p.ticker}: not shortable and easy to borrow at the broker")
+        elif not f.asset.fractionable and not short:
+            out.append(f"{p.ticker}: not fractionable (the book buys by notional)")
         if f is None or f.close is None or f.close_session is None:
             out.append(f"{p.ticker}: no price")
             continue
