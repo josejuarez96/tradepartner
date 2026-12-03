@@ -157,7 +157,7 @@ def _page_names(block: dict[str, Any]) -> list[str]:
     """The older-page names of a `filings` block; a malformed `files` list is a clean refusal."""
     files = block.get("files", [])
     try:
-        return [str(page["name"]) for page in files][:MAX_OLDER_PAGES]
+        return [str(page["name"]) for page in files[:MAX_OLDER_PAGES]]
     except (KeyError, TypeError) as exc:
         raise ResearchToolError(
             f"EDGAR returned a malformed submissions page (files, {type(exc).__name__})"

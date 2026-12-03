@@ -450,3 +450,25 @@ def test_older_page_walk_stops_at_the_cap(
     assert out.exit_code == 1
     assert len(fetched) == cap
     assert fetched == [p["name"] for p in pages[:cap]]
+
+
+def test_a_malformed_entry_beyond_the_cap_does_not_block_a_hit_on_page_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cap = tools.MAX_OLDER_PAGES
+    pages: list[dict[str, str]] = [
+        {"name": f"CIK0000320193-submissions-{i:03d}.json"} for i in range(1, cap + 1)
+    ]
+    pages.append({"nom": "no name key"})
+    paged = {"filings": {"recent": SUBMISSIONS["filings"]["recent"], "files": pages}}
+    older = {
+        "form": ["10-K"],
+        "filingDate": ["2015-11-01"],
+        "acceptanceDateTime": ["2015-11-01T16:30:42.000Z"],
+        "accessionNumber": ["0000320193-15-000001"],
+        "primaryDocument": ["old.htm"],
+    }
+    monkeypatch.setattr(edgar_raw, "submissions_status", lambda *a, **k: (200, paged))
+    monkeypatch.setattr(edgar_raw, "submissions_page", lambda name, **k: older)
+    out = run("filing", "--accession", "0000320193-15-000001")
+    assert out.exit_code == 0 and "2015-11-01" in out.output
