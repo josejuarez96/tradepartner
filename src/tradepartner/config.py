@@ -33,11 +33,13 @@ explicitly, e.g. for an alternate environment or a test fixture.
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
 from collections.abc import Callable
 from datetime import date
+from functools import cache
 from pathlib import Path
 from typing import Any, Literal, get_args
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -55,7 +57,7 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, DotEnvSettingsSource, SettingsConfigDict
 
 from tradepartner.config_backtest import _HYPOTHESIS_FAMILIES as _HYPOTHESIS_FAMILIES
 from tradepartner.config_backtest import ENGINE_FAMILIES as ENGINE_FAMILIES
@@ -66,6 +68,7 @@ from tradepartner.config_backtest import BacktestConfig as BacktestConfig
 from tradepartner.config_backtest import Cadence as Cadence
 from tradepartner.config_backtest import CombinedConfig as CombinedConfig
 from tradepartner.config_backtest import CostsConfig as CostsConfig
+from tradepartner.config_backtest import DelistingFailureReturn
 from tradepartner.config_backtest import FamilySpec as FamilySpec
 from tradepartner.config_backtest import FilingDelayConfig as FilingDelayConfig
 from tradepartner.config_backtest import HoldoutConfig as HoldoutConfig
@@ -248,6 +251,9 @@ class AlpacaConfig(BaseModel):
     # claim 2b, S1). `alpaca_raw.daily_bars` caps a SIP request's end at now minus this;
     # 0 turns the cap off (a paid SIP subscription).
     sip_delay_minutes: int = Field(default=15, ge=0)
+    #: #3622: seconds per HTTP request of the bars, corporate-actions and assets clients
+    #: (alpaca-py sends none, so a stalled socket would hang the ingest forever).
+    data_request_timeout_seconds: float = Field(default=30.0, gt=0)
     #: #1572 (from #1550): how many XNYS sessions a daily ingest run may fetch that the
     #: store lacks before its expected session, so a day a failed run left out is caught
     #: up by the next one instead of leaving a `prices_daily` hole that empties the
@@ -895,6 +901,10 @@ class PaperConfig(BaseModel):
     `min_free_disk_gb` (#1758) is the free space, in GB, the store's disk must have
     for a run to start; below it the run refuses before any broker call, with a
     `run_failed` alert and no kill switch. 0 turns the check off. Run-time, not frozen.
+    `run_lock_retry_seconds` (#3640) is how long `execution.lock.run_lock` keeps trying
+    a refused run lock, every `run_lock_poll_seconds`: the wait covers a reader's
+    `is_held` probe, which holds a shared lock for an instant; 0 restores the
+    refuse-at-once rule. Both run-time, not frozen.
     """
 
     model_config = _PHASE3_MODEL_CONFIG
@@ -924,6 +934,8 @@ class PaperConfig(BaseModel):
     min_universe_names: int = Field(default=1, ge=1)
     max_universe_drop_fraction: float = Field(default=0.5, ge=0, le=1)
     min_free_disk_gb: float = Field(default=5.0, ge=0)
+    run_lock_retry_seconds: float = Field(default=0.25, ge=0)
+    run_lock_poll_seconds: float = Field(default=0.05, gt=0)
     #: `paper status` reads the slippage line over only the newest
     #: `status_slippage_sessions` order sessions of the window (#1741): the line is
     #: a diagnostic, and one `prices_as_of` read per session would otherwise grow
@@ -1277,6 +1289,92 @@ def check_cache_relative_path(value: str, key: str) -> str:
     return value
 
 
+_DEPRECATED_EXPLORE_KEYS: dict[str, str] = {
+    "pass_min_abs_t": "use explore.promote_min_abs_t",
+    "pass_min_independent": "use explore.promote_min_independent",
+    "max_looks_per_question": "looks per question are counted and printed, never capped",
+    "max_followups_per_question": "follow-ups per question are counted and printed, never capped",
+}
+
+
+_WARNED_EXPLORE_KEYS: set[str] = set()
+
+
+class ExploreConfig(_ClosedConfig):
+    """The discovery engine's event looks (#3784 PR 1; ADR-free, not frozen, part of no
+    hypothesis).
+
+    `fence_date` is the first day an explore read may NOT reach; the engine takes the
+    earlier of it and `MIN(hypotheses.holdout_start)` and refuses when neither exists
+    (`None` here turns the config fence off, leaving only a registered holdout).
+    `eras` are the inclusive date ranges whose same-date effects must share one sign.
+    Two tiers (#3784 amendment B): exploration has no bar. A look reports a cluster-robust
+    interval at `interval_level` and a label; `label_min_independent` is the independent
+    events per horizon below which it reads "too few independent events" (a printing
+    floor, not evidence). Promotion to a paper screen needs same-date |t| of at least
+    `promote_min_abs_t`, `promote_min_independent` independent events per horizon and the
+    same sign in more than `promote_min_era_share` of the eras. Looks per question and
+    follow-ups are counted and printed, never capped.
+    `explore log` calls a plan with no result `running` for `running_grace_minutes`
+    after its plan row, then `abandoned (no result)`.
+    `delisting_failure_return` is the frozen delisting policy version
+    (`config_backtest.DELISTING_POLICIES`) valuing an exit after a name's last bar: a
+    confirmed failure takes the version's shock for its exchange, a merger its
+    consideration, anything else the last close (`none` is the last close throughout).
+    `frame_insider_sessions` is how many sessions of Form 4 filings an event frame counts
+    back from each event's close and `frame_drop_fraction` the fall (from the entry open)
+    that sets an event frame's `drop_h*` flag (#3784 PR 8).
+    """
+
+    fence_date: date | None = date(2024, 1, 1)
+    eras: list[tuple[date, date]] = Field(
+        default_factory=lambda: [
+            (date(2016, 1, 1), date(2018, 12, 31)),
+            (date(2019, 1, 1), date(2021, 12, 31)),
+            (date(2022, 1, 1), date(2023, 12, 31)),
+        ]
+    )
+    interval_level: float = Field(default=0.90, gt=0, lt=1)
+    label_min_independent: int = Field(default=30, ge=1)
+    promote_min_abs_t: float = Field(default=2.0, gt=0)
+    promote_min_independent: int = Field(default=100, ge=1)
+    promote_min_era_share: float = Field(default=0.5, ge=0, lt=1)
+    running_grace_minutes: int = Field(default=60, ge=1)
+    late_bar_grace_sessions: int = Field(default=5, ge=0)
+    delisting_failure_return: DelistingFailureReturn = "failure_v1"
+    frame_insider_sessions: int = Field(default=63, ge=1, le=504)
+    frame_drop_fraction: float = Field(default=0.20, gt=0, lt=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_deprecated_keys(cls, data: object) -> object:
+        """Ignore the four keys the two tiers replaced, with one warning line each that
+        names the new key (never the value), so a leftover `EXPLORE__...` line in a `.env`
+        does not stop the app (#3791, #3852)."""
+        if not isinstance(data, dict):
+            return data
+        kept = {k: v for k, v in data.items() if k not in _DEPRECATED_EXPLORE_KEYS}
+        for old in sorted(set(data) - set(kept) - _WARNED_EXPLORE_KEYS):
+            _WARNED_EXPLORE_KEYS.add(old)  # one line per key per process, not per load
+            _log.warning(
+                "explore.%s is deprecated and ignored; %s (ignored)",
+                old,
+                _DEPRECATED_EXPLORE_KEYS[old],
+            )
+        return kept
+
+    @model_validator(mode="after")
+    def _eras_are_ordered(self) -> ExploreConfig:
+        prev: date | None = None
+        for lo, hi in self.eras:
+            if lo > hi or (prev is not None and lo <= prev):
+                raise ValueError("explore.eras must be ordered, non-overlapping date ranges")
+            prev = hi
+        if not self.eras:
+            raise ValueError("explore.eras needs at least one era")
+        return self
+
+
 class RawArchiveConfig(_ClosedConfig):
     """The local raw archive's disk floor (plan T345, #2744; ADR 0028, Upload and
     Disk; data-foundation spec amendment #2714 item 3).
@@ -1327,6 +1425,51 @@ class RawArchiveConfig(_ClosedConfig):
         if len(set(value)) != len(value):
             raise ValueError("raw_archive.migrate_extra_paths names a path twice")
         return value
+
+
+def _nested_paths(model: type[BaseModel], prefix: tuple[str, ...]) -> list[tuple[str, ...]]:
+    """Every dotted field path under `model`, as tuples, recursing through nested models."""
+    paths: list[tuple[str, ...]] = []
+    for name, field in model.model_fields.items():
+        path = (*prefix, name)
+        paths.append(path)
+        annotation = field.annotation
+        if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+            paths.extend(_nested_paths(annotation, path))
+    return paths
+
+
+_log = logging.getLogger(__name__)
+
+# The only settings whose misspelt env name warns instead of being refused (#3589,
+# #3790), keyed by the correct `__` form. A misspelt name in any other known section is
+# refused: silently ignoring it would leave a default in force that changes results or
+# state (`STORE_PATH` opened the default store; a misspelt `risk` limit, `COSTS_*` or
+# `ALPACA_HISTORICAL_FEED` keeps the default, and registrations freeze those values).
+# `ALPACA__PAPER` can never matter: `alpaca.paper` is forced True, so a leftover
+# `ALPACA_PAPER` line once stopped a production update for nothing. A name whose first
+# part is no section at all also warns.
+_WARN_ONLY_ENV_KEYS: frozenset[str] = frozenset({"ALPACA__PAPER"})
+
+
+@cache
+def _misspelt_key_forms() -> dict[str, str]:
+    """Map each upper-cased single-underscore spelling of a nested setting to its
+    correct `__` form (#3589): `RISK_MAX_GROSS_EXPOSURE` -> `RISK__MAX_GROSS_EXPOSURE`.
+
+    `Settings` ignores unknown env names, so such a typo would silently leave the
+    default in force (and `risk` is frozen into the paper window). A form equal to a
+    top-level field name is dropped: that name is legitimate.
+    """
+    top = {name.upper() for name in Settings.model_fields}
+    forms: dict[str, str] = {}
+    for path in _nested_paths(Settings, ()):
+        if len(path) < 2:
+            continue
+        wrong = "_".join(path).upper()
+        if wrong not in top:
+            forms[wrong] = "__".join(path).upper()
+    return forms
 
 
 class Settings(BaseSettings):
@@ -1388,6 +1531,8 @@ class Settings(BaseSettings):
     events: EventsConfig = Field(default_factory=EventsConfig)
     # T345 (#2744): the raw archive's write floor; not frozen, last so no section shifts.
     raw_archive: RawArchiveConfig = Field(default_factory=RawArchiveConfig)
+    # #3784 (engine PR 1): the explore looks' fence, eras and pass rule; last of the sections.
+    explore: ExploreConfig = Field(default_factory=ExploreConfig)
 
     alpaca_api_key: SecretStr | None = Field(default=None)
     alpaca_api_secret: SecretStr | None = Field(default=None)
@@ -1417,6 +1562,11 @@ class Settings(BaseSettings):
     # covers them. Env `ALERT_HEARTBEAT_URL_PAPER` / `ALERT_HEARTBEAT_URL_INGEST`.
     alert_heartbeat_url_paper: SecretStr | None = Field(default=None)
     alert_heartbeat_url_ingest: SecretStr | None = Field(default=None)
+    # The discovery engine's jobs (#3784 section 3): the nightly run, the desk run and the
+    # weekly note. A missing note ping is what the service alerts on.
+    alert_heartbeat_url_discovery: SecretStr | None = Field(default=None)
+    alert_heartbeat_url_desk: SecretStr | None = Field(default=None)
+    alert_heartbeat_url_note: SecretStr | None = Field(default=None)
     # Research labeling (docs/specs/research-labeling.md req 17): the vendor key, read
     # only by `research/models.py`, redacted by `secret_values`; with it absent the
     # real model client cannot be built (ADR 0013 point 3 (e)).
@@ -1461,6 +1611,55 @@ class Settings(BaseSettings):
         self._validate_check_only_symbols()
         # And again (T277): the kill wait needs `store` and `ui` together.
         self._validate_kill_wait()
+        # And again (#3589): a misspelt nested env name is otherwise ignored.
+        self._validate_no_misspelt_env_keys(kwargs.get("_env_file"))
+
+    @staticmethod
+    def _validate_no_misspelt_env_keys(env_file: Path | str | None) -> None:
+        """Warn about env names that misspell a nested setting (#3589, #3790); refuse
+        a misspelt setting outside `_WARN_ONLY_ENV_KEYS`. Names only, never values
+        (same reason as the notes above). `.env.example`-only names
+        (`ANTHROPIC_API_KEY`, ...) match no nested form and still load."""
+        forms = _misspelt_key_forms()
+        sections = sorted(name.upper() for name in Settings.model_fields)
+        problems: list[str] = []
+        warnings: list[str] = []
+
+        def note(message: str, correct: str | None) -> None:
+            refused = correct is not None and correct not in _WARN_ONLY_ENV_KEYS
+            (problems if refused else warnings).append(message)
+
+        for name in sorted(os.environ):
+            if name.upper() in forms:
+                correct = forms[name.upper()]
+                note(
+                    f"{name} in the process environment matches no setting; "
+                    f"did you mean {correct}?",
+                    correct,
+                )
+        if env_file is not None:
+            source = DotEnvSettingsSource(Settings, env_file=env_file, env_file_encoding="utf-8")
+            # A line with no `=` parses as a name with value None: it is not a
+            # setting, and its text may be a pasted secret, so it is never echoed.
+            # Only a plain identifier is ever named in the message.
+            for name in sorted(n.upper() for n, v in source.env_vars.items() if v is not None):
+                if name.startswith("_") or not re.fullmatch(r"[A-Z0-9_]+", name):
+                    continue
+                if name in forms:
+                    note(
+                        f"{name} in the env file matches no setting; did you mean {forms[name]}?",
+                        forms[name],
+                    )
+                elif "__" in name and name.split("__", 1)[0].lower() not in Settings.model_fields:
+                    note(
+                        f"{name} in the env file matches no setting; its first part must "
+                        f"be one of {', '.join(sections)}",
+                        None,
+                    )
+        for message in warnings:
+            _log.warning("%s (ignored)", message)
+        if problems:
+            raise ValueError("; ".join(problems))
 
     def _validate_kill_wait(self) -> None:
         """A set `ui.kill_wait_seconds` must exceed `paper kill`'s worst-case store

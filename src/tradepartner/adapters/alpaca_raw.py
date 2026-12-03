@@ -23,13 +23,21 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
+import requests
 from alpaca.data.enums import Adjustment, CorporateActionsType, DataFeed
 from alpaca.data.historical.corporate_actions import CorporateActionsClient
+from alpaca.data.historical.news import NewsClient
 from alpaca.data.historical.stock import StockHistoricalDataClient
-from alpaca.data.requests import CorporateActionsRequest, StockBarsRequest
+from alpaca.data.requests import (
+    CorporateActionsRequest,
+    NewsRequest,
+    StockBarsRequest,
+    StockLatestTradeRequest,
+)
 from alpaca.data.timeframe import TimeFrame
 from alpaca.trading.client import TradingClient
 from pydantic import SecretStr
+from requests.adapters import HTTPAdapter
 
 from tradepartner.config import Settings, get_settings
 
@@ -74,14 +82,51 @@ def _credentials(settings: Settings) -> tuple[str, str]:
     return api_key, api_secret
 
 
+#: The Alpaca statuses worth asking again: rate limit and the transient server
+#: errors. One definition for the order client's retry and the data adapter's
+#: transient test (#3631); it lives here so no data module imports the order client.
+RETRY_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+
+class TimeoutAdapter(HTTPAdapter):
+    """An `HTTPAdapter` that applies `timeout` to every request sent without one;
+    the SDK's session passes none, so without this a request could hang forever."""
+
+    def __init__(self, timeout: float) -> None:
+        super().__init__()
+        self.timeout = timeout
+
+    def send(self, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:  # type: ignore[override]
+        """Send with the configured timeout unless the caller set one."""
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = self.timeout
+        return super().send(request, **kwargs)
+
+
+def _with_timeout[
+    ClientT: (StockHistoricalDataClient, CorporateActionsClient, NewsClient, TradingClient)
+](client: ClientT, settings: Settings) -> ClientT:
+    """`client` with `alpaca.data_request_timeout_seconds` on every HTTPS request (#3622).
+
+    `_session` is a private SDK attribute, pinned by a test so an upgrade that
+    renames it fails loudly. The SDK's own retry (`_retry`) is left as it is.
+    """
+    client._session.mount("https://", TimeoutAdapter(settings.alpaca.data_request_timeout_seconds))
+    return client
+
+
 def _stock_data_client(settings: Settings) -> StockHistoricalDataClient:
     api_key, secret_key = _credentials(settings)
-    return StockHistoricalDataClient(api_key=api_key, secret_key=secret_key, raw_data=True)
+    return _with_timeout(
+        StockHistoricalDataClient(api_key=api_key, secret_key=secret_key, raw_data=True), settings
+    )
 
 
 def _corporate_actions_client(settings: Settings) -> CorporateActionsClient:
     api_key, secret_key = _credentials(settings)
-    return CorporateActionsClient(api_key=api_key, secret_key=secret_key, raw_data=True)
+    return _with_timeout(
+        CorporateActionsClient(api_key=api_key, secret_key=secret_key, raw_data=True), settings
+    )
 
 
 def _trading_client(settings: Settings) -> TradingClient:
@@ -89,7 +134,9 @@ def _trading_client(settings: Settings) -> TradingClient:
     # `paper=True` selects the paper-trading base URL for the *trading*
     # endpoints; the assets snapshot is account-agnostic reference data, so
     # this has no bearing on which market data is returned.
-    return TradingClient(api_key=api_key, secret_key=secret_key, raw_data=True, paper=True)
+    return _with_timeout(
+        TradingClient(api_key=api_key, secret_key=secret_key, raw_data=True, paper=True), settings
+    )
 
 
 def _symbol_batches(symbols: list[str], settings: Settings) -> list[list[str]]:
@@ -385,4 +432,41 @@ def assets_all(
         assets=raw,
         fetch_started_utc=started,
         fetch_finished_utc=finished,
+    )
+
+
+def news(
+    symbol: str,
+    start: datetime | None,
+    limit: int,
+    *,
+    settings: Settings | None = None,
+) -> Any:
+    """Raw Alpaca news items for one `symbol`, newest first, at most `limit`.
+
+    Read-only research input (`research_tools`); one page, never followed.
+    `include_content` is off: headline, summary, source, time and URL only.
+    """
+    settings = settings or get_settings()
+    api_key, secret_key = _credentials(settings)
+    client = _with_timeout(
+        NewsClient(api_key=api_key, secret_key=secret_key, raw_data=True), settings
+    )
+    return client.get_news(
+        NewsRequest(
+            symbols=symbol,
+            start=start,
+            limit=limit,
+            sort="desc",
+            include_content=False,
+        )
+    )
+
+
+def latest_trade(symbol: str, *, settings: Settings | None = None) -> Any:
+    """Raw latest trade for one `symbol` on the free IEX feed (read-only research)."""
+    settings = settings or get_settings()
+    client = _stock_data_client(settings)
+    return client.get_stock_latest_trade(
+        StockLatestTradeRequest(symbol_or_symbols=symbol, feed=DataFeed.IEX)
     )

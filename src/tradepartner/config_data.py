@@ -83,6 +83,9 @@ class StoreConfig(_ClosedConfig):
     threads: int | None = Field(default=None, ge=1)
     pre_migration_backups_to_keep: int = Field(default=2, ge=1)
     backup_disk_margin_bytes: int = Field(default=1_000_000_000, ge=0)
+    # #3625: the retention sweep removes what a crashed pre-migration backup left (the
+    # files beside its partial manifest) only once the partial manifest is this old.
+    orphan_backup_min_age_hours: int = Field(default=24, ge=1)
     # #3274: `decision data-release coverage` lists a security that lost more than this
     # many trading days across a release, and fails when more than this many are unmoved.
     release_max_lost_sessions: int = Field(default=5, ge=0)
@@ -167,6 +170,15 @@ class IngestConfig(_ClosedConfig):
     # ingest refuses before any write (clear message, exit 1, a /fail heartbeat for the
     # scheduled shape). 0 turns the check off. Run-time, same default as the paper floor.
     min_free_disk_gb: float = Field(default=5.0, ge=0)
+    # #3551: a scheduled ingest waits up to this long (exponential backoff from the
+    # initial delay) for these hosts to resolve before its sources start; on a timeout
+    # it prints one line and runs anyway, so the sources fail with their own rows.
+    # 0 turns the wait off.
+    network_wait_seconds: float = Field(default=900, ge=0)
+    network_wait_initial_delay_seconds: float = Field(default=5, gt=0)
+    network_wait_hosts: list[str] = Field(
+        default_factory=lambda: ["www.sec.gov", "data.alpaca.markets", "api.stlouisfed.org"]
+    )
 
 
 class RatesConfig(_ClosedConfig):

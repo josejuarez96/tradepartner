@@ -22,7 +22,7 @@ uv run ruff check . && uv run ruff format .   # lint + format
 uv run pre-commit run --all-files             # all hooks
 uv add [--dev] <pkg>                          # only if the plan lists it
 ```
-Before every push: lint, format, mypy and the test files you touched. CI runs the full suite on every PR touching the paths in `ready_pr.py`'s `TEST_TRIGGER_PREFIXES` / `TEST_TRIGGER_FILES`, and on every push to main.
+Before every push: lint, format, mypy and the test files you touched. CI runs only the tests a PR's diff maps to (`ready_pr.py`'s `ci_scope`), the full suite when it touches a `CORE_PATHS` entry or carries `ci:full`, and the full suite on every push to main (a red main is fixed forward).
 
 ## Code standards
 - Python 3.12, `src/tradepartner/` layout, type hints everywhere (mypy strict), docstrings on public functions.
