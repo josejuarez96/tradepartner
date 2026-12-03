@@ -11,7 +11,7 @@ from typing import IO
 
 from tradepartner.config import ExploreConfig
 from tradepartner.explore.engine import Result, Row
-from tradepartner.explore.passrule import PassRule, Verdict
+from tradepartner.explore.passrule import LookRule, Reading
 from tradepartner.explore.spec import Question, QuestionError
 
 LOG_NAME = "exploration_log.jsonl"
@@ -50,6 +50,8 @@ class Plan:
 
     look_id: str
     prior_runs: int
+    looks_in_question: int = 1  # plan rows under this question_id, this one included
+    followups_in_question: int = 0  # of those, the ones carrying `prompted_by`
 
 
 def _locked_lines(fh: IO[str]) -> list[dict[str, object]]:
@@ -73,7 +75,12 @@ def _show_prior(r: dict[str, object]) -> str:
         f"h{h['horizon']} n={h['events']} same-date t={h['same_date_t']}"
         for h in r["headline"]  # type: ignore[attr-defined]
     )
-    return f"{r['look_id']} at {r['at']}: passed={r['passed']}; {heads}"
+    return f"{r['look_id']} at {r['at']}: {outcome_word(r)}; {heads}"
+
+
+def outcome_word(r: dict[str, object]) -> str:
+    """How a result row reads: its label, or `passed=...` on a row from before the tiers."""
+    return f"label={r['label']}" if "label" in r else f"passed={r['passed']}"
 
 
 def append_plan(
@@ -84,13 +91,14 @@ def append_plan(
     file_hash: str,
     q: Question,
     cost_bp: float | None,
-    rule: PassRule,
+    rule: LookRule,
     cfg: ExploreConfig,
 ) -> Plan:
-    """Refuse a duplicate or an over-budget look, else append its plan row (before any read).
+    """Refuse a duplicate look, else append its plan row (before any read).
 
     The check and the append share one file lock, so parallel runs cannot both slip in.
-    Raises `QuestionError`; nothing is written then.
+    Looks per question are counted (the Plan carries the counts), never capped.
+    Raises `QuestionError` on a duplicate; nothing is written then.
     """
     q.require_registration()
     fingerprint = q.fingerprint(cost_bp, cfg.delisting_failure_return)
@@ -106,17 +114,7 @@ def append_plan(
                 )
             plans = [r for r in rows if r.get("kind") == "plan"]
             mine = [r for r in plans if r["question_id"] == q.question_id]
-            if len(mine) >= cfg.max_looks_per_question:
-                raise QuestionError(
-                    f"look budget spent: question {q.question_id!r} has "
-                    f"{len(mine)} of {cfg.max_looks_per_question} looks"
-                )
-            follow = [r for r in mine if r.get("prompted_by")]
-            if q.prompted_by and len(follow) >= cfg.max_followups_per_question:
-                raise QuestionError(
-                    f"follow-up budget spent: question {q.question_id!r} has "
-                    f"{len(follow)} of {cfg.max_followups_per_question} prompted looks"
-                )
+            followups = sum(1 for r in mine if r.get("prompted_by")) + (1 if q.prompted_by else 0)
             look_id = f"look-{len(plans) + 1}"
             answered = sum(1 for r in rows if r.get("kind") == "result" or "kind" not in r)
             line = {
@@ -128,7 +126,7 @@ def append_plan(
                 "proposer": q.proposer,
                 "prompted_by": q.prompted_by,
                 "expected_sign": "+" if q.expected_sign == 1 else "-",
-                "pass_rule": rule.as_json(),
+                "look_rule": rule.as_json(),
                 "spec_text": text,
                 "file_sha256": file_hash,
                 "fingerprint": fingerprint,
@@ -142,13 +140,14 @@ def append_plan(
             fh.flush()
         finally:
             fcntl.flock(fh, fcntl.LOCK_UN)
-    return Plan(look_id, answered)
+    return Plan(look_id, answered, len(mine) + 1, followups)
 
 
 def append_result(
-    path: Path, *, now: datetime, plan: Plan, q: Question, result: Result, verdict: Verdict
+    path: Path, *, now: datetime, plan: Plan, q: Question, result: Result, reading: Reading
 ) -> None:
-    """Append the result row that answers `plan`; `passed` is the code's verdict."""
+    """Append the result row that answers `plan`; `label` is the code's reading (never
+    pass or fail), with the interval behind it and the question's look counts."""
     line = {
         "kind": "result",
         "look_id": plan.look_id,
@@ -159,8 +158,10 @@ def append_result(
         "holdout_start": None if result.holdout_start is None else result.holdout_start.isoformat(),
         "limit_notes": result.notes,
         "headline": [_headline(r) for r in result.rows],
-        "passed": verdict.passed,
-        "pass_reasons": verdict.reasons,
+        "label": reading.label,
+        "intervals": reading.intervals,
+        "looks_in_question": plan.looks_in_question,
+        "followups_in_question": plan.followups_in_question,
     }
     with path.open("a", encoding="utf-8") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
@@ -185,7 +186,8 @@ def format_result(
     prior_runs: int,
     cost_bp: float | None,
     look_id: str = "",
-    verdict: Verdict | None = None,
+    reading: Reading | None = None,
+    plan: Plan | None = None,
 ) -> str:
     """The table plus the always-printed caveats."""
     fmt = _vol if res.outcome == "vol_change" else _bp
@@ -193,11 +195,14 @@ def format_result(
         f"explore: {res.name}   outcome: {res.outcome}   window: {res.window[0]} .. {res.window[1]}"
     ]
     lines += res.notes
-    if verdict is not None:
+    if reading is not None:
+        lines.append(f"{look_id}: {reading.label} (computed by code; not a pass or fail)")
+    if plan is not None:
         lines.append(
-            f"{look_id}: {'PASSED' if verdict.passed else 'did not pass'} (computed by code)"
+            f"  looks under this question: {plan.looks_in_question} "
+            f"({plan.followups_in_question} follow-ups); counted, never capped"
         )
-        lines += [f"  - {x}" for x in verdict.reasons]
+    spans = {s["horizon"]: s for s in reading.intervals} if reading is not None else {}
     for r in res.rows:
         lines += [
             f"\nhorizon {r.horizon} sessions",
@@ -215,6 +220,11 @@ def format_result(
             lines.append(
                 f"  {what} {fmt(r.diff)}  clustered SE {fmt(r.se)}  t {r.t:.2f}  "
                 f"({r.clusters} blocks of {r.block} sessions)"
+            )
+        if (span := spans.get(r.horizon)) is not None and span["low"] is not None:
+            lines.append(
+                f"  {float(span['level']) * 100:.0f}% interval (cluster-robust) "  # type: ignore[arg-type]
+                f"{fmt(span['low'])} .. {fmt(span['high'])}"  # type: ignore[arg-type]
             )
         if r.same_date_diff is not None:
             lines.append(
