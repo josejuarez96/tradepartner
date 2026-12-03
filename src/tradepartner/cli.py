@@ -519,6 +519,7 @@ from tradepartner.dashboard import desk_data as picks_desk
 from tradepartner.discovery import attribution_cmd as discovery_attribution
 from tradepartner.discovery import commands as discovery_commands
 from tradepartner.discovery import nightly as discovery_nightly
+from tradepartner.discovery import note_cmd as discovery_note
 from tradepartner.discovery import records as discovery_records
 from tradepartner.diskfloor import ingest_floor_refusal, low_disk_warning
 from tradepartner.execution import (
@@ -7874,6 +7875,16 @@ def make_app(
             )
         except PicksRefused as err:
             raise picks_refusal(err) from None
+
+    @discovery_app.command("weekly-note")
+    def discovery_weekly_note_cmd() -> None:
+        """Write the week's plain-English note (code-computed, no LLM) under the discovery
+        folder: ledger, findings, attribution, nightly status and the books' scoreboard."""
+        s = settings()
+        try:
+            discovery_note.weekly_note(settings=settings, clock=clock, out=typer.echo)
+        except (PicksRefused, ValueError, OSError) as exc:
+            raise _fail(_scrubbed(f"weekly-note: {exc}", s), 1) from None
 
     return app
 

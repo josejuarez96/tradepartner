@@ -44,7 +44,7 @@ Set `DESK_MODEL` to this session's full model id. `scripts/desk_run.sh --book sl
 Agents see only stored data and `analyst` command output (marked untrusted). They hold no keys, no broker access and cannot run `picks run`. Fetched text never decides a command. The runner passes no secret on a command line, and `--restricted --tools` (which ignores the project settings, whose allow rules would widen Bash) plus `--allowedTools` limit Bash to the two command groups and Write to the one draft path. By hand, pass the same flags. The agents must not pass `--out`; the runner denies it. ADR 0008 (no LLM as a signal source) is overridden for this paper book by the owner's word of 2026-12-02.
 
 ## First run
-The headless flags in `scripts/desk_run.sh` come from `claude --help` but were verified by a watched run on 2026-12-03, which found four bugs (SIGPIPE in the `--book` check, agents not loaded under `--restricted`, the prompt swallowed by a variadic flag, and the draft write denied: file writes need an `Edit(//absolute/path)` rule, `Write(relative)` does nothing). `--restricted` with `--tools` and `--settings` together is also unverified. Run once watched, on a day with no `--send`, and check: the draft appears, `jq -r .result` yields the agent's text, the permission mode `dontAsk` does not block a needed command.
+The headless flags in `scripts/desk_run.sh` come from `claude --help` but were verified by a watched run on 2026-12-03, which found four bugs (SIGPIPE in the `--book` check, agents not loaded under `--restricted`, the prompt swallowed by a variadic flag, and the draft write denied: file writes need an `Edit(//absolute/path)` rule, `Write(relative)` does nothing). `--restricted` with `--tools` and `--settings` together is also unverified. Run once watched, on a day with no `--send`, and check: the draft appears, the archive's `*.stream.jsonl` ends in a `result` event holding the agent's text, the permission mode `dontAsk` does not block a needed command.
 
 ## Open for the owner
 - ADR 0008 and the charter: this book rests on the owner's chat word of 2026-12-02; an ADR amendment is promised (#3768) and should land before the first `--send`.
@@ -64,3 +64,9 @@ The headless flags in `scripts/desk_run.sh` come from `claude --help` but were v
 | Holding days | 5 or less (fast) | analyst, skeptic |
 | Net exposure | -30% to +100% (fast) | analyst, skeptic |
 | Round-trip cost | 20 bp the trade must plausibly clear (fast) | analyst |
+
+## Decision archive
+
+Each run keeps `data/picks/<book>/archive/<run_id>/` (#3832): pack CSV and summary, both agents' stream-json transcripts, draft, skeptic file, final, journal, the two prompt files, every file the agents `Read` (under `sources/`, named by sha256; `.env*` is never copied) and `manifest.json` (run id, book, list date, model, prompt versions, store path and latest price `known_at`, as-of, sha256 of every file). The folder is created once and, after sealing, its files and folders are made read-only (`chmod`): that protects against accidents such as a stray delete or overwrite, not tampering, since the owner can change the mode back. A seal that fails makes the run exit non-zero, keeping any earlier failure status; a failed run is sealed too, with its exit status. Candidates cut by the analyst or skeptic stay visible by comparing pack, draft, skeptic file and final.
+
+The agents' Read, Grep and Glob are scoped to `data/` and `docs/` of the checkout and the book's records folder (when `DESK_PICKS_DIR` moves it) (`Read(/<abs>/data/**)` form, like the Edit rule). That scoping was not run headless yet: on the first watched run check the agents can still read the pack, draft and filings, and that a read outside those folders is denied.

@@ -215,6 +215,19 @@ def test_the_seed_screen_is_a_labelled_starting_screen() -> None:
     assert sp.top_n == 20 and len(sp.sha256) == 64
 
 
+def test_the_seed_screen_is_a_pre_registered_explore_question() -> None:
+    """The seed file runs as an explore question too: it carries the registration keys
+    `explore run` requires, so the file's own comment is true (#3843)."""
+    path = Path(__file__).parents[2] / "docs/research/screens/decline-63-seed.toml"
+    q = screens.load_screen(path).question
+    q.require_registration()
+    assert (q.question_id, q.expected_sign, q.proposer) == (
+        "decline-63-seed",
+        -1,
+        "seed screen (#3801)",
+    )
+
+
 # --- the record ------------------------------------------------------------------------
 
 

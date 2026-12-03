@@ -6,7 +6,10 @@
 #   uv run tradepartner discovery screen docs/research/screens/decline-63-seed.toml
 #
 # The same file runs as an explore question (`explore run`), which is how a screen's list on
-# a date is checked against the event set.
+# a date is checked against the event set. It carries the keys `explore run` requires.
+question_id = "decline-63-seed"
+expected_sign = "-"
+proposer = "seed screen (#3801)"
 name = "starting screen: liquid common stock down more than 20% over 63 sessions"
 
 [screen]
