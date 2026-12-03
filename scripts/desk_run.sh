@@ -22,6 +22,7 @@ done
 [[ "$UNATTENDED" -eq 0 || "$SEND" -eq 1 ]] || { echo "--unattended only applies with --send" >&2; exit 2; }
 : "${DESK_MODEL:?set DESK_MODEL to the full model id (it goes in the pick file model line)}"
 MAX_NAMES="${DESK_MAX_NAMES:-20}"
+MIN_NAMES="${DESK_MIN_NAMES:-15}"   # runbook: a draft under 15 names is an incomplete analyst run
 WEIGHT="${DESK_WEIGHT:-0.05}"
 BUDGET="${DESK_BUDGET_USD:-15}"
 
@@ -65,12 +66,15 @@ VERSION="${AP}+${SP}"
 
 # The agents read untrusted filing text. Whatever the tool rules did or did not hold, refuse to
 # go on if either run changed any tracked file or left a new file outside the desk folders.
+# GNU stat first: on macOS `stat -c` fails with nothing on stdout, then BSD `stat -f %m` runs.
+# (On Linux the BSD form would print filesystem stats, so it must never run first.)
+mtime_of() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }
 check_tree() {
   local dirty
   dirty="$(git status --porcelain --untracked-files=all | grep -v -E " \"?$REC/(drafts|journal|files)/" || true)"
   # git status cannot see ignored files (.venv, .env): look for anything newer than the marker.
   local newer
-  [[ -f "$MARK" && "$(stat -f %m "$MARK" 2>/dev/null || stat -c %Y "$MARK")" == "$MARK_MTIME" ]] || { echo "marker file changed; stop" >&2; exit 1; }
+  [[ -f "$MARK" && "$(mtime_of "$MARK")" == "$MARK_MTIME" ]] || { echo "marker file changed; stop" >&2; exit 1; }
   local targets=() t
   for t in .venv src scripts config .claude .env*; do [[ -e "$t" ]] && targets+=("$t"); done
   newer="$(find "${targets[@]}" -type f \( -newer "$MARK" -o -cnewer "$MARK" \) ! -name '*.pyc' | head -5)"
@@ -92,13 +96,22 @@ CLAUDE=(claude -p --model "$DESK_MODEL" --permission-mode dontAsk --no-session-p
 
 echo "2/4 analyst"
 MARK="$(mktemp "${TMPDIR:-/tmp}/desk-mark.XXXXXX")"   # outside the repo, mtime pinned below
-MARK_MTIME="$(stat -f %m "$MARK" 2>/dev/null || stat -c %Y "$MARK")"
+MARK_MTIME="$(mtime_of "$MARK")"
 "${CLAUDE[@]}" --agent desk-analyst \
   --allowedTools "Read Grep Glob Write($DRAFT) Bash(uv run tradepartner picks pack:*) Bash(uv run tradepartner analyst:*)" \
   "$BRIEF Draft path: $DRAFT. prompt_version line: $AP." \
   | jq -r '.result' > "$WORK/$P.analyst-notes.md"
 check_tree analyst
 [[ -s "$DRAFT" ]] || { echo "analyst wrote no draft at $DRAFT; stop (runbook: when a step fails)" >&2; exit 1; }
+
+N_DRAFT=$(python3 -I - "$DRAFT" <<'PY'
+import csv, io, sys
+lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+i = next((n for n, l in enumerate(lines) if l.strip().lower() == "ticker,weight,reason"), None)
+print(0 if i is None else len([r for r in csv.reader(io.StringIO("\n".join(lines[i + 1:]))) if r and r[0].strip()]))
+PY
+)
+[[ "$N_DRAFT" -ge "$MIN_NAMES" ]] || { echo "analyst draft has $N_DRAFT names, under the $MIN_NAMES minimum; stop (runbook: when a step fails)" >&2; exit 1; }
 
 echo "3/4 skeptic"
 "${CLAUDE[@]}" --agent desk-skeptic \
@@ -118,7 +131,7 @@ def rows(path):
     i = next(n for n, l in enumerate(lines) if l.strip().lower() == "ticker,weight,reason")
     return list(csv.reader(io.StringIO("\n".join(lines[i + 1:]))))
 kept = [r for r in rows(src) if r]
-drafted = {r[0].strip().upper() for r in rows(draft) if r}
+drafted = {r[0].strip().upper(): ",".join(r[2:]) for r in rows(draft) if r}
 packed = {r["ticker"].strip().upper() for r in csv.DictReader(open(pack, encoding="utf-8"))}
 tick = [r[0].strip().upper() for r in kept]
 bad = []
@@ -136,7 +149,8 @@ bad += [f"{t}: not in the pack" for t in tick if t not in packed]
 if bad:
     print("desk check failed: " + "; ".join(bad), file=sys.stderr); sys.exit(1)
 out = io.StringIO(); w = csv.writer(out, lineterminator="\n"); w.writerow(["ticker", "weight", "reason"])
-for r in kept: w.writerow([r[0].strip(), f"{side(r) * float(weight):g}", " ".join(",".join(r[2:]).split())])
+for r in kept: # the reason is the analyst's, by ticker; the skeptic only cuts or flips a side
+    w.writerow([r[0].strip(), f"{side(r) * float(weight):g}", " ".join(drafted[r[0].strip().upper()].split())])
 open(final, "x", encoding="utf-8").write(f"list_date: {date}\nmodel: {model}\nprompt_version: {version}\n" + out.getvalue())
 PY
 {
