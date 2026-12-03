@@ -775,3 +775,146 @@ def test_a_pick_closed_by_the_hold_limit_is_not_a_traded_keep(
     assert next(p for p in kept if p.source == "analyst").traded
     a = next(p for p in aged if p.source == "analyst")
     assert not a.traded and a.order_ids == ()
+
+
+# ---- every book's lists reach the ledger (#3842) -----------------------------------------
+
+PLAIN = "list_date: 2026-12-04\nmodel: m1\nprompt_version: p1\nticker,weight,reason\nAAA,0.05,x\n"
+
+
+def _fast_dir(tmp_path: Path) -> Path:
+    return tmp_path / "data" / "picks" / "fast"
+
+
+_FAST_BROKERS: dict[Path, FakeBroker] = {}
+
+
+def _run_fast(settings: Settings, tmp_path: Path, text: str, *flags: str):  # type: ignore[no-untyped-def]
+    f = tmp_path / "fast.txt"
+    f.write_text(text)
+    broker = _FAST_BROKERS.setdefault(tmp_path, _broker())  # one broker per test, as in life
+    return CliRunner().invoke(
+        _app(settings, broker=broker),
+        ["picks", "run", "--book", "fast", "--file", str(f), *flags],
+    )
+
+
+def test_a_stored_fast_list_records_one_session_predictions_and_a_rerun_none(
+    settings: Settings, tmp_path: Path
+) -> None:
+    _store(settings, SECTOR)
+    r = _run_fast(settings, tmp_path, PLAIN, "--no-dry-run")
+    assert r.exit_code == 0 and "ledger: recorded" in r.output, r.output
+    rows = lg.predictions(_fast_dir(tmp_path))
+    assert [(p.ticker, p.horizon, p.comparison, p.book, p.known_at) for p in rows] == [
+        ("AAA", 1, "SPY", "fast", NOW)
+    ]
+    again = _run_fast(settings, tmp_path, PLAIN, "--no-dry-run")
+    assert again.exit_code == 0, again.output
+    assert len(lg.predictions(_fast_dir(tmp_path))) == 1
+
+
+def test_the_slow_book_takes_five_sessions_and_a_pick_files_own_terms_win(
+    settings: Settings, tmp_path: Path
+) -> None:
+    _store(settings, SECTOR)
+    f = tmp_path / "s.txt"
+    f.write_text(PLAIN)
+    assert (
+        CliRunner()
+        .invoke(
+            _app(settings, broker=_broker()), ["picks", "run", "--file", str(f), "--no-dry-run"]
+        )
+        .exit_code
+        == 0
+    )
+    assert [p.horizon for p in lg.predictions(_dir(tmp_path))] == [5]
+    own = PLAIN.replace("model: m1", "horizon: 2\ncomparison: sector\nmodel: m1").replace(
+        "reason\nAAA,0.05,x", "reason,probability\nAAA,0.05,x,0.6"
+    )
+    assert _run_fast(settings, tmp_path, own, "--no-dry-run").exit_code == 0
+    p = lg.predictions(_fast_dir(tmp_path))[0]
+    assert (p.horizon, p.comparison) == (2, "sector")
+
+
+def test_a_dry_run_of_a_fast_list_records_nothing(settings: Settings, tmp_path: Path) -> None:
+    _store(settings, SECTOR)
+    r = _run_fast(settings, tmp_path, PLAIN)
+    assert r.exit_code == 0 and "would record" in r.output, r.output
+    assert not (_fast_dir(tmp_path) / lg.PREDICTIONS).exists()
+    assert not (_fast_dir(tmp_path) / "lists.jsonl").exists()
+
+
+def test_the_control_books_screen_list_is_recorded_as_mechanical(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tradepartner.picks.rules import PicksConfig
+
+    monkeypatch.setenv("LEDGER_CONTROL_N", "2")
+    _store(settings, SECTOR)
+    cfg = PicksConfig().select("control")
+    assert cfg.profile.prediction_horizon_sessions == 1
+    pk = parse_pick_file(PLAIN)
+    from tradepartner.picks import ledger_cmd
+
+    with duckdb.connect(settings.store.path, read_only=True) as conn:
+        rows, problems = ledger_cmd.build_rows(
+            conn, pk, book="control", cfg=cfg, lcfg=lg.LedgerConfig(), known_at=NOW,
+            run_id="r", orders={"AAA": ["c1"]},
+        )  # fmt: skip
+    assert problems == []
+    assert [(r.source, r.horizon, r.traded) for r in rows] == [("mechanical", 1, True)]
+
+
+def _store_lists(tmp_path: Path, book_dir: str, lists: list[tuple[str, datetime]]) -> None:
+    from tradepartner.picks import record
+
+    d = tmp_path / "data" / "picks" / book_dir if book_dir else _dir(tmp_path)
+    for day, at in lists:
+        text = PLAIN.replace("2026-12-04", day)
+        record.store_list(d, parse_pick_file(text), at, 130, weekly=False)
+
+
+def test_from_stored_backfills_known_at_the_store_time_and_is_idempotent(
+    settings: Settings, tmp_path: Path
+) -> None:
+    _store(settings, SECTOR)
+    stored_at = datetime(2026, 12, 4, 22, 30, tzinfo=UTC)
+    _store_lists(tmp_path, "fast", [("2026-12-04", stored_at)])
+    args = ["picks", "predict", "--book", "fast", "--from-stored"]
+    # the clock is long past the entry open: the row is still known at the store time
+    r = CliRunner().invoke(_app(settings, now=LATER), args)
+    assert r.exit_code == 0, r.output
+    p = lg.predictions(_fast_dir(tmp_path))[0]
+    assert p.known_at == stored_at < datetime(2026, 12, 7, 14, 30, tzinfo=UTC)  # before the open
+    assert (p.horizon, p.comparison, p.traded) == (1, "SPY", True)
+    again = CliRunner().invoke(_app(settings, now=LATER), args)
+    assert again.exit_code == 0, again.output
+    assert len(lg.predictions(_fast_dir(tmp_path))) == 1
+
+
+def test_from_stored_reads_the_universe_as_of_the_store_time(
+    settings: Settings, tmp_path: Path
+) -> None:
+    """A ticker listed only after the list was stored is not a prediction (no look-ahead)."""
+    _store(settings, SECTOR)
+    with duckdb.connect(settings.store.path) as conn:
+        late = datetime(2026, 12, 10, tzinfo=UTC)
+        conn.execute("UPDATE listings SET known_at = ?, ingested_at = ? WHERE ticker = 'AAA'",
+                     [late, late])  # fmt: skip
+    _store_lists(tmp_path, "fast", [("2026-12-04", datetime(2026, 12, 4, 22, 30, tzinfo=UTC))])
+    r = CliRunner().invoke(
+        _app(settings, now=LATER), ["picks", "predict", "--book", "fast", "--from-stored"]
+    )
+    assert r.exit_code == 1 and "unknown ticker" in r.output, r.output
+    assert not (_fast_dir(tmp_path) / lg.PREDICTIONS).exists()
+
+
+def test_predict_needs_exactly_one_of_file_and_from_stored(
+    settings: Settings, tmp_path: Path
+) -> None:
+    _store(settings, SECTOR)
+    r = CliRunner().invoke(_app(settings), ["picks", "predict", "--book", "fast"])
+    assert r.exit_code == 1 and "exactly one" in r.output
+    r = CliRunner().invoke(_app(settings), ["picks", "predict", "--book", "fast", "--from-stored"])
+    assert r.exit_code == 1 and "no stored lists" in r.output  # reported, not a crash

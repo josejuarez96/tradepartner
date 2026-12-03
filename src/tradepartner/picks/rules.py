@@ -78,6 +78,10 @@ class BookProfile(BaseModel):
     event_section: bool = False
     #: `screen`: `picks run` takes only the list a recorded screen produces (the control book)
     list_source: Literal["any", "screen"] = "any"
+    #: the horizon (sessions) and comparison `picks run` records for a pick that states none
+    #: (#3842); a pick file's own `horizon:` / `comparison:` lines win
+    prediction_horizon_sessions: int = Field(default=5, gt=0)
+    prediction_comparison: Literal["sector", "SPY", "same_screen"] = "SPY"
 
 
 def _default_books() -> dict[str, BookProfile]:
@@ -100,6 +104,7 @@ def _default_books() -> dict[str, BookProfile]:
             max_hold_sessions=5,
             cost_bp=15.0,
             max_lists=130,
+            prediction_horizon_sessions=1,
             subdir="fast",
             event_section=True,
         ),
@@ -114,6 +119,7 @@ def _default_books() -> dict[str, BookProfile]:
             max_lists=130,
             subdir="control",
             list_source="screen",
+            prediction_horizon_sessions=1,  # the same as the fast book it shadows
         ),
     }
 
