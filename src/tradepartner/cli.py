@@ -443,6 +443,7 @@ script over the real ones.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import re
@@ -462,9 +463,9 @@ import httpx
 import polars as pl
 import typer
 
-from tradepartner import heartbeat
+from tradepartner import heartbeat, research_tools
 from tradepartner.action_retract import retract_action
-from tradepartner.adapters import alpaca_raw, edgar_raw
+from tradepartner.adapters import alpaca_raw, edgar_raw, fred_raw
 from tradepartner.adapters.alpaca_prices import AlpacaPriceSource, FetchBars
 from tradepartner.adapters.broker import Broker
 from tradepartner.adapters.edgar import parse_sgml_header
@@ -684,6 +685,8 @@ from tradepartner.store.release_coverage import (
 from tradepartner.timeutil import ensure_tz_aware_utc
 
 USAGE_ERROR = 2
+_ResearchJsonOpt = Annotated[bool, typer.Option("--json", help="print JSON instead of text")]
+_ResearchRunOpt = Annotated[str | None, typer.Option(help="tie this read to a run (a slug)")]
 DASHBOARD_APP = Path(__file__).resolve().parent / "dashboard" / "app.py"
 #: The review page (C10) `research gold` and `research review` launch: a path, never
 #: an import, since importing a Streamlit script runs it.
@@ -5904,6 +5907,141 @@ def make_app(
         no_args_is_help=True, help="Research labeling under ADR 0013 (run by the owner)."
     )
     app.add_typer(research_app, name="research")
+
+    def _research_tool(
+        command: str,
+        args: dict[str, Any],
+        run_id: str | None,
+        as_json: bool,
+        call: Callable[[Settings], research_tools.ToolResult],
+    ) -> None:
+        """One read-only research command: load settings here (the caller never sees a
+        key), run it, print the marked output, append one line to the research log."""
+        s = settings()
+        status, out = 0, ""
+        try:
+            research_tools.validate_run_id(run_id)
+            result = call(s)
+            status, out = result.status, research_tools.render(result, as_json=as_json)
+        except research_tools.ResearchToolError as exc:
+            status, out = exc.status, f"research {command} failed: {exc}"
+        except (alpaca_raw.AlpacaCredentialsError, fred_raw.FredCredentialsError) as exc:
+            out = f"research {command} failed: {exc}"
+        except (httpx.HTTPError, OSError, ValueError, RuntimeError, KeyError) as exc:
+            out = f"research {command} failed: {type(exc).__name__}"
+        out = _scrubbed(out, s)
+        with contextlib.suppress(OSError):
+            research_tools.append_log(
+                research_tools.log_path(s),
+                command=command,
+                args=args,
+                run_id=run_id,
+                status=status,
+                text=out,
+            )
+        if out.startswith(f"research {command} failed"):
+            raise _fail(out, 1)
+        typer.echo(out)
+
+    @research_app.command("filings")
+    def research_filings(
+        ticker: Annotated[str, typer.Option(help="ticker symbol")],
+        form: Annotated[str, typer.Option(help="comma list of form types")] = "10-K,10-Q,8-K",
+        limit: Annotated[int, typer.Option(help="most filings to list")] = 10,
+        run_id: _ResearchRunOpt = None,
+        json_out: _ResearchJsonOpt = False,
+    ) -> None:
+        """List a company's recent EDGAR filings (read-only; third-party text)."""
+        _research_tool(
+            "filings",
+            {"ticker": ticker, "form": form, "limit": limit},
+            run_id,
+            json_out,
+            lambda s: research_tools.filings(s, ticker, form, limit),
+        )
+
+    @research_app.command("filing")
+    def research_filing(
+        accession: Annotated[str, typer.Option(help="accession number, 0000320193-24-000123")],
+        ticker: Annotated[
+            str | None, typer.Option(help="the issuer, when an agent filed it")
+        ] = None,
+        section: Annotated[str, typer.Option(help="mdna, risk or all")] = "all",
+        max_chars: Annotated[int, typer.Option(help="most characters to print")] = 20_000,
+        run_id: _ResearchRunOpt = None,
+        json_out: _ResearchJsonOpt = False,
+    ) -> None:
+        """Print one filing's main document as plain text (read-only; third-party text)."""
+        _research_tool(
+            "filing",
+            {"accession": accession, "ticker": ticker, "section": section, "max_chars": max_chars},
+            run_id,
+            json_out,
+            lambda s: research_tools.filing(s, accession, ticker, section, max_chars),
+        )
+
+    @research_app.command("search")
+    def research_search(
+        query: Annotated[str, typer.Option(help="words to find in filings")],
+        ticker: Annotated[str | None, typer.Option(help="limit to one company")] = None,
+        since: Annotated[str | None, typer.Option(help="earliest filing date, YYYY-MM-DD")] = None,
+        limit: Annotated[int, typer.Option(help="most hits to list")] = 10,
+        run_id: _ResearchRunOpt = None,
+        json_out: _ResearchJsonOpt = False,
+    ) -> None:
+        """EDGAR full-text search over filings (read-only; third-party text)."""
+        _research_tool(
+            "search",
+            {"query": query, "ticker": ticker, "since": since, "limit": limit},
+            run_id,
+            json_out,
+            lambda s: research_tools.search(s, query, ticker, since, limit),
+        )
+
+    @research_app.command("news")
+    def research_news(
+        ticker: Annotated[str, typer.Option(help="ticker symbol")],
+        since: Annotated[str | None, typer.Option(help="earliest date, YYYY-MM-DD")] = None,
+        limit: Annotated[int, typer.Option(help="most items to list")] = 10,
+        run_id: _ResearchRunOpt = None,
+        json_out: _ResearchJsonOpt = False,
+    ) -> None:
+        """Recent Alpaca news for a ticker (read-only; third-party text)."""
+        _research_tool(
+            "news",
+            {"ticker": ticker, "since": since, "limit": limit},
+            run_id,
+            json_out,
+            lambda s: research_tools.news(s, ticker, since, limit),
+        )
+
+    @research_app.command("quote")
+    def research_quote(
+        ticker: Annotated[str, typer.Option(help="ticker symbol")],
+        run_id: _ResearchRunOpt = None,
+        json_out: _ResearchJsonOpt = False,
+    ) -> None:
+        """Latest daily bar and trade from Alpaca data (read-only)."""
+        _research_tool(
+            "quote", {"ticker": ticker}, run_id, json_out, lambda s: research_tools.quote(s, ticker)
+        )
+
+    @research_app.command("series")
+    def research_series(
+        series_id: Annotated[str, typer.Option("--id", help="FRED series id, e.g. DTB3")],
+        since: Annotated[str | None, typer.Option(help="earliest date, YYYY-MM-DD")] = None,
+        run_id: _ResearchRunOpt = None,
+        json_out: _ResearchJsonOpt = False,
+    ) -> None:
+        """A FRED series (read-only)."""
+        _research_tool(
+            "series",
+            {"id": series_id, "since": since},
+            run_id,
+            json_out,
+            lambda s: research_tools.series(s, series_id, since),
+        )
+
     frame_app = typer.Typer(no_args_is_help=True, help="Build research frames.")
     research_app.add_typer(frame_app, name="frame")
     frame_build_app = typer.Typer(no_args_is_help=True, help="Build one frame.")

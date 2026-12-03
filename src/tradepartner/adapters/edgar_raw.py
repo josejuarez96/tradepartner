@@ -582,6 +582,42 @@ def company_facts(
     return response.json()
 
 
+_FULL_TEXT_SEARCH_URL = "https://efts.sec.gov/LATEST/search-index"
+
+
+def full_text_search(
+    query: str,
+    *,
+    cik: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    settings: Settings | None = None,
+    client: httpx.Client | None = None,
+) -> tuple[int, Any]:
+    """EDGAR full-text search (`efts.sec.gov`), one page: `(status, payload)`.
+
+    Read-only research input. The URL is fixed here; `query`, `cik` (digits) and the
+    ISO dates `start`/`end` go only as query parameters. Unlike the other fetches, the
+    status is returned (a non-200 payload is not JSON): the caller logs it. Behind the
+    same throttle, `User-Agent` and retry policy as every request in this module.
+    """
+    if cik is not None and not re.fullmatch(r"\d{1,10}", cik):
+        raise InvalidFilingReferenceError(f"CIK must be digits, got {cik!r}")
+    params = {"q": query}
+    if cik is not None:
+        params["ciks"] = _padded_cik(cik)
+    if start is not None or end is not None:
+        params["dateRange"] = "custom"
+        if start is not None:
+            params["startdt"] = start
+        if end is not None:
+            params["enddt"] = end
+    settings = settings or get_settings()
+    url = str(httpx.URL(_FULL_TEXT_SEARCH_URL, params=params))
+    response = _get(url, settings=settings, client=client)
+    return response.status_code, (response.json() if response.status_code == 200 else None)
+
+
 _DAILY_INDEX_ROOT = "https://www.sec.gov/Archives/edgar/daily-index"
 
 
