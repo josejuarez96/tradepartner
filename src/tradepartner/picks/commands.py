@@ -348,6 +348,8 @@ def report_picks(
         f"models: {sorted({x.model for x in lists})}"
     )
     out(_line("book", result.equity, cfg.start_cash))
+    if prof.allow_short:
+        out("  note: borrow fees and short-proceeds rebate are not in this score")
     if result.gross:
         g, n = list(result.gross.values()), list(result.net.values())
         out(

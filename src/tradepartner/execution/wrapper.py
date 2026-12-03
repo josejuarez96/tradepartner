@@ -2803,6 +2803,8 @@ def submit_supplied_orders(
                 raise SuppliedOrderError(f"sell of {request.symbol} is not within the holding")
         elif request.notional is None:
             raise SuppliedOrderError(f"buy of {request.symbol} must be by notional")
+        elif held_qty < 0:
+            raise SuppliedOrderError(f"buy of {request.symbol} on a short must be a cover")
     ordered = sorted(requests, key=lambda r: _SUPPLIED_RANK[r.position_intent])
     result: list[tuple[OrderRequest, bool]] = []
     for request in ordered:

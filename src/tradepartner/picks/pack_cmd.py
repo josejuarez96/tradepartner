@@ -357,7 +357,7 @@ def _events(
                     earnings[tk] = f"8-K item {','.join(sorted(items & codes))}"
     try:
         idx = conn.execute(
-            "SELECT DISTINCT cik, form FROM filing_index WHERE known_at > ? AND known_at <= ? "
+            "SELECT DISTINCT cik, form FROM filing_index WHERE accepted_at > ? AND known_at <= ? "
             "AND form = ANY(?)",
             [window, t, list(cfg.earnings_forms)],
         ).fetchall()

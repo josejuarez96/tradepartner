@@ -1300,3 +1300,22 @@ def test_holdings_show_a_short_with_its_sign() -> None:
     )
     got = {x.ticker: (x.short, round(x.ret, 4)) for x in h}
     assert got == {"AAA": (False, 0.1), "BBB": (True, -0.1)}
+
+
+def test_the_wrapper_refuses_a_notional_buy_on_a_short_or_a_short_open_on_a_long() -> None:
+    from tradepartner.adapters.broker import OrderRequest, PositionIntent
+    from tradepartner.execution.wrapper import SuppliedOrderError, submit_supplied_orders
+
+    b = _short_broker()
+    buy = OrderRequest("b1", "AAA", Side.BUY, notional=500.0)
+    with pytest.raises(SuppliedOrderError, match="must be a cover"):
+        submit_supplied_orders(
+            b, [buy], positions={"AAA": -10.0}, max_orders=5, quantity_decimals=9, allow_short=True
+        )
+    short = OrderRequest(
+        "s1", "AAA", Side.SELL, quantity=5.0, position_intent=PositionIntent.SELL_TO_OPEN
+    )
+    with pytest.raises(SuppliedOrderError, match="not allowed"):
+        submit_supplied_orders(
+            b, [short], positions={"AAA": 10.0}, max_orders=5, quantity_decimals=9, allow_short=True
+        )
