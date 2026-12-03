@@ -131,6 +131,7 @@ def _fingerprint(
             str(settings.events.form4_min_transaction_date),
             settings.events.form4_after_acceptance_days,
         ],
+        "adjust": json.loads(settings.adjust.model_dump_json()),
         "frame_version": FRAME_VERSION,
         "spec": spec,
         "read_cut": cut.isoformat(),
@@ -225,8 +226,19 @@ def _form4_features(
         )
         .join(ciks, on="cik")
     )
-    hit = win.join(rows, on="security_id").filter(
-        (pl.col("ka") > pl.col("lo").fill_null(_EPOCH)) & (pl.col("ka") <= pl.col("cl"))
+    # a range join: only the filings inside each event's window are paired with it, never a
+    # name's whole filing history
+    hit = (
+        win.with_columns(pl.col("lo").fill_null(_EPOCH))
+        .lazy()
+        .join_where(
+            rows.lazy().rename({"security_id": "sid_f4"}),
+            pl.col("security_id") == pl.col("sid_f4"),
+            pl.col("ka") > pl.col("lo"),
+            pl.col("ka") <= pl.col("cl"),
+        )
+        .drop("sid_f4")
+        .collect()
     )
     once = hit.sort("filer_cik").unique(
         subset=["rid", "side", "accession", "line_no"], keep="first", maintain_order=True
@@ -239,7 +251,11 @@ def _form4_features(
         pl.col("ka").max().alias("last_ka"),
     )
     sizes = once.group_by("rid", "side").agg(
-        (pl.col("shares") * pl.col("price")).sum().alias("value"),
+        # an unpriced transaction makes the total unknown, never a smaller measured one
+        pl.when(pl.col("price").is_null().any())
+        .then(None)
+        .otherwise((pl.col("shares") * pl.col("price")).sum())
+        .alias("value"),
         pl.when(pl.col("owned") > 0)
         .then(pl.col("shares") / pl.col("owned"))
         .max()
@@ -259,6 +275,11 @@ def _form4_features(
         # a covered event with no filing is a real zero; an uncovered one is unknown
         return pl.when(known).then(pl.col(col).fill_null(0).cast(dtype)).alias(col)
 
+    def total(col: str, filers: str) -> pl.Expr:
+        # no filing in a covered window is a real zero; an unpriced filing leaves it unknown
+        zero_if_none = pl.when(pl.col(filers).is_null()).then(0.0).otherwise(pl.col(col))
+        return pl.when(known).then(zero_if_none).alias(col)
+
     def unless_unknown(col: str) -> pl.Expr:
         return pl.when(known).then(pl.col(col)).alias(col)
 
@@ -268,8 +289,8 @@ def _form4_features(
     base = base.with_columns(
         zero("ins_buy_filers", pl.Int32),
         zero("ins_sell_filers", pl.Int32),
-        zero("ins_buy_value", pl.Float64),
-        zero("ins_sell_value", pl.Float64),
+        total("ins_buy_value", "ins_buy_filers"),
+        total("ins_sell_value", "ins_sell_filers"),
         unless_unknown("ins_buy_holdings_ratio"),
         flag("ins_buy_director"),
         flag("ins_buy_officer"),
@@ -337,7 +358,7 @@ def _drop_flags(
 def _era_expr(eras: list[tuple[date, date]]) -> pl.Expr:
     expr: Any = None
     for lo, hi in eras:
-        label = f"{lo.year}-{hi.year}" if lo.year != hi.year else str(lo.year)
+        label = f"{lo.isoformat()}..{hi.isoformat()}"
         cond = pl.col("event_date").is_between(lo, hi)
         lit = pl.lit(label)
         expr = pl.when(cond).then(lit) if expr is None else expr.when(cond).then(lit)

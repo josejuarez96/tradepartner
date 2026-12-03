@@ -449,3 +449,49 @@ def test_a_form4_backfill_changes_the_fingerprint(store: duckdb.DuckDBPyConnecti
         "WHERE accession = 'a1'"
     )
     assert _build(store).fingerprint != before
+
+
+def test_an_unpriced_purchase_leaves_the_value_unknown_not_zero(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    store.execute("UPDATE sec_form4_transactions SET price = NULL WHERE accession = 'a2'")
+    f = _build(store).frame.filter(pl.col("security_id") == "SEC_A")
+    by = {r["event_date"]: r for r in f.iter_rows(named=True)}
+    assert by[S[50]]["ins_buy_value"] == pytest.approx(1000.0)  # priced buy only
+    assert by[S[51]]["ins_buy_value"] is None  # the window now holds an unpriced one
+    assert by[S[51]]["ins_buy_filers"] == 3
+    # and a covered event with no filings at all is still a real zero
+    b = _build(store).frame.filter(pl.col("security_id") == "SEC_C")
+    assert set(b["ins_buy_value"].to_list()) == {0.0}
+
+
+def test_adjust_settings_and_split_eras_change_what_the_fingerprint_names(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    base = _build(store).fingerprint
+    changed = Settings(
+        _env_file=None,
+        events={"sec_forms_read_enabled": True},
+        adjust={"max_prior_close_gap_sessions": 9},
+    )
+    other = fm.build_frame(store, changed, parse_question(SPEC), NOW)
+    assert other.fingerprint != base
+    halves = [
+        (date(2019, 1, 1), date(2019, 6, 30)),
+        (date(2019, 7, 1), date(2019, 12, 31)),
+    ]
+    f = _build(store, eras=halves).frame
+    assert f["era"].unique().to_list() == ["2019-01-01..2019-06-30"]
+    eras = {r["era"] for r in _build(store, eras=halves[1:]).manifest["by_era"]}  # type: ignore[attr-defined]
+    assert eras == {fm.ERA_OUTSIDE}
+
+
+def test_the_form4_join_only_pairs_filings_inside_each_events_window(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    # a long history of in-coverage filings far outside the 63-session window changes nothing
+    for i in range(200):
+        at = session_close(S[0]) - timedelta(days=150 + i // 2)
+        _form4(store, f"h{i}", f"H{i}", at, tdate=at.date(), line=i)
+    base = _build(store).frame
+    assert base.filter(pl.col("event_date") == S[50])["ins_buy_filers"].max() == 1
