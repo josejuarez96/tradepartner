@@ -4619,6 +4619,26 @@ def test_a_permanent_error_on_the_merger_request_fails_the_alpaca_chunk(
     assert read("SELECT status FROM ingestion_runs WHERE source = 'alpaca'") == [(FAILED,)]
 
 
+def test_a_chunked_encoding_error_on_the_merger_request_is_transient() -> None:
+    """#3760: a connection dropped mid-response on the merger request is
+    transient, so the fetch is counted unanswered, never raised, and the
+    alpaca chunk keeps the day's price work (as it does for #3714's review
+    finding)."""
+    import requests
+
+    from tradepartner.adapters.alpaca_prices import _transient
+
+    dropped = requests.exceptions.ChunkedEncodingError("connection broken")
+    assert not isinstance(dropped, requests.ConnectionError)
+    assert _transient(dropped)
+    for permanent in (
+        requests.exceptions.HTTPError("refused"),
+        PermissionError("denied"),
+        FileNotFoundError("gone"),
+    ):
+        assert not _transient(permanent)
+
+
 # --- #573: a failed run row names where the error was raised --------------
 
 
