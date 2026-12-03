@@ -515,11 +515,22 @@ def _run(
         )
     except (ValueError, KeyError) as err:
         raise _fail(f"refused: {err}") from None
+    placed: dict[str, list[str]] = {}
+    for o in orders:
+        placed.setdefault(o.request.symbol, []).append(o.request.client_order_id)
     mode = "DRY RUN" if dry_run else "SENDING"
     out(
         f"{mode}: book {cfg.book}, list {picks.list_date}, orders for session {session}, "
         f"account {cfg.book_id}"
     )
+    from tradepartner.picks.ledger_cmd import record_run
+
+    text = file.read_text(encoding="utf-8")
+    # check the ledger rows first (a refusal must come before the list is stored)
+    record_run(
+        s, cfg, picks, text, now, placed, write=False, out=out if dry_run else lambda _: None,
+        aged=frozenset(aged),
+    )  # fmt: skip
     if not dry_run:
         try:
             record.store_list(
@@ -527,6 +538,9 @@ def _run(
             )
         except record.RecordError as err:
             raise _fail(f"refused: {err}") from None
+    if not dry_run:
+        # written before any order goes, so no outcome can be observed first
+        record_run(s, cfg, picks, text, now, placed, write=True, out=out, aged=frozenset(aged))
     sent_lines = send_orders(
         b,
         orders,
