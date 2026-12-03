@@ -19,7 +19,12 @@ def _stream(reads: list[str], result: str = "final text") -> str:
                 "message": {
                     "content": [
                         {"type": "text", "text": "reading"},
-                        {"type": "tool_use", "name": "Read", "input": {"file_path": p}},
+                        {
+                            "type": "tool_use",
+                            "id": f"id{len(ev)}",
+                            "name": "Read",
+                            "input": {"file_path": p},
+                        },
                         {
                             "type": "tool_use",
                             "name": "Bash",
@@ -133,7 +138,95 @@ def test_failed_run_still_seals(tmp_path: Path) -> None:
 
 
 def test_store_stamp_missing_store(tmp_path: Path) -> None:
-    assert ar.store_stamp(str(tmp_path / "none.duckdb")) == {
-        "path": str(tmp_path / "none.duckdb"),
-        "last_ingest": None,
-    }
+    st = ar.store_stamp(str(tmp_path / "none.duckdb"))
+    assert st["last_ingest"] is None and st["path"].endswith("none.duckdb")
+
+
+def test_denied_read_and_outside_roots_never_copied(tmp_path: Path) -> None:
+    root, run, files, meta = _fixture(tmp_path)
+    outside = tmp_path / "hosts.yml"
+    outside.write_text("oauth_token: abc")
+    (root / "data/link.txt").symlink_to(outside)
+    denied = root / "data/filings/denied.txt"
+    denied.write_text("denied body")
+    ev = [
+        {
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "t1",
+                        "name": "Read",
+                        "input": {"file_path": str(denied)},
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "t2",
+                        "name": "Read",
+                        "input": {"file_path": str(outside)},
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "t3",
+                        "name": "Read",
+                        "input": {"file_path": str(root / "data/link.txt")},
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "t4",
+                        "name": "Read",
+                        "input": {"file_path": "data/../../hosts.yml"},
+                    },
+                ]
+            },
+        },
+        {
+            "type": "user",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "t1",
+                        "is_error": True,
+                        "content": "denied",
+                    }
+                ]
+            },
+        },
+    ]
+    (run / "skeptic.stream.jsonl").write_text("\n".join(json.dumps(e) for e in ev))
+    mp = ar.seal(
+        run,
+        root=root,
+        files=files,
+        meta=meta,
+        sealed_at=datetime(2026, 12, 3, tzinfo=UTC),
+        status="ok",
+    )
+    m = json.loads(mp.read_text())
+    assert str(denied) not in {r for e in m["files"].values() for r in e.get("read_as", [])}
+    why = {s["read"]: s["why"] for s in m["sources_not_copied"]}
+    assert "outside" in why[str(outside)] and "outside" in why[str(root / "data/link.txt")]
+    assert "outside" in why["data/../../hosts.yml"] or "not" in why["data/../../hosts.yml"]
+    assert all(
+        b"oauth_token" not in p.read_bytes() and b"denied body" not in p.read_bytes()
+        for p in run.rglob("*")
+        if p.is_file()
+    )
+
+
+def test_store_stamp_uses_cutoff(tmp_path: Path) -> None:
+    import duckdb
+
+    db = tmp_path / "s.duckdb"
+    with duckdb.connect(str(db)) as c:
+        c.execute("CREATE TABLE prices_daily (known_at TIMESTAMPTZ)")
+        c.execute(
+            "INSERT INTO prices_daily VALUES ('2026-12-02 22:00:00+00'), ('2026-12-03 15:00:00+00')"
+        )
+    cut = datetime(2026, 12, 3, 10, tzinfo=UTC)
+    st = ar.store_stamp(str(db), cut)
+    assert st["last_ingest"].startswith("2026-12-02T22:00") and st["cutoff"].startswith(
+        "2026-12-03T10:00"
+    )

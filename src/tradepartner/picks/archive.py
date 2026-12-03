@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 MANIFEST = "manifest.json"
+SOURCE_DIRS = ("data", "docs")  # agent reads outside these (after symlinks) are never copied
 MAX_SOURCE_BYTES = 64 * 1024 * 1024  # a larger "filing" is noted in the manifest, not copied
 _RUN_FILES = (  # (role, key in `files`, archive name)
     ("pack_csv", "pack", "pack.csv"),
@@ -78,24 +79,39 @@ def extract_result(transcript: str) -> str:
 
 
 def read_paths(transcript: str) -> list[str]:
-    """Paths the agent opened with the Read tool, in first-use order, without repeats."""
-    seen: dict[str, None] = {}
+    """Paths the agent opened with the Read tool that succeeded, in first-use order, no repeats.
+    A Read whose result is an error (denied, missing) is left out."""
+    asked: dict[str, str] = {}  # tool_use id -> path
+    failed: set[str] = set()
     for ev in _events(transcript):
         msg = ev.get("message")
         content = msg.get("content") if isinstance(msg, dict) else None
-        if ev.get("type") != "assistant" or not isinstance(content, list):
+        if not isinstance(content, list):
             continue
         for block in content:
+            if not isinstance(block, dict):
+                continue
             if (
-                isinstance(block, dict)
+                ev.get("type") == "assistant"
                 and block.get("type") == "tool_use"
                 and block.get("name") == "Read"
             ):
                 inp = block.get("input")
                 path = inp.get("file_path") if isinstance(inp, dict) else None
-                if isinstance(path, str) and path:
-                    seen.setdefault(path)
-    return list(seen)
+                if isinstance(path, str) and path and isinstance(block.get("id"), str):
+                    asked.setdefault(block["id"], path)
+            elif block.get("type") == "tool_result" and block.get("is_error"):
+                failed.add(str(block.get("tool_use_id")))
+    return list(dict.fromkeys(p for i, p in asked.items() if i not in failed))
+
+
+def under_allowed_roots(path: Path, roots: Iterable[Path]) -> bool:
+    """True when `path`, with symlinks and `..` resolved, lies inside one of `roots`."""
+    try:
+        real = path.resolve(strict=True)
+    except OSError:
+        return False
+    return any(real.is_relative_to(r.resolve()) for r in roots)
 
 
 def is_secret_path(path: Path) -> bool:
@@ -139,16 +155,24 @@ def manifest_hash(manifest_path: Path) -> str:
     return sha256_file(manifest_path)
 
 
-def store_stamp(store_path: str) -> dict[str, Any]:
-    """Store path and the latest `known_at` of the price table, read-only (None when absent)."""
-    stamp: dict[str, Any] = {"path": store_path, "last_ingest": None}
+def store_stamp(store_path: str, cutoff: datetime | None = None) -> dict[str, Any]:
+    """Store path and the latest `known_at` of the price table at or before `cutoff` (the
+    moment the pack was cut, so later ingests are not stamped in), read-only; None when absent."""
+    stamp: dict[str, Any] = {
+        "path": store_path,
+        "last_ingest": None,
+        "cutoff": cutoff.astimezone(UTC).isoformat() if cutoff else None,
+    }
     if not Path(store_path).exists():
         return stamp
     try:
         import duckdb
 
         with duckdb.connect(store_path, read_only=True) as conn:
-            row = conn.execute("SELECT max(known_at) FROM prices_daily").fetchone()
+            row = conn.execute(
+                "SELECT max(known_at) FROM prices_daily WHERE known_at <= ?",
+                [cutoff or datetime.now(UTC)],
+            ).fetchone()
         if row and row[0] is not None:
             stamp["last_ingest"] = row[0].astimezone(UTC).isoformat()
     except Exception as err:  # the archive must not fail a run over a stamp
@@ -215,13 +239,21 @@ def seal(
     skipped: list[dict[str, str]] = []
     for original, who in readers.items():
         path = Path(original) if Path(original).is_absolute() else root / original
-        if is_secret_path(path) or is_secret_path(Path(original)):
-            skipped.append({"read": original, "why": "secret path, never copied"})
-        elif not path.is_file():
-            skipped.append({"read": original, "why": "not a readable file"})
-        elif path.stat().st_size > MAX_SOURCE_BYTES:
-            skipped.append({"read": original, "why": "over the size cap"})
-        else:
+        try:
+            real = path.resolve()
+            if is_secret_path(path) or is_secret_path(real) or is_secret_path(Path(original)):
+                skipped.append({"read": original, "why": "secret path, never copied"})
+                continue
+            if not under_allowed_roots(path, [root / d for d in SOURCE_DIRS]):
+                skipped.append({"read": original, "why": "outside the allowed source folders"})
+                continue
+            if not real.is_file():
+                skipped.append({"read": original, "why": "not a readable file"})
+                continue
+            if real.stat().st_size > MAX_SOURCE_BYTES:
+                skipped.append({"read": original, "why": "over the size cap"})
+                continue
+            path = real
             digest = sha256_file(path)
             rel = f"sources/{digest}{path.suffix.lower()[:12]}"
             if rel not in entries:
@@ -238,6 +270,8 @@ def seal(
             )
             e["read_as"].append(original)
             e["read_by"] = sorted(set(e["read_by"]) | set(who))
+        except OSError as err:
+            skipped.append({"read": original, "why": f"unreadable: {type(err).__name__}"})
     manifest = build_manifest(
         run_id=str(meta["run_id"]),
         book=str(meta["book"]),
@@ -269,9 +303,15 @@ def main(argv: list[str]) -> int:
         elif argv[:1] == ["seal"] and len(argv) == 4:
             spec = json.load(sys.stdin)
             meta = dict(spec["meta"])
-            from tradepartner.config import get_settings
+            cutoff = spec["meta"].get("cutoff")
+            try:
+                from tradepartner.config import get_settings
 
-            meta["store"] = store_stamp(get_settings().store.path)
+                meta["store"] = store_stamp(
+                    get_settings().store.path, datetime.fromisoformat(cutoff) if cutoff else None
+                )
+            except Exception as err:  # a stamp failure must not cost the run its manifest
+                meta["store"] = {"path": None, "last_ingest": None, "error": type(err).__name__}
             out = seal(
                 Path(argv[1]),
                 root=Path(argv[2]),

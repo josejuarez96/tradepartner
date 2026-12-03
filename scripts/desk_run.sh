@@ -62,10 +62,10 @@ AGENTS_JSON=""
 seal_archive() {
   local rc=$? spec
   trap - EXIT
-  spec="$(python3 -I - "$BOOK" "$DATE" "$RUN_ID" "$DESK_MODEL" "${AP:-}" "${SP:-}" "$PACK" "$PACK" "${PACK%.csv}.md" "$WORK/$P.analyst-notes.md" "$DRAFT" "$WORK/$P.skeptic-out.md" "$WORK/$P.skeptic.csv" "$FINAL" "$JOURNAL" .claude/agents/desk-analyst.md .claude/agents/desk-skeptic.md <<'PY'
+  spec="$(python3 -I - "$BOOK" "$DATE" "$RUN_ID" "$DESK_MODEL" "${AP:-}" "${SP:-}" "${CUTOFF:-}" "$PACK" "${PACK%.csv}.md" "$WORK/$P.analyst-notes.md" "$DRAFT" "$WORK/$P.skeptic-out.md" "$WORK/$P.skeptic.csv" "$FINAL" "$JOURNAL" .claude/agents/desk-analyst.md .claude/agents/desk-skeptic.md <<'PY'
 import json, sys
-b, d, rid, model, ap, sp, _, pack, packmd, notes, draft, sout, skep, final, jr, ap_f, sp_f = sys.argv[1:]
-meta = {"run_id": rid, "book": b, "list_date": d, "model": model, "as_of": d,
+b, d, rid, model, ap, sp, cutoff, pack, packmd, notes, draft, sout, skep, final, jr, ap_f, sp_f = sys.argv[1:]
+meta = {"run_id": rid, "book": b, "list_date": d, "model": model, "as_of": d, "cutoff": cutoff,
         "prompt_versions": {"analyst": ap, "skeptic": sp}}
 files = {"pack": pack, "pack_md": packmd, "analyst_notes": notes, "draft": draft, "skeptic_out": sout,
          "skeptic": skep, "final": final, "journal": jr, "analyst_prompt": ap_f, "skeptic_prompt": sp_f}
@@ -109,6 +109,7 @@ check_tree() {
   [[ -z "$dirty" ]] || { echo "tree changed outside the desk folders after $1; stop and read:" >&2; echo "$dirty" >&2; exit 1; }
 }
 
+CUTOFF="$(date -u +%Y-%m-%dT%H:%M:%S+00:00)"   # the pack is cut after this; the archive stamps the store as of it
 echo "1/4 pack"
 uv run tradepartner picks pack "${BOOKFLAG[@]}" --as-of "$DATE" --out "$PACK"
 
@@ -132,7 +133,7 @@ echo "2/4 analyst"
 MARK="$(mktemp "${TMPDIR:-/tmp}/desk-mark.XXXXXX")"   # outside the repo, mtime pinned below
 MARK_MTIME="$(mtime_of "$MARK")"
 "${CLAUDE[@]}" --agent desk-analyst \
-  --allowedTools "Read Grep Glob Edit(/$DRAFT_ABS) Bash(uv run tradepartner picks pack:*) Bash(uv run tradepartner analyst:*)" \
+  --allowedTools "Read(//$ROOT/data/**) Read(//$ROOT/docs/**) Grep Glob Edit(/$DRAFT_ABS) Bash(uv run tradepartner picks pack:*) Bash(uv run tradepartner analyst:*)" \
   -- "$BRIEF Draft path: $DRAFT. prompt_version line: $AP." \
   | tee "$ARCH/analyst.stream.jsonl" >/dev/null
 "${ARCHIVE[@]}" result "$ARCH/analyst.stream.jsonl" > "$WORK/$P.analyst-notes.md"
@@ -150,7 +151,7 @@ PY
 
 echo "3/4 skeptic"
 "${CLAUDE[@]}" --agent desk-skeptic \
-  --allowedTools "Read Grep Glob Bash(uv run tradepartner picks pack:*) Bash(uv run tradepartner analyst:*)" \
+  --allowedTools "Read(//$ROOT/data/**) Read(//$ROOT/docs/**) Grep Glob Bash(uv run tradepartner picks pack:*) Bash(uv run tradepartner analyst:*)" \
   -- "$BRIEF Draft path: $DRAFT. Analyst notes: $WORK/$P.analyst-notes.md. prompt_version line: $VERSION." \
   | tee "$ARCH/skeptic.stream.jsonl" >/dev/null
 "${ARCHIVE[@]}" result "$ARCH/skeptic.stream.jsonl" > "$WORK/$P.skeptic-out.md"
