@@ -90,7 +90,20 @@ _SECTIONS = {
         ),
     ),
 }
-SECTION_NAMES = ("mdna", "risk", "all")
+SECTION_NAMES = ("mdna", "risk", "8k", "all")
+
+#: An 8-K item heading ("Item 2.02") and the signature block that closes the report.
+_ITEM_8K = re.compile(r"\bitem\s+\d{1,2}\.\d{2}\b", re.I)
+_SIGNATURE = re.compile(r"^\s*signatures?\s*$", re.I | re.M)
+
+
+def _extract_8k_items(text: str) -> str | None:
+    """An 8-K's items: from the first `Item N.NN` heading to the signature block."""
+    first = _ITEM_8K.search(text)
+    if first is None:
+        return None
+    end = _SIGNATURE.search(text, first.end())
+    return text[first.start() : end.start() if end else len(text)].strip()
 
 
 def extract_section(text: str, name: str) -> str | None:
@@ -98,6 +111,8 @@ def extract_section(text: str, name: str) -> str | None:
 
     A table of contents repeats the headings, so the longest candidate is the body.
     """
+    if name == "8k":
+        return _extract_8k_items(text)
     start_re, end_re = _SECTIONS[name]
     best: str | None = None
     for start in start_re.finditer(text):

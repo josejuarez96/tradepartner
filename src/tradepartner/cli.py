@@ -519,6 +519,7 @@ from tradepartner.dashboard import desk_data as picks_desk
 from tradepartner.discovery import attribution_cmd as discovery_attribution
 from tradepartner.discovery import commands as discovery_commands
 from tradepartner.discovery import nightly as discovery_nightly
+from tradepartner.discovery import note_cmd as discovery_note
 from tradepartner.discovery import records as discovery_records
 from tradepartner.diskfloor import ingest_floor_refusal, low_disk_warning
 from tradepartner.execution import (
@@ -6112,7 +6113,9 @@ def make_app(
         ticker: Annotated[
             str | None, typer.Option(help="the issuer, when an agent filed it")
         ] = None,
-        section: Annotated[str, typer.Option(help="mdna, risk or all")] = "all",
+        section: Annotated[
+            str, typer.Option(help="mdna, risk, 8k (an 8-K's items) or all")
+        ] = "all",
         max_chars: Annotated[int, typer.Option(help="most characters to print")] = 20_000,
         run_id: _ResearchRunOpt = None,
         json_out: _ResearchJsonOpt = False,
@@ -7859,6 +7862,16 @@ def make_app(
             )
         except PicksRefused as err:
             raise picks_refusal(err) from None
+
+    @discovery_app.command("weekly-note")
+    def discovery_weekly_note_cmd() -> None:
+        """Write the week's plain-English note (code-computed, no LLM) under the discovery
+        folder: ledger, findings, attribution, nightly status and the books' scoreboard."""
+        s = settings()
+        try:
+            discovery_note.weekly_note(settings=settings, clock=clock, out=typer.echo)
+        except (PicksRefused, ValueError, OSError) as exc:
+            raise _fail(_scrubbed(f"weekly-note: {exc}", s), 1) from None
 
     return app
 
