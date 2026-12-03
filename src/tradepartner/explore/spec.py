@@ -65,8 +65,11 @@ class Question:
         p = self.params()
         for key in ("event", "comparison_conditions"):  # AND sets: order is not a new look
             p[key] = sorted(p[key], key=lambda c: json.dumps(c, sort_keys=True))
-        p["horizons"] = sorted(p["horizons"])
-        body = json.dumps({**p, "cost_bp": cost_bp or None}, sort_keys=True)  # 0bp is no cost
+        p["horizons"] = sorted(set(p["horizons"]))
+        body = json.dumps(
+            _canonical({**p, "cost_bp": cost_bp or None}),  # 0bp is no cost
+            sort_keys=True,
+        )
         return hashlib.sha256(body.encode()).hexdigest()
 
     def require_registration(self) -> None:
@@ -107,6 +110,19 @@ class Question:
     def needs(self) -> set[str]:
         """Extra data the conditions read: `f4` (Form 4) and/or `facts`."""
         return {n for c in (*self.event, *self.comparison) for n in CONDITIONS[c.name].needs}
+
+
+def _canonical(x: Any) -> Any:
+    """Equivalent numbers spell alike: 0 and 0.0, 5 and 5.0 hash the same (bools stay bools)."""
+    if isinstance(x, bool):
+        return x
+    if isinstance(x, float):
+        return int(x) if x.is_integer() else x
+    if isinstance(x, dict):
+        return {k: _canonical(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_canonical(v) for v in x]
+    return x
 
 
 def _conditions(rows: Any, where: str) -> tuple[Condition, ...]:

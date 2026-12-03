@@ -819,3 +819,33 @@ def test_fingerprint_ignores_order_of_conditions_horizons_and_zero_cost() -> Non
     b = parse_question(_q(BIG_DROP + BELOW, ALL_OTHER, horizons="20, 5"))
     assert a.fingerprint(None) == b.fingerprint(0.0)
     assert a.fingerprint(None) != a.fingerprint(5.0)
+
+
+def test_fingerprint_ignores_int_float_spelling_and_repeated_horizons() -> None:
+    ret = '[[event]]\ncondition = "return"\nn = 1\nthreshold = {}\nside = "below"\n'
+    a = parse_question(_q(ret.format("0"), ALL_OTHER, horizons="5, 20, 20"))
+    b = parse_question(_q(ret.format("0.0"), ALL_OTHER, horizons="20, 5"))
+    assert a.fingerprint(None) == b.fingerprint(None)
+    c = parse_question(_q(ret.format("-0.1"), ALL_OTHER, horizons="20, 5"))
+    assert a.fingerprint(None) != c.fingerprint(None)
+
+
+def test_log_tells_a_running_look_from_an_abandoned_one(tmp_path: Path) -> None:
+    from datetime import timedelta
+
+    from tradepartner.explore.runner import format_log
+
+    s = _settings(path=str(tmp_path / "data" / "s.duckdb"))
+    q = parse_question(REG + _q(BELOW, ALL_OTHER))
+    append_plan(
+        log_path(s.store.path),
+        now=NOW,
+        text="t",
+        file_hash="h",
+        q=q,
+        cost_bp=None,
+        rule=PassRule.from_config(s.explore),
+        cfg=s.explore,
+    )
+    assert "running (no result yet)" in format_log(s, NOW + timedelta(minutes=59))
+    assert "abandoned (no result" in format_log(s, NOW + timedelta(minutes=61))
