@@ -1615,3 +1615,16 @@ def test_a_short_with_a_missing_open_is_kept_and_flagged() -> None:
         out.no_open == {"A": 1} and out.net[D[1]] < 0
     )  # still short, never closed at a stale price
     assert out.min_cash >= -1e-6
+
+
+def test_a_kept_short_without_an_open_still_uses_up_gross_room() -> None:
+    m = Market(
+        {"A": {D[0]: 100.0}, "B": {D[0]: 100.0, D[1]: 100.0}},
+        {"A": {D[0]: 100.0, D[1]: 100.0}, "B": {D[0]: 100.0, D[1]: 100.0}},
+        {"A": {}, "B": {}},
+        {"A": {}, "B": {}},
+        {},
+    )
+    plan = [Rebalance(D[0], {"A": -0.5}), Rebalance(D[1], {"A": -0.5, "B": 1.0})]
+    out = simulate(plan, m, D[:2], 1000.0, 0.0)
+    assert out.gross[D[1]] <= 1.0 + 1e-9
