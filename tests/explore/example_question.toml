@@ -1,4 +1,8 @@
 # tradepartner explore run tests/explore/example_question.toml
+question_id = "example"      # a look is pre-registered: id, expected sign, proposer
+expected_sign = "+"         # "+" or "-"; the pass rule needs the effect to take this sign
+proposer = "human"
+# prompted_by = "look-3"    # set on a follow-up; at most 5 per question, 12 looks in all
 name = "stocks below their 200-day average while SPY is above its own"
 
 [universe]

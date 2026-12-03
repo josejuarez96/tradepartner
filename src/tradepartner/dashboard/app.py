@@ -159,7 +159,7 @@ def open_store_connection(
     closes the connection) and propagates to the caller unchanged — this
     function never swallows a page's own errors.
     """
-    if not Path(settings.store.path).exists():
+    if not Path(settings.store.path).expanduser().exists():
         yield StoreUnavailable(StoreState.NO_STORE)
         return
 
