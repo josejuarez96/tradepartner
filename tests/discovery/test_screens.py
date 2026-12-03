@@ -438,3 +438,44 @@ def test_a_preview_stops_at_the_read_limit_but_the_forward_night_does_not(tmp_pa
     late = runner.invoke(app, ["discovery", "screen", str(f), "--as-of", S[70].isoformat()])
     assert late.exit_code != 0 and "holdout start" in late.output
     assert runner.invoke(app, ["discovery", "screen", str(f)]).exit_code == 0
+
+
+def test_the_control_book_runs_only_the_control_list_output(
+    settings: Settings, tmp_path: Path
+) -> None:
+    from test_picks import NOW as PNOW
+    from test_picks import OK, _app, _store_with_bars, listing
+
+    from tradepartner.adapters.fake_broker import FakeBroker
+
+    _store_with_bars(settings, ["AAA", "BBB"], days=29)
+    sp = spec()
+    screens.record_screen(
+        screens.screens_path(settings.store.path),
+        sp,
+        FRI,
+        [screens.Candidate("AAA", "AAA", 1.0, 1)],
+        PNOW,
+    )
+    broker = FakeBroker(
+        clock=lambda: PNOW, price_of=lambda s: 50.0, auto_fill=False, paper=True,
+        assets={"AAA": OK, "BBB": OK},
+    )  # fmt: skip
+    app = _app(settings, broker, [], PNOW)
+    good = tmp_path / "good.txt"
+    out = CliRunner().invoke(app, ["discovery", "control-list", "below-5", "--out", str(good)])
+    assert out.exit_code == 0, out.output
+    run = ["picks", "run", "--book", "control", "--file"]
+    ok = CliRunner().invoke(app, [*run, str(good)])
+    assert ok.exit_code == 0 and "would buy AAA" in ok.output, ok.output
+    # a hand-written list, a forged marker with another name, and an edited weight are refused
+    bad = tmp_path / "bad.txt"
+    bad.write_text(listing("BBB,0.05,mine"))
+    forged = good.read_text().replace("AAA,", "BBB,")
+    other = tmp_path / "forged.txt"
+    other.write_text(forged)
+    unrecorded = tmp_path / "unrecorded.txt"
+    unrecorded.write_text(good.read_text().replace("below-5", "ghost"))
+    for f in (bad, other, unrecorded):
+        res = CliRunner().invoke(app, [*run, str(f)])
+        assert res.exit_code != 0 and "bad pick file" in res.output, (f.name, res.output)

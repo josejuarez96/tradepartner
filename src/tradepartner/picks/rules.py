@@ -76,6 +76,8 @@ class BookProfile(BaseModel):
     max_lists: int = Field(gt=0)
     subdir: str = ""
     event_section: bool = False
+    #: `screen`: `picks run` takes only the list a recorded screen produces (the control book)
+    list_source: Literal["any", "screen"] = "any"
 
 
 def _default_books() -> dict[str, BookProfile]:
@@ -111,6 +113,7 @@ def _default_books() -> dict[str, BookProfile]:
             cost_bp=15.0,
             max_lists=130,
             subdir="control",
+            list_source="screen",
         ),
     }
 

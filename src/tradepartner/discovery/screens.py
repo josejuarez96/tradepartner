@@ -312,6 +312,25 @@ def control_list(row: dict[str, object], cfg: PicksConfig, risk: RiskConfig) -> 
     )
 
 
+def verify_control_list(
+    picks: PickList, store_path: str | Path, cfg: PicksConfig, risk: RiskConfig
+) -> None:
+    """Raise `ScreenError` unless `picks` is exactly the list `control_list` builds from a
+    recorded screen row: the control book takes nothing a person or model wrote."""
+    parts = picks.prompt_version.split(":")
+    if picks.model != CONTROL_MODEL or len(parts) != 3 or parts[0] != "screen":
+        raise ScreenError("the control book takes only a list from `discovery control-list`")
+    for row in recorded(screens_path(store_path), picks.list_date, parts[1]):
+        if not str(row["spec_sha256"]).startswith(parts[2]):
+            continue
+        want = control_list(row, cfg, risk)
+        got = [(p.ticker, round(p.weight, 6)) for p in picks.picks]
+        if got == [(p.ticker, round(p.weight, 6)) for p in want.picks]:
+            return
+        raise ScreenError(f"the list differs from the recorded screen list of {picks.list_date}")
+    raise ScreenError(f"no recorded list of screen {parts[1]} on {picks.list_date}")
+
+
 def pick_file_text(picks: PickList) -> str:
     """`picks run --file` text for `picks` (the format `parse_pick_file` reads)."""
     buf = io.StringIO()
