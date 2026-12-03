@@ -327,3 +327,44 @@ def test_the_example_question_file_parses() -> None:
     q = parse_question((Path(__file__).parent / "example_question.toml").read_text())
     assert [c.name for c in q.event] == ["price_vs_sma", "spy_vs_sma"]
     assert q.horizons == (20, 60) and q.universe.common_only
+
+
+def test_development_boundary_and_sealed_periods_also_set_the_limit() -> None:
+    from tradepartner.store import registry
+
+    conn = duckdb.connect(":memory:")
+    configure_connection(conn)
+    schema.init_schema(conn)
+    _populate(conn)
+    registry.write_development_boundary(conn, boundary=S[40], reason="test boundary")
+    res = run_question(conn, _settings(), parse_question(_q(BELOW)), NOW)
+    assert res.last_session == S[40] and "development boundary" in res.notes[0]
+
+
+def test_flags_do_not_change_when_later_bars_are_removed() -> None:
+    """Truncation invariance: a condition on day d reads nothing after d."""
+    rows = [(i, 10 + (i * 7 % 5) + (i % 9) * 0.3, 1000 + (i * 13 % 7) * 100) for i in range(30)]
+
+    def ctx(n: int) -> Ctx:
+        sess = S[:n]
+        cal = pl.DataFrame(
+            {"session": sess, "si": list(range(n)), "cl": [session_close(d) for d in sess]}
+        ).with_columns(pl.col("si").cast(pl.Int32), pl.col("cl").dt.cast_time_unit("us"))
+        p = cal.with_columns(
+            pl.lit("SEC_A").alias("security_id"),
+            pl.Series("close", [r[1] for r in rows[:n]]),
+            pl.Series("volume", [r[2] for r in rows[:n]]),
+        ).with_row_index("rid")
+        return Ctx(p, cal, "SEC_A", pl.DataFrame({"security_id": [], "cik": []}), None, None)
+
+    cases = {
+        "price_vs_sma": {"n": 5, "side": "below"},
+        "return": {"n": 3, "threshold": 0.0, "side": "above"},
+        "new_extreme": {"n": 6, "side": "low"},
+        "rel_volume": {"n": 4, "multiple": 1.0},
+        "spy_vs_sma": {"n": 5, "side": "above"},
+    }
+    for name, params in cases.items():
+        full = CONDITIONS[name].build(ctx(30), params).to_list()
+        cut = CONDITIONS[name].build(ctx(18), params).to_list()
+        assert full[:18] == cut, name

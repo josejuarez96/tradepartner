@@ -85,8 +85,8 @@ def format_result(res: Result, *, prior_runs: int, cost_bp: float | None) -> str
         if r.diff is not None:
             what = "difference" if r.comparison_n else "mean vs zero"
             lines.append(
-                f"  {what} {fmt(r.diff)}  month-clustered SE {fmt(r.se)}  t {r.t:.2f}  "
-                f"({r.clusters} months)"
+                f"  {what} {fmt(r.diff)}  clustered SE {fmt(r.se)}  t {r.t:.2f}  "
+                f"({r.clusters} blocks of {r.block} sessions)"
             )
         if r.same_date_diff is not None:
             lines.append(
@@ -102,7 +102,11 @@ def format_result(res: Result, *, prior_runs: int, cost_bp: float | None) -> str
         "\nCAVEATS (always printed)",
         "  - Exploratory: not a registered trial, not evidence of an edge. Looking at many "
         "questions finds some by chance.",
-        f"  - {costs}.",
+        f"  - {costs}; it applies to events and comparison alike, so the difference is "
+        "unchanged by it.",
+        "  - Names are classified and mapped to filers as of the read limit, not each event "
+        "date; events with no next bar are dropped and a name whose bars stop keeps its "
+        "last close (no delisting return).",
         f"  - Prior explore runs on record: {prior_runs}; this is run {prior_runs + 1}. "
         "Count them when you weigh a result.",
         "  - Entry next open, exit close after the horizon; events whose window passes the "

@@ -12,9 +12,10 @@ Rules (stated once, they are the caveats the output prints):
 
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import duckdb
 import polars as pl
@@ -24,6 +25,7 @@ from tradepartner.config import Settings
 from tradepartner.explore import stats
 from tradepartner.explore.conditions import CONDITIONS, Ctx
 from tradepartner.explore.spec import Condition, Question, QuestionError
+from tradepartner.store import registry
 from tradepartner.store.asof import (
     adjusted_prices_as_of,
     packaged_dividend_reviews,
@@ -34,6 +36,7 @@ from tradepartner.store.asof import (
 from tradepartner.store.classify import classifications_as_of
 from tradepartner.store.master import securities_as_of
 
+BLOCK_MIN = 21  # sessions in a month
 ORACLE_FAMILY = "oracle"  # test-only family; its holdout is not a real exam (store.registry)
 
 
@@ -58,6 +61,7 @@ class Row:
     same_date_t: float | None
     same_date_dates: int
     clusters: int
+    block: int = 21
 
 
 @dataclass(frozen=True)
@@ -71,16 +75,37 @@ class Result:
     notes: list[str] = field(default_factory=list)
 
 
-def holdout_start(conn: duckdb.DuckDBPyConnection) -> date | None:
-    """The earliest `holdout_start` over registered non-oracle hypotheses, or None
-    (also None for a store without the lab tables)."""
+def read_limit(conn: duckdb.DuckDBPyConnection) -> tuple[date, str] | None:
+    """The first day that may NOT be read, and the edge that sets it, or None.
+
+    The earliest of: the holdout start of any registered non-oracle hypothesis, the day
+    after the development boundary (ADR 0016: no in-sample read passes it) and the start
+    of any research dataset's sealed period. A store without those tables has no edge.
+    """
+    edges: list[tuple[date, str]] = []
     try:
         row = conn.execute(
             "SELECT MIN(holdout_start) FROM hypotheses WHERE family <> ?", [ORACLE_FAMILY]
         ).fetchone()
+        if row is not None and row[0] is not None:
+            edges.append((row[0], "holdout start"))
     except duckdb.CatalogException:
-        return None
-    return None if row is None else row[0]
+        pass
+    boundary = registry.boundary_date(conn)
+    if boundary is not None:
+        edges.append((boundary + timedelta(days=1), "development boundary"))
+    if _has(conn, "research_datasets"):
+        for (raw,) in conn.execute("SELECT sealed_periods_json FROM research_datasets").fetchall():
+            for start, _end in json.loads(raw or "[]"):
+                edges.append((date.fromisoformat(start), "sealed research period"))
+    return min(edges) if edges else None
+
+
+def _has(conn: duckdb.DuckDBPyConnection, table: str) -> bool:
+    found = conn.execute(
+        "SELECT 1 FROM information_schema.tables WHERE table_name = ?", [table]
+    ).fetchone()
+    return found is not None
 
 
 def _spy_id(conn: duckdb.DuckDBPyConnection, symbol: str) -> str | None:
@@ -93,14 +118,14 @@ def _spy_id(conn: duckdb.DuckDBPyConnection, symbol: str) -> str | None:
     return None if row is None else str(row[0])
 
 
-def _cut(boundary: date | None, now: datetime) -> date:
-    """The last session that may be read: before the holdout, and already closed."""
+def _cut(limit: date | None, now: datetime) -> date:
+    """The last session that may be read: before the read limit, and already closed."""
     last = last_completed_session(now)
-    if boundary is None:
+    if limit is None:
         return last
-    before = [d for d in all_sessions() if d < boundary]
+    before = [d for d in all_sessions() if d < limit]
     if not before:
-        raise QuestionError(f"no session precedes the holdout start {boundary}")
+        raise QuestionError(f"no session precedes the read limit {limit}")
     return min(before[-1], last)
 
 
@@ -216,7 +241,8 @@ def run_question(
             "off in the config; enable it (owner's setting) and rerun. No events were "
             "computed, which is not the same as zero events."
         )
-    boundary = holdout_start(conn)
+    edge = read_limit(conn)
+    boundary = None if edge is None else edge[0]
     cut = _cut(boundary, now)
     t = session_close(cut)
     p, cal, _ = _panel(conn, settings, q, t, cut)
@@ -255,7 +281,6 @@ def run_question(
         d = d.filter(pl.col("ev") | pl.col("si").is_in(days.to_list()))
     if u.end is not None:
         d = d.filter(pl.col("session") <= u.end)
-    d = d.with_columns(pl.col("session").dt.strftime("%Y-%m").alias("month"))
 
     rows: list[Row] = []
     for h in q.horizons:
@@ -263,13 +288,16 @@ def run_question(
         if cost_bp and q.outcome != "vol_change":
             y = y.with_columns(pl.col("y") - cost_bp / 1e4)  # round trip, every row alike
         dh = d.join(y, on="rid").drop_nulls("y")
+        # clusters are blocks of max(horizon, one month) sessions, so windows that overlap
+        # in time fall in the same or adjacent blocks rather than in unrelated ones
+        dh = dh.with_columns((pl.col("si") // max(h, BLOCK_MIN)).cast(pl.Utf8).alias("blk"))
         if q.outcome == "excess_comparison":
             m = dh.filter(pl.col("cmp")).group_by("si").agg(pl.col("y").mean().alias("m"))
             dh = dh.join(m, on="si").with_columns((pl.col("y") - pl.col("m")).alias("y"))
         rows.append(_row(dh, h, q.comparison_kind is not None))
     notes = []
-    if boundary is not None:
-        notes.append(f"holdout starts {boundary}; reads stop at the close of {cut}")
+    if edge is not None:
+        notes.append(f"{edge[1]} {edge[0]} sets the limit; reads stop at the close of {cut}")
     return Result(
         q.name,
         q.outcome,
@@ -291,24 +319,24 @@ def _row(dh: pl.DataFrame, h: int, has_comparison: bool) -> Row:
     clusters = 0
     sd_dates = 0
     if has_comparison and e.height and c.height:
-        both = dh.select("y", "month", pl.col("ev"))
+        both = dh.select("y", "blk", pl.col("ev"))
         diff, se, clusters = stats.cluster_diff(
-            both["y"].to_list(), both["ev"].to_list(), both["month"].to_list()
+            both["y"].to_list(), both["ev"].to_list(), both["blk"].to_list()
         )
         t = diff / se if se and not math.isnan(se) else nan
         per = (
-            dh.group_by("si", "month", "ev")
+            dh.group_by("si", "blk", "ev")
             .agg(pl.col("y").mean())
-            .pivot(on="ev", index=["si", "month"], values="y")
+            .pivot(on="ev", index=["si", "blk"], values="y")
             .drop_nulls()
         )
         sd_dates = per.height
         if sd_dates:
             dd = (per["true"] - per["false"]).to_list()
-            sd, sd_se, _ = stats.cluster_mean(dd, per["month"].to_list())
+            sd, sd_se, _ = stats.cluster_mean(dd, per["blk"].to_list())
             sd_t = sd / sd_se if sd_se and not math.isnan(sd_se) else nan
     elif not has_comparison and e.height:
-        diff, se, clusters = stats.cluster_mean(e["y"].to_list(), e["month"].to_list())
+        diff, se, clusters = stats.cluster_mean(e["y"].to_list(), e["blk"].to_list())
         t = diff / se if se and not math.isnan(se) else nan
     return Row(
         h,
@@ -328,4 +356,5 @@ def _row(dh: pl.DataFrame, h: int, has_comparison: bool) -> Row:
         sd_t,
         sd_dates,
         clusters,
+        max(h, BLOCK_MIN),
     )
