@@ -56,7 +56,7 @@ def _form4(
             director,
             officer,
             ten,
-            S[40],
+            kw.get("tdate", S[40]),
             kw.get("code", "P"),
             kw.get("shares", 100),
             kw.get("owned", 1000),
@@ -92,6 +92,15 @@ def _populate(conn: duckdb.DuckDBPyConnection, holdout: date | None = None) -> N
                 "INSERT INTO prices_daily VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 [sid, S[i], px, px, px, px, 1_000_000, at, at, "alpaca", "bar"],
             )
+    # the table's coverage starts well before the panel: one old sale, outside every window
+    _form4(
+        conn,
+        "old-sale",
+        "F8",
+        session_close(S[0]) - timedelta(days=300),
+        code="S",
+        tdate=date(2018, 3, 1),
+    )
     # Form 4: one director buy before the first event; a second owner (officer) and a joint
     # ten-percent owner of the SAME line known one minute after S[50]'s close
     _form4(conn, "a1", "F1", session_close(S[49]) - 60 * MIN, roles=(True, False, False))
@@ -402,3 +411,41 @@ def test_cli_writes_beside_the_store_and_leaves_the_store_untouched(tmp_path: Pa
     spec.write_text("this is = not [valid")
     bad = CliRunner().invoke(app, ["explore", "frame", str(spec)])
     assert bad.exit_code == 1 and "explore:" in bad.output
+
+
+def test_form4_window_has_a_lower_bound_even_near_the_panels_first_session(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    # known 200 days before the panel starts: far outside the 63-session window
+    old = session_close(S[0]) - timedelta(days=200)
+    _form4(store, "old", "F0", old, roles=(False, True, False), tdate=old.date())
+    f = _build(store).frame
+    a50 = f.filter((pl.col("security_id") == "SEC_A") & (pl.col("event_date") == S[50])).row(
+        0, named=True
+    )
+    assert a50["ins_buy_filers"] == 1 and a50["ins_buy_officer"] == 0
+    assert a50["ins_buy_days_since"] < 63
+    # control: a window long enough to reach it does count it (the row is readable)
+    wide = _build(store, frame_insider_sessions=220).frame
+    w50 = wide.filter((pl.col("security_id") == "SEC_A") & (pl.col("event_date") == S[50])).row(
+        0, named=True
+    )
+    assert w50["ins_buy_filers"] == 2
+
+
+def test_a_window_only_partly_covered_by_the_form4_table_is_unknown(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    store.execute("DELETE FROM sec_form4_transactions")
+    _form4(store, "start", "F9", session_close(S[48]))  # table starts inside every window
+    f = _build(store).frame
+    assert f["ins_buy_filers"].null_count() == f.height
+
+
+def test_a_form4_backfill_changes_the_fingerprint(store: duckdb.DuckDBPyConnection) -> None:
+    before = _build(store).fingerprint
+    store.execute(
+        "UPDATE sec_form4_transactions SET ingested_at = ingested_at + INTERVAL 400 DAY "
+        "WHERE accession = 'a1'"
+    )
+    assert _build(store).fingerprint != before

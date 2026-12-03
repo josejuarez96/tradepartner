@@ -35,6 +35,7 @@ import json
 import math
 import os
 import re
+import sys
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -45,7 +46,7 @@ from typing import Any
 import duckdb
 import polars as pl
 
-from tradepartner.calendar import next_session, session_close, session_open
+from tradepartner.calendar import all_sessions, next_session, session_close, session_open
 from tradepartner.config import Settings
 from tradepartner.discovery.records import findings_path
 from tradepartner.explore import stats
@@ -102,9 +103,33 @@ def spec_sha256(q: Question, settings: Settings) -> str:
     return bare.fingerprint(None, settings.explore.delisting_failure_return)
 
 
-def _fingerprint(spec: str, settings: Settings, cut: date, vintage: datetime | None) -> str:
+def _code_sha256() -> str:
+    """sha256 of the sources whose change can change a row: this module and the engine,
+    conditions and as-of readers it reuses, so no hand-bumped version can go stale."""
+    import inspect
+
+    from tradepartner.explore import conditions, engine
+    from tradepartner.store import asof, classify
+
+    mods = (sys.modules[__name__], engine, conditions, asof, classify)
+    return hashlib.sha256("".join(inspect.getsource(m) for m in mods).encode()).hexdigest()
+
+
+def _fingerprint(
+    spec: str,
+    settings: Settings,
+    cut: date,
+    vintage: datetime | None,
+    f4_vintage: datetime | None,
+) -> str:
     cfg = settings.explore
     body = {
+        "code": _code_sha256(),
+        "form4_ingested": None if f4_vintage is None else f4_vintage.astimezone(UTC).isoformat(),
+        "form4_reads": [
+            str(settings.events.form4_min_transaction_date),
+            settings.events.form4_after_acceptance_days,
+        ],
         "frame_version": FRAME_VERSION,
         "spec": spec,
         "read_cut": cut.isoformat(),
@@ -165,9 +190,19 @@ def _form4_features(
         first: datetime | None = None
     else:
         first = f4["known_at"].min()  # type: ignore[assignment]
-    lo = cal.select((pl.col("si") + sessions).alias("si"), pl.col("cl").alias("lo"))
-    win = ev.select("rid", "security_id", "si", "cl").join(lo, on="si", how="left")
-    win = win.with_columns(pl.col("lo").fill_null(_EPOCH).dt.cast_time_unit("us"))
+    # the window's start comes from the full trading calendar, not the panel's clipped one,
+    # so an event near the panel's first session still sees only `sessions` sessions back
+    days = all_sessions()
+    where = {d: i for i, d in enumerate(days)}
+    starts = {
+        d: session_close(days[where[d] - sessions]) if where[d] >= sessions else None
+        for d in ev["session"].unique().to_list()
+    }
+    win = ev.select("rid", "security_id", "cl", "session").with_columns(
+        pl.col("session")
+        .replace_strict(starts, default=None, return_dtype=pl.Datetime("us", "UTC"))
+        .alias("lo")
+    )
     rows = (
         f4.filter(
             pl.col("transaction_code").is_in(["P", "S"])
@@ -190,9 +225,11 @@ def _form4_features(
         .join(ciks, on="cik")
     )
     hit = win.join(rows, on="security_id").filter(
-        (pl.col("ka") > pl.col("lo")) & (pl.col("ka") <= pl.col("cl"))
+        (pl.col("ka") > pl.col("lo").fill_null(_EPOCH)) & (pl.col("ka") <= pl.col("cl"))
     )
-    once = hit.unique(subset=["rid", "side", "accession", "line_no"], keep="first")
+    once = hit.sort("filer_cik").unique(
+        subset=["rid", "side", "accession", "line_no"], keep="first", maintain_order=True
+    )
     owners = hit.group_by("rid", "side").agg(
         pl.col("filer_cik").n_unique().alias("filers"),
         pl.col("is_director").any().alias("director"),
@@ -213,7 +250,9 @@ def _form4_features(
         part = both.filter(pl.col("side") == side).drop("side")
         part = part.rename({c: f"ins_{name}_{c}" for c in part.columns if c != "rid"})
         base = base.join(part, on="rid", how="left")
-    known = pl.col("cl") >= first if first is not None else pl.lit(False)
+    # known only when the whole window lies inside the table's coverage
+    known = (pl.col("lo") >= first).fill_null(False) if first is not None else pl.lit(False)
+    base = base.join(win.select("rid", "lo"), on="rid", how="left")
 
     def zero(col: str, dtype: Any) -> pl.Expr:
         # a covered event with no filing is a real zero; an uncovered one is unknown
@@ -322,6 +361,11 @@ def build_frame(
     cut = _cut(edge[0], now)
     t = session_close(cut)
     vintage = registry.data_vintage(conn, t, delisting_policy=cfg.delisting_failure_return)
+    # the trial vintage leaves Form 4 out (a backfill moves no trial); a frame reads it
+    f4_row = conn.execute(
+        "SELECT max(ingested_at) FROM sec_form4_transactions WHERE known_at <= ?", [t]
+    ).fetchone()
+    f4_vintage: datetime | None = None if f4_row is None else f4_row[0]
     ld = load(
         conn,
         settings,
@@ -365,7 +409,7 @@ def build_frame(
         pl.col("stype").alias("security_type"),
         (pl.col("sic") // 100).alias("sic2"),
     ).join(feats.drop("security_id", "si"), on="rid", how="left")
-    ev_p = d.select("rid", "security_id", "cl", "si")
+    ev_p = d.select("rid", "security_id", "cl", "si", "session")
     base = base.join(
         _form4_features(ctx.f4, ctx.ciks, ev_p, cal, cfg.frame_insider_sessions), on="rid"
     ).join(_fact_features(ev_p, ctx), on="rid")
@@ -441,7 +485,7 @@ def build_frame(
 
     nxt = {day: session_open(next_session(day)) for day in out["event_date"].unique().to_list()}
     spec = spec_sha256(q, settings)
-    fp = _fingerprint(spec, settings, cut, vintage)
+    fp = _fingerprint(spec, settings, cut, vintage, f4_vintage)
     out = out.with_columns(
         pl.struct("security_id", "event_date")
         .map_elements(lambda r: _event_id(r["security_id"], r["event_date"]), return_dtype=pl.Utf8)
@@ -519,6 +563,10 @@ def _notes(
             f"delisting valuation (policy {policy}): "
             + ", ".join(f"{k} {v}" for k, v in sorted(values.counts.items()))
         )
+    notes.append(
+        "price features count a name's own bars, not sessions (a halted day makes r5 or vol63 "
+        "span more sessions); rel_volume uses raw volume"
+    )
     notes.append(
         "prices are read as of the end of the window, not as of each event day: a bar revised "
         "after its session shows its revised value in every earlier feature"
