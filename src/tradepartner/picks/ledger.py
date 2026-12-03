@@ -455,18 +455,24 @@ def control_percentile(
     successor: Mapping[str, str] | None = None,
 ) -> tuple[float | None, int]:
     """Mean over analyst predictions that have resolved controls of the share of those
-    controls with a lower excess, and how many predictions that covers."""
-    by_parent: dict[str, list[float]] = defaultdict(list)
+    controls with a lower excess, and how many predictions that covers. A corrected parent
+    keeps only the controls built for its current terms (horizon, comparison, direction)."""
+    by_parent: dict[str, list[Scored]] = defaultdict(list)
     for c in controls:
         parent = c.pred.control_for
         while successor and parent in successor:  # a corrected parent keeps its controls
             parent = successor[parent]
-        by_parent[parent].append(c.excess)
-    shares = [
-        sum(1 for x in by_parent[r.pred.id] if x < r.excess) / len(by_parent[r.pred.id])
-        for r in analyst
-        if by_parent.get(r.pred.id)
-    ]
+        by_parent[parent].append(c)
+    shares = []
+    for r in analyst:
+        own = [
+            c.excess
+            for c in by_parent.get(r.pred.id, [])
+            if (c.pred.horizon, c.pred.comparison, c.pred.direction)
+            == (r.pred.horizon, r.pred.comparison, r.pred.direction)
+        ]
+        if own:
+            shares.append(sum(1 for x in own if x < r.excess) / len(own))
     return (sum(shares) / len(shares) if shares else None), len(shares)
 
 

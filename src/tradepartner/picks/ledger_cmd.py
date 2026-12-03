@@ -68,11 +68,13 @@ def build_rows(
     known_at: datetime,
     run_id: str,
     orders: dict[str, list[str]] | None,
+    aged: frozenset[str] = frozenset(),
 ) -> tuple[list[lg.Prediction], list[str]]:
     """The predictions a pick file states, plus the lines refusing it. `orders` (ticker ->
     client order ids) means the file is being traded: a nonzero pick is `traded`, a missing
     horizon or comparison takes the config default; with None (`picks predict`) both must be
-    stated, per row or as a file-level line."""
+    stated, per row or as a file-level line. A pick in `aged` is only closed by the hold limit,
+    so it is not a traded keep."""
     problems: list[str] = []
     out: list[lg.Prediction] = []
     pick_names = {p.ticker for p in picks.picks}
@@ -104,7 +106,7 @@ def build_rows(
         if comparison == "sector" and ids[0] not in sectors_of(conn, ids[:1], known_at):
             problems.append(f"{ticker}: comparison sector, but the store has no sector for it")
             return
-        traded = orders is not None and weight != 0
+        traded = orders is not None and weight != 0 and ticker not in aged
         out.append(
             lg.Prediction(
                 run_id=run_id,
@@ -189,7 +191,8 @@ def _append_rows(
     except RecordError as err:
         raise Refused(f"refused: {err}") from None
     if skip_existing:
-        rows = [r for r in rows if r.id not in stored]
+        # a recorded parent keeps its stored controls: a rerun never draws new ones
+        rows = [r for r in rows if r.id not in stored and (r.control_for or "") not in stored]
     have, problems = set(stored), []
     for r in rows:
         problems += lg.check(
@@ -280,6 +283,7 @@ def record_run(
     *,
     write: bool,
     out: Callable[[str], None],
+    aged: frozenset[str] = frozenset(),
 ) -> None:
     """`picks run`: record each traded pick (and any screen candidates and skeptic cuts the
     file carries) as predictions. Rows already stored are skipped, so a rerun adds nothing.
@@ -288,7 +292,7 @@ def record_run(
     with duckdb.connect(s.store.path, read_only=True) as conn:
         rows, problems = build_rows(
             conn, picks, book=cfg.book, cfg=cfg, lcfg=lcfg, known_at=now,
-            run_id=run_id_of(text), orders=orders,
+            run_id=run_id_of(text), orders=orders, aged=aged,
         )  # fmt: skip
     if not problems:
         problems = _append_rows(
@@ -427,6 +431,11 @@ def _resolve_book(
             body["reason"] = why
         elif not crets:
             body["reason"] = f"no comparison data ({p.comparison}, {len(members[p.id])} names)"
+        elif len(crets) < len(members[p.id]):
+            body["reason"] = (
+                f"incomplete comparison ({p.comparison}): {len(crets)} of "
+                f"{len(members[p.id])} names have data"
+            )
         else:
             cret = sum(crets) / len(crets)
             sign = -1.0 if p.direction == "short" else 1.0

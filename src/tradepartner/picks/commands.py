@@ -281,8 +281,9 @@ def _run(
     text = file.read_text(encoding="utf-8")
     # check the ledger rows first (a refusal must come before the list is stored)
     record_run(
-        s, cfg, picks, text, now, placed, write=False, out=out if dry_run else lambda _: None
-    )
+        s, cfg, picks, text, now, placed, write=False, out=out if dry_run else lambda _: None,
+        aged=frozenset(aged),
+    )  # fmt: skip
     if not dry_run:
         try:
             record.store_list(
@@ -292,7 +293,7 @@ def _run(
             raise _fail(f"refused: {err}") from None
     if not dry_run:
         # written before any order goes, so no outcome can be observed first
-        record_run(s, cfg, picks, text, now, placed, write=True, out=out)
+        record_run(s, cfg, picks, text, now, placed, write=True, out=out, aged=frozenset(aged))
     sent_lines = send_orders(
         b,
         orders,

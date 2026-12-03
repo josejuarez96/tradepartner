@@ -710,3 +710,68 @@ def test_se_overlap_term_is_full_weight_and_follows_chains() -> None:
     se = lg.clustered_se(values, labels, span, 8)
     assert se is not None
     assert se == pytest.approx(math.sqrt(4 / 3 * 42) / 4)
+
+
+# ---- Greptile findings (PR 3777) --------------------------------------------------------
+
+
+def test_a_comparison_missing_a_peer_bar_stays_unresolvable(
+    settings: Settings, tmp_path: Path
+) -> None:
+    _store(settings, SECTOR, {"AAA": UP}, skip={"BBB": {D2}})
+    text = HEAD + "ticker,weight,reason,comparison,probability\nAAA,0.05,x,sector,0.6\n"
+    assert _predict(settings, tmp_path, text).exit_code == 0
+    _, res = _resolve(settings, tmp_path)
+    assert res["AAA"]["status"] == "unresolvable"
+    assert "incomplete comparison" in str(res["AAA"]["reason"])
+
+
+def test_a_corrected_prediction_ignores_controls_built_for_the_old_terms() -> None:
+    old = _pred(horizon=3)
+    new = _pred(horizon=10, corrects=old.id)
+    same = _pred(horizon=3, ticker="BBB", source="random_control", control_for=old.id)
+    fits = _pred(horizon=10, ticker="CCC", source="random_control", control_for=old.id)
+    pct, n = lg.control_percentile(
+        [lg.Scored(new, 0.05)],
+        [lg.Scored(same, 0.5), lg.Scored(fits, 0.01)],
+        {old.id: new.id},
+    )
+    assert n == 1 and pct == 1.0  # only the ten-session control counts
+
+
+def test_a_rerun_with_a_different_control_draw_adds_no_controls(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LEDGER_CONTROL_N", "1")
+    _store(settings, SECTOR)
+    f = tmp_path / "l.txt"
+    f.write_text(FILE)
+    app = _app(settings, broker=_broker())
+    run = ["picks", "run", "--file", str(f), "--no-dry-run"]
+    assert CliRunner().invoke(app, run).exit_code == 0
+    first = [p for p in lg.predictions(_dir(tmp_path)) if p.source == "random_control"]
+    other = "FFF" if first[0].ticker == "EEE" else "EEE"
+    monkeypatch.setattr(lg, "draw_control", lambda *a, **k: [other])
+    assert CliRunner().invoke(app, run).exit_code == 0
+    rows = [p for p in lg.predictions(_dir(tmp_path)) if p.source == "random_control"]
+    assert [p.ticker for p in rows] == [first[0].ticker]
+
+
+def test_a_pick_closed_by_the_hold_limit_is_not_a_traded_keep(
+    settings: Settings,
+) -> None:
+    from tradepartner.picks import ledger_cmd as lc
+    from tradepartner.picks.rules import PicksConfig
+
+    _store(settings, SECTOR)
+    picks = parse_pick_file(FILE)
+    with duckdb.connect(settings.store.path, read_only=True) as conn:
+        kw = {
+            "book": "slow", "cfg": PicksConfig().select("slow"), "lcfg": lg.LedgerConfig(),
+            "known_at": NOW, "run_id": "r", "orders": {"AAA": ["o1"]},
+        }  # fmt: skip
+        kept, _ = lc.build_rows(conn, picks, **kw)  # type: ignore[arg-type]
+        aged, _ = lc.build_rows(conn, picks, aged=frozenset({"AAA"}), **kw)  # type: ignore[arg-type]
+    assert next(p for p in kept if p.source == "analyst").traded
+    a = next(p for p in aged if p.source == "analyst")
+    assert not a.traded and a.order_ids == ()
