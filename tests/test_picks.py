@@ -685,9 +685,7 @@ def test_run_honours_the_configured_risk_limits(tmp_path: Path) -> None:
     assert res.exit_code == 1 and "max_orders_per_run" in res.output, res.output
 
 
-def test_a_split_before_the_open_does_not_make_wrong_orders(
-    settings: Settings, tmp_path: Path
-) -> None:
+def test_a_split_before_the_open_refuses_the_list(settings: Settings, tmp_path: Path) -> None:
     import duckdb
     from typer.testing import CliRunner
 
@@ -700,14 +698,15 @@ def test_a_split_before_the_open_does_not_make_wrong_orders(
             "VALUES ('AAA', 'split', '2026-12-07', 2, ?, ?, 'x', 'action')",
             [known, known],
         )
+    # the broker may or may not have applied the split yet: a held quantity cannot be trusted
     broker = _paper_broker(price_of=lambda s: 25.0, auto_fill=True)
-    broker.submit(OrderRequest("seed", "AAA", Side.BUY, quantity=200.0))  # 200 sh at $25 = 5%
+    broker.submit(OrderRequest("seed", "AAA", Side.BUY, quantity=200.0))
     record.note_opened(tmp_path / "data" / "picks", "daily", "AAA", NOW)
     f = tmp_path / "list.txt"
     f.write_text(listing("AAA,0.05,x"))
     res = CliRunner().invoke(_run_app(settings, broker), ["picks", "run", "--file", str(f)])
-    assert res.exit_code == 0, res.output
-    assert "nothing to do" in res.output and "would sell" not in res.output, res.output
+    assert res.exit_code == 1 and "split" in res.output, res.output
+    assert "would" not in res.output
 
 
 def test_a_name_that_cannot_take_a_notional_order_refuses_the_whole_list() -> None:
@@ -798,3 +797,15 @@ def test_a_full_rotation_never_borrows_cash() -> None:
     # all value is in B at the end, none borrowed: equity is below start by the two-sided cost
     assert out.equity[d[1]] <= 100_000.0 and out.equity[d[1]] > 99_000.0
     assert out.min_cash >= -1e-6
+
+
+def test_a_kept_holding_without_an_open_does_not_make_the_book_borrow() -> None:
+    d = D
+    opens = {"A": {d[0]: 100.0}, "B": {d[0]: 100.0, d[2]: 100.0}}
+    closes = {"A": {d[0]: 100.0, d[1]: 100.0, d[2]: 100.0}, "B": dict.fromkeys(d[:3], 100.0)}
+    m = Market(opens, closes, {}, {}, {})
+    plan = [Rebalance(d[0], {"A": 1.0}), Rebalance(d[2], {"B": 1.0})]
+    out = simulate(plan, m, d[:3], 1000.0, 0.0)
+    assert out.no_open == {"A": 1}
+    assert out.min_cash >= -1e-6  # B gets only what A's kept value leaves, not a full book
+    assert out.equity[d[2]] == pytest.approx(1000.0)

@@ -106,8 +106,12 @@ def simulate(
             fit = eq
             new: dict[str, float] = {}
             traded = 0.0
+            kept = sum(shares[t] * px[t] for t in locked)  # a kept holding uses up its value
             for _ in range(_COST_PASSES):  # size against the two-sided cost of the trade itself
-                new = {t: w * fit / px[t] for t, w in free.items() if day in opens.get(t, {})}
+                want = {t: w * fit for t, w in free.items() if day in opens.get(t, {})}
+                room = max(fit - kept, 0.0)
+                scale = min(1.0, room / sum(want.values())) if sum(want.values()) > 0 else 1.0
+                new = {t: v * scale / px[t] for t, v in want.items()}
                 new.update({t: shares[t] for t in locked})
                 traded = sum(
                     abs((new.get(t, 0.0) - shares.get(t, 0.0)) * px[t])

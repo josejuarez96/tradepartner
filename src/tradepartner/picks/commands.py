@@ -170,8 +170,16 @@ def _run(
     prices.update({t: f.close for t, f in facts.items() if f.close is not None})
     with duckdb.connect(s.store.path, read_only=True) as conn:
         factors = split_factors(conn, sorted(prices), picks.list_date, session, now)
-    # the broker's quantities are as of the open: put the closes on the same split basis
-    prices = {t: p / factors.get(t, 1.0) for t, p in prices.items()}
+    # whether the broker has applied a split yet is unknowable here: such a list is refused
+    splitting = sorted(t for t, f in factors.items() if f != 1.0)
+    if splitting:
+        raise Refused(
+            *[
+                f"refused: {t}: a split takes effect by the entry session; drop the name or "
+                "run after it is applied and the store knows it"
+                for t in splitting
+            ]
+        )
     account = b.account()
     try:
         orders = plan_orders(
@@ -260,6 +268,8 @@ def report_picks(
         f"{cfg.cost_bp:g} bp per traded dollar; models: {sorted({x.model for x in lists})}"
     )
     out(_line("book", book.equity, cfg.start_cash))
+    if book.min_cash < -1e-6:
+        out(f"  flag: cash went negative (lowest {book.min_cash:,.2f})")
     for t, n in sorted(book.no_open.items()):
         out(f"  flag: {t} had no open at {n} rebalance(s); the holding was kept, not traded")
     for t, n in sorted(book.carried.items()):
