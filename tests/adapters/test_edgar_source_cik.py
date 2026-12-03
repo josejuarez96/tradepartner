@@ -2323,3 +2323,32 @@ def test_a_quarantined_stored_failure_is_not_resolved_by_a_cache_hit_on_the_acce
     source._succeeded_this_run.add(APPLE_ACCESSION)
     source._quarantined_this_run.add(APPLE_ACCESSION)
     assert _cross_day_reasons(source)  # all 5 still count
+
+
+def test_a_form_25_before_delisting_documents_since_is_not_fetched(tmp_path: Path) -> None:
+    """#3814: a 2008 Form 25 keeps its index row but its document is never
+    requested (nor returned); a 2016 one is read as before."""
+    old, new = "0005555561-08-000001", "0005555562-16-000001"
+    lines = (
+        index_line("25", "Old Corp", 5555561, "2026-09-01", old),
+        index_line("25", "New Corp", 5555562, "2026-09-01", new),
+    )
+    router = _delisting_router(*lines)
+    _add_klx_document(router)
+    router.add(
+        f"{SUBMISSIONS_URL}CIK0005555561.json",
+        _xml_payload(5555561, old, "2008-09-01T20:00:00"),
+    )
+    router.add(
+        f"{SUBMISSIONS_URL}CIK0005555562.json",
+        _xml_payload(5555562, new, "2016-09-01T20:00:00"),
+    )
+    router.add(_download_url("0005555561", old, "primary_doc.xml"), _DELISTING_DOCUMENT)
+    router.add(_download_url("0005555562", new, "primary_doc.xml"), _DELISTING_DOCUMENT)
+    source = _delisting_source(router, tmp_path)
+    accessions = {d.accession for d in source.delistings()}
+    assert new in accessions
+    assert old not in accessions
+    assert source.pre_floor_delistings == 1
+    assert not any("Archives/edgar/data/5555561" in u for u in router.urls)
+    assert any("Archives/edgar/data/5555562" in u for u in router.urls)

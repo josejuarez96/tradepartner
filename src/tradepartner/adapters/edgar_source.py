@@ -742,6 +742,7 @@ class EdgarFilingSource(FilingSource):
         self._fsn_unwritten_periods: list[str] = []
         # T11f: Form 25/25-NSE primary documents skipped pre-fetch (not XML).
         self.pre_xml_delistings = 0
+        self.pre_floor_delistings = 0
         self.unstamped_delistings = 0
         # #3084: issuer HTML Form 25s read (now or before) with no class or exchange.
         self.unread_html_delistings = 0
@@ -3439,13 +3440,20 @@ class EdgarFilingSource(FilingSource):
         `primaryDocument` that is not an `.xml` file is not downloaded:
         counted on `.pre_xml_delistings` (`parse_delisting` reads XML only,
         and the index runs from 1993, long before EDGAR's XML forms). A
-        cached parse, or a quarantined accession (T11h), makes no request."""
+        cached parse, or a quarantined accession (T11h), makes no request.
+        A filing accepted before `edgar.delisting_documents_since` (#3814)
+        keeps its index row but is neither fetched nor returned: counted on
+        `.pre_floor_delistings`."""
         if since is not None:
             since = ensure_tz_aware_utc(since, field_name="since")
         self._maybe_use_stored_index()
         self.pre_xml_delistings = 0
+        self.pre_floor_delistings = 0
         self.unstamped_delistings = 0
         self.unread_html_delistings = 0
+        delisting_floor = datetime.combine(
+            self._settings.edgar.delisting_documents_since, time.min, tzinfo=_EASTERN
+        )
         start = (self._settings.edgar.index_first_year, 1)
         last = quarter_of(self._now())
         quarters = [(y, q) for y in range(start[0], last[0] + 1) for q in range(1, 5)]
@@ -3527,6 +3535,9 @@ class EdgarFilingSource(FilingSource):
                 self.unstamped_delistings += 1
                 continue
             cik, record, accepted_at = stamped[0]
+            if accepted_at < delisting_floor:
+                self.pre_floor_delistings += 1  # #3814: index row kept, document not read
+                continue
             cached = self._load_delisting_cache(accession)
             if cached is not None:
                 self._note_cache_hit(accession)  # #610 policy 1, #3259
