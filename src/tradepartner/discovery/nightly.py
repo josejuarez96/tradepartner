@@ -1,17 +1,19 @@
 """`tradepartner discovery nightly|status|ping` (#3784 section 3, engine PR 5).
 
 `nightly` runs after the 18:30 ET ingest as a list of isolated steps: resolve each pick
-book's prediction ledger (#3777), run recorded screens (skipped until #3804's module is on
-main), read each book's guard and last reconcile, and copy the append-only JSONL records to
+book's prediction ledger (#3777), run every configured screen file for the latest session
+through `discovery screen` (#3837), read each book's guard and last reconcile, and copy the
+append-only JSONL records to
 the backup folder (`records_backup.py`). A step that raises is caught, its failure is
 alerted through `execution/alerts.py` (kind `run_failed`, no run, one alert per day and
 step) and the remaining steps still run. The off-Mac heartbeat `discovery` is pinged ok only
 when every step passed. A rerun on the same day writes no new record, backup file or alert.
+A book whose last reconcile carries a damaged `fills.jsonl` (#3836) is an ATTENTION item on
+`status` and the nightly's output, naming the book.
 """
 
 from __future__ import annotations
 
-import importlib.util
 import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -24,26 +26,27 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from tradepartner import heartbeat
-from tradepartner.calendar import is_session
+from tradepartner.calendar import is_session, last_completed_session
 from tradepartner.cli_record import _configured_secrets, scrub_text
 from tradepartner.config import Settings
 from tradepartner.discovery import records_backup
+from tradepartner.discovery.commands import run_screen
 from tradepartner.execution.alerts import Alerter
 from tradepartner.picks import guard, reconcile
 from tradepartner.picks import ledger_cmd as picks_ledger
 from tradepartner.picks.commands import picks_dir
-from tradepartner.picks.rules import PicksConfig
+from tradepartner.picks.rules import PicksConfig, Refused
 from tradepartner.store.db import open_for_write
 
 NEW_YORK = ZoneInfo("America/New_York")
 STATE_NAME = "discovery_nightly.json"
-SCREENS_MODULE = "tradepartner.discovery.screens"
+DEFAULT_SCREEN = "docs/research/screens/decline-63-seed.toml"
 
 
 class DiscoveryConfig(BaseSettings):
     """Where the nightly job keeps its copy; from `DISCOVERY_*` env vars."""
 
-    model_config = SettingsConfigDict(env_prefix="DISCOVERY_", extra="ignore")
+    model_config = SettingsConfigDict(env_file=None, env_prefix="DISCOVERY_", extra="ignore")
 
     #: relative to the store's folder (or absolute)
     backup_dir: str = "backups/records"
@@ -52,6 +55,9 @@ class DiscoveryConfig(BaseSettings):
     explore_log: str = "exploration_log.jsonl"
     #: a nightly older than this many days makes `status` say ATTENTION
     max_nightly_age_days: int = Field(default=3, ge=1)
+    #: the screen files the nightly runs for the latest session (`discovery screen <file>`),
+    #: relative to the working directory or absolute; empty runs none
+    screens: list[str] = Field(default_factory=lambda: [DEFAULT_SCREEN])
 
 
 @dataclass(frozen=True)
@@ -124,11 +130,33 @@ def _resolve_step(s: Settings, clock: Callable[[], datetime], book: str) -> str:
     return lines[-1] if lines else "nothing to resolve"
 
 
-def _screens_step() -> str:
-    # TODO(#3804): call the screens module's nightly entry once it is on main.
-    if importlib.util.find_spec(SCREENS_MODULE) is None:
-        return "skipped: discovery.screens is not on main yet (#3804)"
-    return "skipped: no nightly entry wired yet (TODO #3804)"
+def _screens_step(s: Settings, clock: Callable[[], datetime], files: Sequence[str]) -> str:
+    """Run every configured screen file for the latest completed session through the
+    `discovery screen` path (recorded, forward). A screen that cannot run is named and fails
+    the step; the screens after it still run. A night with no prices landed records nothing
+    and reports skipped, as the stub did before the first ingest fills the store."""
+    if not Path(s.store.path).exists():
+        return "skipped: no store yet"
+    day = last_completed_session(clock())
+    if not files:
+        return "no screen configured"
+    problems: list[str] = []
+    missing_bars = False
+    for name in files:
+        try:
+            run_screen(s, clock, Path(name), None, save=True)
+        except Refused as exc:
+            problems.append(f"{name}: {exc}")
+            # the whole night's prices missing is a failed night for every screen, not a bad
+            # screen: note it and try the rest, naming it once
+            missing_bars = missing_bars or "0 securities have a bar on" in str(exc)
+    if problems:
+        if missing_bars:
+            return f"skipped: no prices landed for {day}"
+        raise RuntimeError(
+            f"{len(problems)} of {len(files)} screen(s) failed for {day}: " + "; ".join(problems)
+        )
+    return f"{len(files)} screen(s) ok for {day}"
 
 
 def _guard_step(s: Settings, book: str) -> str:
@@ -144,6 +172,20 @@ def _guard_step(s: Settings, book: str) -> str:
         n = len(raw) if isinstance(raw, list) else 0
         raise RuntimeError(f"{book}: last reconcile {last['at']} has {n} break(s); {switch}")
     return f"{book}: {switch}, reconcile ok {last['at']}"
+
+
+def fills_attention(s: Settings) -> list[str]:
+    """One line per book whose last reconcile carries a `fills_store` key: its fills.jsonl is
+    damaged (#3836) and nothing is appended to it until a person repairs it."""
+    found: list[str] = []
+    for book in PicksConfig().books:
+        try:
+            last = reconcile.last_result(picks_dir(s, PicksConfig().select(book)), book)
+        except (OSError, ValueError):  # an unreadable reconcile is the guard's finding
+            continue
+        if last is not None and last.get("fills_store"):
+            found.append(f"ATTENTION {book}: {last['fills_store']}")
+    return found
 
 
 def record_sources(s: Settings, dcfg: DiscoveryConfig) -> list[str]:
@@ -181,7 +223,7 @@ def default_steps(
     dcfg = dcfg or DiscoveryConfig()
     books = list(PicksConfig().books)
     steps: list[Step] = [(f"resolve {b}", partial(_resolve_step, s, clock, b)) for b in books]
-    steps.append(("screens", _screens_step))
+    steps.append(("screens", partial(_screens_step, s, clock, dcfg.screens)))
     steps += [(f"guard {b}", partial(_guard_step, s, b)) for b in books]
     steps.append(("backup records", lambda: _backup_step(s, clock, dcfg)))
     return steps
@@ -227,6 +269,8 @@ def nightly(
             json.loads(state_path.read_text(encoding="utf-8"))
     except ValueError:
         on_failure("state file", "the last-nightly state file is unreadable; it is rewritten")
+    for line in fills_attention(s):
+        safe_out(line)
     failed = [r.name for r in results if not r.ok]
     try:
         _write_state(s, _session_date(clock()), failed)
@@ -269,6 +313,10 @@ def status_line(s: Settings, clock: Callable[[], datetime]) -> tuple[bool, str]:
             parts.append(f"nightly {state['session']} is {age} days old")
         else:
             parts.append(f"nightly {state['session']} ok")
+    attention = fills_attention(s)
+    if attention:
+        healthy = False
+        parts += attention
     for book in PicksConfig().books:
         try:
             parts.append(_guard_step(s, book))
@@ -309,6 +357,7 @@ __all__ = [
     "StepResult",
     "alert_failure",
     "default_steps",
+    "fills_attention",
     "nightly",
     "ping",
     "run_steps",
