@@ -70,3 +70,9 @@ def test_prompt_follows_double_dash_after_variadic_flags() -> None:
             assert lines[i + 1].strip().startswith('-- "$BRIEF'), lines[i + 1]
             found += 1
     assert found == 2
+
+
+def test_draft_write_uses_absolute_edit_rule() -> None:
+    text = SCRIPT.read_text()
+    assert "Edit(/$DRAFT_ABS)" in text
+    assert "Write($DRAFT)" not in text

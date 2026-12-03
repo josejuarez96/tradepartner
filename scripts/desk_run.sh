@@ -101,11 +101,14 @@ CLAUDE=(claude -p --model "$DESK_MODEL" --permission-mode dontAsk --no-session-p
   --agents "$AGENTS_JSON"
   --output-format json --max-budget-usd "$BUDGET")
 
+# File writes are governed by Edit rules; an absolute path needs the "//" prefix (verified 2026-12-03).
+if [[ "$DRAFT" == /* ]]; then DRAFT_ABS="$DRAFT"; else DRAFT_ABS="$PWD/$DRAFT"; fi
+
 echo "2/4 analyst"
 MARK="$(mktemp "${TMPDIR:-/tmp}/desk-mark.XXXXXX")"   # outside the repo, mtime pinned below
 MARK_MTIME="$(mtime_of "$MARK")"
 "${CLAUDE[@]}" --agent desk-analyst \
-  --allowedTools "Read Grep Glob Write($DRAFT) Bash(uv run tradepartner picks pack:*) Bash(uv run tradepartner analyst:*)" \
+  --allowedTools "Read Grep Glob Edit(/$DRAFT_ABS) Bash(uv run tradepartner picks pack:*) Bash(uv run tradepartner analyst:*)" \
   -- "$BRIEF Draft path: $DRAFT. prompt_version line: $AP." \
   | jq -r '.result' > "$WORK/$P.analyst-notes.md"
 check_tree analyst
