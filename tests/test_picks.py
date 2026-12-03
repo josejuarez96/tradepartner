@@ -280,7 +280,9 @@ def test_opened_is_per_book(tmp_path: Path) -> None:
     assert record.opened_tickers(tmp_path, "other") == set()
 
 
-def _store_with_bars(settings: Settings, tickers: list[str], days: int = 29) -> None:
+def _store_with_bars(
+    settings: Settings, tickers: list[str], days: int = 29, pct: float = 0.0
+) -> None:
     import duckdb
 
     from tradepartner.store.schema import init_schema
@@ -303,8 +305,8 @@ def _store_with_bars(settings: Settings, tickers: list[str], days: int = 29) -> 
                     "INSERT INTO prices_daily (security_id, session, open, high, low, close, "
                     "volume, "
                     "known_at, ingested_at, source, provenance) "
-                    "VALUES (?, ?, 50, 51, 49, 50, 1000000, ?, ?, 'x', 'bar')",
-                    [t, d, at, at],
+                    "VALUES (?, ?, ?, ?, 49, ?, 1000000, ?, ?, 'x', 'bar')",
+                    [t, d, 50 * (1 + pct), 51 * (1 + pct), 50 * (1 + pct), at, at],
                 )
 
 
@@ -1290,6 +1292,33 @@ def test_events_never_show_a_filing_known_after_as_of(settings: Settings) -> Non
     # as of the 9th the 10th's filings and bars are all in the future
     md = _pack(settings, "fast", "2026-12-09")
     assert "AAA: 2.02" not in md and "BBB: 10-Q" not in md and "BBB +20.0%" not in md
+
+
+def test_a_split_is_not_a_volume_spike(settings: Settings) -> None:
+    """BBB splits 3:1 on its as-of session, before the split is known, so its raw share
+    volume triples without any unusual trading; restated on the old share count it is flat.
+    (Its bars also carry the exact prior-session median, so a spike would rank first.)"""
+    _store_with_bars(settings, ["AAA"], days=36)
+    _store_with_bars(settings, ["BBB"], days=36, pct=5e-5)
+    early = datetime(2020, 1, 1, tzinfo=UTC)
+    import duckdb
+
+    with duckdb.connect(settings.store.path) as conn:
+        conn.execute(
+            "UPDATE prices_daily SET volume = 3000000 "
+            "WHERE security_id = 'BBB' AND session = '2026-12-10'"
+        )
+        conn.execute(
+            "INSERT INTO corporate_actions (security_id, action_type, ex_date, ratio_or_amount, "
+            "announced_at, known_at, ingested_at, source, provenance, cancelled) "
+            "VALUES ('BBB', 'split', '2026-12-10', 3.0, ?, ?, ?, 'x', 'action', false)",
+            [datetime(2026, 12, 2, tzinfo=UTC), early, early],
+        )
+    before, after = _pack(settings, "fast", "2026-12-09"), _pack(settings, "fast")
+    # on the 9th the split is not yet known
+    assert "BBB" not in before.split("### Volume spikes")[1].split("###")[0]
+    # on the 10th raw volume reads 3.0x; restated on the old share count it is flat
+    assert "BBB" not in after.split("### Volume spikes")[1].split("###")[0]
 
 
 def test_the_slow_pack_has_no_event_section(settings: Settings) -> None:

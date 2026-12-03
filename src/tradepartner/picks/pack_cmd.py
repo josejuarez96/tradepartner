@@ -33,6 +33,7 @@ from tradepartner.picks.pack import (
     recent_actions,
     recent_filings,
     session_return,
+    split_adjusted_volumes,
     summary,
     trailing_returns,
     volume_ratio,
@@ -169,6 +170,15 @@ def _write_pack(
     ).iter_rows():
         adj.setdefault(sid, {})[session] = close
         vol.setdefault(sid, {})[session] = volume
+    splits: dict[str, list[tuple[date, float]]] = {}
+    for sid, kind, ex_date, ratio in (
+        live_actions_as_of(conn, t, ids)
+        .select("security_id", "action_type", "ex_date", "ratio_or_amount")
+        .iter_rows()
+    ):
+        if kind == "split":
+            splits.setdefault(sid, []).append((ex_date, ratio))
+    vol = {sid: split_adjusted_volumes(v, splits.get(sid, []), day) for sid, v in vol.items()}
     names = {
         r["security_id"]: (r["name"], r["cik"])
         for r in securities_as_of(conn, t, ids).iter_rows(named=True)

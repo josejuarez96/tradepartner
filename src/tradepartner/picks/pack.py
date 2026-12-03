@@ -7,6 +7,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from math import prod
 from statistics import median
 
 from tradepartner.calendar import previous_session
@@ -208,6 +209,21 @@ def volume_ratio(volumes: Mapping[date, float], as_of: date, window: int) -> flo
         return None
     base = median(volumes[d] for d in prior)
     return volumes[as_of] / base if base > 0 else None
+
+
+def split_adjusted_volumes(
+    volumes: Mapping[date, float], splits: Sequence[tuple[date, float]], as_of: date
+) -> dict[date, float]:
+    """`volumes` with every session before a split's `ex_date <= as_of` multiplied by its
+    ratio, later bars left out: a 3:1 split's last pre-split session reads 3x its printed
+    shares, so it and the next session do not read as each other's spike. A split dated
+    `as_of` has not taken effect on that session's bars, so it does not change them."""
+    ratios = sorted((ex_date, ratio) for ex_date, ratio in splits if ex_date <= as_of)
+    return {
+        d: v * prod(ratio for ex_date, ratio in ratios if ex_date > d)
+        for d, v in volumes.items()
+        if d <= as_of
+    }
 
 
 def movers(
