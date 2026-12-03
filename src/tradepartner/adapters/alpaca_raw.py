@@ -26,8 +26,14 @@ from typing import Any
 import requests
 from alpaca.data.enums import Adjustment, CorporateActionsType, DataFeed
 from alpaca.data.historical.corporate_actions import CorporateActionsClient
+from alpaca.data.historical.news import NewsClient
 from alpaca.data.historical.stock import StockHistoricalDataClient
-from alpaca.data.requests import CorporateActionsRequest, StockBarsRequest
+from alpaca.data.requests import (
+    CorporateActionsRequest,
+    NewsRequest,
+    StockBarsRequest,
+    StockLatestTradeRequest,
+)
 from alpaca.data.timeframe import TimeFrame
 from alpaca.trading.client import TradingClient
 from pydantic import SecretStr
@@ -97,9 +103,9 @@ class TimeoutAdapter(HTTPAdapter):
         return super().send(request, **kwargs)
 
 
-def _with_timeout[ClientT: (StockHistoricalDataClient, CorporateActionsClient, TradingClient)](
-    client: ClientT, settings: Settings
-) -> ClientT:
+def _with_timeout[
+    ClientT: (StockHistoricalDataClient, CorporateActionsClient, NewsClient, TradingClient)
+](client: ClientT, settings: Settings) -> ClientT:
     """`client` with `alpaca.data_request_timeout_seconds` on every HTTPS request (#3622).
 
     `_session` is a private SDK attribute, pinned by a test so an upgrade that
@@ -426,4 +432,41 @@ def assets_all(
         assets=raw,
         fetch_started_utc=started,
         fetch_finished_utc=finished,
+    )
+
+
+def news(
+    symbol: str,
+    start: datetime | None,
+    limit: int,
+    *,
+    settings: Settings | None = None,
+) -> Any:
+    """Raw Alpaca news items for one `symbol`, newest first, at most `limit`.
+
+    Read-only research input (`research_tools`); one page, never followed.
+    `include_content` is off: headline, summary, source, time and URL only.
+    """
+    settings = settings or get_settings()
+    api_key, secret_key = _credentials(settings)
+    client = _with_timeout(
+        NewsClient(api_key=api_key, secret_key=secret_key, raw_data=True), settings
+    )
+    return client.get_news(
+        NewsRequest(
+            symbols=symbol,
+            start=start,
+            limit=limit,
+            sort="desc",
+            include_content=False,
+        )
+    )
+
+
+def latest_trade(symbol: str, *, settings: Settings | None = None) -> Any:
+    """Raw latest trade for one `symbol` on the free IEX feed (read-only research)."""
+    settings = settings or get_settings()
+    client = _stock_data_client(settings)
+    return client.get_stock_latest_trade(
+        StockLatestTradeRequest(symbol_or_symbols=symbol, feed=DataFeed.IEX)
     )

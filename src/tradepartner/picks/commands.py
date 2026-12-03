@@ -101,10 +101,9 @@ def store_facts(
     return out
 
 
-def shortable_symbols(conn: duckdb.DuckDBPyConnection, on: date) -> set[str] | None:
+def shortable_symbols(conn: duckdb.DuckDBPyConnection, at: datetime) -> set[str] | None:
     """Alpaca symbols the store's assets snapshot marks active, shortable and easy to borrow
-    at `on`'s close (None when the store has no snapshot by then)."""
-    at = session_close(on)
+    as known at `at` (None when the store has no snapshot by then)."""
     if not _assets_snapshot_known(conn, at):
         return None
     frame = borrow_status_as_of(conn, at)
@@ -220,7 +219,12 @@ def _run(
     facts = {
         t: Facts(assets.get(t), raw[t][1], raw[t][0], raw[t][2], borrow.get(t)) for t in tickers
     }
-    problems += validate(picks, facts, cfg, risk, order_session=session, sectors=sectors)
+    prior = [x for x in record.stored_lists(directory) if x.list_date < picks.list_date]
+    aged = aged_out(prior, picks, session, prof.max_hold_sessions)
+    problems += validate(
+        picks, facts, cfg, risk, order_session=session, sectors=sectors, aged=aged,
+        positions=positions,
+    )  # fmt: skip
     if problems:
         raise Refused(*[f"refused: {line}" for line in problems])
     held = _held_prices(s, positions, now)
@@ -247,8 +251,6 @@ def _run(
             ]
         )
     account = b.account()
-    prior = [x for x in record.stored_lists(directory) if x.list_date < picks.list_date]
-    aged = aged_out(prior, picks, session, prof.max_hold_sessions)
     for t in sorted(aged):
         out(f"  {t}: held {prof.max_hold_sessions} sessions, closed whatever the list says")
     try:
@@ -341,17 +343,34 @@ def report_picks(
         if not days:
             raise _fail("no stored closes from the first entry session; ingest first")
         universes = control_universes(conn, lists, plan, cfg) if cfg.control_draws else {}
+        skip_control = False
         short_universes: dict[date, list[str]] | None = None
         if universes and prof.allow_short:
             short_universes = {}
-            for rb in plan:
-                ok = shortable_symbols(conn, previous_session(rb.session))
+            blind: list[date] = []
+            for x, rb in zip(lists, plan, strict=True):
+                # the borrow snapshot as of the list's own decision time, as `run` read it
+                known = x.known_at or datetime.max.replace(tzinfo=UTC)
+                ok = shortable_symbols(conn, known)
                 if ok is not None:
                     short_universes[rb.session] = [
                         t for t in universes[rb.session] if alpaca_symbol(t) in ok
                     ]
+                elif any(w < 0 for w in rb.weights.values()):
+                    blind.append(x.list_date)
+            if blind:
+                out(
+                    "  flag: no borrow snapshot stored by the decision time of the lists dated "
+                    f"{', '.join(map(str, blind))}; the random control is skipped, not drawn "
+                    "from a different short universe"
+                )
+                skip_control = True
             short_universes = short_universes or None
-        paths = draw_paths(plan, universes, cfg.control_draws, cfg.control_seed, short_universes)
+        paths = (
+            []
+            if skip_control
+            else draw_paths(plan, universes, cfg.control_draws, cfg.control_seed, short_universes)
+        )
         extra = sorted({t for path in paths for rb in path for t in rb.weights} - names)
         if extra:
             more = load_series(conn, extra, plan[0].session, now, resolve_on=first_sessions(*paths))

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from statistics import median
 
+from tradepartner.calendar import previous_session
 from tradepartner.picks.rules import PickList, effective_targets
 
 #: Trailing windows in calendar days. A base price more than `BASE_SLACK_DAYS` before the
@@ -172,22 +173,40 @@ def holdings(
     return out
 
 
-def session_return(series: Mapping[date, float], as_of: date, sessions: int) -> float | None:
-    """Return over the last `sessions` sessions of `series`, which must have a value on
-    `as_of` itself (a stale series gives none)."""
-    days = sorted(d for d in series if d <= as_of)
-    if len(days) <= sessions or days[-1] != as_of or series[days[-1 - sessions]] <= 0:
+def _back(day: date, sessions: int) -> date | None:
+    """The trading session `sessions` before `day` (none outside the calendar)."""
+    try:
+        for _ in range(sessions):
+            day = previous_session(day)
+    except ValueError:
         return None
-    return series[as_of] / series[days[-1 - sessions]] - 1
+    return day
+
+
+def session_return(series: Mapping[date, float], as_of: date, sessions: int) -> float | None:
+    """Return over the last `sessions` trading sessions, which needs a value on `as_of`
+    and on the session `sessions` before it (a stale or gappy series gives none, so a
+    multi-session move is never passed off as a one-session one)."""
+    base = _back(as_of, sessions)
+    if base is None or as_of not in series or base not in series or series[base] <= 0:
+        return None
+    return series[as_of] / series[base] - 1
 
 
 def volume_ratio(volumes: Mapping[date, float], as_of: date, window: int) -> float | None:
-    """`as_of`'s volume over the median of the `window` sessions before it (none when the
-    series is short, stale or the median is zero)."""
-    days = sorted(d for d in volumes if d <= as_of)
-    if len(days) <= window or days[-1] != as_of:
+    """`as_of`'s volume over the median of the `window` trading sessions before it (none
+    when `as_of` or any of those sessions has no bar, or the median is zero)."""
+    prior: list[date] = []
+    day = as_of
+    try:
+        for _ in range(window):
+            day = previous_session(day)
+            prior.append(day)
+    except ValueError:
         return None
-    base = median(volumes[d] for d in days[-1 - window : -1])
+    if as_of not in volumes or any(d not in volumes for d in prior):
+        return None
+    base = median(volumes[d] for d in prior)
     return volumes[as_of] / base if base > 0 else None
 
 
