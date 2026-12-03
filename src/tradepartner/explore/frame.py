@@ -109,9 +109,10 @@ def _code_sha256() -> str:
     import inspect
 
     from tradepartner.explore import conditions, engine
+    from tradepartner.explore import stats as stats_mod
     from tradepartner.store import asof, classify
 
-    mods = (sys.modules[__name__], engine, conditions, asof, classify)
+    mods = (sys.modules[__name__], engine, conditions, stats_mod, asof, classify)
     return hashlib.sha256("".join(inspect.getsource(m) for m in mods).encode()).hexdigest()
 
 
@@ -258,6 +259,9 @@ def _form4_features(
         # a covered event with no filing is a real zero; an uncovered one is unknown
         return pl.when(known).then(pl.col(col).fill_null(0).cast(dtype)).alias(col)
 
+    def unless_unknown(col: str) -> pl.Expr:
+        return pl.when(known).then(pl.col(col)).alias(col)
+
     def flag(col: str) -> pl.Expr:
         return pl.when(known).then(pl.col(col).fill_null(False).cast(pl.Int8)).alias(col)
 
@@ -266,6 +270,7 @@ def _form4_features(
         zero("ins_sell_filers", pl.Int32),
         zero("ins_buy_value", pl.Float64),
         zero("ins_sell_value", pl.Float64),
+        unless_unknown("ins_buy_holdings_ratio"),
         flag("ins_buy_director"),
         flag("ins_buy_officer"),
         flag("ins_buy_ten_pct"),
