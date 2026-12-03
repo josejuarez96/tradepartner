@@ -232,7 +232,8 @@ def format_result(
         "common-only universe is classified as of each event's close. Events with no next "
         "bar are dropped. A delisted name's exit is valued by the delisting policy "
         "(affected events are counted above); a name whose bars stop with no delisting "
-        "record keeps its last close.",
+        "record keeps its last close. The failure shock is a long-side value: a negative mean "
+        "is not a short edge.",
         f"  - Prior explore runs on record: {prior_runs}; this is run {prior_runs + 1}. "
         "Count them when you weigh a result.",
         "  - Entry next open, exit close after the horizon; events whose window passes the "

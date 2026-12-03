@@ -1001,3 +1001,35 @@ def _run_plain():  # type: ignore[no-untyped-def]
     schema.init_schema(conn)
     _populate(conn)
     return _run(conn, _q(BELOW))
+
+
+def test_a_comparison_only_delisted_name_is_valued_like_an_event_name(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    """A fires events; C never does but is in the all-other comparison group."""
+    only_a = '[[event]]\ncondition = "return"\nn = 1\nthreshold = 0.1\nside = "above"\n'
+    base = _run(store, _q(only_a, ALL_OTHER)).rows[0].mean_comparison
+    _delist_c(store, "performance_failure")
+    r = _run(store, _q(only_a, ALL_OTHER)).rows[0]
+    assert r.mean_comparison is not None and base is not None
+    assert r.mean_comparison < base and r.comparison_delisted > 0
+
+
+def test_a_delisting_effective_after_the_exit_session_does_not_shock_earlier_exits(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    filed = session_close(S[110])
+    store.execute(
+        "INSERT INTO delistings (security_id, form, class_title, exchange, filed_at, "
+        "effective_on, known_at, ingested_at, source, provenance) VALUES "
+        "('SEC_C', '25', 'Common Stock', 'NYSE', ?, ?, ?, ?, 'edgar', 'filing')",
+        [filed, S[110], filed, filed],
+    )
+    store.execute(
+        "INSERT INTO delisting_reasons VALUES ('SEC_C','25','Common Stock','NYSE',?,"
+        "'performance_failure','8-K','acc','eightk_item',?,?,?,'edgar','filing')",
+        [filed, filed, filed, filed],
+    )
+    r = _run(store, _q(BELOW)).rows[0]
+    assert r.delisted == 0 and r.stopped_no_record == 3
+    assert r.mean_event == pytest.approx(1.5 / 8)

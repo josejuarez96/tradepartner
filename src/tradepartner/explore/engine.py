@@ -19,12 +19,14 @@ Rules (stated once, they are the caveats the output prints):
 
 from __future__ import annotations
 
+import bisect
 import json
 import math
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import duckdb
 import polars as pl
@@ -89,6 +91,8 @@ class Row:
     unclassified: int = 0
     # events that exit after the last bar of a name with no delisting record (last close kept)
     stopped_no_record: int = 0
+    # comparison rows of this horizon valued as delisted exits (same policy as the events)
+    comparison_delisted: int = 0
 
 
 @dataclass(frozen=True)
@@ -178,7 +182,7 @@ def _outcome(
 ) -> pl.DataFrame:
     """`rid, y, dl, nr` for the rows whose whole window `si+1 .. si+h` is readable.
 
-    `stops` (`security_id, last_si, ended, factor`) holds the names whose bars stop before
+    `stops` (`security_id, last_si, ended, filed_si, factor`) holds the names whose bars stop before
     the last readable session. A row that exits after its name's last bar is `dl` when
     the listing is delisted (its exit is the last close times `factor`, the delisting
     value) and `nr` when nothing says it delisted (the last close, unchanged)."""
@@ -221,8 +225,16 @@ def _outcome(
             (pl.col("xsi") > pl.col("last_si")).fill_null(False).alias("past"),
         )
         .with_columns(
-            (pl.col("past") & pl.col("ended").fill_null(False)).alias("dl"),
-            (pl.col("past") & ~pl.col("ended").fill_null(False)).alias("nr"),
+            # delisted only once its Form 25 is filed by the exit session; a filing after the
+            # exit is not known to the window (the last close stands, counted)
+            (
+                pl.col("past")
+                & pl.col("ended").fill_null(False)
+                & (pl.col("xsi") >= pl.col("filed_si"))
+            ).alias("dl"),
+        )
+        .with_columns(
+            (pl.col("past") & ~pl.col("dl")).alias("nr"),
         )
         .with_columns(
             (
@@ -291,11 +303,24 @@ def _read_stops(
     return _StopReads(stopped, ended, dict(reasons), dict(mergers))
 
 
+def _filed_si(listing: dict[str, object] | None, sessions: list[date]) -> int | None:
+    """The panel index of the session of the listing's Form 25 filing (New York date, the
+    next session when that is not one); beyond the panel when filed later, so no exit
+    inside the window counts as delisted. 0 when the filing time is unknown."""
+    if listing is None:
+        return None
+    filed = listing.get("delisting_filed_at")
+    if not isinstance(filed, datetime):
+        return 0
+    return bisect.bisect_left(sessions, filed.astimezone(ZoneInfo("America/New_York")).date())
+
+
 def _value_stops(
-    reads: _StopReads, settings: Settings, event_ids: set[str]
+    reads: _StopReads, settings: Settings, event_ids: set[str], sessions: list[date]
 ) -> tuple[pl.DataFrame, dict[str, int]]:
-    """`_outcome`'s `stops` frame and the policy's counts. Only a name that has an event
-    is valued, so a delisting outside the map of an unrelated name refuses nothing."""
+    """`_outcome`'s `stops` frame and the policy's counts. Only a name that has a row in the
+    study (event or comparison) is valued, so an exchange outside the map on an unrelated
+    name refuses nothing."""
     policy = settings.explore.delisting_failure_return
     terms = DELISTING_POLICIES[policy]
     counts: dict[str, int] = defaultdict(int)
@@ -324,6 +349,7 @@ def _value_stops(
             {
                 "security_id": sid,
                 "last_si": r["last_si"],
+                "filed_si": _filed_si(listing, sessions),
                 "ended": listing is not None,
                 "factor": factor,
             }
@@ -331,6 +357,7 @@ def _value_stops(
     schema = {
         "security_id": pl.Utf8,
         "last_si": pl.Int32,
+        "filed_si": pl.Int32,
         "ended": pl.Boolean,
         "factor": pl.Float64,
     }
@@ -459,8 +486,8 @@ def run_question(
         days = d.filter(pl.col("ev"))["si"].unique()
         d = d.filter(pl.col("ev") | pl.col("si").is_in(days.to_list()))
 
-    event_ids = set(d.filter(pl.col("ev"))["security_id"].unique().to_list())
-    stops, counts = _value_stops(stop_reads, settings, event_ids)
+    in_study = set(d["security_id"].unique().to_list())
+    stops, counts = _value_stops(stop_reads, settings, in_study, cal["session"].to_list())
     rows: list[Row] = []
     for h in q.horizons:
         y = _outcome(p, max_si, h, q.outcome, spy_id, stops)
@@ -483,6 +510,7 @@ def run_question(
             row,
             delisted=int(ev_h["dl"].sum()),
             stopped_no_record=int(ev_h["nr"].sum()),
+            comparison_delisted=int(dh.filter(pl.col("cmp"))["dl"].sum()),
             unclassified=unclassified.join(y.drop_nulls("y"), on="rid").height,
         )
         rows.append(row)
@@ -536,8 +564,8 @@ def _classified_as_of_event(
 def _exit_notes(rows: list[Row], policy: str, counts: dict[str, int]) -> list[str]:
     """The delisting-exit lines of a result: how many events were affected."""
     per = ", ".join(
-        f"h{r.horizon} delisted {r.delisted} / bars stop with no delisting record "
-        f"{r.stopped_no_record}"
+        f"h{r.horizon} delisted {r.delisted} (comparison {r.comparison_delisted}) / "
+        f"bars stop with no delisting record {r.stopped_no_record}"
         for r in rows
     )
     out = [
