@@ -68,6 +68,10 @@ VERSION="${AP}+${SP}"
 check_tree() {
   local dirty
   dirty="$(git status --porcelain --untracked-files=all | grep -v -E " \"?$REC/(drafts|journal|files)/" || true)"
+  # git status cannot see ignored files (.venv, .env): look for anything newer than the marker.
+  local newer
+  newer="$(find .venv src scripts config .claude .env* -type f -newer "$MARK" ! -name '*.pyc' 2>/dev/null | head -5 || true)"
+  [[ -z "$newer" ]] || { echo "files changed during $1 (incl. ignored ones); stop and read:" >&2; echo "$newer" >&2; exit 1; }
   [[ -z "$dirty" ]] || { echo "tree changed outside the desk folders after $1; stop and read:" >&2; echo "$dirty" >&2; exit 1; }
 }
 
@@ -84,8 +88,9 @@ CLAUDE=(claude -p --model "$DESK_MODEL" --permission-mode dontAsk --no-session-p
   --output-format json --max-budget-usd "$BUDGET")
 
 echo "2/4 analyst"
+MARK="$WORK/$P.mark"; : > "$MARK"
 "${CLAUDE[@]}" --agent desk-analyst \
-  --allowedTools "Read Grep Glob Write($DRAFT) Edit($DRAFT) Bash(uv run tradepartner picks pack:*) Bash(uv run tradepartner analyst:*)" \
+  --allowedTools "Read Grep Glob Write($DRAFT) Bash(uv run tradepartner picks pack:*) Bash(uv run tradepartner analyst:*)" \
   "$BRIEF Draft path: $DRAFT. prompt_version line: $AP." \
   | jq -r '.result' > "$WORK/$P.analyst-notes.md"
 check_tree analyst
@@ -140,6 +145,7 @@ PY
 } > "$JOURNAL"
 set +o noclobber
 
+check_tree "the run, before the dry run"
 echo "4/4 dry run (the deterministic rules decide; read the output)"
 uv run tradepartner picks run "${BOOKFLAG[@]}" --file "$FINAL" --dry-run
 if [[ "$SEND" -eq 1 && "$UNATTENDED" -eq 1 ]]; then
