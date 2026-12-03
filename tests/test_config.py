@@ -4045,14 +4045,24 @@ def _env_file(tmp_path: Path, text: str) -> Path:
 # #3790: only a misspelt `store` setting is refused; every other unknown name warns.
 
 
-def test_single_underscore_spelling_of_a_nested_key_warns(
+def test_single_underscore_spelling_of_a_risk_key_is_refused(tmp_path: Path) -> None:
+    path = _env_file(tmp_path, "RISK_MAX_GROSS_EXPOSURE=0.4\n")
+    with pytest.raises(ValueError) as exc:
+        Settings(_env_file=path)
+    message = str(exc.value)
+    assert "RISK_MAX_GROSS_EXPOSURE" in message
+    assert "RISK__MAX_GROSS_EXPOSURE" in message
+    assert "0.4" not in message
+
+
+def test_single_underscore_spelling_of_a_ui_key_warns(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    path = _env_file(tmp_path, "RISK_MAX_GROSS_EXPOSURE=0.4\n")
+    path = _env_file(tmp_path, "UI_KILL_WAIT_MARGIN_SECONDS=0.4\n")
     with caplog.at_level("WARNING"):
         Settings(_env_file=path)
-    assert "RISK_MAX_GROSS_EXPOSURE" in caplog.text
-    assert "RISK__MAX_GROSS_EXPOSURE" in caplog.text
+    assert "UI_KILL_WAIT_MARGIN_SECONDS" in caplog.text
+    assert "UI__KILL_WAIT_MARGIN_SECONDS" in caplog.text
     assert "0.4" not in caplog.text
 
 
@@ -4088,10 +4098,10 @@ def test_unknown_section_in_a_dotenv_key_warns(
 def test_misspelt_key_in_process_environment_warns(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    monkeypatch.setenv("RISK_MAX_GROSS_EXPOSURE", "0.4")
+    monkeypatch.setenv("UI_KILL_WAIT_MARGIN_SECONDS", "0.4")
     with caplog.at_level("WARNING"):
         Settings(_env_file=None)
-    assert "RISK__MAX_GROSS_EXPOSURE" in caplog.text
+    assert "UI__KILL_WAIT_MARGIN_SECONDS" in caplog.text
     assert "0.4" not in caplog.text
 
 
@@ -4108,12 +4118,12 @@ def test_misspelt_store_key_in_process_environment_is_refused(
 def test_a_refused_store_name_is_named_alongside_warned_ones(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    path = _env_file(tmp_path, "RISK_MAX_GROSS_EXPOSURE=0.4\nSTORE_PATH=/x/secret\n")
+    path = _env_file(tmp_path, "UI_KILL_WAIT_MARGIN_SECONDS=0.4\nSTORE_PATH=/x/secret\n")
     with caplog.at_level("WARNING"), pytest.raises(ValueError) as exc:
         Settings(_env_file=path)
     assert "STORE__PATH" in str(exc.value)
     assert "/x/secret" not in str(exc.value)
-    assert "RISK_MAX_GROSS_EXPOSURE" in caplog.text
+    assert "UI_KILL_WAIT_MARGIN_SECONDS" in caplog.text
 
 
 def test_legitimate_names_that_are_not_settings_fields_still_load(

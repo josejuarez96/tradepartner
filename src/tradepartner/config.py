@@ -1356,9 +1356,10 @@ _log = logging.getLogger(__name__)
 
 # Sections where an env name that misspells a setting is refused, not just warned about
 # (#3589, #3790). Refuse only where silently ignoring the name is harmful: `STORE_PATH`
-# for `STORE__PATH` silently opened the default store. Every other unknown name only
-# warns (a leftover `ALPACA_PAPER` line once stopped a production update).
-_REFUSED_ENV_SECTIONS: frozenset[str] = frozenset({"store"})
+# for `STORE__PATH` silently opened the default store, and a misspelt `risk` limit
+# silently leaves the default limit in force. Every other unknown name only warns
+# (a leftover `ALPACA_PAPER` line once stopped a production update).
+_REFUSED_ENV_SECTIONS: frozenset[str] = frozenset({"store", "risk"})
 
 
 @cache
