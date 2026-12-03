@@ -106,7 +106,7 @@ MARK="$(mktemp "${TMPDIR:-/tmp}/desk-mark.XXXXXX")"   # outside the repo, mtime 
 MARK_MTIME="$(mtime_of "$MARK")"
 "${CLAUDE[@]}" --agent desk-analyst \
   --allowedTools "Read Grep Glob Write($DRAFT) Bash(uv run tradepartner picks pack:*) Bash(uv run tradepartner analyst:*)" \
-  "$BRIEF Draft path: $DRAFT. prompt_version line: $AP." \
+  -- "$BRIEF Draft path: $DRAFT. prompt_version line: $AP." \
   | jq -r '.result' > "$WORK/$P.analyst-notes.md"
 check_tree analyst
 [[ -s "$DRAFT" ]] || { echo "analyst wrote no draft at $DRAFT; stop (runbook: when a step fails)" >&2; exit 1; }
@@ -123,7 +123,7 @@ PY
 echo "3/4 skeptic"
 "${CLAUDE[@]}" --agent desk-skeptic \
   --allowedTools "Read Grep Glob Bash(uv run tradepartner picks pack:*) Bash(uv run tradepartner analyst:*)" \
-  "$BRIEF Draft path: $DRAFT. Analyst notes: $WORK/$P.analyst-notes.md. prompt_version line: $VERSION." \
+  -- "$BRIEF Draft path: $DRAFT. Analyst notes: $WORK/$P.analyst-notes.md. prompt_version line: $VERSION." \
   | jq -r '.result' > "$WORK/$P.skeptic-out.md"
 check_tree skeptic
 set -o noclobber

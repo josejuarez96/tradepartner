@@ -60,3 +60,13 @@ def test_agents_json_from_real_agent_files(tmp_path: Path) -> None:
     assert a["prompt"].startswith("prompt_version: analyst-")
     assert "Write" not in data["desk-skeptic"]["tools"]
     assert "description" in a
+
+
+def test_prompt_follows_double_dash_after_variadic_flags() -> None:
+    lines = SCRIPT.read_text().splitlines()
+    found = 0
+    for i, ln in enumerate(lines):
+        if ln.strip().startswith("--allowedTools"):
+            assert lines[i + 1].strip().startswith('-- "$BRIEF'), lines[i + 1]
+            found += 1
+    assert found == 2
