@@ -4042,7 +4042,7 @@ def _env_file(tmp_path: Path, text: str) -> Path:
     return path
 
 
-# #3790: only an `alpaca` misspelling or an unknown section warns; other settings are refused.
+# #3790: only `ALPACA_PAPER` or an unknown section warns; other settings are refused.
 
 
 def test_single_underscore_spelling_of_a_risk_key_is_refused(tmp_path: Path) -> None:
@@ -4160,6 +4160,13 @@ def test_a_pasted_secret_line_without_equals_is_never_echoed(tmp_path: Path) -> 
     assert "STORE_PATH" in str(exc.value)
     assert "SECRET" not in str(exc.value).upper()
     Settings(_env_file=_env_file(tmp_path, "sk-live__abc123secret\n"))
+
+
+def test_misspelt_alpaca_feed_name_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError) as exc:
+        Settings(_env_file=_env_file(tmp_path, "ALPACA_HISTORICAL_FEED=sip\n"))
+    assert "ALPACA_HISTORICAL_FEED" in str(exc.value)
+    assert "sip" not in str(exc.value)
 
 
 def test_misspelt_cost_and_fill_names_are_refused(tmp_path: Path) -> None:

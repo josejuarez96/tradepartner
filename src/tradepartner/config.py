@@ -1354,14 +1354,15 @@ def _nested_paths(model: type[BaseModel], prefix: tuple[str, ...]) -> list[tuple
 
 _log = logging.getLogger(__name__)
 
-# Sections where a misspelt env name only warns (#3589, #3790); a misspelt name in any
-# other known section is refused. Silently ignoring it would leave a default in force
-# that changes results or state: `STORE_PATH` opened the default store, a misspelt
-# `risk` limit or `COSTS_PER_SIDE_BPS` keeps the default, and registrations freeze
-# those values. `alpaca` is the only section where the name can never matter:
-# `alpaca.paper` is forced True, so a leftover `ALPACA_PAPER` line once stopped a
-# production update for nothing. A name whose first part is no section at all warns.
-_WARN_ONLY_ENV_SECTIONS: frozenset[str] = frozenset({"alpaca"})
+# The only settings whose misspelt env name warns instead of being refused (#3589,
+# #3790), keyed by the correct `__` form. A misspelt name in any other known section is
+# refused: silently ignoring it would leave a default in force that changes results or
+# state (`STORE_PATH` opened the default store; a misspelt `risk` limit, `COSTS_*` or
+# `ALPACA_HISTORICAL_FEED` keeps the default, and registrations freeze those values).
+# `ALPACA__PAPER` can never matter: `alpaca.paper` is forced True, so a leftover
+# `ALPACA_PAPER` line once stopped a production update for nothing. A name whose first
+# part is no section at all also warns.
+_WARN_ONLY_ENV_KEYS: frozenset[str] = frozenset({"ALPACA__PAPER"})
 
 
 @cache
@@ -1522,7 +1523,7 @@ class Settings(BaseSettings):
     @staticmethod
     def _validate_no_misspelt_env_keys(env_file: Path | str | None) -> None:
         """Warn about env names that misspell a nested setting (#3589, #3790); refuse
-        a misspelt setting outside `_WARN_ONLY_ENV_SECTIONS`. Names only, never values
+        a misspelt setting outside `_WARN_ONLY_ENV_KEYS`. Names only, never values
         (same reason as the notes above). `.env.example`-only names
         (`ANTHROPIC_API_KEY`, ...) match no nested form and still load."""
         forms = _misspelt_key_forms()
@@ -1531,10 +1532,7 @@ class Settings(BaseSettings):
         warnings: list[str] = []
 
         def note(message: str, correct: str | None) -> None:
-            refused = (
-                correct is not None
-                and correct.split("__", 1)[0].lower() not in _WARN_ONLY_ENV_SECTIONS
-            )
+            refused = correct is not None and correct not in _WARN_ONLY_ENV_KEYS
             (problems if refused else warnings).append(message)
 
         for name in sorted(os.environ):
