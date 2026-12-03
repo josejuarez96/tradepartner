@@ -307,7 +307,9 @@ def _liquidate(
     splits = store_splits(
         s, sorted({x.symbol for x in reconcile.sent_orders(directory, book)}), now
     )
-    own = reconcile.book_holdings(b, directory, book, splits, now.date())
+    own = reconcile.book_holdings(
+        b, directory, book, splits, now.astimezone(reconcile.NEW_YORK).date()
+    )
     held: dict[str, float] = {}
     for sym, q in sorted(raw.items()):
         mine_q = own.get(sym, 0.0)
