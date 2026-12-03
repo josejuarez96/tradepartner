@@ -3,6 +3,7 @@ floor, forecast kept apart from decision, and nothing read that was not known by
 
 from __future__ import annotations
 
+import dataclasses
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -11,10 +12,13 @@ import pytest
 from typer.testing import CliRunner
 
 from tradepartner import cli
+from tradepartner.adapters.broker import OrderRequest, Side
+from tradepartner.adapters.fake_broker import FakeBroker
 from tradepartner.config import Settings
 from tradepartner.discovery import attribution as at
 from tradepartner.discovery.attribution_cmd import read_rows
 from tradepartner.picks import ledger as lg
+from tradepartner.picks import reconcile
 from tradepartner.picks.rules import PicksConfig
 from tradepartner.store.schema import init_schema
 
@@ -190,39 +194,83 @@ def test_nothing_resolved_after_the_read_time_is_read(
     assert "1 attributed" in _attribute(settings, LATER, monkeypatch)
 
 
-def test_timing_reads_only_sessions_closed_by_the_read_time_and_execution_only_known_fills(
+def _picks_fill(tmp_path: Path, price: float, at: datetime) -> Path:
+    """A picks-style book: the order is logged in sent.jsonl, filled at the broker, and the
+    fill reaches the book's own records through `reconcile` (no journal tables involved)."""
+    directory = tmp_path / "data" / "picks"
+    req = OrderRequest("o1", "AAA", Side.BUY, notional=1000.0)
+    reconcile.note_sent(directory, "slow", req, NOW)
+    broker = FakeBroker(
+        clock=lambda: NOW, price_of=lambda s: price, paper=True,
+        assets=FakeBroker.active_assets("AAA"),
+    )  # fmt: skip
+    broker.submit(req)
+    reconcile.reconcile(broker, directory, "slow", at, 0.01)
+    return directory
+
+
+def test_a_picks_book_fill_reaches_attribution_through_its_own_records(
     settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     up = {E: (50.0, 50.0), D2: (50.0, 55.0), D3: (55.0, 60.0)}
     _store(settings, {"AAA": up})
     _book(tmp_path, [_pred(traded=True, order_ids=("o1",))])
-    with duckdb.connect(settings.store.path) as conn:
-        conn.execute(
-            "INSERT INTO paper_runs (run_id, window_id, started_at, invoked_by, code_version, "
-            "known_at, ingested_at) VALUES (1, 1, ?, 'tty', 'v', ?, ?)",
-            [NOW, NOW, NOW],
-        )
-        conn.execute(
-            "INSERT INTO orders (client_order_id, decision_id, run_id, session, attempt, phase, "
-            "security_id, symbol, side, sells_in_flight_at_submit, known_at, ingested_at) VALUES "
-            "('o1', 1, 1, ?, 1, 'buy', 'AAA', 'AAA', 'buy', FALSE, ?, ?)",
-            [E, NOW, NOW],
-        )
-        for fid, price, known in [
-            (1, 51.0, NOW + timedelta(days=3)),
-            (2, 99.0, LATER + timedelta(days=1)),
-        ]:
-            conn.execute(
-                "INSERT INTO fills (fill_id, client_order_id, filled_at, quantity, price, "
-                "price_implied, broker_fill_id, source, known_at, ingested_at) "
-                "VALUES (?, 'o1', ?, 10, ?, FALSE, ?, 'broker_feed', ?, ?)",
-                [fid, NOW + timedelta(days=3), price, f"b{fid}", known, known],
-            )  # fmt: skip
+    directory = _picks_fill(tmp_path, 51.0, NOW + timedelta(days=3))
+    # a fill the book only learned of after the read time (a later reconcile) must not count
+    reconcile._append(
+        directory / reconcile.FILLS,
+        {"book": "slow", "client_order_id": "o1", "symbol": "AAA", "side": "buy", "quantity": 10.0,
+         "price": 99.0, "filled_at": LATER.isoformat(), "broker_fill_id": "late",
+         "known_at": (LATER + timedelta(days=1)).isoformat()},
+    )  # fmt: skip
     _resolve(settings)
     out = _attribute(settings, LATER, monkeypatch)
     # filled at 51 against a 50 open: -2% of the position given up; the 99 fill is unknown yet
-    assert "fill vs next open, traded rows): -0.0200" in out  # floor set to 1 here
+    assert "fill vs next open, traded rows): -0.0200" in out
     assert "1: " in out and "20: " not in out  # only sessions closed by the read time
+
+
+def test_reconcile_records_each_fill_once(tmp_path: Path) -> None:
+    directory = _picks_fill(tmp_path, 51.0, NOW)
+    first = (directory / reconcile.FILLS).read_text()
+    broker = FakeBroker(clock=lambda: NOW, price_of=lambda s: 51.0, paper=True)
+    reconcile.reconcile(broker, directory, "slow", NOW + timedelta(days=1), 0.01)
+    assert (directory / reconcile.FILLS).read_text() == first  # a rerun adds nothing
+    got = reconcile.recorded_fills(directory, "slow", NOW - timedelta(days=1))
+    assert got == {}  # known_at is the reconcile time, after this read time
+    got = reconcile.recorded_fills(directory, "slow", NOW)
+    assert [(f.side, f.price) for f in got["o1"]] == [("buy", 51.0)]
+
+
+def test_means_use_the_ledgers_overlap_correction_and_the_timing_window() -> None:
+    days = [
+        ASOF - timedelta(days=i) for i in range(0, 12) if (ASOF - timedelta(days=i)).weekday() < 5
+    ]
+    rows = [
+        at.attribute_one(
+            _pred(asof=d, ticker=f"T{i}", horizon=5), 0.01 * (1 + i % 3), 0.0, 0.0, 0.0,
+            timing={20: 0.02 * (1 + i % 2)},
+        )
+        for i, d in enumerate(days)
+    ]  # fmt: skip
+    group = at.summarise("all", "all", rows)
+    ledger = lg.stat([lg.Scored(r.pred, r.total) for r in rows])
+    assert group.total.se == pytest.approx(ledger.se)
+    long = lg.stat(
+        [lg.Scored(dataclasses.replace(r.pred, horizon=20), r.timing[20] or 0.0) for r in rows]
+    )
+    assert group.timing[20].se == pytest.approx(long.se)  # clustered on the 20-session window
+
+
+def test_a_non_positive_timing_session_is_refused_at_config_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for bad in ((0, 5), (-1,), ()):
+        with pytest.raises(ValueError, match="timing_sessions"):
+            at.AttributionConfig(timing_sessions=bad)
+    monkeypatch.setenv("ATTRIBUTION_TIMING_SESSIONS", "[0,5]")
+    with pytest.raises(ValueError, match="timing_sessions"):
+        at.AttributionConfig()
 
 
 def test_a_part_below_the_floor_prints_n_a() -> None:

@@ -19,10 +19,10 @@ from tradepartner.discovery import attribution as at
 from tradepartner.picks import ledger as lg
 from tradepartner.picks.commands import load_series, picks_dir
 from tradepartner.picks.ledger_cmd import _sessions, sector_pool, sectors_of, window_return
+from tradepartner.picks.reconcile import recorded_fills
 from tradepartner.picks.record import RecordError
 from tradepartner.picks.rules import PicksConfig, Refused
 from tradepartner.picks.score import Market
-from tradepartner.store.journal import live_fills_at
 
 SPY = "SPY"
 
@@ -41,26 +41,14 @@ def _avg(
 
 
 def fill_vwap(
-    conn: duckdb.DuckDBPyConnection, order_ids: Sequence[str], side: str, now: datetime
+    directory: Path, book: str, order_ids: Sequence[str], side: str, now: datetime
 ) -> float | None:
-    """Volume-weighted fill price of the entry-side orders `order_ids`, through the journal's
-    as-of reader (`live_fills_at`: superseded fills hidden, nothing known after `now`). None
-    when there are no such fills."""
-    if not order_ids:
-        return None
-    sides = dict(
-        conn.execute(
-            "SELECT client_order_id, side FROM orders WHERE client_order_id IN (SELECT unnest(?)) "
-            "AND known_at <= ?",
-            [list(order_ids), now],
-        ).fetchall()
-    )
-    fills = live_fills_at(conn, now)
+    """Volume-weighted price of the book's own entry-side fills of `order_ids`, from the
+    fills `picks` reconciliation stored (`fills.jsonl`), only those it knew by `now`. None
+    when there are none."""
+    known = recorded_fills(directory, book, now)
     legs = [
-        (float(q), float(px))
-        for oid in order_ids
-        if sides.get(oid) == side
-        for _, q, px in fills.get(oid, [])
+        (f.quantity, f.price) for oid in order_ids for f in known.get(oid, []) if f.side == side
     ]
     qty = sum(q for q, _ in legs)
     return sum(q * px for q, px in legs) / qty if qty > 0 else None
@@ -149,7 +137,9 @@ def read_rows(
             timing[k] = None if a is None or b is None else sign * (a - b)
         execution = None
         if p.traded and p.order_ids:
-            vwap = fill_vwap(conn, p.order_ids, "sell" if p.direction == "short" else "buy", now)
+            vwap = fill_vwap(
+                directory, p.book, p.order_ids, "sell" if p.direction == "short" else "buy", now
+            )
             nxt = market.opens.get(p.ticker, {}).get(entry)
             if vwap is not None and nxt:
                 execution = -sign * (vwap / nxt - 1.0)

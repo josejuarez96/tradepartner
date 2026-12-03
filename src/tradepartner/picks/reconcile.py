@@ -39,6 +39,7 @@ NEW_YORK = ZoneInfo("America/New_York")  # a split goes ex on a New York date
 
 SENT = "sent.jsonl"
 RESULTS = "reconcile.jsonl"
+FILLS = "fills.jsonl"
 
 UNKNOWN_POSITION = "unknown_position"
 QUANTITY_MISMATCH = "quantity_mismatch"
@@ -55,6 +56,17 @@ class Sent:
     symbol: str
     side: Side
     at: datetime
+
+
+@dataclass(frozen=True)
+class RecordedFill:
+    """One of the book's own fills as `reconcile` stored it."""
+
+    side: str
+    quantity: float
+    price: float
+    filled_at: datetime
+    known_at: datetime
 
 
 @dataclass(frozen=True)
@@ -250,6 +262,7 @@ def reconcile(
             orders[s.client_order_id] = None
     since = min((s.at for s in sent), default=None)
     fills = broker.fills(since) if since is not None else []
+    note_fills(directory, book, sent, fills, at)
     breaks = check(
         sent,
         orders,
@@ -271,6 +284,54 @@ def reconcile(
         },
     )
     return breaks
+
+
+def note_fills(
+    directory: Path, book: str, sent: Sequence[Sent], fills: Iterable[Fill], at: datetime
+) -> int:
+    """Append the book's own fills (orders in its `sent.jsonl`) not yet in `fills.jsonl`,
+    each stamped `known_at = at` (when the book learned of it, never earlier). A fill is
+    stored once, keyed by the broker's fill id. Returns how many were added."""
+    ids = {s.client_order_id for s in sent}
+    seen = {str(r["broker_fill_id"]) for r in _read(directory / FILLS, book)}
+    added = 0
+    for f in fills:
+        if f.client_order_id in ids and f.broker_fill_id not in seen:
+            seen.add(f.broker_fill_id)
+            added += 1
+            _append(
+                directory / FILLS,
+                {
+                    "book": book,
+                    "client_order_id": f.client_order_id,
+                    "symbol": f.symbol,
+                    "side": f.side.value,
+                    "quantity": f.quantity,
+                    "price": f.price,
+                    "filled_at": f.filled_at.astimezone(UTC).isoformat(),
+                    "broker_fill_id": f.broker_fill_id,
+                    "known_at": at.astimezone(UTC).isoformat(),
+                },
+            )
+    return added
+
+
+def recorded_fills(directory: Path, book: str, now: datetime) -> dict[str, list[RecordedFill]]:
+    """The book's stored fills by client order id, only those the book knew by `now`."""
+    out: dict[str, list[RecordedFill]] = {}
+    for r in _read(directory / FILLS, book):
+        known = datetime.fromisoformat(str(r["known_at"]))
+        if known <= now:
+            out.setdefault(str(r["client_order_id"]), []).append(
+                RecordedFill(
+                    str(r["side"]),
+                    float(str(r["quantity"])),
+                    float(str(r["price"])),
+                    datetime.fromisoformat(str(r["filled_at"])),
+                    known,
+                )
+            )
+    return out
 
 
 def last_result(directory: Path, book: str) -> dict[str, object] | None:

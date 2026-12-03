@@ -19,10 +19,10 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from tradepartner.picks.ledger import Prediction, cluster_labels, clustered_se
@@ -45,6 +45,14 @@ class AttributionConfig(BaseSettings):
     probability_edges: tuple[float, ...] = (0.5, 0.7)
     #: hotspots listed for the researcher
     hotspots_n: int = Field(default=5, ge=0)
+
+    @field_validator("timing_sessions")
+    @classmethod
+    def _positive_sessions(cls, v: tuple[int, ...]) -> tuple[int, ...]:
+        """A timing read after zero or fewer sessions has no window: refuse it at load."""
+        if not v or any(k < 1 for k in v):
+            raise ValueError("timing_sessions must hold at least one session count, each >= 1")
+        return v
 
 
 @dataclass(frozen=True)
@@ -147,9 +155,19 @@ class Mean:
     se: float | None
 
 
-def _mean(rows: Sequence[Row], values: Sequence[float]) -> Mean:
-    labels = cluster_labels([r.pred for r in rows])
-    return Mean(len(values), sum(values) / len(values), clustered_se(values, labels))
+def _mean(rows: Sequence[Row], values: Sequence[float], horizon: int | None = None) -> Mean:
+    """Mean and the ledger's clustered se (`ledger.stat`'s date-block clusters and its
+    lag-1 overlap term). `horizon` replaces the predictions' own where the value spans a
+    different window (a timing read after k sessions, the fill against the entry open)."""
+    preds = [p if horizon is None else replace(p, horizon=horizon) for p in (r.pred for r in rows)]
+    labels = cluster_labels(preds)
+    span: dict[object, tuple[int, int]] = {}
+    for p, lab in zip(preds, labels, strict=True):
+        o = p.asof.toordinal()
+        lo, hi = span.get(lab, (o, o))
+        span[lab] = (min(lo, o), max(hi, o))
+    reach = max((p.horizon for p in preds), default=1) * 7 // 5 + 1
+    return Mean(len(values), sum(values) / len(values), clustered_se(values, labels, span, reach))
 
 
 @dataclass(frozen=True)
@@ -177,7 +195,7 @@ def summarise(tag: str, value: str, rows: Sequence[Row]) -> Group:
         have_t = [(r, r.timing[k]) for r in rows if r.timing.get(k) is not None]
         if have_t:
             timing[k] = _mean(
-                [r for r, _ in have_t], [float(v) for _, v in have_t if v is not None]
+                [r for r, _ in have_t], [float(v) for _, v in have_t if v is not None], k
             )
     ex = [(r, r.execution) for r in rows if r.execution is not None]
     return Group(
@@ -187,7 +205,7 @@ def summarise(tag: str, value: str, rows: Sequence[Row]) -> Group:
         _mean(rows, [r.total for r in rows]),
         forecast,
         timing,
-        _mean([r for r, _ in ex], [float(v) for _, v in ex if v is not None]) if ex else None,
+        _mean([r for r, _ in ex], [float(v) for _, v in ex if v is not None], 1) if ex else None,
         sum(r.falsifier_fired is not None for r in rows),
     )
 
