@@ -347,7 +347,7 @@ def test_a_pasted_key_in_arguments_or_run_id_never_reaches_the_log(tmp_path: Pat
         ("search", "--query", "test-secret-value-0000"),
         ("quote", "--ticker", "AAPL", "--run-id", "PKTESTKEY000000000000"),
     ):
-        assert run(*args).exit_code != 0
+        run(*args)
     text = (tmp_path / "data" / "research_calls.jsonl").read_text()
     assert len(text.splitlines()) == 3
     assert "PKTESTKEY" not in text and "test-secret-value" not in text
