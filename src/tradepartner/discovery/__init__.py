@@ -1,1 +1,1 @@
-"""The discovery engine (design: issue #3784): screens and the findings register."""
+"""The discovery engine (#3784): screens, the findings register and its scheduled edge."""

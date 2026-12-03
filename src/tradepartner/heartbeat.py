@@ -27,7 +27,7 @@ from tradepartner.config import Settings
 
 LOG = logging.getLogger(__name__)
 
-Job = Literal["paper", "ingest"]
+Job = Literal["paper", "ingest", "discovery", "desk", "note"]
 
 
 def _get(url: str, timeout: float) -> httpx.Response:
@@ -62,11 +62,13 @@ def _bounded_get(url: str, timeout: float) -> httpx.Response:
 
 def heartbeat_url(settings: Settings, job: Job) -> str | None:
     """The job's configured check URL, stripped, or None when unset or blank."""
-    secret = (
-        settings.alert_heartbeat_url_paper
-        if job == "paper"
-        else settings.alert_heartbeat_url_ingest
-    )
+    secret = {
+        "paper": settings.alert_heartbeat_url_paper,
+        "ingest": settings.alert_heartbeat_url_ingest,
+        "discovery": settings.alert_heartbeat_url_discovery,
+        "desk": settings.alert_heartbeat_url_desk,
+        "note": settings.alert_heartbeat_url_note,
+    }[job]
     if secret is None:
         return None
     return secret.get_secret_value().strip() or None
