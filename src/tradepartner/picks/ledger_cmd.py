@@ -1,0 +1,668 @@
+"""`tradepartner picks predict|resolve|ledger-report`: the store edge of the prediction ledger.
+Rules, rows and statistics live in `ledger.py`."""
+
+from __future__ import annotations
+
+import hashlib
+import random
+from collections import defaultdict
+from collections.abc import Callable, Sequence
+from dataclasses import replace
+from datetime import UTC, date, datetime
+from pathlib import Path
+
+import duckdb
+
+from tradepartner.calendar import is_session, next_session, session_close
+from tradepartner.config import Settings
+from tradepartner.execution.lock import LockHeld, run_lock
+from tradepartner.picks import ledger as lg
+from tradepartner.picks.commands import (
+    eligible_rows,
+    load_series,
+    picks_dir,
+    resolve_ids,
+)
+from tradepartner.picks.record import RecordError
+from tradepartner.picks.rules import PickList, PicksConfig, Refused
+from tradepartner.picks.score import Market, Rebalance, simulate
+
+
+def sectors_of(
+    conn: duckdb.DuckDBPyConnection, security_ids: Sequence[str], at: datetime
+) -> dict[str, str]:
+    """security id -> SIC major group from the latest classification known by `at`
+    (absent where the store holds no SIC code)."""
+    if not security_ids:
+        return {}
+    rows = conn.execute(
+        "SELECT security_id, sic FROM classifications WHERE security_id IN (SELECT unnest(?)) "
+        "AND known_at <= ? AND sic IS NOT NULL QUALIFY row_number() OVER "
+        "(PARTITION BY security_id ORDER BY known_at DESC) = 1",
+        [list(security_ids), at],
+    ).fetchall()
+    return {sid: f"{int(sic):04d}"[:2] for sid, sic in rows}
+
+
+def sector_pool(
+    conn: duckdb.DuckDBPyConnection, asof: date, known_at: datetime, cfg: PicksConfig
+) -> dict[str, list[tuple[str, str]]]:
+    """Sector -> sorted (ticker, security id) of the eligible names on `asof`, as known
+    at `known_at` (the universe as it was, never rebuilt from later facts)."""
+    rows = eligible_rows(conn, asof, known_at, cfg)
+    sec = sectors_of(conn, [r[0] for r in rows], known_at)
+    out: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    for sid, ticker, _, _ in rows:
+        if sid in sec:
+            out[sec[sid]].append((ticker, sid))
+    return {k: sorted(v) for k, v in out.items()}
+
+
+def build_rows(
+    conn: duckdb.DuckDBPyConnection,
+    picks: PickList,
+    *,
+    book: str,
+    cfg: PicksConfig,
+    lcfg: lg.LedgerConfig,
+    known_at: datetime,
+    run_id: str,
+    orders: dict[str, list[str]] | None,
+    aged: frozenset[str] = frozenset(),
+) -> tuple[list[lg.Prediction], list[str]]:
+    """The predictions a pick file states, plus the lines refusing it. `orders` (ticker ->
+    client order ids) means the file is being traded: a nonzero pick is `traded`, a missing
+    horizon or comparison takes the config default; with None (`picks predict`) both must be
+    stated, per row or as a file-level line. A pick in `aged` is only closed by the hold limit,
+    so it is not a traded keep."""
+    problems: list[str] = []
+    out: list[lg.Prediction] = []
+    pick_names = {p.ticker for p in picks.picks}
+    for t in sorted(set(picks.cuts) & pick_names):
+        problems.append(f"{t}: both a pick and a skeptic cut")
+    asof = picks.list_date
+    pools = sector_pool(conn, asof, known_at, cfg) if is_session(asof) else {}
+    batch = pick_names | set(picks.candidates) | set(picks.cuts)
+
+    def one(
+        ticker: str, source: str, direction: str, weight: float, row: object, reason: str
+    ) -> None:
+        horizon = getattr(row, "horizon", None)
+        horizon = picks.horizon if horizon is None else horizon
+        comparison = getattr(row, "comparison", None) or picks.comparison
+        if orders is not None:
+            horizon = lcfg.default_horizon_sessions if horizon is None else horizon
+            comparison = comparison or lcfg.default_comparison
+        if horizon is None:
+            problems.append(f"{ticker}: no horizon (a `horizon` column or a `horizon:` line)")
+        if not comparison:
+            problems.append(f"{ticker}: no comparison (a `comparison` column or line)")
+        ids = resolve_ids(conn, ticker, asof, known_at)
+        if not ids:
+            problems.append(f"{ticker}: unknown ticker on {asof}")
+            return
+        if horizon is None or not comparison:
+            return
+        if comparison == "sector" and ids[0] not in sectors_of(conn, ids[:1], known_at):
+            problems.append(f"{ticker}: comparison sector, but the store has no sector for it")
+            return
+        traded = orders is not None and weight != 0 and ticker not in aged
+        out.append(
+            lg.Prediction(
+                run_id=run_id,
+                book=book,
+                asof=asof,
+                known_at=known_at.astimezone(UTC),
+                security_id=ids[0],
+                ticker=ticker,
+                source=source,
+                screen=picks.screen,
+                screen_version=picks.screen_version,
+                direction=direction,
+                horizon=horizon,
+                comparison=comparison,
+                probability=getattr(row, "probability", None),
+                reason=reason,
+                sell_condition=getattr(row, "sell_condition", ""),
+                model=picks.model,
+                prompt_version=picks.prompt_version,
+                traded=traded,
+                order_ids=tuple((orders or {}).get(ticker, ())) if traded else (),
+            )
+        )
+
+    for pk in picks.picks:
+        direction = pk.direction or ("short" if pk.weight < 0 else "long")
+        source = pk.source or "analyst"
+        if source not in ("analyst", "human", "mechanical"):
+            problems.append(f"{pk.ticker}: a pick row cannot be source {lg.inert(source, 20)}")
+            continue
+        if pk.weight != 0 and direction != ("short" if pk.weight < 0 else "long"):
+            problems.append(f"{pk.ticker}: direction disagrees with the sign of the weight")
+            continue
+        one(pk.ticker, source, direction, pk.weight, pk, pk.reason)
+    for t in picks.cuts:
+        if t not in pick_names:
+            one(t, "skeptic_cut", "long", 0.0, None, "cut by the skeptic")
+    for t in picks.candidates:
+        if t not in pick_names and t not in picks.cuts:
+            one(t, "screen", "long", 0.0, None, "listed by the screen, not picked")
+    for p in [x for x in out if x.source == "analyst"]:
+        if lcfg.control_n == 0:
+            break
+        sec = sectors_of(conn, [p.security_id], known_at).get(p.security_id)
+        peers = pools.get(sec or "", [])
+        names = lg.draw_control(
+            p.id, [t for t, _ in peers], lcfg.control_n, lcfg.control_seed, batch
+        )
+        sid_of = dict(peers)
+        for t in names:
+            out.append(
+                replace(
+                    p,
+                    security_id=sid_of[t],
+                    ticker=t,
+                    source="random_control",
+                    probability=None,
+                    reason=f"random same-sector control for {p.id}",
+                    sell_condition="",
+                    traded=False,
+                    order_ids=(),
+                    control_for=p.id,
+                )
+            )
+    return out, problems
+
+
+def _append_rows(
+    directory: Path,
+    rows: list[lg.Prediction],
+    lcfg: lg.LedgerConfig,
+    now: datetime,
+    *,
+    skip_existing: bool,
+    write: bool = True,
+    require_probability: bool = True,
+) -> list[str]:
+    """Check and append `rows`; all or none. Returns the refusal lines (nothing written)."""
+    path = directory / lg.PREDICTIONS
+    try:
+        stored = {p.id: p for p in lg.predictions(directory)}
+    except RecordError as err:
+        raise Refused(f"refused: {err}") from None
+    if skip_existing:
+        # a recorded parent keeps its stored controls: a rerun never draws new ones
+        rows = [r for r in rows if r.id not in stored and (r.control_for or "") not in stored]
+    have, problems = set(stored), []
+    for r in rows:
+        problems += lg.check(
+            r, lcfg, have=have, now=now, known_ids=stored, require_probability=require_probability
+        )
+        have.add(r.id)
+    if not problems and write:
+        try:
+            lg.append_chain(path, [r.body() for r in rows])
+        except RecordError as err:
+            raise Refused(f"refused: {err}") from None
+    return problems
+
+
+def uses_ledger_fields(picks: PickList) -> bool:
+    """True when a pick file states anything the ledger added to the format."""
+    return bool(
+        picks.screen
+        or picks.candidates
+        or picks.cuts
+        or picks.horizon is not None
+        or picks.comparison
+        or any(
+            (p.horizon, p.comparison, p.probability, p.sell_condition, p.source, p.direction)
+            != (None, None, None, "", "", "")
+            for p in picks.picks
+        )
+    )
+
+
+def run_id_of(file_text: str) -> str:
+    """A short id for one pick file's contents."""
+    return hashlib.sha256(file_text.encode()).hexdigest()[:12]
+
+
+def _locked(s: Settings, cfg: PicksConfig, fn: Callable[[], None]) -> None:
+    try:
+        with run_lock(s, cfg.book_id):
+            fn()
+    except LockHeld as err:
+        raise Refused(f"refused: {err}") from None
+
+
+def _predict_file(
+    file: Path,
+    *,
+    settings: Callable[[], Settings],
+    clock: Callable[[], datetime],
+    out: Callable[[str], None],
+    book: str,
+) -> None:
+    """Validate a pick file as predictions and append them to the book's ledger."""
+    from tradepartner.picks.rules import parse_pick_file
+
+    s, now = settings(), clock()
+    cfg, lcfg = PicksConfig().select(book), lg.LedgerConfig()
+    try:
+        text = file.read_text(encoding="utf-8")
+        picks = parse_pick_file(text)
+    except (OSError, ValueError) as err:
+        raise Refused(f"bad pick file: {err}") from None
+    if not Path(s.store.path).exists():
+        raise Refused(f"no store at {s.store.path}")
+    with duckdb.connect(s.store.path, read_only=True) as conn:
+        rows, problems = build_rows(
+            conn, picks, book=book, cfg=cfg, lcfg=lcfg, known_at=now,
+            run_id=run_id_of(text), orders=None,
+        )  # fmt: skip
+    if not problems:
+        problems = _append_rows(picks_dir(s, cfg), rows, lcfg, now, skip_existing=False)
+    if problems:
+        raise Refused(*[f"refused: {p}" for p in problems])
+    by_source: dict[str, int] = defaultdict(int)
+    for r in rows:
+        by_source[r.source] += 1
+    out(
+        f"recorded {len(rows)} predictions for {picks.list_date}: {dict(sorted(by_source.items()))}"
+    )
+
+
+def record_run(
+    s: Settings,
+    cfg: PicksConfig,
+    picks: PickList,
+    text: str,
+    now: datetime,
+    orders: dict[str, list[str]],
+    *,
+    write: bool,
+    out: Callable[[str], None],
+    aged: frozenset[str] = frozenset(),
+) -> None:
+    """`picks run`: record each traded pick (and any screen candidates and skeptic cuts the
+    file carries) as predictions. Rows already stored are skipped, so a rerun adds nothing.
+    With `write` False only the count is printed (dry run)."""
+    lcfg = lg.LedgerConfig()
+    with duckdb.connect(s.store.path, read_only=True) as conn:
+        rows, problems = build_rows(
+            conn, picks, book=cfg.book, cfg=cfg, lcfg=lcfg, known_at=now,
+            run_id=run_id_of(text), orders=orders, aged=aged,
+        )  # fmt: skip
+    if not problems:
+        problems = _append_rows(
+            picks_dir(s, cfg),
+            rows,
+            lcfg,
+            now,
+            skip_existing=True,
+            write=write,
+            # an old plain pick file has no probabilities; one using ledger fields must
+            require_probability=uses_ledger_fields(picks),
+        )
+    if problems:
+        raise Refused(*[f"refused: {p}" for p in problems])
+    out(f"  ledger: {'recorded' if write else 'would record'} {len(rows)} predictions")
+
+
+# ---- resolve -----------------------------------------------------------------------------
+
+
+def _sessions(entry: date, exit_: date) -> list[date]:
+    days, d = [entry], entry
+    while d < exit_:
+        d = next_session(d)
+        days.append(d)
+    return days
+
+
+def window_return(
+    market: Market, ticker: str, days: Sequence[date], cost_bp: float
+) -> tuple[float | None, str]:
+    """Return of holding `ticker` from the open of `days[0]` to the close of `days[-1]` on the
+    scorer's basis (`score.simulate`: split-adjusted shares, dividends on the ex-date, the
+    cost haircut on the entry, a delisting closed out at its date), reading only `days`.
+    (None, reason) when the data cannot support it."""
+    closes = market.closes.get(ticker, {})
+    if days[0] not in market.opens.get(ticker, {}):
+        return None, f"{ticker}: no open on the entry session {days[0]}"
+    gone = market.delisted.get(ticker)
+    for d in days:
+        if d not in closes and not (gone and d >= gone[0]):
+            return None, f"{ticker}: no close on {d}"
+    run = simulate([Rebalance(days[0], {ticker: 1.0})], market, list(days), 1.0, cost_bp)
+    return run.equity[days[-1]] - 1.0, ""
+
+
+def _resolve_book(
+    *,
+    settings: Callable[[], Settings],
+    clock: Callable[[], datetime],
+    out: Callable[[str], None],
+    book: str,
+) -> None:
+    """Append a resolution row for every prediction whose horizon has ended."""
+    s, now = settings(), clock()
+    cfg, lcfg = PicksConfig().select(book), lg.LedgerConfig()
+    directory = picks_dir(s, cfg)
+    preds = lg.predictions(directory)
+    last = lg.latest_resolution(lg.resolutions(directory))
+    replaced = {p.corrects for p in preds if p.corrects}
+    due = [
+        p
+        for p in preds
+        if p.id not in replaced
+        and last.get(p.id, {}).get("status") != "resolved"
+        and session_close(lg.exit_session(p.asof, p.horizon)[1]) <= now
+    ]
+    if not due:
+        out("nothing due")
+        return
+    cost_bp = cfg.book_cost_bp
+    peers_cache: dict[tuple[date, datetime], dict[str, list[tuple[str, str]]]] = {}
+    with duckdb.connect(s.store.path, read_only=True) as conn:
+        members: dict[str, list[str]] = {}
+        for p in due:
+            if p.comparison == "SPY":
+                members[p.id] = ["SPY"]
+            elif p.comparison == "same_screen":
+                names = {
+                    q.ticker
+                    for q in preds
+                    if (q.screen, q.screen_version, q.asof) == (p.screen, p.screen_version, p.asof)
+                    and q.source != "random_control"
+                    and q.id not in replaced
+                    and q.ticker != p.ticker
+                }
+                members[p.id] = sorted(names)
+            else:
+                key = (p.asof, p.known_at)
+                if key not in peers_cache:
+                    peers_cache[key] = sector_pool(conn, p.asof, p.known_at, cfg)
+                sec = sectors_of(conn, [p.security_id], p.known_at).get(p.security_id, "")
+                pool = sorted({t for t, _ in peers_cache[key].get(sec, [])} - {p.ticker})
+                rng = random.Random(f"{lcfg.control_seed}|{p.id}")
+                members[p.id] = sorted(rng.sample(pool, min(len(pool), lcfg.sector_peers_max)))
+        markets: dict[date, Market] = {}
+        for asof in sorted({p.asof for p in due}):
+            group = [p for p in due if p.asof == asof]
+            wanted = sorted({p.ticker for p in group} | {t for p in group for t in members[p.id]})
+            since = min(lg.exit_session(p.asof, p.horizon)[0] for p in group)
+            # every name is resolved on the prediction's own asof, so a reused or renamed
+            # ticker is the issuer it was then
+            markets[asof] = load_series(
+                conn, wanted, since, now, resolve_on=dict.fromkeys(wanted, asof)
+            )
+        mismatch = {
+            p.id for p in due if resolve_ids(conn, p.ticker, p.asof, now)[:1] != [p.security_id]
+        }
+    rows: list[dict[str, object]] = []
+    for p in due:
+        entry, exit_ = lg.exit_session(p.asof, p.horizon)
+        days = _sessions(entry, exit_)
+        body: dict[str, object] = {
+            "prediction_id": p.id,
+            "book": book,
+            "known_at": now.astimezone(UTC).isoformat(),
+            "entry_session": entry.isoformat(),
+            "exit_session": exit_.isoformat(),
+            "status": "unresolvable",
+            "reason": "",
+            "ret": None,
+            "comparison_ret": None,
+            "comparison_n": 0,
+            "excess": None,
+        }
+        market = markets[p.asof]
+        ret, why = window_return(market, p.ticker, days, cost_bp)
+        if p.id in mismatch:
+            ret, why = None, f"{p.ticker} no longer maps to the stored security {p.security_id}"
+        crets = [
+            r
+            for t in members[p.id]
+            if (r := window_return(market, t, days, cost_bp)[0]) is not None
+        ]
+        if ret is None:
+            body["reason"] = why
+        elif not crets:
+            body["reason"] = f"no comparison data ({p.comparison}, {len(members[p.id])} names)"
+        elif len(crets) < len(members[p.id]):
+            body["reason"] = (
+                f"incomplete comparison ({p.comparison}): {len(crets)} of "
+                f"{len(members[p.id])} names have data"
+            )
+        else:
+            cret = sum(crets) / len(crets)
+            sign = -1.0 if p.direction == "short" else 1.0
+            body.update(
+                status="resolved", ret=ret, comparison_ret=cret, comparison_n=len(crets),
+                excess=sign * (ret - cret),
+            )  # fmt: skip
+        before = last.get(p.id)
+        if before is None or any(before.get(k) != body[k] for k in ("status", "reason", "excess")):
+            rows.append(body)
+    if rows:
+        lg.append_chain(directory / lg.RESOLUTIONS, rows)
+    done = sum(r["status"] == "resolved" for r in rows)
+    out(
+        f"{len(due)} due: {done} resolved, {len(rows) - done} unresolvable, "
+        f"{len(due) - len(rows)} unchanged"
+    )
+
+
+# ---- report ------------------------------------------------------------------------------
+
+
+def _report_book(
+    *,
+    settings: Callable[[], Settings],
+    clock: Callable[[], datetime],
+    out: Callable[[str], None],
+    book: str,
+) -> None:
+    """Print the ledger's numbers by source and by screen, and the two paired comparisons.
+    Numbers only: no verdict is printed."""
+    s, now = settings(), clock()
+    cfg, lcfg = PicksConfig().select(book), lg.LedgerConfig()
+    directory = picks_dir(s, cfg)
+    preds = lg.predictions(directory)
+    if not preds:
+        raise Refused("no predictions yet")
+    last = lg.latest_resolution(lg.resolutions(directory))
+    replaced = {p.corrects for p in preds if p.corrects}
+    live = [p for p in preds if p.id not in replaced]
+    scored: list[lg.Scored] = []
+    unresolvable = 0
+    unres_by: dict[str, int] = defaultdict(int)
+    for p in live:
+        row = last.get(p.id)
+        if row is None:
+            continue
+        if row["status"] == "resolved":
+            scored.append(lg.Scored(p, float(str(row["excess"]))))
+        else:
+            unresolvable += 1
+            unres_by[p.source] += 1
+    pending = len(live) - len(scored) - unresolvable
+    out(
+        f"ledger {book} as of {now.date()}: {len(live)} predictions, {len(scored)} resolved, "
+        f"{unresolvable} unresolvable, {pending} unresolved (horizon open or not yet run)"
+    )
+    out("excess = direction-adjusted return minus the comparison's return over the same sessions")
+    out(
+        "se rule: rows are one cluster when their entry dates fall in the same block one horizon "
+        "wide, or they name the same ticker with entry dates less than a block apart (any source, "
+        "any horizon); dates = clusters. paired differences cluster their dates in the same blocks"
+    )
+    out("by source")
+    for src in lg.SOURCES:
+        rows = [r for r in scored if r.pred.source == src]
+        if rows or unres_by.get(src):
+            out("  " + lg.stat_line(src, lg.stat(rows)) + f" unresolvable={unres_by.get(src, 0)}")
+    out("by screen (random controls excluded)")
+    screens = sorted({r.pred.screen for r in scored if r.pred.source != "random_control"})
+    for name in screens:
+        rows = [r for r in scored if r.pred.screen == name and r.pred.source != "random_control"]
+        out("  " + lg.stat_line(lg.inert(name, 24) if name else "(none)", lg.stat(rows)))
+    analyst = [r for r in scored if r.pred.source == "analyst"]
+    unpicked = [r for r in scored if r.pred.source == "screen"]
+    keeps = [r for r in analyst if r.pred.traded]
+    cuts = [r for r in scored if r.pred.source == "skeptic_cut"]
+
+    def paired(label: str, a: list[lg.Scored], b: list[lg.Scored], na: str, nb: str) -> None:
+        diff, se, dates, ra, rb = lg.paired_difference(a, b)
+        out(
+            f"{label}: difference in mean excess {lg._f(diff, '+.4f')}, se {lg._f(se, '.4f')}, "
+            f"over {dates} entry dates ({na} n={ra}, {nb} n={rb}; same screen and date only)"
+        )
+
+    out("paired comparisons")
+    paired(
+        "  analyst picks minus unpicked screen candidates", analyst, unpicked, "analyst", "unpicked"
+    )
+    paired("  traded keeps minus skeptic cuts", keeps, cuts, "keeps", "cuts")
+    pct, covered = lg.control_percentile(
+        analyst,
+        [r for r in scored if r.pred.source == "random_control"],
+        {p.corrects: p.id for p in preds if p.corrects},
+    )
+    out(f"  analyst mean percentile among its random controls: {lg._f(pct, '.3f')} (n={covered})")
+    if lcfg.sample_rows and analyst:
+        out("sample of resolved analyst predictions (free text shown as quoted data)")
+        for r in sorted(analyst, key=lambda x: (x.pred.asof, x.pred.ticker))[: lcfg.sample_rows]:
+            p = r.pred
+            out(
+                f"  {p.asof} {p.ticker} {p.direction} h={p.horizon} vs {p.comparison} "
+                f"excess={r.excess:+.4f} reason={lg.inert(p.reason, lcfg.reason_chars)}"
+            )
+
+
+def _correct(
+    file: Path,
+    pid: str,
+    *,
+    settings: Callable[[], Settings],
+    clock: Callable[[], datetime],
+    out: Callable[[str], None],
+    book: str,
+) -> None:
+    from tradepartner.picks.rules import parse_pick_file
+
+    s, now = settings(), clock()
+    cfg, lcfg = PicksConfig().select(book), lg.LedgerConfig()
+    directory = picks_dir(s, cfg)
+    stored = {p.id: p for p in lg.predictions(directory)}
+    old = stored.get(pid)
+    if old is None:
+        raise Refused(f"refused: no stored prediction {lg.inert(pid, 20)}")
+    if any(p.corrects == pid for p in stored.values()):
+        raise Refused("refused: that prediction is already corrected; correct the latest row")
+    try:
+        text = file.read_text(encoding="utf-8")
+        picks = parse_pick_file(text)
+    except (OSError, ValueError) as err:
+        raise Refused(f"bad pick file: {err}") from None
+    if picks.candidates or picks.cuts or len(picks.picks) != 1:
+        raise Refused("refused: a correction file holds exactly one pick row and no candidates")
+    if picks.list_date != old.asof or picks.picks[0].ticker != old.ticker:
+        raise Refused("refused: a correction keeps the old row's date and ticker")
+    with duckdb.connect(s.store.path, read_only=True) as conn:
+        rows, problems = build_rows(
+            conn, picks, book=book, cfg=cfg, lcfg=lcfg, known_at=now,
+            run_id=run_id_of(text), orders=None,
+        )  # fmt: skip
+    new = [
+        replace(
+            r,
+            source=old.source,
+            corrects=pid,
+            traded=old.traded,
+            order_ids=old.order_ids,
+            control_for=old.control_for,
+        )
+        for r in rows
+        if r.source != "random_control"
+    ]
+    if not problems:
+        problems = _append_rows(directory, new, lcfg, now, skip_existing=False)
+    if problems:
+        raise Refused(*[f"refused: {p}" for p in problems])
+    out(f"recorded correction {new[0].id} of {pid}; both rows stay in the chain")
+
+
+def correct_prediction(
+    file: Path,
+    pid: str,
+    *,
+    settings: Callable[[], Settings],
+    clock: Callable[[], datetime],
+    out: Callable[[str], None],
+    book: str,
+) -> None:
+    """Append a new row that supersedes prediction `pid` (holds the book's run lock)."""
+    cfg = PicksConfig().select(book)
+    _locked(
+        settings(),
+        cfg,
+        lambda: _guard(
+            lambda: _correct(file, pid, settings=settings, clock=clock, out=out, book=book)
+        ),
+    )
+
+
+def _guard(fn: Callable[[], None]) -> None:
+    try:
+        fn()
+    except RecordError as err:
+        raise Refused(f"refused: {err}") from None
+
+
+def predict_file(
+    file: Path,
+    *,
+    settings: Callable[[], Settings],
+    clock: Callable[[], datetime],
+    out: Callable[[str], None],
+    book: str,
+) -> None:
+    """Validate a pick file as predictions and append them (holds the book's run lock)."""
+    cfg = PicksConfig().select(book)
+    _locked(
+        settings(),
+        cfg,
+        lambda: _guard(
+            lambda: _predict_file(file, settings=settings, clock=clock, out=out, book=book)
+        ),
+    )
+
+
+def resolve_book(
+    *,
+    settings: Callable[[], Settings],
+    clock: Callable[[], datetime],
+    out: Callable[[str], None],
+    book: str,
+) -> None:
+    """Append resolution rows for predictions whose horizon has ended (holds the run lock)."""
+    cfg = PicksConfig().select(book)
+    _locked(
+        settings(),
+        cfg,
+        lambda: _guard(lambda: _resolve_book(settings=settings, clock=clock, out=out, book=book)),
+    )
+
+
+def report_book(
+    *,
+    settings: Callable[[], Settings],
+    clock: Callable[[], datetime],
+    out: Callable[[str], None],
+    book: str,
+) -> None:
+    """Print the ledger's numbers (read only)."""
+    _guard(lambda: _report_book(settings=settings, clock=clock, out=out, book=book))

@@ -545,6 +545,8 @@ from tradepartner.execution.reconcile import BREAKS as RECONCILE_BREAKS
 from tradepartner.execution.reconcile import FILLS_LAGGING as RECONCILE_FILLS_LAGGING
 from tradepartner.execution.reconcile import OK as RECONCILE_OK
 from tradepartner.execution.wrapper import CRASH_EXIT_CODE, WRITE_FAILED_EXIT_CODE
+from tradepartner.explore import runner as explore_runner
+from tradepartner.explore import spec as explore_spec
 from tradepartner.health import (
     COVERAGE_REFERENCE_NAMES,
     FIGI_TYPES_DISAGREEMENTS,
@@ -580,6 +582,7 @@ from tradepartner.ingest import (
 from tradepartner.netwait import wait_for_hosts
 from tradepartner.picks import commands as picks_commands
 from tradepartner.picks import guard_cmd as picks_guard_cmd
+from tradepartner.picks import ledger_cmd as picks_ledger
 from tradepartner.picks import pack_cmd as picks_pack_module
 from tradepartner.picks.rules import Refused as PicksRefused
 from tradepartner.repair import (
@@ -5907,6 +5910,37 @@ def make_app(
         _echo_scrubbed(f"  counts {result.counts_path}", s)
         typer.echo("  " + ", ".join(f"{k} {v}" for k, v in counts.items()))
 
+    explore_app = typer.Typer(
+        no_args_is_help=True, help="Exploratory event questions (reads only, registers nothing)."
+    )
+    app.add_typer(explore_app, name="explore")
+
+    @explore_app.command("run")
+    def explore_run(
+        file: Annotated[Path, typer.Argument(help="a TOML question file")],
+        cost_bp: Annotated[
+            float | None, typer.Option("--cost-bp", help="round-trip cost in bp, off by default")
+        ] = None,
+    ) -> None:
+        """Answer a question file from the as-of readers; never writes to the store."""
+        s = settings()
+        if (missing := _store_missing(s)) is not None:
+            raise missing
+        try:
+            report = explore_runner.run_file(file, s, clock(), cost_bp)
+        except (explore_spec.QuestionError, OSError) as exc:
+            raise _fail(_scrubbed(f"explore: {exc}", s), 1) from None
+        except StoreLockedError as exc:
+            raise _fail(_scrubbed(f"store busy: {exc}", s), 1) from None
+        except schema.SchemaVersionError as exc:
+            raise _fail(_scrubbed(str(exc), s), 1) from None
+        _echo_scrubbed(report, s)
+
+    @explore_app.command("log")
+    def explore_log() -> None:
+        """Print the exploration log with its count."""
+        _echo_scrubbed(explore_runner.format_log(settings()), settings())
+
     research_app = typer.Typer(
         no_args_is_help=True, help="Research labeling under ADR 0013 (run by the owner)."
     )
@@ -7574,6 +7608,61 @@ def make_app(
         """Score the stored lists from stored prices against SPY, QQQ and a random control."""
         try:
             picks_commands.report_picks(settings=settings, clock=clock, out=typer.echo, book=book)
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("predict")
+    def picks_predict(
+        file: Annotated[Path, typer.Option(help="the pick file, with horizon and comparison")],
+        book: Annotated[
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
+    ) -> None:
+        """Validate a pick file as dated predictions and append them to the book's ledger."""
+        try:
+            picks_ledger.predict_file(
+                file, settings=settings, clock=clock, out=typer.echo, book=book
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("correct")
+    def picks_correct(
+        file: Annotated[Path, typer.Option(help="a pick file with the one corrected row")],
+        id: Annotated[str, typer.Option(help="the prediction id to supersede")],
+        book: Annotated[
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
+    ) -> None:
+        """Append a corrected row that references the old one (both stay in the ledger)."""
+        try:
+            picks_ledger.correct_prediction(
+                file, id, settings=settings, clock=clock, out=typer.echo, book=book
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("resolve")
+    def picks_resolve(
+        book: Annotated[
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
+    ) -> None:
+        """Score every prediction whose horizon has ended and append its resolution."""
+        try:
+            picks_ledger.resolve_book(settings=settings, clock=clock, out=typer.echo, book=book)
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("ledger-report")
+    def picks_ledger_report(
+        book: Annotated[
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
+    ) -> None:
+        """Print the ledger's numbers by source and screen (no verdict)."""
+        try:
+            picks_ledger.report_book(settings=settings, clock=clock, out=typer.echo, book=book)
         except PicksRefused as err:
             raise picks_refusal(err) from None
 
