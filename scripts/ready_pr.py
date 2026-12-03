@@ -120,6 +120,7 @@ TASK_LABEL_PREFIX = "task:"
 QUANT_AUDITOR = "quant-auditor"
 SAFETY_REVIEWER = "safety-reviewer"
 QUANT_PREFIXES = (
+    "src/tradepartner/discovery/",
     "src/tradepartner/picks/",
     "src/tradepartner/store/",
     "src/tradepartner/adapters/prices",
@@ -166,6 +167,7 @@ QUANT_PREFIXES = (
     "tests/fixtures/universe/",
 )
 SAFETY_PREFIXES = (
+    "src/tradepartner/discovery/",
     "src/tradepartner/picks/",
     "src/tradepartner/adapters/broker",
     "src/tradepartner/adapters/fake_broker",
