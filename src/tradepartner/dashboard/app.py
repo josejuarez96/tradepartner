@@ -90,6 +90,7 @@ from tradepartner.config import Settings, get_settings
 from tradepartner.dashboard import (
     backtest_page,
     book_page,
+    desk_page,
     health_page,
     home_page,
     lab_page,
@@ -212,6 +213,7 @@ _DETAILS = "Details"
 #: Pages shown straight in the top bar, in order: title -> renderer.
 _TOP_PAGES: dict[str, _PageRenderer] = {
     "Home": home_page.render,
+    "Desk": desk_page.render,
     "Research": lambda conn, _settings: research_page.render(conn),
     "Lab": lab_page.render,
     "Books": book_page.render,
