@@ -341,3 +341,13 @@ def test_fail_closed_turns_overflow_and_recursion_into_valueerror(error: Excepti
 
     with pytest.raises(ValueError, match="malformed payload"):
         parse()
+
+
+def test_an_isolated_cik_is_asked_again_by_the_next_incremental_run(tmp_path: Path) -> None:
+    """The T320 touch cursor names it (quant-auditor #3825)."""
+    from tradepartner.ingest import _touch_after_build
+
+    source = _bare_source(tmp_path)
+    source._isolated("0000000007", _raise_status(502), kind="cik", base_form="")
+    cursor = _touch_after_build(source._settings, source, {}, frozenset())
+    assert "0000000007" in cursor["filename_incomplete"]
