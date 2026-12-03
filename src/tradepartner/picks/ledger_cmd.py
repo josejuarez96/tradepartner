@@ -278,7 +278,7 @@ def _predict_file(
     )
 
 
-def predict_from_stored(
+def predict_backfill(
     s: Settings,
     cfg: PicksConfig,
     now: datetime,
@@ -720,10 +720,10 @@ def predict_stored(
     out: Callable[[str], None],
     book: str,
 ) -> None:
-    """`picks predict --from-stored`: backfill the ledger (holds the run lock)."""
+    """`picks predict --backfill`: backfill the ledger (holds the run lock)."""
     cfg = PicksConfig().select(book)
     s = settings()
-    _locked(s, cfg, lambda: _guard(lambda: predict_from_stored(s, cfg, clock(), out)))
+    _locked(s, cfg, lambda: _guard(lambda: predict_backfill(s, cfg, clock(), out)))
 
 
 def resolve_book(

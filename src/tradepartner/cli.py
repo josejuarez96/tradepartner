@@ -7714,19 +7714,19 @@ def make_app(
         book: Annotated[
             str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
         ] = "slow",
-        from_stored: Annotated[
+        backfill: Annotated[
             bool,
             typer.Option(
-                "--from-stored",
+                "--backfill",
                 help="record the book's already stored lists (no file); stored rows are skipped",
             ),
         ] = False,
     ) -> None:
         """Validate a pick file as dated predictions and append them to the book's ledger."""
         try:
-            if from_stored == (file is not None):
-                raise PicksRefused("refused: give exactly one of --file and --from-stored")
-            if from_stored:
+            if backfill == (file is not None):
+                raise PicksRefused("refused: give exactly one of --file and --backfill")
+            if backfill:
                 picks_ledger.predict_stored(
                     settings=settings, clock=clock, out=typer.echo, book=book
                 )

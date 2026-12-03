@@ -875,13 +875,13 @@ def _store_lists(tmp_path: Path, book_dir: str, lists: list[tuple[str, datetime]
         record.store_list(d, parse_pick_file(text), at, 130, weekly=False)
 
 
-def test_from_stored_backfills_known_at_the_store_time_and_is_idempotent(
+def test_backfill_backfills_known_at_the_store_time_and_is_idempotent(
     settings: Settings, tmp_path: Path
 ) -> None:
     _store(settings, SECTOR)
     stored_at = datetime(2026, 12, 4, 22, 30, tzinfo=UTC)
     _store_lists(tmp_path, "fast", [("2026-12-04", stored_at)])
-    args = ["picks", "predict", "--book", "fast", "--from-stored"]
+    args = ["picks", "predict", "--book", "fast", "--backfill"]
     # the clock is long past the entry open: the row is still known at the store time
     r = CliRunner().invoke(_app(settings, now=LATER), args)
     assert r.exit_code == 0, r.output
@@ -893,7 +893,7 @@ def test_from_stored_backfills_known_at_the_store_time_and_is_idempotent(
     assert len(lg.predictions(_fast_dir(tmp_path))) == 1
 
 
-def test_from_stored_reads_the_universe_as_of_the_store_time(
+def test_backfill_reads_the_universe_as_of_the_store_time(
     settings: Settings, tmp_path: Path
 ) -> None:
     """A ticker listed only after the list was stored is not a prediction (no look-ahead)."""
@@ -904,23 +904,21 @@ def test_from_stored_reads_the_universe_as_of_the_store_time(
                      [late, late])  # fmt: skip
     _store_lists(tmp_path, "fast", [("2026-12-04", datetime(2026, 12, 4, 22, 30, tzinfo=UTC))])
     r = CliRunner().invoke(
-        _app(settings, now=LATER), ["picks", "predict", "--book", "fast", "--from-stored"]
+        _app(settings, now=LATER), ["picks", "predict", "--book", "fast", "--backfill"]
     )
     assert r.exit_code == 1 and "unknown ticker" in r.output, r.output
     assert not (_fast_dir(tmp_path) / lg.PREDICTIONS).exists()
 
 
-def test_predict_needs_exactly_one_of_file_and_from_stored(
-    settings: Settings, tmp_path: Path
-) -> None:
+def test_predict_needs_exactly_one_of_file_and_backfill(settings: Settings, tmp_path: Path) -> None:
     _store(settings, SECTOR)
     r = CliRunner().invoke(_app(settings), ["picks", "predict", "--book", "fast"])
     assert r.exit_code == 1 and "exactly one" in r.output
-    r = CliRunner().invoke(_app(settings), ["picks", "predict", "--book", "fast", "--from-stored"])
+    r = CliRunner().invoke(_app(settings), ["picks", "predict", "--book", "fast", "--backfill"])
     assert r.exit_code == 1 and "no stored lists" in r.output  # reported, not a crash
 
 
-def test_from_stored_skips_a_list_already_recorded_under_other_terms(
+def test_backfill_skips_a_list_already_recorded_under_other_terms(
     settings: Settings, tmp_path: Path
 ) -> None:
     _store(settings, SECTOR)
@@ -931,7 +929,7 @@ def test_from_stored_skips_a_list_already_recorded_under_other_terms(
     )
     assert _predict(settings, tmp_path, own, now=at, book="fast").exit_code == 0
     r = CliRunner().invoke(
-        _app(settings, now=LATER), ["picks", "predict", "--book", "fast", "--from-stored"]
+        _app(settings, now=LATER), ["picks", "predict", "--book", "fast", "--backfill"]
     )
     assert r.exit_code == 0, r.output
     assert [p.horizon for p in lg.predictions(_fast_dir(tmp_path))] == [3]
@@ -1012,7 +1010,7 @@ def _note_orders(tmp_path: Path, days: list[date], skip: set[date] = frozenset()
         reconcile.note_sent(_fast_dir(tmp_path), "fast", req, _close_at(d))
 
 
-def test_from_stored_marks_traded_only_when_the_run_logged_an_order(
+def test_backfill_marks_traded_only_when_the_run_logged_an_order(
     settings: Settings, tmp_path: Path
 ) -> None:
     _store(settings, SECTOR)
@@ -1020,7 +1018,7 @@ def test_from_stored_marks_traded_only_when_the_run_logged_an_order(
     _store_lists(tmp_path, "fast", [(a.isoformat(), _close_at(a)), (b.isoformat(), _close_at(b))])
     _note_orders(tmp_path, [a, b], skip={b})
     r = CliRunner().invoke(
-        _app(settings, now=LATER), ["picks", "predict", "--book", "fast", "--from-stored"]
+        _app(settings, now=LATER), ["picks", "predict", "--book", "fast", "--backfill"]
     )
     assert r.exit_code == 0, r.output
     got = {p.asof: (p.traded, p.order_ids) for p in lg.predictions(_fast_dir(tmp_path))}
@@ -1028,14 +1026,14 @@ def test_from_stored_marks_traded_only_when_the_run_logged_an_order(
     assert got[b] == (False, ())  # listed, never shown to have been sent
 
 
-def test_from_stored_leaves_an_aged_out_name_untraded_and_a_1_session_horizon_resolves(
+def test_backfill_leaves_an_aged_out_name_untraded_and_a_1_session_horizon_resolves(
     settings: Settings, tmp_path: Path
 ) -> None:
     _store(settings, SECTOR)
     days = _sessions_to(date(2026, 12, 4), 7)
     _store_lists(tmp_path, "fast", [(d.isoformat(), _close_at(d)) for d in days])
     _note_orders(tmp_path, days)
-    cmd = ["picks", "predict", "--book", "fast", "--from-stored"]
+    cmd = ["picks", "predict", "--book", "fast", "--backfill"]
     assert CliRunner().invoke(_app(settings, now=LATER), cmd).exit_code == 0
     rows = {p.asof: p for p in lg.predictions(_fast_dir(tmp_path))}
     assert rows[days[0]].traded and not rows[days[-1]].traded  # held the limit by the last list
@@ -1046,9 +1044,7 @@ def test_from_stored_leaves_an_aged_out_name_untraded_and_a_1_session_horizon_re
     assert done and all(r["status"] == "resolved" for r in done.values()), done
 
 
-def test_from_stored_is_refused_while_the_run_lock_is_held(
-    settings: Settings, tmp_path: Path
-) -> None:
+def test_backfill_is_refused_while_the_run_lock_is_held(settings: Settings, tmp_path: Path) -> None:
     from tradepartner.execution.lock import run_lock
     from tradepartner.picks.rules import PicksConfig
 
@@ -1056,7 +1052,7 @@ def test_from_stored_is_refused_while_the_run_lock_is_held(
     _store_lists(tmp_path, "fast", [("2026-12-04", _close_at(ASOF))])
     with run_lock(settings, PicksConfig().select("fast").book_id):
         r = CliRunner().invoke(
-            _app(settings, now=LATER), ["picks", "predict", "--book", "fast", "--from-stored"]
+            _app(settings, now=LATER), ["picks", "predict", "--book", "fast", "--backfill"]
         )
     assert r.exit_code == 1 and "refused" in r.output, r.output
     assert not (_fast_dir(tmp_path) / lg.PREDICTIONS).exists()
