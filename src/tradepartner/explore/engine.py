@@ -242,6 +242,69 @@ def _panel(
     return p, cal, raw
 
 
+@dataclass(frozen=True)
+class Loaded:
+    """Everything a question reads from the store, taken as of one instant."""
+
+    p: pl.DataFrame
+    cal: pl.DataFrame
+    spy_id: str | None
+    ctx: Ctx
+    bench: list[str]
+    common_ids: list[str] | None
+
+
+def load(
+    conn: duckdb.DuckDBPyConnection,
+    settings: Settings,
+    q: Question,
+    t: datetime,
+    cut: date,
+    release: Callable[[], None] | None = None,
+) -> Loaded:
+    """Read the panel and the extra tables `q` needs, as of `t`, sessions up to `cut`.
+
+    `release`, when given, is called once every store read is done."""
+    needs = q.needs()
+    if "f4" in needs and not settings.events.sec_forms_read_enabled:
+        raise QuestionError(
+            "insider conditions need Form 4 rows, but `events.sec_forms_read_enabled` is "
+            "off in the config; enable it (owner's setting) and rerun. No events were "
+            "computed, which is not the same as zero events."
+        )
+    p, cal, _ = _panel(conn, settings, q, t, cut)
+    spy_id = _spy_id(conn, settings.ingest.reference_symbol)
+    secs = securities_as_of(conn, t)
+    bench = secs.filter(pl.col("benchmark"))["security_id"].to_list()
+    ciks = secs.select("security_id", "cik").drop_nulls()
+    f4 = sec_form4_transactions_as_of(conn, t, settings=settings) if "f4" in needs else None
+    facts = statement_facts_as_of(conn, t) if "facts" in needs else None
+    common_ids: list[str] | None = None
+    if q.universe.common_only:
+        common = classifications_as_of(conn, t).filter(pl.col("security_type") == "common")
+        common_ids = common["security_id"].to_list()
+    if release is not None:
+        release()
+    return Loaded(p, cal, spy_id, Ctx(p, cal, spy_id, ciks, f4, facts), bench, common_ids)
+
+
+def eligibility(q: Question, bench: list[str], common_ids: list[str] | None) -> pl.Expr:
+    """The universe filter of `q` as one expression over the panel (shared with screens)."""
+    u = q.universe
+    elig = (pl.col("rclose") >= u.min_price) & (pl.col("dv20") >= u.min_median_dollar_volume)
+    elig = elig & ~pl.col("security_id").is_in(bench)
+    if common_ids is not None:
+        elig = elig & pl.col("security_id").is_in(common_ids)
+    return elig
+
+
+def event_flags(ld: Loaded, q: Question) -> tuple[pl.Series, pl.Series]:
+    """(event, known) for `q`'s event conditions, one value per panel row; `event` already
+    requires every condition to be known."""
+    ev, ev_known = _flags(ld.ctx, q.event)
+    return ev & ev_known, ev_known
+
+
 def run_question(
     conn: duckdb.DuckDBPyConnection,
     settings: Settings,
@@ -255,37 +318,17 @@ def run_question(
     `release`, when given, is called once every store read is done and before any
     computing, so a long run does not hold the store's file lock (paper run, ingest).
     """
-    needs = q.needs()
-    if "f4" in needs and not settings.events.sec_forms_read_enabled:
-        raise QuestionError(
-            "insider conditions need Form 4 rows, but `events.sec_forms_read_enabled` is "
-            "off in the config; enable it (owner's setting) and rerun. No events were "
-            "computed, which is not the same as zero events."
-        )
     edge = read_limit(conn, settings.explore.fence_date)
     boundary = edge[0]
     cut = _cut(boundary, now)
     t = session_close(cut)
-    p, cal, _ = _panel(conn, settings, q, t, cut)
+    ld = load(conn, settings, q, t, cut, release)
+    p, cal, spy_id, ctx = ld.p, ld.cal, ld.spy_id, ld.ctx
     # the last session an outcome window may reach: the cut, and never beyond the last bar
     # actually read (an unfinished ingest must not make every name look delisted)
     max_si = min(int(cal["si"].max()), int(p["si"].max()))  # type: ignore[arg-type]
-    spy_id = _spy_id(conn, settings.ingest.reference_symbol)
-    secs = securities_as_of(conn, t)
-    bench = secs.filter(pl.col("benchmark"))["security_id"].to_list()
-    ciks = secs.select("security_id", "cik").drop_nulls()
-    f4 = sec_form4_transactions_as_of(conn, t, settings=settings) if "f4" in needs else None
-    facts = statement_facts_as_of(conn, t) if "facts" in needs else None
-    common_ids: list[str] | None = None
-    if q.universe.common_only:
-        common = classifications_as_of(conn, t).filter(pl.col("security_type") == "common")
-        common_ids = common["security_id"].to_list()
-    if release is not None:
-        release()
-    ctx = Ctx(p, cal, spy_id, ciks, f4, facts)
 
-    ev, ev_known = _flags(ctx, q.event)
-    ev = ev & ev_known
+    ev, ev_known = event_flags(ld, q)
     if q.comparison_kind == "conditions":
         c_hit, c_known = _flags(ctx, q.comparison)
         cmp_ = c_hit & c_known & ~ev
@@ -295,10 +338,7 @@ def run_question(
         cmp_ = pl.Series([False] * p.height)
 
     u = q.universe
-    elig = (pl.col("rclose") >= u.min_price) & (pl.col("dv20") >= u.min_median_dollar_volume)
-    elig = elig & ~pl.col("security_id").is_in(bench)
-    if common_ids is not None:
-        elig = elig & pl.col("security_id").is_in(common_ids)
+    elig = eligibility(q, ld.bench, ld.common_ids)
     d = p.with_columns(ev.alias("ev"), cmp_.alias("cmp")).filter(
         elig & (pl.col("ev") | pl.col("cmp"))
     )

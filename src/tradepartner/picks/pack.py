@@ -299,6 +299,7 @@ def summary(
     tbill: str = "",
     book: str = "",
     events: str = "",
+    screens: str = "",
 ) -> str:
     """The markdown summary: data age per source, coverage, and the book's holdings."""
     edgar = edgar_known_at.astimezone(UTC).date().isoformat() if edgar_known_at else "none"
@@ -324,6 +325,8 @@ def summary(
     lines += [f"- {x}" for x in sources]
     lines += [f"- T-bill: {tbill or 'no rate stored'}"]
     lines += [events.rstrip("\n")] if events else []
+    if screens:
+        lines += ["", "## Recorded screens (the `candidates` column)", *screens.splitlines()]
     lines += ["", "## Current pick-book holdings"]
     if held:
         lines += [

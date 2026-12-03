@@ -19,6 +19,7 @@ from tradepartner.adapters.broker import (
 )
 from tradepartner.calendar import next_session, previous_session, session_close, session_open
 from tradepartner.config import RiskConfig, Settings
+from tradepartner.discovery import screens
 from tradepartner.execution.lock import LockHeld, run_lock
 from tradepartner.execution.wrapper import SuppliedOrderError, submit_supplied_orders
 from tradepartner.picks import guard, reconcile, record
@@ -438,6 +439,11 @@ def _run(
         picks = parse_pick_file(file.read_text(encoding="utf-8"))
     except (OSError, ValueError) as err:
         raise _fail(f"bad pick file: {err}") from None
+    if prof.list_source == "screen":
+        try:
+            screens.verify_control_list(picks, s.store.path, cfg, risk)
+        except (screens.ScreenError, record.RecordError) as err:
+            raise _fail(f"bad pick file: {err}") from None
     try:
         session = next_session(picks.list_date)
         closed = session_close(picks.list_date)
@@ -472,6 +478,10 @@ def _run(
         picks, facts, cfg, risk, order_session=session, sectors=sectors, aged=aged,
         positions=positions,
     )  # fmt: skip
+    if prof.list_source == "screen":
+        # verified above as the recorded screen list: a night with no hit is a real, empty
+        # list, and the book sells what it holds (any other book's empty list stays refused)
+        problems = [x for x in problems if x != "empty list"]
     if problems:
         raise Refused(*[f"refused: {line}" for line in problems])
     held = _held_prices(s, positions, now)
