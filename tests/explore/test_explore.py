@@ -878,10 +878,9 @@ def test_engine_reports_same_date_effect_per_era(store: duckdb.DuckDBPyConnectio
 def test_bad_era_config_is_refused() -> None:
     with pytest.raises(ValueError, match="ordered"):
         Settings(_env_file=None, explore={"eras": [(date(2020, 1, 1), date(2019, 1, 1))]})
-    with pytest.raises(ValueError, match="follow"):
-        Settings(
-            _env_file=None, explore={"max_looks_per_question": 2, "max_followups_per_question": 3}
-        )
+    for old in ("max_looks_per_question", "max_followups_per_question", "pass_min_abs_t"):
+        with pytest.raises(ValueError, match=old):  # removed keys are refused, not ignored
+            Settings(_env_file=None, explore={old: 3})
 
 
 def test_fingerprint_ignores_order_of_conditions_horizons_and_zero_cost() -> None:
