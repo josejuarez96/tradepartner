@@ -79,7 +79,7 @@ check_tree() {
   [[ -f "$MARK" && "$(mtime_of "$MARK")" == "$MARK_MTIME" ]] || { echo "marker file changed; stop" >&2; exit 1; }
   local targets=() t
   for t in .venv src scripts config .claude .env*; do [[ -e "$t" ]] && targets+=("$t"); done
-  newer="$(find "${targets[@]}" -type f \( -newer "$MARK" -o -cnewer "$MARK" \) ! -name '*.pyc' || true)"
+  newer="$(find "${targets[@]}" -type f \( -newer "$MARK" -o -cnewer "$MARK" \) ! -name '*.pyc')"
   newer="$(printf '%s\n' "$newer" | sed -n 1,5p)"
   [[ -z "$newer" ]] || { echo "files changed during $1 (incl. ignored ones); stop and read:" >&2; echo "$newer" >&2; exit 1; }
   [[ -z "$dirty" ]] || { echo "tree changed outside the desk folders after $1; stop and read:" >&2; echo "$dirty" >&2; exit 1; }
