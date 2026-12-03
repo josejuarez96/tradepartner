@@ -32,8 +32,13 @@ from tradepartner.calendar import is_session, last_session_of_week, next_session
 from tradepartner.config import RiskConfig
 from tradepartner.execution.risk import round_down
 
+_TICKER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9./-]{0,11}$")
 _DATE_LINE = re.compile(r"^list_date:\s*(\d{4}-\d{2}-\d{2})\s*$")
-_META_LINE = re.compile(r"^(model|prompt_version):\s*(.*?)\s*$")
+_META_LINE = re.compile(
+    r"^(model|prompt_version|screen|screen_version|candidates|cuts|horizon|comparison):\s*(.*?)\s*$"
+)
+#: Optional pick-file columns after `ticker,weight,reason` (the prediction ledger's fields).
+EXTRA_COLUMNS = ("horizon", "comparison", "probability", "sell_condition", "source", "direction")
 
 
 class Refused(Exception):
@@ -195,6 +200,13 @@ class Pick:
     ticker: str
     weight: float
     reason: str
+    #: prediction-ledger fields, all optional so an old pick file stays valid
+    horizon: int | None = None
+    comparison: str | None = None
+    probability: float | None = None
+    sell_condition: str = ""
+    source: str = ""
+    direction: str = ""
 
 
 @dataclass(frozen=True)
@@ -220,6 +232,14 @@ class PickList:
     model: str = ""
     prompt_version: str = ""
     known_at: datetime | None = None
+    #: the screen that surfaced the candidates, the names it listed (`candidates`), the
+    #: skeptic's cuts, and the file-level horizon and comparison defaults (ledger only)
+    screen: str = ""
+    screen_version: str = ""
+    candidates: tuple[str, ...] = ()
+    cuts: tuple[str, ...] = ()
+    horizon: int | None = None
+    comparison: str | None = None
 
 
 def parse_pick_file(text: str) -> PickList:
@@ -238,19 +258,67 @@ def parse_pick_file(text: str) -> PickList:
         if not meta.get(key):
             raise ValueError(f"`{key}: ...` line is required and must not be empty")
     rows = list(csv.reader(io.StringIO("\n".join(body))))
-    if not rows or [c.strip().lower() for c in rows[0]] != ["ticker", "weight", "reason"]:
+    head = [c.strip().lower() for c in rows[0]] if rows else []
+    extras = head[3:]
+    if head[:3] != ["ticker", "weight", "reason"] or not set(extras) <= set(EXTRA_COLUMNS):
         raise ValueError("the header `ticker,weight,reason` must follow the model lines")
+    if len(set(extras)) != len(extras):
+        raise ValueError("a pick-file column is repeated")
     picks: list[Pick] = []
     for n, row in enumerate(rows[1:], start=1):
-        if len(row) != 3:
-            raise ValueError(f"pick {n}: need ticker,weight,reason")
+        if len(row) != len(head):
+            raise ValueError(f"pick {n}: need {','.join(head)}")
         try:
             weight = float(row[1])
         except ValueError:
             raise ValueError(f"pick {n} ({row[0]}): weight {row[1]!r} is not a number") from None
-        picks.append(Pick(canonical_symbol(row[0].strip()), weight, row[2].strip()))
+        more = {k: v.strip() for k, v in zip(extras, row[3:], strict=True)}
+        try:
+            horizon = int(more["horizon"]) if more.get("horizon") else None
+            prob = float(more["probability"]) if more.get("probability") else None
+        except ValueError:
+            raise ValueError(
+                f"pick {n} ({row[0]}): horizon or probability is not a number"
+            ) from None
+        if not _TICKER.match(row[0].strip()):
+            raise ValueError(f"pick {n}: {row[0].strip()[:20]!r} is not a ticker")
+        picks.append(
+            Pick(
+                canonical_symbol(row[0].strip()),
+                weight,
+                row[2].strip(),
+                horizon,
+                more.get("comparison") or None,
+                prob,
+                more.get("sell_condition", ""),
+                more.get("source", ""),
+                more.get("direction", ""),
+            )
+        )
+    try:
+        file_horizon = int(meta["horizon"]) if meta.get("horizon") else None
+    except ValueError:
+        raise ValueError("`horizon:` must be a whole number of sessions") from None
+
+    def names(key: str) -> tuple[str, ...]:
+        found = [t for t in re.split(r"[,\s]+", meta.get(key, "")) if t]
+        for t in found:
+            if not _TICKER.match(t):
+                raise ValueError(f"`{key}:` holds {t[:20]!r}, which is not a ticker")
+        return tuple(canonical_symbol(t) for t in found)
+
     return PickList(
-        date.fromisoformat(m.group(1)), tuple(picks), meta["model"], meta["prompt_version"]
+        date.fromisoformat(m.group(1)),
+        tuple(picks),
+        meta["model"],
+        meta["prompt_version"],
+        None,
+        meta.get("screen", ""),
+        meta.get("screen_version", ""),
+        names("candidates"),
+        names("cuts"),
+        file_horizon,
+        meta.get("comparison") or None,
     )
 
 
@@ -447,6 +515,33 @@ def _whole(value: float) -> float:
     return float(math.floor(value))
 
 
+_CAP_EPS = 1e-6
+
+
+def _check_short_cap(
+    positions: Mapping[str, float],
+    prices: Mapping[str, float],
+    orders: Sequence[PlannedOrder],
+    cap_value: float,
+) -> None:
+    """Every short's held value after the orders is within `max_short_weight` of equity
+    (the strategy path's `max_short_weight` rule, on held value, not list weight)."""
+    after = dict(positions)
+    for o in orders:
+        r = o.request
+        if r.quantity is not None:
+            after[r.symbol] = after.get(r.symbol, 0.0) + (
+                r.quantity if r.side is Side.BUY else -r.quantity
+            )
+    for sym, qty in sorted(after.items()):
+        held = -qty * prices[sym]
+        if qty < 0 and held > cap_value + _CAP_EPS:
+            raise ValueError(
+                f"max_short_weight: {sym} held short {held:.2f} after the orders "
+                f"over the cap {cap_value:.2f}"
+            )
+
+
 def plan_orders(
     picks: PickList,
     positions: Mapping[str, float],
@@ -466,7 +561,11 @@ def plan_orders(
     name in `aged` is closed whatever the list says. Deltas under `risk.min_order_notional`
     are left. Raises ValueError if buys and covers exceed cash plus the long sells' proceeds
     (short proceeds are not counted), or more than `max_orders_per_run`."""
-    target = {p.ticker: p.weight * equity for p in picks.picks if p.ticker not in aged}
+    cap_value = risk.max_short_weight * equity
+    # a short is held to the cap in value, whatever tolerance the list check allowed
+    target = {
+        p.ticker: max(p.weight * equity, -cap_value) for p in picks.picks if p.ticker not in aged
+    }
     floor = risk.min_order_notional
     closes: list[PlannedOrder] = []
     opens: list[PlannedOrder] = []
@@ -510,6 +609,13 @@ def plan_orders(
                     closes.append(
                         order(Side.BUY, sym, PositionIntent.BUY_TO_CLOSE, "cover", qty=-qty)
                     )
+            elif have > cap_value + _CAP_EPS:
+                # over the cap now (the price rose): cover down to the target, rounding the
+                # cover up so the held value after the order is within the cap, and not
+                # held back by the order floor
+                n = min(-qty, float(math.ceil(round((have - want) / price, 9))))
+                spend += n * price
+                closes.append(order(Side.BUY, sym, PositionIntent.BUY_TO_CLOSE, "cover", qty=n))
             elif have - want >= floor and (n := _whole((have - want) / price)) >= 1:
                 spend += n * price
                 closes.append(order(Side.BUY, sym, PositionIntent.BUY_TO_CLOSE, "cover", qty=n))
@@ -526,6 +632,7 @@ def plan_orders(
         notional = float(Decimal(repr(delta)).quantize(Decimal("0.01"), rounding=ROUND_DOWN))
         spend += notional
         opens.append(order(Side.BUY, sym, PositionIntent.BUY_TO_OPEN, "buy", notional=notional))
+    _check_short_cap(positions, prices, closes + opens, cap_value)
     if any(o.note == "short" for o in opens) and equity < risk.min_short_equity:
         raise ValueError(f"equity {equity:.2f} under min_short_equity {risk.min_short_equity}")
     if spend > cash + proceeds:

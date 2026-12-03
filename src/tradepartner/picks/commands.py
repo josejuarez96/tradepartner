@@ -515,11 +515,22 @@ def _run(
         )
     except (ValueError, KeyError) as err:
         raise _fail(f"refused: {err}") from None
+    placed: dict[str, list[str]] = {}
+    for o in orders:
+        placed.setdefault(o.request.symbol, []).append(o.request.client_order_id)
     mode = "DRY RUN" if dry_run else "SENDING"
     out(
         f"{mode}: book {cfg.book}, list {picks.list_date}, orders for session {session}, "
         f"account {cfg.book_id}"
     )
+    from tradepartner.picks.ledger_cmd import record_run
+
+    text = file.read_text(encoding="utf-8")
+    # check the ledger rows first (a refusal must come before the list is stored)
+    record_run(
+        s, cfg, picks, text, now, placed, write=False, out=out if dry_run else lambda _: None,
+        aged=frozenset(aged),
+    )  # fmt: skip
     if not dry_run:
         try:
             record.store_list(
@@ -527,6 +538,9 @@ def _run(
             )
         except record.RecordError as err:
             raise _fail(f"refused: {err}") from None
+    if not dry_run:
+        # written before any order goes, so no outcome can be observed first
+        record_run(s, cfg, picks, text, now, placed, write=True, out=out, aged=frozenset(aged))
     sent_lines = send_orders(
         b,
         orders,
@@ -875,15 +889,19 @@ def send_orders(
             f"  would {o.note} {o.request.symbol} {size(o.request)} [{o.request.client_order_id}]"
             for o in orders
         ]
+    if run_id is None:
+        # every real send belongs to a `run_picks` run that passed the guard (#3794)
+        raise Refused("refused: a real send needs a guarded run (no run id); nothing sent")
+    if not guard.run_is_open(guard.rows(directory, book or book_id), run_id):
+        # the id must be a run `run_picks` started and has not ended (#3794, Greptile)
+        raise Refused(f"refused: run {run_id} is not an open guarded run; nothing sent")
     requests = [o.request for o in orders]
 
     def before(r: OrderRequest) -> None:
         # the clock is read again before every real send: a slow run must not cross the open
         if clock is not None and stop_at is not None and clock() >= stop_at:
             raise Refused("the session opened mid-batch; the remaining orders were not sent")
-        if run_id is not None and guard.engaged_apart_from(
-            guard.rows(directory, book or book_id), run_id
-        ):
+        if guard.engaged_apart_from(guard.rows(directory, book or book_id), run_id):
             # `picks stop` writes without the run lock: re-read the switch before every send
             raise Refused("the kill switch was engaged mid-run; the remaining orders were not sent")
         reconcile.note_sent(directory, book or book_id, r, now)
