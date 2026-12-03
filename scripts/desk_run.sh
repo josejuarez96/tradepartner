@@ -30,10 +30,9 @@ BUDGET="${DESK_BUDGET_USD:-15}"
 
 # Everything below is unverified end to end: the claude flags were read from `claude --help`
 # (-p, --agent, --model, --permission-mode dontAsk, --allowedTools, --max-budget-usd,
-# --no-session-persistence, --output-format json), but no headless run has been made. Check one
+# --no-session-persistence, --output-format stream-json --verbose), but no headless run has been made. Check one
 # manually first (runbook, "First run").
 command -v claude >/dev/null || { echo "claude CLI not found" >&2; exit 1; }
-command -v jq >/dev/null || { echo "jq not found (needed to read claude's json output)" >&2; exit 1; }
 
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
@@ -54,6 +53,29 @@ mkdir -p "$WORK" "$JOURNAL_DIR" "$FILES"
 P="$DATE.$RUN_ID"   # every attempt keeps its own files; nothing is overwritten
 PACK="$WORK/$P.pack.csv"; DRAFT="$WORK/$P.draft.csv"; FINAL="$FILES/$P.csv"
 JOURNAL="$JOURNAL_DIR/$P.md"
+# Decision archive (#3832): one folder per run, created once (refuses if it exists), sealed on exit
+# with a manifest of sha256s. Holds the transcripts, every file the agents Read, and no secrets.
+ARCH="$REC/archive/$RUN_ID"
+ARCHIVE=(uv run python -m tradepartner.picks.archive)
+"${ARCHIVE[@]}" begin "$ARCH" || exit 1
+AGENTS_JSON=""
+seal_archive() {
+  local rc=$? spec
+  trap - EXIT
+  spec="$(python3 -I - "$BOOK" "$DATE" "$RUN_ID" "$DESK_MODEL" "${AP:-}" "${SP:-}" "$PACK" "$PACK" "${PACK%.csv}.md" "$WORK/$P.analyst-notes.md" "$DRAFT" "$WORK/$P.skeptic-out.md" "$WORK/$P.skeptic.csv" "$FINAL" "$JOURNAL" .claude/agents/desk-analyst.md .claude/agents/desk-skeptic.md <<'PY'
+import json, sys
+b, d, rid, model, ap, sp, _, pack, packmd, notes, draft, sout, skep, final, jr, ap_f, sp_f = sys.argv[1:]
+meta = {"run_id": rid, "book": b, "list_date": d, "model": model, "as_of": d,
+        "prompt_versions": {"analyst": ap, "skeptic": sp}}
+files = {"pack": pack, "pack_md": packmd, "analyst_notes": notes, "draft": draft, "skeptic_out": sout,
+         "skeptic": skep, "final": final, "journal": jr, "analyst_prompt": ap_f, "skeptic_prompt": sp_f}
+print(json.dumps({"meta": meta, "files": files}))
+PY
+)" || spec=""
+  [[ -n "$spec" ]] && printf '%s' "$spec" | "${ARCHIVE[@]}" seal "$ARCH" "$ROOT" "exit $rc" >&2 || echo "archive: could not seal $ARCH" >&2
+  exit "$rc"
+}
+trap seal_archive EXIT
 [[ ! -e "$JOURNAL" ]] || { echo "journal $JOURNAL exists; it is append-only, one file per run. Stop and read it." >&2; exit 1; }
 
 BOOKFLAG=()
@@ -75,7 +97,7 @@ VERSION="${AP}+${SP}"
 mtime_of() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }
 check_tree() {
   local dirty
-  dirty="$(git status --porcelain --untracked-files=all | grep -v -E " \"?$REC/(drafts|journal|files)/" || true)"
+  dirty="$(git status --porcelain --untracked-files=all | grep -v -E " \"?$REC/(drafts|journal|files|archive)/" || true)"
   # git status cannot see ignored files (.venv, .env): look for anything newer than the marker.
   local newer
   [[ -f "$MARK" && "$(mtime_of "$MARK")" == "$MARK_MTIME" ]] || { echo "marker file changed; stop" >&2; exit 1; }
@@ -101,7 +123,7 @@ uv run python scripts/desk_agents_json.py "$AGENTS_JSON" .claude/agents/desk-ana
 CLAUDE=(claude -p --model "$DESK_MODEL" --permission-mode dontAsk --no-session-persistence
   --restricted --strict-mcp-config --tools Read Grep Glob Write Bash --settings "$DENY"
   --agents "$AGENTS_JSON"
-  --output-format json --max-budget-usd "$BUDGET")
+  --output-format stream-json --verbose --max-budget-usd "$BUDGET")
 
 # File writes are governed by Edit rules; an absolute path needs the "//" prefix (verified 2026-12-03).
 if [[ "$DRAFT" == /* ]]; then DRAFT_ABS="$DRAFT"; else DRAFT_ABS="$PWD/$DRAFT"; fi
@@ -112,7 +134,8 @@ MARK_MTIME="$(mtime_of "$MARK")"
 "${CLAUDE[@]}" --agent desk-analyst \
   --allowedTools "Read Grep Glob Edit(/$DRAFT_ABS) Bash(uv run tradepartner picks pack:*) Bash(uv run tradepartner analyst:*)" \
   -- "$BRIEF Draft path: $DRAFT. prompt_version line: $AP." \
-  | jq -r '.result' > "$WORK/$P.analyst-notes.md"
+  | tee "$ARCH/analyst.stream.jsonl" >/dev/null
+"${ARCHIVE[@]}" result "$ARCH/analyst.stream.jsonl" > "$WORK/$P.analyst-notes.md"
 check_tree analyst
 [[ -s "$DRAFT" ]] || { echo "analyst wrote no draft at $DRAFT; stop (runbook: when a step fails)" >&2; exit 1; }
 
@@ -129,7 +152,8 @@ echo "3/4 skeptic"
 "${CLAUDE[@]}" --agent desk-skeptic \
   --allowedTools "Read Grep Glob Bash(uv run tradepartner picks pack:*) Bash(uv run tradepartner analyst:*)" \
   -- "$BRIEF Draft path: $DRAFT. Analyst notes: $WORK/$P.analyst-notes.md. prompt_version line: $VERSION." \
-  | jq -r '.result' > "$WORK/$P.skeptic-out.md"
+  | tee "$ARCH/skeptic.stream.jsonl" >/dev/null
+"${ARCHIVE[@]}" result "$ARCH/skeptic.stream.jsonl" > "$WORK/$P.skeptic-out.md"
 check_tree skeptic
 set -o noclobber
 awk '/^=== PICKFILE ===$/{f=1;next} /^=== JOURNAL ===$/{f=0} f' "$WORK/$P.skeptic-out.md" > "$WORK/$P.skeptic.csv"
