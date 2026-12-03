@@ -11,6 +11,7 @@ from pathlib import Path
 import duckdb
 
 from tradepartner.adapters.alpaca_prices import alpaca_symbol
+from tradepartner.adapters.alpaca_trading_raw import AlpacaPaperCredentialsError
 from tradepartner.adapters.broker import (
     Broker,
     OrderRequest,
@@ -18,7 +19,7 @@ from tradepartner.adapters.broker import (
     UnknownOrderError,
 )
 from tradepartner.calendar import next_session, previous_session, session_close, session_open
-from tradepartner.config import RiskConfig, Settings
+from tradepartner.config import RiskConfig, Settings, paper_key_variable_names
 from tradepartner.discovery import screens
 from tradepartner.execution.lock import LockHeld, run_lock
 from tradepartner.execution.wrapper import SuppliedOrderError, submit_supplied_orders
@@ -179,7 +180,15 @@ def run_picks(
     directory = picks_dir(s, cfg)
     try:
         with run_lock(s, cfg.book_id):
-            b = broker(s, clock, cfg.book_id)
+            try:
+                b = broker(s, clock, cfg.book_id)
+            except AlpacaPaperCredentialsError:
+                # one refusal line naming the variables, never a value (the error names no value)
+                key, secret = paper_key_variable_names(cfg.book_id)
+                raise Refused(
+                    f"refused: book {cfg.book!r} has no paper key pair: set {key} and {secret} "
+                    "in .env (see .env.example); nothing submitted"
+                ) from None
             try:
                 if _gate(s, directory, cfg, b, clock(), dry_run, out):
                     return
