@@ -20,8 +20,8 @@ from tradepartner.store.statement_coverage import coverage_by_year, render
 
 NAMES = (
     "revenue", "revenue_financial", "gross_profit", "operating_cash_flow", "total_assets",
-    "operating_income", "cash", "capex", "long_term_debt", "long_term_debt_noncurrent",
-    "debt_current", "short_term_borrowings", "net_income", "book_equity", "total_liabilities",
+    "operating_income", "cash", "capex",
+    "net_income", "book_equity", "total_liabilities",
     "stock_issued", "debt_issued", "debt_repaid",
 )  # fmt: skip
 
