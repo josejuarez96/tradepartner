@@ -7345,15 +7345,24 @@ def make_app(
 
     @picks_app.command("run")
     def picks_run(
-        file: Annotated[Path, typer.Option(help="the weekly pick file")],
+        file: Annotated[Path, typer.Option(help="the pick file")],
         dry_run: Annotated[
             bool, typer.Option("--dry-run/--no-dry-run", help="print orders, send none")
         ] = True,
+        book: Annotated[
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
     ) -> None:
         """Validate a pick list and send (or with --dry-run only print) its orders."""
         try:
             picks_commands.run_picks(
-                file, dry_run, settings=settings, clock=clock, broker=broker, out=typer.echo
+                file,
+                dry_run,
+                settings=settings,
+                clock=clock,
+                broker=broker,
+                out=typer.echo,
+                book=book,
             )
         except PicksRefused as err:
             raise picks_refusal(err) from None
@@ -7362,8 +7371,8 @@ def make_app(
     def picks_stop(
         reason: Annotated[str, typer.Option(help="why the book is stopped")],
         book: Annotated[
-            str | None, typer.Option(help="the pick book; default PICKS_BOOK_ID")
-        ] = None,
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
     ) -> None:
         """Engage the book's kill switch by hand; `picks run` then submits nothing."""
         try:
@@ -7375,8 +7384,8 @@ def make_app(
     def picks_resume(
         reason: Annotated[str, typer.Option(help="why it is safe to trade again")],
         book: Annotated[
-            str | None, typer.Option(help="the pick book; default PICKS_BOOK_ID")
-        ] = None,
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
     ) -> None:
         """Release the kill switch (the only way), recording the reason."""
         try:
@@ -7389,8 +7398,8 @@ def make_app(
     @picks_app.command("reconcile")
     def picks_reconcile(
         book: Annotated[
-            str | None, typer.Option(help="the pick book; default PICKS_BOOK_ID")
-        ] = None,
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
     ) -> None:
         """Compare the book's orders with the broker; a break engages the switch."""
         try:
@@ -7403,8 +7412,8 @@ def make_app(
     @picks_app.command("status")
     def picks_status(
         book: Annotated[
-            str | None, typer.Option(help="the pick book; default PICKS_BOOK_ID")
-        ] = None,
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
     ) -> None:
         """Positions, cash, switch state and cause, last reconcile, last run."""
         try:
@@ -7415,10 +7424,14 @@ def make_app(
             raise picks_refusal(err) from None
 
     @picks_app.command("report")
-    def picks_report() -> None:
+    def picks_report(
+        book: Annotated[
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
+    ) -> None:
         """Score the stored lists from stored prices against SPY, QQQ and a random control."""
         try:
-            picks_commands.report_picks(settings=settings, clock=clock, out=typer.echo)
+            picks_commands.report_picks(settings=settings, clock=clock, out=typer.echo, book=book)
         except PicksRefused as err:
             raise picks_refusal(err) from None
 
@@ -7429,6 +7442,9 @@ def make_app(
         ] = None,
         out: Annotated[Path | None, typer.Option(help="CSV path; the .md goes beside it")] = None,
         ticker: Annotated[str | None, typer.Option(help="print one company's detail")] = None,
+        book: Annotated[
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
     ) -> None:
         """Write the eligible universe's stored facts, or with --ticker one company's detail."""
         try:
@@ -7439,6 +7455,7 @@ def make_app(
                 out=out,
                 ticker=ticker,
                 echo=typer.echo,
+                book=book,
             )
         except PicksRefused as err:
             raise picks_refusal(err) from None

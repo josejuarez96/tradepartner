@@ -9,7 +9,7 @@ from datetime import datetime
 from tradepartner.config import RiskConfig, Settings
 from tradepartner.execution.lock import LockHeld, run_lock
 from tradepartner.picks import guard, reconcile
-from tradepartner.picks.commands import BrokerFactory, picks_dir
+from tradepartner.picks.commands import BrokerFactory, picks_dir, reconcile_now
 from tradepartner.picks.rules import PicksConfig, Refused
 
 
@@ -22,8 +22,8 @@ def stop_book(
     out: Callable[[str], None],
 ) -> None:
     """Engage the book's switch by hand. Takes no lock, so it works mid-run."""
-    cfg = PicksConfig()
-    book = book or cfg.book_id
+    cfg = PicksConfig().select(book or "slow")
+    book = cfg.book
     if not reason.strip():
         raise Refused("refused: --reason is required")
     directory = picks_dir(settings(), cfg)
@@ -42,17 +42,17 @@ def resume_book(
 ) -> None:
     """Release an engaged switch: the only way out, recorded with the reason and the account
     equity the drawdown peak and the loss reference reset to."""
-    s, cfg = settings(), PicksConfig()
-    book = book or cfg.book_id
+    s, cfg = settings(), PicksConfig().select(book or "slow")
+    book = cfg.book
     if not reason.strip():
         raise Refused("refused: --reason is required")
     directory = picks_dir(s, cfg)
     try:
-        with run_lock(s, book):
+        with run_lock(s, cfg.book_id):
             state = guard.derive(guard.rows(directory, book), guard.GuardConfig())
             if not state.engaged:
                 raise Refused(f"refused: book {book} is not stopped")
-            b = broker(s, clock, book)
+            b = broker(s, clock, cfg.book_id)
             equity = b.account().equity
             voided = reconcile.void_missing(b, directory, book, clock())
             if equity <= 0:
@@ -82,15 +82,13 @@ def reconcile_book(
 ) -> None:
     """Compare the book with the broker, record the result, and on a break engage the
     switch and exit non-zero."""
-    s, cfg = settings(), PicksConfig()
-    book = book or cfg.book_id
+    s, cfg = settings(), PicksConfig().select(book or "slow")
+    book = cfg.book
     directory = picks_dir(s, cfg)
     try:
-        with run_lock(s, book):
+        with run_lock(s, cfg.book_id):
             now = clock()
-            breaks = reconcile.reconcile(
-                broker(s, clock, book), directory, book, now, guard.GuardConfig().quantity_tolerance
-            )
+            breaks = reconcile_now(s, directory, cfg, broker(s, clock, cfg.book_id), now)
             if (
                 breaks
                 and not guard.derive(guard.rows(directory, book), guard.GuardConfig()).engaged
@@ -117,12 +115,12 @@ def status_book(
 ) -> None:
     """Print positions, cash, switch state and cause, last reconcile and last run (reads
     only)."""
-    s, cfg = settings(), PicksConfig()
-    book = book or cfg.book_id
+    s, cfg = settings(), PicksConfig().select(book or "slow")
+    book = cfg.book
     directory = picks_dir(s, cfg)
     gcfg = guard.GuardConfig()
     state = guard.derive(guard.rows(directory, book), gcfg)
-    b = broker(s, clock, book)
+    b = broker(s, clock, cfg.book_id)
     account = b.account()
     out(f"book {book}: equity ${account.equity:,.2f}, cash ${account.cash:,.2f}")
     held = sorted(b.positions().items())

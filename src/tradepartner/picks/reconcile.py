@@ -22,7 +22,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 from tradepartner.adapters.broker import (
@@ -104,7 +104,13 @@ def sent_orders(directory: Path, book: str) -> list[Sent]:
     return list(out.values())
 
 
-def book_holdings(broker: Broker, directory: Path, book: str) -> dict[str, float]:
+def book_holdings(
+    broker: Broker,
+    directory: Path,
+    book: str,
+    splits: Mapping[str, Sequence[tuple[date, float]]] | None = None,
+    on: date | None = None,
+) -> dict[str, float]:
     """What the book's own filled orders say it holds (signed sum of their filled
     quantities as the broker reports them), never more than the book itself traded."""
     held: dict[str, float] = {}
@@ -114,7 +120,9 @@ def book_holdings(broker: Broker, directory: Path, book: str) -> dict[str, float
         except UnknownOrderError:
             continue
         sign = 1.0 if s.side is Side.BUY else -1.0
-        held[s.symbol] = held.get(s.symbol, 0.0) + sign * (o.filled_quantity or 0.0)
+        held[s.symbol] = held.get(s.symbol, 0.0) + sign * (
+            o.filled_quantity or 0.0
+        ) * _split_factor(splits, s.symbol, o.filled_at, on)
     return held
 
 
@@ -146,8 +154,13 @@ def check(
     fills: Iterable[Fill],
     positions: Mapping[str, float],
     tolerance: float,
+    splits: Mapping[str, Sequence[tuple[date, float]]] | None = None,
+    on: date | None = None,
 ) -> list[Break]:
-    """Every break (pure). `orders` maps each logged id to the broker's order or None."""
+    """Every break (pure). `orders` maps each logged id to the broker's order or None.
+    `splits` maps a symbol to its stored (ex-date, ratio) splits: a fill made before an
+    ex-date up to `on` is expected to have become `ratio` times as many shares. A holding
+    negative for a short is compared with the signed sum the same way."""
     ids = {s.client_order_id for s in sent}
     touched = {s.symbol for s in sent}
     out: list[Break] = []
@@ -180,7 +193,9 @@ def check(
                 )
             )
         sign = 1.0 if s.side is Side.BUY else -1.0
-        expected[s.symbol] = expected.get(s.symbol, 0.0) + sign * filled
+        expected[s.symbol] = expected.get(s.symbol, 0.0) + sign * filled * _split_factor(
+            splits, s.symbol, o.filled_at, on
+        )
     for sym in sorted(positions):
         if sym not in touched:
             out.append(Break(UNKNOWN_POSITION, sym, f"broker holds {positions[sym]:g}"))
@@ -197,8 +212,29 @@ def check(
     return out
 
 
+def _split_factor(
+    splits: Mapping[str, Sequence[tuple[date, float]]] | None,
+    symbol: str,
+    filled_at: datetime | None,
+    on: date | None,
+) -> float:
+    """Product of the ratios of `symbol`'s splits that went ex after the fill, by `on`."""
+    factor = 1.0
+    if not splits or filled_at is None or on is None:
+        return factor
+    for ex, ratio in splits.get(symbol, ()):
+        if filled_at.astimezone(UTC).date() < ex <= on:
+            factor *= ratio
+    return factor
+
+
 def reconcile(
-    broker: Broker, directory: Path, book: str, at: datetime, tolerance: float
+    broker: Broker,
+    directory: Path,
+    book: str,
+    at: datetime,
+    tolerance: float,
+    splits: Mapping[str, Sequence[tuple[date, float]]] | None = None,
 ) -> list[Break]:
     """Read the broker, compare it with the book's log, append the result row, return the
     breaks. A broker read that raises propagates (the caller's failure path engages)."""
@@ -218,6 +254,8 @@ def reconcile(
         fills,
         {sym: p.quantity for sym, p in broker.positions().items()},
         tolerance,
+        splits,
+        at.astimezone(UTC).date(),
     )
     _append(
         directory / RESULTS,

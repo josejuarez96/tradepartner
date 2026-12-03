@@ -20,7 +20,7 @@ GCFG, RISK = guard.GuardConfig(), RiskConfig()
 T0 = datetime(2026, 12, 1, 15, 0, tzinfo=UTC)
 
 
-def row(kind: str, minutes: int = 0, book: str = "daily", **kw: object) -> dict[str, object]:
+def row(kind: str, minutes: int = 0, book: str = "slow", **kw: object) -> dict[str, object]:
     at = (T0 + timedelta(minutes=minutes)).isoformat()
     return {"book": book, "type": kind, "at": at, **kw}
 
@@ -58,13 +58,13 @@ def test_a_run_that_never_ended_engages_until_resume() -> None:
 def test_another_books_rows_never_count(tmp_path: Path) -> None:
     guard.append(tmp_path, "other", "stop", T0, reason="x")
     guard.append(tmp_path, "other", "run_start", T0, run_id="r")
-    assert not guard.derive(guard.rows(tmp_path, "daily"), GCFG).engaged
+    assert not guard.derive(guard.rows(tmp_path, "slow"), GCFG).engaged
     assert guard.derive(guard.rows(tmp_path, "other"), GCFG).engaged
 
 
 def test_append_needs_tz_aware_time(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
-        guard.append(tmp_path, "daily", "stop", datetime(2026, 12, 1), reason="x")  # noqa: DTZ001
+        guard.append(tmp_path, "slow", "stop", datetime(2026, 12, 1), reason="x")  # noqa: DTZ001
 
 
 # --- triggers (pure) -------------------------------------------------------
@@ -119,11 +119,11 @@ def test_bad_equity_raises(bad: float) -> None:
 
 def test_liquidation_sells_longs_and_covers_shorts() -> None:
     orders = guard.liquidation_orders(
-        {"AAA": 10.5, "BBB": -3.0, "CCC": 0.0}, date(2026, 12, 7), "daily", 0
+        {"AAA": 10.5, "BBB": -3.0, "CCC": 0.0}, date(2026, 12, 7), "slow", 0
     )
     got = {(o.symbol, o.side): o.quantity for o in orders}
     assert got == {("AAA", Side.SELL): 10.0, ("BBB", Side.BUY): 3.0}
-    again = guard.liquidation_orders({"AAA": 10.5, "BBB": -3.0}, date(2026, 12, 7), "daily", 0)
+    again = guard.liquidation_orders({"AAA": 10.5, "BBB": -3.0}, date(2026, 12, 7), "slow", 0)
     assert [o.client_order_id for o in again] == [o.client_order_id for o in orders]
 
 
@@ -225,7 +225,7 @@ class Desk:
         r = CliRunner().invoke(self.app, ["picks", *args])
         return r.exit_code, r.output
 
-    def rows(self, book: str = "daily") -> list[dict[str, object]]:
+    def rows(self, book: str = "slow", sub: str = "") -> list[dict[str, object]]:
         return guard.rows(self.dir, book)
 
 
@@ -254,8 +254,8 @@ def test_a_clean_run_records_equity_run_and_reconcile(
     assert code == 0 and "sent buy AAA" in out, out
     kinds_ = [r["type"] for r in d.rows()]
     assert kinds_ == ["equity", "run_start", "run_end"]
-    assert reconcile.last_result(d.dir, "daily")["ok"] is True  # type: ignore[index]
-    assert [s.symbol for s in reconcile.sent_orders(d.dir, "daily")] == ["AAA"]
+    assert reconcile.last_result(d.dir, "slow")["ok"] is True  # type: ignore[index]
+    assert [s.symbol for s in reconcile.sent_orders(d.dir, "slow")] == ["AAA"]
     assert d.run()[0] == 0  # the same list again is "already sent", still allowed
 
 
@@ -287,7 +287,7 @@ def test_drawdown_engages_and_blocks(
     settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="100000")
-    guard.append(d.dir, "daily", "equity", NOW - timedelta(days=1), equity=200_000.0)
+    guard.append(d.dir, "slow", "equity", NOW - timedelta(days=1), equity=200_000.0)
     code, out = d.run()  # equity 100k is 50 % under the 200k peak, 0 % under the start
     assert code == 1 and "engaged (drawdown)" in out
     assert d.broker.open_orders() == []
@@ -305,7 +305,7 @@ def hold(d: Desk, sym: str, qty: float) -> None:
     req = OrderRequest(f"seed-{sym}", sym, side, quantity=abs(qty), position_intent=intent)
     d.broker.submit(req)
     d.broker.simulate_fill(req.client_order_id)
-    reconcile.note_sent(d.dir, "daily", req, NOW)
+    reconcile.note_sent(d.dir, "slow", req, NOW)
     record.note_opened(d.dir, "daily", sym, NOW)
 
 
@@ -359,7 +359,7 @@ def test_a_crashed_run_blocks_the_next(
     settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     d = make_desk(settings, tmp_path, monkeypatch)
-    guard.append(d.dir, "daily", "run_start", NOW - timedelta(hours=1), run_id="gone")
+    guard.append(d.dir, "slow", "run_start", NOW - timedelta(hours=1), run_id="gone")
     code, out = d.run()
     assert code == 1 and "run_crashed" in out and "never ended" in out
     assert d.do("resume", "--reason", "looked")[0] == 0
@@ -403,7 +403,7 @@ def test_run_reconciles_first_and_refuses_on_a_break(
         o.client_order_id for o in d.broker.open_orders() if o.client_order_id != "stray-1"
     ] == []
     assert guard.derive(d.rows(), guard.GuardConfig()).cause == guard.RECONCILE_BREAK
-    assert reconcile.last_result(d.dir, "daily")["ok"] is False  # type: ignore[index]
+    assert reconcile.last_result(d.dir, "slow")["ok"] is False  # type: ignore[index]
     assert "ENGAGED (reconcile_break)" in d.run()[1]
 
 
@@ -423,7 +423,7 @@ def test_reconcile_command_finds_a_mismatch_after_a_run(
     code, out = d.do("reconcile")
     assert code == 1 and "quantity_mismatch AAA" in out
     assert guard.derive(d.rows(), guard.GuardConfig()).cause == guard.RECONCILE_BREAK
-    assert len([r for r in [reconcile.last_result(d.dir, "daily")] if r]) == 1
+    assert len([r for r in [reconcile.last_result(d.dir, "slow")] if r]) == 1
 
 
 def test_a_missing_fill_is_reported(
@@ -460,16 +460,18 @@ def test_a_second_books_records_never_affect_this_one(
     settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     d = make_desk(settings, tmp_path, monkeypatch)
-    assert d.do("stop", "--book", "other", "--reason", "x")[0] == 0
-    guard.append(d.dir, "other", "run_start", NOW, run_id="r")
-    reconcile.note_sent(d.dir, "other", OrderRequest("other-1", "ZZZ", Side.BUY, notional=1.0), NOW)
-    code, out = d.run()  # book `daily`
+    assert d.do("stop", "--book", "fast", "--reason", "x")[0] == 0
+    guard.append(d.dir / "fast", "fast", "run_start", NOW, run_id="r")
+    other = OrderRequest("fast-1", "ZZZ", Side.BUY, notional=1.0)
+    reconcile.note_sent(d.dir / "fast", "fast", other, NOW)
+    reconcile.note_sent(d.dir, "fast", other, NOW)  # even one filed in this book's folder
+    code, out = d.run()  # book `slow`
     assert code == 0 and "sent buy AAA" in out, out
     assert d.do("reconcile")[0] == 0  # the other book's logged order is not this book's
     assert d.do("status")[1].count("kill switch: open") == 1
-    assert "ENGAGED (manual)" in d.do("status", "--book", "other")[1]
-    assert d.do("resume", "--book", "other", "--reason", "done")[0] == 0
-    assert not guard.derive(d.rows("daily"), guard.GuardConfig()).engaged
+    assert "ENGAGED (manual)" in d.do("status", "--book", "fast")[1]
+    assert d.do("resume", "--book", "fast", "--reason", "done")[0] == 0
+    assert not guard.derive(d.rows("slow"), guard.GuardConfig()).engaged
 
 
 def test_picks_modules_import_no_llm() -> None:
@@ -516,13 +518,13 @@ def test_resume_retires_orders_the_broker_never_had_and_duplicates_count_once(
     settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     d = make_desk(settings, tmp_path, monkeypatch)
-    reconcile.note_sent(d.dir, "daily", OrderRequest("lost-1", "AAA", Side.BUY, notional=1.0), NOW)
-    reconcile.note_sent(d.dir, "daily", OrderRequest("lost-1", "AAA", Side.BUY, notional=1.0), NOW)
-    assert len(reconcile.sent_orders(d.dir, "daily")) == 1
+    reconcile.note_sent(d.dir, "slow", OrderRequest("lost-1", "AAA", Side.BUY, notional=1.0), NOW)
+    reconcile.note_sent(d.dir, "slow", OrderRequest("lost-1", "AAA", Side.BUY, notional=1.0), NOW)
+    assert len(reconcile.sent_orders(d.dir, "slow")) == 1
     code, out = d.run()
     assert code == 1 and "missing_order" in out
     assert d.do("resume", "--reason", "send was refused")[0] == 0
-    assert reconcile.sent_orders(d.dir, "daily") == []
+    assert reconcile.sent_orders(d.dir, "slow") == []
     assert d.run()[0] == 0
 
 
@@ -533,7 +535,7 @@ def test_liquidation_is_capped_at_what_the_book_itself_traded(
     d.broker.submit(OrderRequest("pick-daily-x-AAA", "AAA", Side.BUY, quantity=4.0))
     d.broker.simulate_fill("pick-daily-x-AAA")
     reconcile.note_sent(
-        d.dir, "daily", OrderRequest("pick-daily-x-AAA", "AAA", Side.BUY, quantity=4.0), NOW
+        d.dir, "slow", OrderRequest("pick-daily-x-AAA", "AAA", Side.BUY, quantity=4.0), NOW
     )
     from tradepartner.picks import record
 
@@ -557,12 +559,12 @@ def test_liquidation_refuses_while_the_strategy_window_is_open(
 
 def test_a_void_retires_only_earlier_rows(tmp_path: Path) -> None:
     req = OrderRequest("o-1", "AAA", Side.BUY, notional=1.0)
-    reconcile.note_sent(tmp_path, "daily", req, NOW)
+    reconcile.note_sent(tmp_path, "slow", req, NOW)
     b = FakeBroker(clock=lambda: NOW, price_of=lambda s: 50.0, paper=True)
-    assert reconcile.void_missing(b, tmp_path, "daily", NOW) == ["o-1"]
-    assert reconcile.sent_orders(tmp_path, "daily") == []
-    reconcile.note_sent(tmp_path, "daily", req, NOW)  # a real later send of the same id
-    assert [s.client_order_id for s in reconcile.sent_orders(tmp_path, "daily")] == ["o-1"]
+    assert reconcile.void_missing(b, tmp_path, "slow", NOW) == ["o-1"]
+    assert reconcile.sent_orders(tmp_path, "slow") == []
+    reconcile.note_sent(tmp_path, "slow", req, NOW)  # a real later send of the same id
+    assert [s.client_order_id for s in reconcile.sent_orders(tmp_path, "slow")] == ["o-1"]
 
 
 def test_liquidation_skips_a_name_whose_sign_the_book_does_not_share(
@@ -583,3 +585,143 @@ def test_liquidation_refuses_without_a_store_to_check_the_window(
     Path(settings.store.path).unlink()
     code, out = d.run()
     assert code == 1 and "no store" in out and d.broker.open_orders() == []
+
+
+# --- shorts, splits, the chain --------------------------------------------
+
+
+def shortable(d: Desk, *symbols: str) -> None:
+    for sym in symbols:
+        d.broker.set_asset(sym, Asset(True, True, "active", None, True, True, True))
+
+
+def test_a_short_that_matches_the_book_reconciles_and_a_flip_or_loss_is_a_mismatch(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = make_desk(settings, tmp_path, monkeypatch)
+    shortable(d, "BBB")
+    hold(d, "BBB", -4.0)
+    assert d.do("reconcile")[0] == 0
+    d.broker.apply_account(SetPosition("BBB", 4.0))  # long where the book is short
+    code, out = d.do("reconcile")
+    assert code == 1 and "quantity_mismatch BBB: broker holds 4, orders filled -4" in out
+    assert d.do("resume", "--reason", "x")[0] == 0
+    d.broker.apply_account(SetPosition("BBB", None))  # the short vanished
+    assert "quantity_mismatch BBB" in d.do("reconcile")[1]
+
+
+def test_check_is_sign_aware_for_shorts() -> None:
+    sent = [Sent("s1", "BBB", Side.SELL, NOW)]
+    sold = {"s1": _order("s1", "BBB", Side.SELL, 4.0, OrderStatus.FILLED)}
+    fills = [_fill("s1", "BBB", Side.SELL, 4.0)]
+    ok = reconcile.check(sent, sold, [], fills, {"BBB": -4.0}, 1e-6)
+    assert ok == []
+    bad = reconcile.check(sent, sold, [], fills, {"BBB": 4.0}, 1e-6)
+    assert [b.kind for b in bad] == [reconcile.QUANTITY_MISMATCH]
+
+
+def test_a_two_for_one_split_on_a_held_name_is_not_a_break() -> None:
+    sent = [Sent("o1", "AAA", Side.BUY, NOW)]
+    orders = {"o1": _order("o1", "AAA", Side.BUY, 10.0, OrderStatus.FILLED)}
+    fills = [_fill("o1", "AAA", Side.BUY, 10.0)]
+    ex = NOW.date() + timedelta(days=3)
+    on_after = ex + timedelta(days=1)
+    splits = {"AAA": [(ex, 2.0)]}
+    args = (sent, orders, [], fills, {"AAA": 20.0}, 1e-6)
+    assert reconcile.check(*args, splits=splits, on=on_after) == []
+    # before the ex-date the old count is expected; a wrong count is still a break
+    assert reconcile.check(*args, splits=splits, on=NOW.date())
+    assert reconcile.check(sent, orders, [], fills, {"AAA": 10.0}, 1e-6, splits, on_after)
+    # a split that went ex before the fill does not scale it
+    assert (
+        reconcile.check(
+            sent,
+            orders,
+            [],
+            fills,
+            {"AAA": 10.0},
+            1e-6,
+            {"AAA": [(NOW.date() - timedelta(days=1), 2.0)]},
+            on_after,
+        )
+        == []
+    )
+
+
+def test_split_from_the_store_is_applied_by_the_run(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC as _UTC
+
+    import duckdb
+
+    d = make_desk(settings, tmp_path, monkeypatch)
+    hold(d, "AAA", 10.0)
+    ex = NOW.date() + timedelta(days=1)
+    d.now = datetime(ex.year, ex.month, ex.day, 14, 0, tzinfo=_UTC)
+    d.broker.apply_account(SetPosition("AAA", 20.0))
+    assert d.do("reconcile")[0] == 1  # no split stored: a break
+    assert d.do("resume", "--reason", "x")[0] == 0
+    with duckdb.connect(settings.store.path) as conn:
+        cols = [r[0] for r in conn.execute("DESCRIBE corporate_actions").fetchall()]
+        assert "ratio_or_amount" in cols
+        sid = "AAA"
+        stamp = datetime(2026, 12, 1, tzinfo=_UTC)
+        row = {
+            "security_id": sid,
+            "action_type": "split",
+            "ex_date": ex,
+            "ratio_or_amount": 2.0,
+            "known_at": stamp,
+            "ingested_at": stamp,
+            "source": "x",
+            "provenance": "action",
+        }
+        have = {c: row[c] for c in cols if c in row}
+        marks = ", ".join("?" * len(have))
+        conn.execute(
+            f"INSERT INTO corporate_actions ({', '.join(have)}) VALUES ({marks})",
+            list(have.values()),
+        )
+    code, out = d.do("reconcile")
+    assert code == 0, out
+
+
+def test_the_guard_record_is_hash_chained(tmp_path: Path) -> None:
+    guard.append(tmp_path, "slow", "equity", T0, equity=100.0)
+    guard.append(tmp_path, "slow", "stop", T0, reason="x")
+    assert len(guard.rows(tmp_path, "slow")) == 2
+    path = tmp_path / guard.GUARD
+    lines = path.read_text().splitlines()
+    path.write_text(lines[0].replace("100.0", "999.0") + "\n" + lines[1] + "\n")
+    with pytest.raises(guard.GuardError):
+        guard.rows(tmp_path, "slow")
+    path.write_text(lines[1] + "\n" + lines[0] + "\n")  # reordered
+    with pytest.raises(guard.GuardError):
+        guard.rows(tmp_path, "slow")
+    path.write_text(lines[0] + "\n")  # a stop cut off: the head still verifies
+    assert len(guard.rows(tmp_path, "slow")) == 1
+
+
+def test_a_tampered_record_refuses_the_run(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = make_desk(settings, tmp_path, monkeypatch)
+    assert d.run()[0] == 0
+    path = d.dir / guard.GUARD
+    path.write_text(path.read_text().replace("100000.0", "1.0", 1))
+    code, out = d.run()
+    assert code == 1 and "does not verify" in out and len(d.broker.open_orders()) == 1
+
+
+def test_a_hard_loss_covers_shorts_and_sells_longs(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="150000")
+    shortable(d, "BBB")
+    hold(d, "BBB", -4.0)
+    hold(d, "AAA", 10.0)
+    r = CliRunner().invoke(d.app, ["picks", "run", "--file", str(d.file), "--no-dry-run"])
+    assert r.exit_code == 0, r.output
+    got = {(o.symbol, o.side): o.quantity for o in d.broker.open_orders()}
+    assert got == {("BBB", Side.BUY): 4.0, ("AAA", Side.SELL): 10.0}

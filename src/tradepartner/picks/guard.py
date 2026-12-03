@@ -19,6 +19,7 @@ run plans only a full liquidation (`liquidation_orders`): sell every long, cover
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from collections.abc import Iterable, Mapping
@@ -33,6 +34,7 @@ from tradepartner.adapters.broker import OrderRequest, PositionIntent, Side
 from tradepartner.config import RiskConfig
 from tradepartner.execution.risk import round_down
 from tradepartner.picks.reconcile import Break
+from tradepartner.picks.rules import Refused
 
 GUARD = "guard.jsonl"
 
@@ -76,23 +78,48 @@ def _now(at: datetime) -> str:
     return at.astimezone(UTC).isoformat()
 
 
-def append(directory: Path, book: str, kind: str, at: datetime, **fields: object) -> None:
-    """Append one row for `book`. `at` must be tz-aware."""
-    if at.tzinfo is None or at.utcoffset() is None:
-        raise ValueError("at must be tz-aware")
-    directory.mkdir(parents=True, exist_ok=True)
-    row = {"book": book, "type": kind, "at": _now(at), **fields}
-    with (directory / GUARD).open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(row, sort_keys=True) + "\n")
+class GuardError(Refused):
+    """The guard record does not verify (edited, reordered or cut); nothing is traded."""
 
 
-def rows(directory: Path, book: str) -> list[dict[str, object]]:
-    """This book's rows in write order."""
+def _digest(prev: str, body: Mapping[str, object]) -> str:
+    return hashlib.sha256((prev + json.dumps(body, sort_keys=True)).encode()).hexdigest()
+
+
+def _lines(directory: Path) -> list[dict[str, object]]:
     path = directory / GUARD
     if not path.exists():
         return []
-    out = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln]
-    return [r for r in out if r.get("book") == book]
+    return [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln]
+
+
+def append(directory: Path, book: str, kind: str, at: datetime, **fields: object) -> None:
+    """Append one hash-chained row for `book` (each row hashes the one before it, as the
+    list records do). `at` must be tz-aware. Reads only the last row's hash, so a stop works
+    even on a record that no longer verifies."""
+    if at.tzinfo is None or at.utcoffset() is None:
+        raise ValueError("at must be tz-aware")
+    directory.mkdir(parents=True, exist_ok=True)
+    existing = _lines(directory)
+    prev = str(existing[-1]["hash"]) if existing else ""
+    body = {"book": book, "type": kind, "at": _now(at), **fields}
+    with (directory / GUARD).open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({**body, "prev": prev, "hash": _digest(prev, body)}, sort_keys=True))
+        fh.write("\n")
+
+
+def rows(directory: Path, book: str) -> list[dict[str, object]]:
+    """This book's rows in write order, after verifying the whole file's hash chain.
+    Raises `GuardError` when it does not verify."""
+    prev, out = "", []
+    for r in _lines(directory):
+        body = {k: v for k, v in r.items() if k not in ("prev", "hash")}
+        if r.get("prev") != prev or r.get("hash") != _digest(prev, body):
+            raise GuardError("refused: the guard record does not verify (edited or reordered)")
+        prev = str(r["hash"])
+        if r.get("book") == book:
+            out.append(body)
+    return out
 
 
 def derive(book_rows: Iterable[Mapping[str, object]], cfg: GuardConfig) -> SwitchState:

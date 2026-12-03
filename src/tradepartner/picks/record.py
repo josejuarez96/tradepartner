@@ -59,10 +59,13 @@ def stored_lists(directory: Path) -> list[PickList]:
     return out
 
 
-def store_list(directory: Path, picks: PickList, known_at: datetime, weeks: int) -> bool:
+def store_list(
+    directory: Path, picks: PickList, known_at: datetime, max_lists: int, *, weekly: bool = True
+) -> bool:
     """Append `picks` with a UTC `known_at`. True when newly stored, False when the same
     list is already there. A different list for a stored date, an older date than the last
-    one, or a 27th list is refused."""
+    one, or a list past `max_lists` is refused; a `weekly` book also takes one list a week.
+    `directory` is the one book's own folder: books never share records."""
     if known_at.tzinfo is None or known_at.utcoffset() is None:
         raise RecordError("known_at must be tz-aware")
     have = stored_lists(directory)
@@ -72,12 +75,12 @@ def store_list(directory: Path, picks: PickList, known_at: datetime, weeks: int)
                 return False
             raise RecordError(f"a list for {picks.list_date} is stored; lists are not edited")
     week = picks.list_date.isocalendar()[:2]
-    if any(old.list_date.isocalendar()[:2] == week for old in have):
+    if weekly and any(old.list_date.isocalendar()[:2] == week for old in have):
         raise RecordError("a list for this week is already stored; one list per week")
     if have and picks.list_date < have[-1].list_date:
         raise RecordError("older than the last stored list")
-    if len(have) >= weeks:
-        raise RecordError(f"{weeks} weeks are done; the book stops")
+    if len(have) >= max_lists:
+        raise RecordError(f"{max_lists} lists are done; the book stops")
     rows = _rows(directory / LISTS)
     prev = str(rows[-1]["hash"]) if rows else ""
     body: dict[str, object] = {
