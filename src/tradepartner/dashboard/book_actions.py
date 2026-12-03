@@ -163,7 +163,7 @@ def store_refusal(
     page = Path(settings.store.path).expanduser().resolve()
     try:
         live_path = live_store_path(live)
-    except (ValueError, OSError):  # the live config itself does not load
+    except (ValueError, OSError, RuntimeError):  # the live config does not load
         return _live_config_refusal(book)
     try:
         same = os.path.samefile(page, live_path)

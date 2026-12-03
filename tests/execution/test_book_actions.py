@@ -182,6 +182,15 @@ def test_the_lab_appends_its_files_to_the_expanded_store(
     assert lab_child._child_env(named)["STORE__PATH"] == str(home / "data" / "live.duckdb")
 
 
+def test_an_unknown_home_name_in_the_live_config_refuses_instead_of_raising(
+    live: Settings, tmp_path: Path
+) -> None:
+    unknown = Settings(_env_file=None, store={"path": "~no_such_user_3753/live.duckdb"})
+    refusal = book_actions.store_refusal(live, unknown, "main")
+    assert refusal is not None and "tradepartner paper kill" in refusal
+    assert lab_child.store_refusal(live, unknown) is not None
+
+
 def test_an_outside_or_missing_path_refuses(live: Settings, tmp_path: Path) -> None:
     for path in (tmp_path / "nowhere.duckdb", Path("/dev/null")):
         page = Settings(_env_file=None, store={"path": str(path)})

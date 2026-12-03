@@ -181,7 +181,7 @@ def store_refusal(settings: Settings, live: Settings) -> str | None:
     page = Path(settings.store.path).expanduser().resolve()
     try:
         same = os.path.samefile(page, book_actions.live_store_path(live))
-    except (ValueError, OSError):
+    except (ValueError, OSError, RuntimeError):
         same = False
     if not same:
         return "This page is reading a store that is not the live store, so nothing runs."
