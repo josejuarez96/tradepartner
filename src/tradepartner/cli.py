@@ -1030,6 +1030,11 @@ def _print_report(report: HealthReport) -> None:
         f"{report.gaps.missing_sessions} missing sessions"
     )
     _print_session_holes(report)
+    if report.clock_suspect_sec_forms:
+        echo(
+            "clock-suspect ownership rows (read at the filing-date close, #3864): "
+            + ", ".join(f"{k} {v}" for k, v in report.clock_suspect_sec_forms.items())
+        )
     gap = report.survivorship
     echo(
         f"survivorship gap: {gap.missing.height} names missing, "

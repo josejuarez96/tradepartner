@@ -289,6 +289,7 @@ from tradepartner.store.dividend_reviews import (
     reviewed_groups,
 )
 from tradepartner.store.schema import RETRACTABLE_TABLES, has_retracted
+from tradepartner.store.sec_clock import effective_known_at
 from tradepartner.timeutil import ensure_tz_aware_utc
 
 #: Natural key (excluding `known_at`) each table's rows are keyed by for
@@ -1546,6 +1547,78 @@ def filing_events_as_of(
         conn.unregister(_FILING_EVENT_SECURITIES_VIEW)
 
 
+def _clock_suspect_overrides(
+    conn: duckdb.DuckDBPyConnection,
+) -> dict[tuple[str, str], datetime]:
+    """`(accession, subject_cik) -> effective known_at` for every ownership filing whose
+    stamp is clock-suspect and whose read time is later than `accepted_at` (#3864).
+
+    Both ownership tables read their filing date from `sec_filing_events` (the Form 4
+    transaction rows carry none; a Form 4 filing is keyed by its issuer, the subject).
+    The SQL keeps only rows whose New York acceptance date differs from the filing date,
+    a handful in a store of millions, then `clock_suspect` decides. Stored rows are never
+    rewritten, and a Form 4 row with no `sec_filing_events` row is read at `accepted_at`.
+    """
+    rows = conn.execute(
+        "SELECT accession, subject_cik, accepted_at, filed_date FROM sec_filing_events "
+        "WHERE CAST(accepted_at AT TIME ZONE 'America/New_York' AS DATE) <> filed_date"
+    ).fetchall()
+    out: dict[tuple[str, str], datetime] = {}
+    for accession, subject, accepted, filed in rows:
+        effective = effective_known_at(accepted, filed)
+        if effective > ensure_tz_aware_utc(accepted, field_name="accepted_at"):
+            out[(accession, subject)] = effective
+    return out
+
+
+def count_clock_suspect_sec_forms(conn: duckdb.DuckDBPyConnection) -> dict[str, int]:
+    """Stored ownership rows whose read time is moved by the clock rule, per table
+    (#3864): `sec_filing_events` rows and `sec_form4_transactions` rows. Health figure."""
+    pairs = set(_clock_suspect_overrides(conn))
+    keys = sorted({a for a, _ in pairs})
+    if not keys:
+        return {"sec_filing_events": 0, "sec_form4_transactions": 0}
+    out: dict[str, int] = {}
+    for table, column in (
+        ("sec_filing_events", "subject_cik"),
+        ("sec_form4_transactions", "issuer_cik"),
+    ):
+        found = conn.execute(
+            f"SELECT accession, {column} FROM {table} WHERE list_contains(?::VARCHAR[], accession)",
+            [keys],
+        ).fetchall()
+        out[table] = sum((a, c) in pairs for a, c in found)
+    return out
+
+
+def _apply_clock_overrides(
+    rows: pl.DataFrame,
+    overrides: dict[tuple[str, str], datetime],
+    subject_column: str,
+    t: datetime,
+    order: Sequence[str],
+) -> pl.DataFrame:
+    """Hide suspect rows whose effective time is after `t`; show the others at it."""
+    if not overrides or rows.is_empty():
+        return rows
+    keyed = pl.DataFrame(
+        {
+            "accession": [k[0] for k in overrides],
+            subject_column: [k[1] for k in overrides],
+            "_effective": [v for v in overrides.values()],
+        },
+        schema={
+            "accession": pl.String,
+            subject_column: pl.String,
+            "_effective": rows.schema["known_at"],
+        },
+    )
+    joined = rows.join(keyed, on=["accession", subject_column], how="left")
+    joined = joined.filter(pl.col("_effective").is_null() | (pl.col("_effective") <= t))
+    joined = joined.with_columns(pl.coalesce("_effective", "known_at").alias("known_at"))
+    return joined.drop("_effective").sort(list(order))
+
+
 def _require_sec_forms_read(settings: Settings | None) -> None:
     """Keep ownership events outside existing research reads until enabled."""
     if not (settings if settings is not None else get_settings()).events.sec_forms_read_enabled:
@@ -1563,7 +1636,9 @@ def sec_filing_events_as_of(
     """Read ownership filings by subject CIK at their UTC acceptance instant.
 
     Forms match verbatim. No filer is resolved into a security, and a filing
-    accepted after the session close is invisible at that close.
+    accepted after the session close is invisible at that close. A clock-suspect
+    stamp (`sec_clock.clock_suspect`) reads at the later of `accepted_at` and the
+    close of the filing date (#3864); the returned `known_at` is that time.
     """
     _require_sec_forms_read(settings)
     t = _validate_t(t)
@@ -1575,12 +1650,19 @@ def sec_filing_events_as_of(
     if subject_cik is not None:
         subject_filter = " AND subject_cik = ?"
         params.append(subject_cik)
-    return conn.execute(
+    rows = conn.execute(
         "SELECT * FROM sec_filing_events WHERE known_at <= ? "
         f"AND list_contains(?::VARCHAR[], form){subject_filter} "
         "ORDER BY known_at, accession, subject_cik, filer_cik",
         params,
     ).pl()
+    return _apply_clock_overrides(
+        rows,
+        _clock_suspect_overrides(conn),
+        "subject_cik",
+        t,
+        ("known_at", "accession", "subject_cik", "filer_cik"),
+    )
 
 
 def form4_date_plausibility_sql(min_transaction_date: date, after_acceptance_days: int) -> str:
@@ -1644,7 +1726,9 @@ def sec_form4_transactions_as_of(
     `events.form4_min_transaction_date` or after the filing's own New York acceptance day
     plus `events.form4_after_acceptance_days`. The upper bound is deliberate (a trade
     cannot postdate its own filing); late filings stay readable.
-    Request `with_excluded_count` for the count removed.
+    Request `with_excluded_count` for the count removed. A clock-suspect filing
+    (`sec_clock.clock_suspect`, read from its `sec_filing_events` row) reads at the later
+    of `accepted_at` and the close of its filing date, and `known_at` is that time (#3864).
     """
     active_settings = settings if settings is not None else get_settings()
     _require_sec_forms_read(active_settings)
@@ -1658,7 +1742,13 @@ def sec_form4_transactions_as_of(
         active_settings.events.form4_min_transaction_date,
         active_settings.events.form4_after_acceptance_days,
     )
-    base = f"FROM sec_form4_transactions WHERE known_at <= ?{subject_filter}"
+    overrides = _clock_suspect_overrides(conn)
+    hidden = sorted({a for (a, _), effective in overrides.items() if effective > t})
+    hide_filter = ""
+    if hidden:
+        hide_filter = " AND NOT list_contains(?::VARCHAR[], accession)"
+        params.append(hidden)
+    base = f"FROM sec_form4_transactions WHERE known_at <= ?{subject_filter}{hide_filter}"
     excluded = 0
     if with_excluded_count and not include_implausible:
         count_row = conn.execute(f"SELECT count(*) {base} AND NOT ({predicate})", params).fetchone()
@@ -1668,6 +1758,9 @@ def sec_form4_transactions_as_of(
         f"SELECT * {base}{plausible_filter} ORDER BY known_at, accession, filer_cik, line_no",
         params,
     ).pl()
+    rows = _apply_clock_overrides(
+        rows, overrides, "issuer_cik", t, ("known_at", "accession", "filer_cik", "line_no")
+    )
     return (rows, excluded) if with_excluded_count else rows
 
 
