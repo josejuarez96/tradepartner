@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 from datetime import datetime
 from pathlib import Path
@@ -41,17 +42,28 @@ def append_log(
     path: Path, *, now: datetime, file_hash: str, q: Question, result: Result, cost_bp: float | None
 ) -> int:
     """Append one line for this run and return how many runs the log held before it."""
-    prior = len(read_log(path))
     line = {
         "at": now.isoformat(),
         "file_sha256": file_hash,
         "name": q.name,
         "parameters": {**q.params(), "cost_bp": cost_bp},
+        "window": [None if d is None else d.isoformat() for d in result.window],
+        "last_session": result.last_session.isoformat(),
+        "holdout_start": None if result.holdout_start is None else result.holdout_start.isoformat(),
+        "limit_notes": result.notes,
         "headline": [_headline(r) for r in result.rows],
     }
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:  # O_APPEND: earlier lines are never rewritten
-        fh.write(json.dumps(line, sort_keys=True, allow_nan=True) + "\n")
+    # one lock around count-and-append, so parallel runs never share a run number
+    with path.open("a+", encoding="utf-8") as fh:  # append: earlier lines are never rewritten
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            fh.seek(0)
+            prior = sum(1 for ln in fh.read().splitlines() if ln.strip())
+            fh.write(json.dumps(line, sort_keys=True, allow_nan=True) + "\n")
+            fh.flush()
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
     return prior
 
 

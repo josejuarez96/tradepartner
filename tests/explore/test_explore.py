@@ -449,3 +449,122 @@ def test_event_set_is_unchanged_when_later_bars_are_removed() -> None:
     pa = _panel(full, _settings(), q, NOW, S[119])[0].filter(pl.col("si") <= k)
     pb = _panel(cut, _settings(), q, NOW, S[119])[0].filter(pl.col("si") <= k)
     assert pa.select("security_id", "si", "dv20").equals(pb.select("security_id", "si", "dv20"))
+
+
+def _f4(rows: list[dict[str, object]]) -> pl.DataFrame:
+    return pl.DataFrame(rows, schema_overrides={"date_of_original_submission": pl.Date})
+
+
+def _f4row(owner: str, shares: float, code: str = "P", line: int = 1) -> dict[str, object]:
+    return {
+        "issuer_cik": "CIK_A",
+        "accession": "0001-23-000001",
+        "line_no": line,
+        "filer_cik": owner,
+        "transaction_code": code,
+        "shares": shares,
+        "known_at": session_close(S[10]),
+        "date_of_original_submission": None,
+    }
+
+
+def test_joint_form4_transaction_counts_once() -> None:
+    """One 50-share purchase filed for two owners is 50 shares, not 100."""
+    f4 = _f4([_f4row("OWNER_1", 50.0), _f4row("OWNER_2", 50.0)])
+    args = {"n": 5, "side": "buy", "min_shares": 60.0}
+    assert not any(CONDITIONS["insider_net"].build(_ctx(f4=f4), args).to_list())
+    two_lines = _f4([_f4row("OWNER_1", 50.0, line=1), _f4row("OWNER_1", 50.0, line=2)])
+    assert any(CONDITIONS["insider_net"].build(_ctx(f4=two_lines), args).to_list())
+
+
+def test_a_loss_report_replaces_the_earlier_growth_signal() -> None:
+    def fact(end: date, value: float, known: datetime) -> dict[str, object]:
+        return {
+            "security_id": "SEC_A",
+            "fact_name": "income",
+            "period_end": end,
+            "period_days": 90,
+            "value": value,
+            "known_at": known,
+        }
+
+    facts = pl.DataFrame(
+        [
+            fact(date(2018, 3, 31), 100.0, datetime(2018, 5, 1, tzinfo=UTC)),
+            fact(date(2018, 6, 30), 100.0, datetime(2018, 8, 1, tzinfo=UTC)),
+            fact(date(2019, 3, 31), 150.0, session_close(S[5])),  # +50%
+            fact(date(2019, 6, 30), -20.0, session_close(S[12])),  # a loss: growth undefined
+        ]
+    )
+    args = {
+        "fact": "income",
+        "threshold": 0.2,
+        "side": "above",
+        "period": "quarter",
+        "max_age_days": 400,
+    }
+    vals = CONDITIONS["fundamental_yoy"].build(_ctx(facts=facts), args).to_list()
+    assert vals[11] is True  # the +50% report is the latest known
+    assert vals[12] is None and vals[20] is None  # the loss report is latest: unknown
+
+
+def test_same_date_comparison_dates_follow_the_retained_events() -> None:
+    conn = duckdb.connect(":memory:")
+    configure_connection(conn)
+    schema.init_schema(conn)
+    _populate(conn, holdout=S[56])
+    res = run_question(
+        conn,
+        _settings(),
+        parse_question(_q(BELOW, "[comparison]\nkind = 'same_date_fail'\n", horizons="5")),
+        NOW,
+    )
+    # only S[50] has a whole 5-session window; later event days are not comparison dates
+    assert res.rows[0].same_date_dates <= 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'name = "t"\n[[event]]\ncondition = "price_vs_sma"\nn = 5\nside = "below"\noutcome = 3\n'
+        "[outcome]\nhorizons = 5\n",
+        _q(BELOW, extra='[universe]\ncommon_only = "false"\n'),
+        _q(BELOW, extra='[universe]\nmin_price = "5"\n'),
+        _q(BELOW, extra='[universe]\nstart = "2019-01-01"\n'),
+        'name = "t"\noutcome = 5\nevent = 3\n',
+        'name = "t"\nevent = [1]\n',
+        'name = "t"\ncomparison = "x"\n' + BELOW,
+    ],
+)
+def test_question_mistakes_are_refused_not_crashed(text: str) -> None:
+    with pytest.raises(QuestionError):
+        parse_question(text)
+
+
+def test_log_numbers_parallel_runs_apart_and_records_the_dates(tmp_path: Path) -> None:
+    import threading
+
+    from tradepartner.explore.log import append_log
+
+    conn = duckdb.connect(":memory:")
+    configure_connection(conn)
+    schema.init_schema(conn)
+    _populate(conn)
+    q = parse_question(_q(BELOW))
+    res = run_question(conn, _settings(), q, NOW)
+    path = tmp_path / "log.jsonl"
+    priors: list[int] = []
+
+    def go() -> None:
+        priors.append(append_log(path, now=NOW, file_hash="h", q=q, result=res, cost_bp=None))
+
+    threads = [threading.Thread(target=go) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(priors) == list(range(8))
+    entry = read_log(path)[0]
+    assert entry["window"] == [res.window[0].isoformat(), res.window[1].isoformat()]  # type: ignore[union-attr]
+    assert entry["last_session"] == res.last_session.isoformat()
+    assert "limit_notes" in entry and "holdout_start" in entry

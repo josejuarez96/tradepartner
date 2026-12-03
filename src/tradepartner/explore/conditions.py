@@ -118,8 +118,12 @@ def _insider(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
     f4 = ctx.f4
     if f4 is None:
         raise ValueError("Form 4 rows were not loaded")
+    # A joint transaction is stored once per reporting owner (same accession and line, same
+    # shares): count it once.
+    keys = [k for k in ("accession", "line_no") if k in f4.columns]
+    once = f4.unique(subset=keys, keep="first", maintain_order=True) if len(keys) == 2 else f4
     rows = (
-        f4.filter(
+        once.filter(
             pl.col("transaction_code").is_in(["P", "S"])
             & pl.col("date_of_original_submission").is_null()  # originals, not 4/A copies
         )
@@ -166,11 +170,11 @@ def _fundamental(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
     if facts is None:
         raise ValueError("statement facts were not loaded")
     lo, hi = (80, 100) if a["period"] == "quarter" else (350, 380)
-    v = (
-        facts.filter((pl.col("fact_name") == a["fact"]) & pl.col("period_days").is_between(lo, hi))
-        .select("security_id", "period_end", "value", "known_at")
-        .filter(pl.col("value") > 0)
-    )
+    v = facts.filter(
+        (pl.col("fact_name") == a["fact"]) & pl.col("period_days").is_between(lo, hi)
+    ).select(
+        "security_id", "period_end", "value", "known_at"
+    )  # non-positive reports stay: the latest report must win even when growth is undefined
     prev = v.select(
         "security_id",
         (pl.col("period_end") + pl.duration(days=365)).alias("period_end"),
@@ -183,7 +187,9 @@ def _fundamental(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
         .select(
             "security_id",
             "period_end",
-            (pl.col("value") / pl.col("pv") - 1).alias("g"),
+            pl.when((pl.col("value") > 0) & (pl.col("pv") > 0))
+            .then(pl.col("value") / pl.col("pv") - 1)
+            .alias("g"),  # null (unknown) when either side is not positive
             pl.max_horizontal("known_at", "pk")
             .dt.convert_time_zone("UTC")
             .dt.cast_time_unit("us")

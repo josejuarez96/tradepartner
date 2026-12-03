@@ -5,7 +5,7 @@ from __future__ import annotations
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +76,8 @@ def _conditions(rows: Any, where: str) -> tuple[Condition, ...]:
         raise QuestionError(f"{where}: needs at least one [[...]] condition")
     out = []
     for row in rows:
+        if not isinstance(row, dict):
+            raise QuestionError(f"{where}: each condition must be a table")
         row = dict(row)
         name = row.pop("condition", None)
         try:
@@ -83,6 +85,29 @@ def _conditions(rows: Any, where: str) -> tuple[Condition, ...]:
         except ValueError as exc:
             raise QuestionError(str(exc)) from None
     return tuple(out)
+
+
+def _table(d: Mapping[str, Any], key: str) -> dict[str, Any]:
+    v = d.get(key)
+    if v is None:
+        return {}
+    if not isinstance(v, dict):
+        raise QuestionError(f"`{key}` must be a table")
+    return v
+
+
+def _number(u: Mapping[str, Any], key: str) -> float:
+    v = u.get(key, 0.0)
+    if isinstance(v, bool) or not isinstance(v, int | float):
+        raise QuestionError(f"universe.{key} must be a number")
+    return float(v)
+
+
+def _day(u: Mapping[str, Any], key: str) -> date | None:
+    v = u.get(key)
+    if v is not None and (isinstance(v, datetime) or not isinstance(v, date)):
+        raise QuestionError(f"universe.{key} must be a date (YYYY-MM-DD)")
+    return v
 
 
 def parse_question(text: str) -> Question:
@@ -95,26 +120,33 @@ def parse_question(text: str) -> Question:
     if not isinstance(name, str) or not name.strip():
         raise QuestionError("`name` is required")
     event = _conditions(d.get("event"), "event")
-    cmp_tbl = d.get("comparison") or {}
+    cmp_tbl = _table(d, "comparison")
     kind = cmp_tbl.get("kind")
     if kind is not None and kind not in COMPARISONS:
         raise QuestionError(f"comparison.kind must be one of {COMPARISONS}")
     cmp_conds: tuple[Condition, ...] = ()
     if kind == "conditions":
         cmp_conds = _conditions(cmp_tbl.get("condition"), "comparison")
-    out_tbl = d.get("outcome") or {}
+    out_tbl = _table(d, "outcome")
     outcome = out_tbl.get("kind", "forward_return")
     if outcome not in OUTCOMES:
         raise QuestionError(f"outcome.kind must be one of {OUTCOMES}")
     if outcome == "excess_comparison" and kind is None:
         raise QuestionError("outcome excess_comparison needs a [comparison]")
     hs = out_tbl.get("horizons", [out_tbl["horizon"]] if "horizon" in out_tbl else [20])
-    if not hs or any(not isinstance(h, int) or h < 1 for h in hs):
+    if (
+        not isinstance(hs, list)
+        or not hs
+        or any(isinstance(h, bool) or not isinstance(h, int) or h < 1 for h in hs)
+    ):
         raise QuestionError("outcome.horizons must be positive whole sessions")
-    u = d.get("universe") or {}
+    u = _table(d, "universe")
     bad = set(u) - {"min_price", "min_median_dollar_volume", "common_only", "start", "end"}
     if bad:
         raise QuestionError(f"unknown universe keys: {sorted(bad)}")
+    common_only = u.get("common_only", False)
+    if not isinstance(common_only, bool):
+        raise QuestionError("universe.common_only must be true or false")
     return Question(
         name=name.strip(),
         event=event,
@@ -123,11 +155,11 @@ def parse_question(text: str) -> Question:
         outcome=outcome,
         horizons=tuple(hs),
         universe=Universe(
-            min_price=float(u.get("min_price", 0.0)),
-            min_median_dollar_volume=float(u.get("min_median_dollar_volume", 0.0)),
-            common_only=bool(u.get("common_only", False)),
-            start=u.get("start"),
-            end=u.get("end"),
+            min_price=_number(u, "min_price"),
+            min_median_dollar_volume=_number(u, "min_median_dollar_volume"),
+            common_only=common_only,
+            start=_day(u, "start"),
+            end=_day(u, "end"),
         ),
     )
 

@@ -299,6 +299,10 @@ def run_question(
         if cost_bp and q.outcome != "vol_change":
             y = y.with_columns(pl.col("y") - cost_bp / 1e4)  # round trip, every row alike
         dh = d.join(y, on="rid").drop_nulls("y")
+        if q.comparison_kind == "same_date_fail":
+            # comparison dates are those of the events that kept an outcome at this horizon
+            event_days = dh.filter(pl.col("ev"))["si"].unique().to_list()
+            dh = dh.filter(pl.col("ev") | pl.col("si").is_in(event_days))
         # clusters are blocks of max(horizon, one month) sessions, so windows that overlap
         # in time fall in the same or adjacent blocks rather than in unrelated ones
         dh = dh.with_columns((pl.col("si") // max(h, BLOCK_MIN)).cast(pl.Utf8).alias("blk"))
@@ -309,6 +313,12 @@ def run_question(
     notes = []
     if edge is not None:
         notes.append(f"{edge[1]} {edge[0]} sets the limit; reads stop at the close of {cut}")
+    notes.append(
+        "Prices are read as of the end of the window, not as of each event day: a bar revised "
+        "after its session (a correction, a later split or dividend) shows its revised value "
+        "in every earlier flag. The store stamps bulk-loaded history with its load time, so a "
+        "per-event-day read is not available here."
+    )
     return Result(
         q.name,
         q.outcome,
