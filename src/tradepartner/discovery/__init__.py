@@ -1,1 +1,1 @@
-"""The discovery engine's records (#3784): the findings register."""
+"""The discovery engine: the findings register (#3784) and its scheduled edge (nightly job)."""
