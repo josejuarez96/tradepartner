@@ -2514,12 +2514,14 @@ def test_edgar_run_message_carries_the_pre_xml_delistings_count(settings: Settin
 
     class Delistings(FixtureFilingSource):
         pre_xml_delistings = 7
+        pre_floor_delistings = 9
         unread_html_delistings = 3
         unstamped_delistings = 2
 
     message = _run(settings, filings=_filings(cls=Delistings), source="edgar").runs[0].message
     assert (
-        "; pre-XML delistings: 7; unread HTML delistings: 3; unstamped delistings: 2; "
+        "; pre-XML delistings: 7; pre-floor delistings: 9; unread HTML delistings: 3; "
+        "unstamped delistings: 2; "
         "chain_candidates: none; missing" in message
     )
 
@@ -12035,3 +12037,22 @@ def test_form4_rule5_threshold_refuses_a_field_trusted_to_bulk(
     assert not (tmp_path / "archive" / "manifests").exists() or not any(
         (tmp_path / "archive" / "manifests").iterdir()
     )
+
+
+def test_a_transient_5xx_failure_never_marks_the_cik_quarantined_in_the_touch_cursor(
+    settings: Settings,
+) -> None:
+    """#3814: a `transient` entry past `max_filing_failures` stays touchable
+    (like a collision); a plain fetch failure at the same count does not."""
+    limit = settings.edgar.max_filing_failures
+
+    class Source:
+        def _failure_store(self) -> dict[str, dict[str, Any]]:
+            return {
+                f"{ACME}-19-000001": {"kind": "transient", "count": limit + 5},
+                f"{ACME}-19-000002": {"kind": "fetch", "count": limit},
+            }
+
+    out = ingest_module._touch_after_build(settings, Source(), {}, [])
+    assert out["failures"][f"{ACME}-19-000001"][1] is False
+    assert out["failures"][f"{ACME}-19-000002"][1] is True

@@ -342,6 +342,12 @@ class EdgarConfig(BaseModel):
     # window starts at FSN's 2015 so no reading is asked for a filing the
     # FSN data sets do not cover.
     filename_listings_since: date = date(2015, 1, 1)
+    # #3814: a Form 25 accepted before this date keeps its index row but its
+    # document is never fetched or parsed (`EdgarFilingSource.delistings`).
+    # Price history starts 2016-01-04 and the filename readings start 2015,
+    # so an older delisting notice can end no tradable listing we hold bars
+    # for. `index_first_year` is untouched: other readers use the full index.
+    delisting_documents_since: date = date(2015, 1, 1)
     # The annual-report forms read (10-Qs are out of scope per the
     # amendment). Never empty: an empty one would silently read nothing.
     filename_listing_forms: list[Annotated[str, Field(min_length=1, pattern=r"\S")]] = Field(
