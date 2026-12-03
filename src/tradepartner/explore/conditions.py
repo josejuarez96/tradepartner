@@ -164,14 +164,19 @@ def _insider(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
     return out
 
 
-def _fundamental(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
-    """Year-over-year change of a stored fact, from the latest report known by the day."""
+def fundamental_yoy_asof(ctx: Ctx, fact: str, period: str, max_age_days: int) -> pl.DataFrame:
+    """Year-over-year change of a stored fact from the latest report known by each row's
+    close, as `rid, g, ka` in `ctx.p` row order (`ka`: that report's `known_at`, UTC).
+
+    `g` and `ka` are null when no report is known by then, the report is older than
+    `max_age_days`, or either side of the ratio is not positive.
+    """
     facts = ctx.facts
     if facts is None:
         raise ValueError("statement facts were not loaded")
-    lo, hi = (80, 100) if a["period"] == "quarter" else (350, 380)
+    lo, hi = (80, 100) if period == "quarter" else (350, 380)
     v = facts.filter(
-        (pl.col("fact_name") == a["fact"]) & pl.col("period_days").is_between(lo, hi)
+        (pl.col("fact_name") == fact) & pl.col("period_days").is_between(lo, hi)
     ).select(
         "security_id", "period_end", "value", "known_at"
     )  # non-positive reports stay: the latest report must win even when growth is undefined
@@ -208,12 +213,18 @@ def _fundamental(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
         strategy="backward",
         check_sortedness=False,
     )
+    fresh = (pl.col("cl") - pl.col("ka")).dt.total_days() <= max_age_days
     got = got.with_columns(
-        pl.when((pl.col("cl") - pl.col("ka")).dt.total_days() <= a["max_age_days"])
-        .then(pl.col("g"))
-        .alias("g")
+        pl.when(fresh).then(pl.col("g")).alias("g"),
+        pl.when(fresh).then(pl.col("ka")).alias("ka"),
     )
-    s = _aligned(ctx, got.select("rid", "g"), "g")
+    out: pl.DataFrame = ctx.p.select("rid").join(got.select("rid", "g", "ka"), on="rid", how="left")
+    return out
+
+
+def _fundamental(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    """Year-over-year change of a stored fact, from the latest report known by the day."""
+    s = fundamental_yoy_asof(ctx, a["fact"], a["period"], a["max_age_days"])["g"]
     out: pl.Series = s < a["threshold"] if a["side"] == "below" else s > a["threshold"]
     return out
 

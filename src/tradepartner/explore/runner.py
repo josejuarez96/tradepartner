@@ -13,6 +13,7 @@ from tradepartner.discovery.records import (
     findings_path,
     verified_rows,
 )
+from tradepartner.explore import frame as frame_mod
 from tradepartner.explore.engine import run_question
 from tradepartner.explore.log import (
     append_plan,
@@ -63,6 +64,20 @@ def run_file(path: Path, settings: Settings, now: datetime, cost_bp: float | Non
     return format_result(
         result, prior_runs=plan.prior_runs, cost_bp=cost_bp, look_id=plan.look_id, verdict=verdict
     )
+
+
+def frame_file(path: Path, settings: Settings, now: datetime) -> str:
+    """Build the event frame of a question file and write it under `discovery/frames/`
+    beside the store (never into the store); return the report.
+
+    No plan or look row: a frame measures nothing about an effect, so it is not a look.
+    Raises `QuestionError` for a file or setting that cannot be framed.
+    """
+    q = parse_question(path.read_bytes().decode("utf-8"))
+    with open_read_only(settings) as conn:
+        fr = frame_mod.build_frame(conn, settings, q, now, release=conn.close)
+    target, written = frame_mod.write_frame(fr, frame_mod.frame_dir(settings.store.path))
+    return frame_mod.format_report(fr, target, written)
 
 
 def _backfill_findings(log: Path, settings: Settings) -> None:

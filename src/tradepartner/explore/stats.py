@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 
 import numpy as np
-import polars as pl
 
 
 def _group_sums(values: np.ndarray, cluster: list[str]) -> np.ndarray:
@@ -48,6 +47,21 @@ def cluster_mean(y: list[float], cluster: list[str]) -> tuple[float, float, int]
     return mean, math.sqrt(float((sums**2).sum()) * n_g / (n_g - 1)) / yy.size, n_g
 
 
+def independent_flags(si: list[int], security: list[str], horizon: int) -> list[bool]:
+    """Per event (in the order given): whether it is one of the events `independent_events`
+    keeps. Each name keeps its earliest event, then the next that starts at least `horizon`
+    sessions later (greedy), so the kept events' outcome windows do not overlap."""
+    order = sorted(range(len(si)), key=lambda i: (security[i], si[i]))
+    keep = [False] * len(si)
+    last: dict[str, int] = {}
+    for i in order:
+        k = security[i]
+        if k not in last or si[i] >= last[k] + horizon:
+            keep[i] = True
+            last[k] = si[i]
+    return keep
+
+
 def independent_events(si: list[int], security: list[str], horizon: int) -> int:
     """Events left when each name keeps only events whose outcome windows do not overlap.
 
@@ -56,14 +70,7 @@ def independent_events(si: list[int], security: list[str], horizon: int) -> int:
     earliest first). Different names are counted as independent of each other, which is
     generous: events on the same date share the market, so see `date_blocks` too.
     """
-    d = pl.DataFrame({"s": si, "k": security}).sort("k", "s")
-    kept = 0
-    last: dict[str, int] = {}
-    for s, k in d.iter_rows():
-        if k not in last or s >= last[k] + horizon:
-            kept += 1
-            last[k] = s
-    return kept
+    return sum(independent_flags(si, security, horizon))
 
 
 def date_blocks(si: list[int], horizon: int) -> int:
