@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from tradepartner.adapters.alpaca_trading_raw import AlpacaPaperCredentialsError
 from tradepartner.adapters.broker import Asset, OrderRequest, Side
 from tradepartner.adapters.fake_broker import FakeBroker
 from tradepartner.config import RiskConfig, Settings
@@ -1847,3 +1848,67 @@ def test_a_records_folder_cannot_leave_the_picks_folder() -> None:
         bad = BookProfile(account="daily", cadence="daily", max_names=5, max_lists=5, subdir=sub)
         with pytest.raises(ValidationError, match="inside the picks folder"):
             PicksConfig(books={"x": bad}, book="x")
+
+
+def test_picks_run_refuses_missing_paper_keys_in_one_line_naming_the_variables(
+    tmp_path: Path,
+) -> None:
+    """A pick book with no paper key pair prints one refusal line naming the two variables
+    to set, never a value, instead of a raw `AlpacaPaperCredentialsError` traceback (#3843).
+    The real `build_broker` is used: with no pair it refuses before any client is built."""
+    from typer.testing import CliRunner
+
+    from tradepartner import cli
+    from tradepartner.execution.brokers import build_broker
+
+    settings = Settings(_env_file=None, store={"path": str(tmp_path / "s.duckdb")})
+    f = tmp_path / "list.txt"
+    f.write_text(listing("AAA,0.05,x"))
+    app = cli.make_app(settings=lambda: settings, clock=lambda: NOW, broker=build_broker)
+    res = CliRunner().invoke(app, ["picks", "run", "--file", str(f), "--book", "control"])
+    assert res.exit_code == 1, res.output
+    assert res.output.count("\n") == 1  # one refusal line, no traceback
+    assert "ALPACA_PAPER_BOOKS__CONTROL__API_KEY" in res.output
+    assert "ALPACA_PAPER_BOOKS__CONTROL__API_SECRET" in res.output
+    assert "must be set" in res.output  # the adapter's own cause, not a generic line
+    assert "Traceback" not in res.output
+    assert not isinstance(res.exception, AlpacaPaperCredentialsError)
+
+
+def test_the_picks_refusal_matches_the_real_credentials_error_by_name(tmp_path: Path) -> None:
+    """The refusal recognises `AlpacaPaperCredentialsError` by name (the execution boundary
+    keeps `picks.commands` from importing the adapter), so the name it matches is pinned to
+    the class `build_broker` really raises: a rename that brings the traceback back fails here."""
+    from tradepartner.execution.brokers import build_broker
+
+    settings = Settings(_env_file=None, store={"path": str(tmp_path / "s.duckdb")})
+    with pytest.raises(AlpacaPaperCredentialsError) as raised:
+        build_broker(settings, lambda: NOW, "control")
+    assert type(raised.value).__name__ == "AlpacaPaperCredentialsError"
+
+
+def test_picks_run_refusal_says_when_a_paper_pair_is_shared(tmp_path: Path) -> None:
+    """A book whose paper key repeats another pair's is refused in one line that names the
+    variables and the clash (the adapter's own cause), never a value, with no traceback."""
+    from typer.testing import CliRunner
+
+    from tradepartner import cli
+    from tradepartner.execution.brokers import build_broker
+
+    key, secret = "PKSHARED3843KEYABCD", "SKSHARED3843SECRETABCD"  # gitleaks:allow
+    settings = Settings(
+        _env_file=None,
+        store={"path": str(tmp_path / "s.duckdb")},
+        alpaca_paper_api_key=key,
+        alpaca_paper_api_secret=secret,
+        alpaca_paper_books={"control": {"api_key": key, "api_secret": secret}},
+    )
+    f = tmp_path / "list.txt"
+    f.write_text(listing("AAA,0.05,x"))
+    app = cli.make_app(settings=lambda: settings, clock=lambda: NOW, broker=build_broker)
+    res = CliRunner().invoke(app, ["picks", "run", "--file", str(f), "--book", "control"])
+    assert res.exit_code == 1, res.output
+    assert res.output.count("\n") == 1  # one refusal line
+    assert "ALPACA_PAPER_BOOKS__CONTROL__API_KEY" in res.output
+    assert "repeat a value" in res.output  # the real cause: a credential-isolation break
+    assert key not in res.output and secret not in res.output

@@ -159,6 +159,18 @@ def derive(book_rows: Iterable[Mapping[str, object]], cfg: GuardConfig) -> Switc
     return SwitchState(engaged, cause, detail, since, ref, high, last_run)
 
 
+def capped_symbols(book_rows: Iterable[Mapping[str, object]]) -> list[str]:
+    """Names whose liquidation hit the attempt cap and was skipped, since the last `resume`
+    (pure): the items `discovery status` shows as ATTENTION until the owner checks them."""
+    names: set[str] = set()
+    for r in book_rows:
+        if r["type"] == "resume":
+            names.clear()
+        elif r["type"] == "liq_capped":
+            names.add(str(r["symbol"]))
+    return sorted(names)
+
+
 def triggers(state: SwitchState, equity: float, cfg: GuardConfig, risk: RiskConfig) -> str | None:
     """`hard_loss`, `drawdown` or None for this equity reading (pure). A non-finite or
     non-positive equity raises ValueError, so the caller's failure path engages the switch."""
