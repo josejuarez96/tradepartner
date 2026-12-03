@@ -945,3 +945,14 @@ def test_no_reasons_when_nothing_fails(tmp_path: Path) -> None:
     source = _bare_source(tmp_path)
     assert source.outage_reasons() == [] and source.filing_reasons() == []
     source.check_failures()
+
+
+def test_a_persistent_5xx_is_recorded_but_never_quarantined(tmp_path: Path) -> None:
+    """#3814: an SEC 5xx is asked again every run, however many days it fails."""
+    source = _bare_source(tmp_path)
+    source._guarded(APPLE_ACCESSION, "10-K", _raise_status(502))
+    source._write_failure_store()
+    store = source._failure_store()
+    assert store[APPLE_ACCESSION]["kind"] == "transient"
+    store[APPLE_ACCESSION]["count"] = 99
+    assert not source._is_quarantined(APPLE_ACCESSION)

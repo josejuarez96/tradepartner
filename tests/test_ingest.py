@@ -2514,12 +2514,14 @@ def test_edgar_run_message_carries_the_pre_xml_delistings_count(settings: Settin
 
     class Delistings(FixtureFilingSource):
         pre_xml_delistings = 7
+        pre_floor_delistings = 9
         unread_html_delistings = 3
         unstamped_delistings = 2
 
     message = _run(settings, filings=_filings(cls=Delistings), source="edgar").runs[0].message
     assert (
-        "; pre-XML delistings: 7; unread HTML delistings: 3; unstamped delistings: 2; "
+        "; pre-XML delistings: 7; pre-floor delistings: 9; unread HTML delistings: 3; "
+        "unstamped delistings: 2; "
         "chain_candidates: none; missing" in message
     )
 

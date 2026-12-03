@@ -855,6 +855,8 @@ class EdgarFilingSource(FilingSource):
         # one key, not a fetch): counted toward `_check_cross_day_pairs` only,
         # never `_check_per_document_group`'s numerator.
         self._collision_failures: set[str] = set()
+        # #3814: accessions whose failure is an SEC 5xx (transient), never quarantined.
+        self._transient_failures: set[str] = set()
         # Accessions whose guarded fetch succeeded this run: their stale
         # failed_filings.json entries are pruned by `record_failures()`.
         self._succeeded_this_run: set[str] = set()
@@ -4251,8 +4253,10 @@ class EdgarFilingSource(FilingSource):
         per-document entries stay quarantined"), only `check_failures`'s
         thresholds."""
         entry = self._failure_store().get(accession)
-        if entry is None or entry.get("kind") == "collision":
-            return False  # a collision counts toward the pair rule only, never quarantine
+        if entry is None or entry.get("kind") in ("collision", "transient"):
+            # a collision counts toward the pair rule only; an SEC 5xx (#3814) is
+            # SEC's outage, not the document's fault: asked again each run
+            return False
         return bool(entry["count"] >= self._settings.edgar.max_filing_failures)
 
     def _guarded(
@@ -4280,7 +4284,13 @@ class EdgarFilingSource(FilingSource):
             status = error.response.status_code
             if status not in (404, 410) and not (record_5xx and 500 <= status < 600):
                 raise  # a 5xx here already outlasted `edgar_raw`'s retries (#3814)
-            self._record_failure(accession, type(error).__name__, base_form, str(error))
+            self._record_failure(
+                accession,
+                type(error).__name__,
+                base_form,
+                str(error),
+                transient=status >= 500,
+            )
             return None
         except edgar_raw.InvalidFilingReferenceError:
             raise  # a tripped path-safety guard is not a filing failure (#275)
@@ -4305,6 +4315,7 @@ class EdgarFilingSource(FilingSource):
         message: str,
         *,
         collision: bool = False,
+        transient: bool = False,
     ) -> None:
         """Record one skipped failure for `record_failures()` to write later.
         `collision=True` (a `facts()` key withheld, not a fetch skipped) is
@@ -4313,6 +4324,8 @@ class EdgarFilingSource(FilingSource):
         self._pending_failures[accession] = (error_class, base_form, message)
         if collision:
             self._collision_failures.add(accession)
+        if transient:
+            self._transient_failures.add(accession)
         self._update_failed_filings_count()
 
     def _update_failed_filings_count(self) -> None:
@@ -4376,6 +4389,7 @@ class EdgarFilingSource(FilingSource):
         # The run is recorded: its in-memory failures and attempts end with it.
         self._pending_failures.clear()
         self._collision_failures.clear()
+        self._transient_failures.clear()
         self._per_document_attempted.clear()
         self._quarantined_this_run.clear()
         self._succeeded_this_run.clear()
@@ -4461,7 +4475,13 @@ class EdgarFilingSource(FilingSource):
                 "last_counted_day": today,
                 # `accepted` was given for one error: a different one is reviewed again.
                 "accepted": bool(entry.get("accepted", False)) if same and entry else False,
-                "kind": "collision" if accession in self._collision_failures else "fetch",
+                "kind": (
+                    "collision"
+                    if accession in self._collision_failures
+                    else "transient"
+                    if accession in self._transient_failures
+                    else "fetch"
+                ),
             }
 
     def check_failures(self) -> None:
