@@ -145,7 +145,7 @@ def attribution_view(
             for r in rows
             if tag_of[h.tag](r.pred) == h.value and any(s.label == h.part for s in r.steps)
         ]
-        fig = note.Figure(h.n, note.clusters(members), h.mean, abs(h.mean / h.t))
+        fig = note.Figure(h.n, note.clusters(members), h.mean, abs(h.mean / h.t) if h.t else None)
         spots.append(
             f"{h.tag}={lg.inert(h.value, 24)} {h.part}: {note.show(fig, cfg)} (t={h.t:+.1f})"
         )

@@ -338,3 +338,13 @@ def test_hotspot_means_print_with_an_interval() -> None:
     cfg = note.NoteConfig(min_group_n=4)
     view = note_cmd.attribution_view(rows, {"unresolved": 0, "unattributable": 0}, "slow", cfg)
     assert view.hotspots and all("interval" in h for h in view.hotspots)
+
+
+def test_a_hotspot_with_a_zero_mean_does_not_drop_the_section() -> None:
+    cfg = note.NoteConfig(min_group_n=4)
+    rows = [
+        at.attribute_one(_pred(asof=ASOF - timedelta(days=30 * i)), 0.0, 0.0, 0.0, 0.0)
+        for i in range(8)
+    ]
+    view = note_cmd.attribution_view(rows, {"unresolved": 0, "unattributable": 0}, "slow", cfg)
+    assert view.parts  # no ZeroDivisionError
