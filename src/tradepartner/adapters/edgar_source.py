@@ -4130,7 +4130,9 @@ class EdgarFilingSource(FilingSource):
                 fetch = future.result
             else:
                 wait_futures(list(prefetched.values()) if prefetched else [])
-        extract = self._guarded(record.accession, record.form.removesuffix("/A"), fetch)
+        extract = self._guarded(
+            record.accession, record.form.removesuffix("/A"), fetch, record_5xx=False
+        )
         if extract is None:
             self.filename_incomplete_ciks.add(cik)
         else:
@@ -4242,20 +4244,31 @@ class EdgarFilingSource(FilingSource):
             return False  # a collision counts toward the pair rule only, never quarantine
         return bool(entry["count"] >= self._settings.edgar.max_filing_failures)
 
-    def _guarded(self, accession: str, base_form: str, fn: Callable[[], _T]) -> _T | None:
+    def _guarded(
+        self,
+        accession: str,
+        base_form: str,
+        fn: Callable[[], _T],
+        *,
+        record_5xx: bool = True,
+    ) -> _T | None:
         """Run one per-document fetch/parse, skipping (never raising) the
         four failure kinds plan T11h names: a `ValueError` from a parser (a
         malformed document, a forged fact collision, or `_ranged_header`'s
         own accession-mismatch check), or a 404/410 for the document or
-        header itself. Any other `httpx.HTTPStatusError` (a 500, say) still
-        propagates and fails the chunk. Records `accession` as attempted
+        header itself, plus (#3814) a 5xx still failing after
+        `edgar.retry_max_attempts` tries. Any other `httpx.HTTPStatusError`
+        (a 403, say) still propagates and fails the chunk. `record_5xx=False`
+        (the filename fetch, whose own #2932 policy fails a CIK closed on a
+        5xx) lets a 5xx propagate as before. Records `accession` as attempted
         this run either way (`check_failures`'s per-document denominator)."""
         self._per_document_attempted.add(accession)
         try:
             result = fn()
         except httpx.HTTPStatusError as error:
-            if error.response.status_code not in (404, 410):
-                raise
+            status = error.response.status_code
+            if status not in (404, 410) and not (record_5xx and 500 <= status < 600):
+                raise  # a 5xx here already outlasted `edgar_raw`'s retries (#3814)
             self._record_failure(accession, type(error).__name__, base_form, str(error))
             return None
         except edgar_raw.InvalidFilingReferenceError:

@@ -29,7 +29,6 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import httpx
 import pytest
 from edgar_transport import FIXTURES, EdgarRouter, edgar_settings, index_header, index_line, load
 from test_edgar_fsn import FSN_PAGE_URL, _fsn_zip_bytes, _fsn_zip_url, _num, _sub, _txt
@@ -561,18 +560,24 @@ def test_a_header_naming_another_accession_skips_and_records(tmp_path: Path) -> 
     assert source.failed_filings == 1
 
 
-def test_an_http_error_on_a_ranged_header_propagates(tmp_path: Path) -> None:
+def test_a_persistent_5xx_on_a_ranged_header_is_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("tradepartner.adapters.edgar_raw.time.sleep", lambda _s: None)
     settings = _settings(tmp_path)
     router = _router()
     accession = "0000320193-26-000090"
     router.add(_header_url(APPLE, accession), 500)
     source = _source(settings, router)
     _seed_stamps(source, APPLE, {accession: _record(accession, "10-K", INSIDE_LAG)})
-    with pytest.raises(httpx.HTTPStatusError):
-        source.filing_headers(APPLE, ["10-K"])
+    assert source.filing_headers(APPLE, ["10-K"]) == []
+    assert source.failed_filings == 1
 
 
-def test_an_http_error_on_a_cover_page_document_propagates(tmp_path: Path) -> None:
+def test_a_persistent_5xx_on_a_cover_page_document_is_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("tradepartner.adapters.edgar_raw.time.sleep", lambda _s: None)
     settings = _settings(tmp_path)
     router = _router()
     accession = "0000320193-26-000091"
@@ -583,8 +588,8 @@ def test_an_http_error_on_a_cover_page_document_propagates(tmp_path: Path) -> No
         APPLE,
         {accession: _record(accession, "10-K", INSIDE_LAG, primary_document="fail.htm")},
     )
-    with pytest.raises(httpx.HTTPStatusError):
-        source.cover_pages(APPLE)
+    assert source.cover_pages(APPLE) == []
+    assert source.failed_filings == 1
 
 
 def test_a_per_document_header_cache_wins_over_fsn_until_a_version_bump(
@@ -1124,7 +1129,10 @@ def test_an_html_25nse_or_another_document_stays_pre_xml(
     assert not any("Archives/edgar/data/5555581" in u for u in router.urls)
 
 
-def test_an_http_error_on_a_delisting_document_propagates(tmp_path: Path) -> None:
+def test_a_persistent_5xx_on_a_delisting_document_is_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("tradepartner.adapters.edgar_raw.time.sleep", lambda _s: None)
     accession = "0005555556-26-000001"
     line = index_line("25", "Bad Corp", 5555556, "2026-09-01", accession)
     router = _delisting_router(line)
@@ -1135,8 +1143,8 @@ def test_an_http_error_on_a_delisting_document_propagates(tmp_path: Path) -> Non
     )
     router.add(_download_url("0005555556", accession, "primary_doc.xml"), 500)
     source = _delisting_source(router, tmp_path)
-    with pytest.raises(httpx.HTTPStatusError):
-        source.delistings()
+    assert accession not in {d.accession for d in source.delistings()}
+    assert source.failed_filings == 1
 
 
 def test_a_delisting_parse_error_skips_and_records(tmp_path: Path) -> None:

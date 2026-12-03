@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -134,10 +135,15 @@ def test_a_404_for_the_document_is_skipped_and_recorded(tmp_path: Path) -> None:
     assert source.failed_filings == 1
 
 
-def test_a_500_still_fails_the_chunk(tmp_path: Path) -> None:
+def test_a_persistent_502_is_skipped_and_recorded_not_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 5xx still failing after `edgar.retry_max_attempts` is a per-document
+    failure like a 404 (#3814), not a failed chunk."""
+    monkeypatch.setattr("tradepartner.adapters.edgar_raw.time.sleep", lambda _s: None)
     settings = _settings(tmp_path)
     router = _router()
-    router.add("https://www.sec.gov/Archives/edgar/data/320193/000032019326000100/boom.htm", 500)
+    router.add("https://www.sec.gov/Archives/edgar/data/320193/000032019326000100/boom.htm", 502)
     source = EdgarFilingSource(settings, client=router.client(), clock=lambda: INSIDE_LAG)
     source._filing_index_ran = True
     _seed_stamps(
@@ -149,8 +155,33 @@ def test_a_500_still_fails_the_chunk(tmp_path: Path) -> None:
             )
         },
     )
+    assert source.cover_pages(APPLE) == []
+    assert source.failed_filings == 1
+    assert source._pending_failures[APPLE_ACCESSION][0] == "HTTPStatusError"
+
+
+def test_persistent_5xx_on_many_documents_still_trips_the_failure_share(tmp_path: Path) -> None:
+    source = _bare_source(tmp_path)
+    for n in range(5):
+        source._guarded(f"000032019326-000{n:03d}", "10-K", _raise_status(502))
+    with pytest.raises(FilingFailuresError, match="per-document"):
+        source.check_failures()
+
+
+def _raise_status(code: int) -> Callable[[], None]:
+    def _fn() -> None:
+        request = httpx.Request("GET", "https://www.sec.gov/x")
+        raise httpx.HTTPStatusError(
+            "boom", request=request, response=httpx.Response(code, request=request)
+        )
+
+    return _fn
+
+
+def test_a_non_5xx_non_404_status_still_propagates(tmp_path: Path) -> None:
+    source = _bare_source(tmp_path)
     with pytest.raises(httpx.HTTPStatusError):
-        source.cover_pages(APPLE)
+        source._guarded(APPLE_ACCESSION, "10-K", _raise_status(403))
 
 
 # --- record_failures(): Eastern-day counting, idempotency, resets ----------

@@ -203,7 +203,7 @@ def test_rate_limiter_never_sleeps_past_one_interval_for_a_stamp_ahead_of_the_cl
 # --- retry / backoff -------------------------------------------------------
 
 
-@pytest.mark.parametrize("first_status", [403, 429, 503])
+@pytest.mark.parametrize("first_status", [403, 429, 500, 502, 503, 504])
 def test_retryable_status_then_success_retries_once(
     monkeypatch: pytest.MonkeyPatch, first_status: int
 ) -> None:
@@ -261,6 +261,21 @@ def test_capped_exponential_backoff_across_several_attempts(
         pytest.approx(3.0),
         pytest.approx(3.0),
     ]
+
+
+@pytest.mark.parametrize("status", [500, 502, 504])
+def test_persistent_5xx_fails_after_retry_max_attempts(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    monkeypatch.setattr(edgar_raw.time, "sleep", lambda _seconds: None)
+    handler, served = _status_sequence_handler([status] * 10)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        edgar_raw.company_tickers(
+            settings=_settings(retry_max_attempts=3), client=_mock_client(handler)
+        )
+
+    assert served == [status] * 3
 
 
 def test_503_fails_after_retry_max_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
