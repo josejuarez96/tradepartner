@@ -1,1 +1,1 @@
-"""The discovery engine: the findings register (#3784) and its scheduled edge (nightly job)."""
+"""The discovery engine (#3784): screens, the findings register and its scheduled edge."""
