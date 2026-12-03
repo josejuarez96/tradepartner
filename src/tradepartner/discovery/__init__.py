@@ -1,1 +1,1 @@
-"""The discovery engine's scheduled edge (#3784): nightly job, status, records backup."""
+"""The discovery engine: the findings register (#3784) and its scheduled edge (nightly job)."""

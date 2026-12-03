@@ -517,6 +517,7 @@ from tradepartner.config import Cadence, Settings, clean_message, get_settings
 from tradepartner.corpus import departure_fetch
 from tradepartner.dashboard import desk_data as picks_desk
 from tradepartner.discovery import nightly as discovery_nightly
+from tradepartner.discovery import records as discovery_records
 from tradepartner.diskfloor import ingest_floor_refusal, low_disk_warning
 from tradepartner.execution import (
     book_stats,
@@ -5929,7 +5930,7 @@ def make_app(
             raise missing
         try:
             report = explore_runner.run_file(file, s, clock(), cost_bp)
-        except (explore_spec.QuestionError, OSError) as exc:
+        except (explore_spec.QuestionError, discovery_records.RecordError, OSError) as exc:
             raise _fail(_scrubbed(f"explore: {exc}", s), 1) from None
         except StoreLockedError as exc:
             raise _fail(_scrubbed(f"store busy: {exc}", s), 1) from None
@@ -5943,7 +5944,8 @@ def make_app(
         _echo_scrubbed(explore_runner.format_log(settings()), settings())
 
     discovery_app = typer.Typer(
-        no_args_is_help=True, help="The discovery engine's scheduled jobs (#3784)."
+        no_args_is_help=True,
+        help="The discovery engine: records (findings; reads no store) and scheduled jobs (#3784).",
     )
     app.add_typer(discovery_app, name="discovery")
 
@@ -5976,6 +5978,61 @@ def make_app(
         if job not in discovery_nightly.JOBS:
             raise _fail(f"unknown heartbeat job {job!r}", 2)
         discovery_nightly.ping(settings(), job, ok=not fail)
+
+    @discovery_app.command("findings")
+    def discovery_findings() -> None:
+        """List every finding with its derived status; refuses if the chain is broken."""
+        s = settings()
+        try:
+            rows = discovery_records.verified_rows(discovery_records.findings_path(s.store.path))
+        except (discovery_records.RecordError, OSError) as exc:
+            raise _fail(_scrubbed(f"discovery: {exc}", s), 1) from None
+        _echo_scrubbed(discovery_records.format_findings(rows), s)
+
+    @discovery_app.command("record-campaign")
+    def discovery_record_campaign(
+        folder: Annotated[Path, typer.Argument(help="the campaign folder (has LOOKLOG.txt)")],
+        question_id: Annotated[str, typer.Option("--question-id")],
+        statement: Annotated[str, typer.Option("--statement", help="one aggregate sentence")],
+        kind: Annotated[str, typer.Option("--kind", help="effect, information_value or null")],
+        target: Annotated[str, typer.Option("--target", help="return, risk or business")],
+        window_start: Annotated[str, typer.Option("--window-start")],
+        window_end: Annotated[str, typer.Option("--window-end")],
+        n_events: Annotated[int, typer.Option("--n-events")],
+        n_independent: Annotated[int, typer.Option("--n-independent")],
+        looks_in_question: Annotated[int, typer.Option("--looks-in-question")],
+        looks_total: Annotated[int, typer.Option("--looks-total")],
+        effect: Annotated[float | None, typer.Option("--effect")] = None,
+        t: Annotated[float | None, typer.Option("--t")] = None,
+        era_sign: Annotated[
+            list[int] | None, typer.Option("--era-sign", help="+1, -1 or 0, once per era")
+        ] = None,
+        data_gap: Annotated[list[str] | None, typer.Option("--data-gap")] = None,
+    ) -> None:
+        """Enter an outside campaign's aggregates, its folder path and its LOOKLOG hash."""
+        s = settings()
+        try:
+            row = discovery_records.record_campaign(
+                discovery_records.findings_path(s.store.path),
+                known_at=clock(),
+                folder=folder,
+                question_id=question_id,
+                statement=statement,
+                kind=kind,
+                target=target,
+                window=(window_start, window_end),
+                effect=effect,
+                t=t,
+                n_events=n_events,
+                n_independent=n_independent,
+                era_signs=era_sign or [],
+                looks_in_question=looks_in_question,
+                looks_total=looks_total,
+                data_gaps=data_gap,
+            )
+        except (discovery_records.RecordError, OSError) as exc:
+            raise _fail(_scrubbed(f"discovery: {exc}", s), 1) from None
+        typer.echo(f"recorded {row['id']} ({kind}, {target}) from {folder}")
 
     research_app = typer.Typer(
         no_args_is_help=True, help="Research labeling under ADR 0013 (run by the owner)."
