@@ -228,9 +228,11 @@ def format_result(
         "questions finds some by chance.",
         f"  - {costs}; it applies to events and comparison alike, so the difference is "
         "unchanged by it.",
-        "  - Names are classified and mapped to filers as of the read limit, not each event "
-        "date; events with no next bar are dropped and a name whose bars stop keeps its "
-        "last close (no delisting return).",
+        "  - Names are mapped to filers as of the read limit, not each event date; a "
+        "common-only universe is classified as of each event's close. Events with no next "
+        "bar are dropped. A delisted name's exit is valued by the delisting policy "
+        "(affected events are counted above); a name whose bars stop with no delisting "
+        "record keeps its last close.",
         f"  - Prior explore runs on record: {prior_runs}; this is run {prior_runs + 1}. "
         "Count them when you weigh a result.",
         "  - Entry next open, exit close after the horizon; events whose window passes the "

@@ -6,7 +6,13 @@ Rules (stated once, they are the caveats the output prints):
   oracle family aside), so nothing known at or after that boundary is read. With neither
   the run is refused (#3784).
 * Entry is the next session's open after the event day; exit is the close `h` sessions
-  after the event day (a name whose bars stop keeps its last close).
+  after the event day.
+* `common_only` classifies each name as of its event's close (the revision known by then,
+  never a later one); a name with none known is not common and is counted.
+* A name whose bars stop inside the window and whose listing is delisted exits at its
+  last close times the delisting value (`backtest.delisting_value`, version
+  `explore.delisting_failure_return`); a name whose bars stop with no delisting record
+  keeps its last close, and both are counted.
 * An event whose exit would fall after the last readable session is dropped, not
   truncated, so no outcome mixes full and partial windows.
 """
@@ -15,15 +21,23 @@ from __future__ import annotations
 
 import json
 import math
+from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 
 import duckdb
 import polars as pl
 
+from tradepartner.backtest.delisting_value import (
+    delisting_exit_factor,
+    delisting_exit_valuation,
+    ended_listings,
+    merger_exit_frame,
+)
 from tradepartner.calendar import all_sessions, last_completed_session, session_close
 from tradepartner.config import Settings
+from tradepartner.config_backtest import DELISTING_POLICIES
 from tradepartner.explore import stats
 from tradepartner.explore.conditions import CONDITIONS, Ctx
 from tradepartner.explore.spec import Condition, Question, QuestionError
@@ -32,10 +46,13 @@ from tradepartner.store.asof import (
     adjusted_prices_as_of,
     packaged_dividend_reviews,
     prices_as_of,
+    refuse_forked_chains,
     sec_form4_transactions_as_of,
     statement_facts_as_of,
 )
-from tradepartner.store.classify import classifications_as_of
+from tradepartner.store.classify import classification_revisions_as_of
+from tradepartner.store.delisting_reasons import delisting_reasons_as_of
+from tradepartner.store.delistings import listing_ends_as_of
 from tradepartner.store.master import securities_as_of
 
 BLOCK_MIN = 21  # sessions in a month
@@ -66,6 +83,12 @@ class Row:
     block: int = 21
     # same-date mean difference inside each configured era (None: no dates there)
     era_diffs: tuple[float | None, ...] = ()
+    # events of this horizon that exit after a delisted name's last bar (valued by the policy)
+    delisted: int = 0
+    # events dropped from a common-only universe for want of a classification known by then
+    unclassified: int = 0
+    # events that exit after the last bar of a name with no delisting record (last close kept)
+    stopped_no_record: int = 0
 
 
 @dataclass(frozen=True)
@@ -145,8 +168,20 @@ def _cut(limit: date | None, now: datetime) -> date:
     return min(before[-1], last)
 
 
-def _outcome(p: pl.DataFrame, max_si: int, h: int, kind: str, spy_id: str | None) -> pl.DataFrame:
-    """`rid, y` for the rows whose whole window `si+1 .. si+h` is readable."""
+def _outcome(
+    p: pl.DataFrame,
+    max_si: int,
+    h: int,
+    kind: str,
+    spy_id: str | None,
+    stops: pl.DataFrame,
+) -> pl.DataFrame:
+    """`rid, y, dl, nr` for the rows whose whole window `si+1 .. si+h` is readable.
+
+    `stops` (`security_id, last_si, ended, factor`) holds the names whose bars stop before
+    the last readable session. A row that exits after its name's last bar is `dl` when
+    the listing is delisted (its exit is the last close times `factor`, the delisting
+    value) and `nr` when nothing says it delisted (the last close, unchanged)."""
     if kind == "vol_change":
         lr = (pl.col("close") / pl.col("close").shift(1)).log().over("security_id")
         d = p.with_columns(lr.alias("lr")).with_columns(
@@ -157,7 +192,12 @@ def _outcome(p: pl.DataFrame, max_si: int, h: int, kind: str, spy_id: str | None
             pl.col("si").shift(-h).over("security_id").alias("sih"),
         )
         d = d.filter((pl.col("sih") == pl.col("si") + h) & (pl.col("sih") <= max_si))
-        return d.select("rid", ((pl.col("fv") - pl.col("pv")) * math.sqrt(252)).alias("y"))
+        return d.select(
+            "rid",
+            ((pl.col("fv") - pl.col("pv")) * math.sqrt(252)).alias("y"),
+            pl.lit(False).alias("dl"),
+            pl.lit(False).alias("nr"),
+        )
     bars = p.select("security_id", "si", "open", "close").sort("si")
     e = (
         p.select("rid", "security_id", "si")
@@ -176,14 +216,125 @@ def _outcome(p: pl.DataFrame, max_si: int, h: int, kind: str, spy_id: str | None
             strategy="backward",
             check_sortedness=False,
         )
-        .with_columns((pl.col("xclose") / pl.col("eopen") - 1).alias("r"))
+        .join(stops, on="security_id", how="left")
+        .with_columns(
+            (pl.col("xsi") > pl.col("last_si")).fill_null(False).alias("past"),
+        )
+        .with_columns(
+            (pl.col("past") & pl.col("ended").fill_null(False)).alias("dl"),
+            (pl.col("past") & ~pl.col("ended").fill_null(False)).alias("nr"),
+        )
+        .with_columns(
+            (
+                pl.col("xclose")
+                * pl.when(pl.col("dl")).then(pl.col("factor")).otherwise(1.0)
+                / pl.col("eopen")
+                - 1
+            ).alias("r")
+        )
     )
     if kind == "excess_spy":
         if spy_id is None:
             raise QuestionError("excess over SPY needs the SPY benchmark in the store")
         spy = e.filter(pl.col("security_id") == spy_id).select("si", pl.col("r").alias("rspy"))
         e = e.join(spy, on="si").with_columns((pl.col("r") - pl.col("rspy")).alias("r"))
-    return e.select("rid", pl.col("r").alias("y"))
+    return e.select("rid", pl.col("r").alias("y"), "dl", "nr")
+
+
+@dataclass(frozen=True)
+class _StopReads:
+    """What valuing delisting exits needs, read from the store at the cut (before it is
+    released): the names whose bars stop early and, for those with an ended listing, the
+    listing, reason rows and merger rows."""
+
+    stopped: pl.DataFrame  # security_id, last_si, last_session, last_rclose
+    ended: dict[str, dict[str, object]]
+    reasons: dict[str, list[dict[str, object]]]
+    mergers: dict[str, list[dict[str, object]]]
+
+
+def _read_stops(
+    conn: duckdb.DuckDBPyConnection,
+    settings: Settings,
+    t: datetime,
+    cut: date,
+    p: pl.DataFrame,
+    max_si: int,
+) -> _StopReads:
+    """The names whose last bar is before `max_si`, with delisting facts known at `t`."""
+    stopped = (
+        p.sort("security_id", "si")
+        .group_by("security_id")
+        .agg(
+            pl.col("si").last().alias("last_si"),
+            pl.col("session").last().alias("last_session"),
+            pl.col("rclose").last().alias("last_rclose"),
+        )
+        .filter(pl.col("last_si") < max_si)
+    )
+    ids = stopped["security_id"].to_list()
+    if not ids:
+        return _StopReads(stopped, {}, {}, {})
+    ends = listing_ends_as_of(conn, t, settings, ids)
+    ended = ended_listings(ends, cut)
+    wanted = sorted(ended)
+    reasons: dict[str, list[dict[str, object]]] = defaultdict(list)
+    mergers: dict[str, list[dict[str, object]]] = defaultdict(list)
+    if wanted and settings.explore.delisting_failure_return != "none":
+        for row in delisting_reasons_as_of(conn, t, wanted).iter_rows(named=True):
+            reasons[str(row["security_id"])].append(row)
+        frame = merger_exit_frame(
+            conn, t, wanted, lambda at, sids: refuse_forked_chains(conn, at, sids)
+        )
+        for row in frame.iter_rows(named=True):
+            mergers[str(row["security_id"])].append(row)
+    return _StopReads(stopped, ended, dict(reasons), dict(mergers))
+
+
+def _value_stops(
+    reads: _StopReads, settings: Settings, event_ids: set[str]
+) -> tuple[pl.DataFrame, dict[str, int]]:
+    """`_outcome`'s `stops` frame and the policy's counts. Only a name that has an event
+    is valued, so a delisting outside the map of an unrelated name refuses nothing."""
+    policy = settings.explore.delisting_failure_return
+    terms = DELISTING_POLICIES[policy]
+    counts: dict[str, int] = defaultdict(int)
+    rows: list[dict[str, object]] = []
+    for r in reads.stopped.iter_rows(named=True):
+        sid = str(r["security_id"])
+        listing = reads.ended.get(sid)
+        factor = 1.0
+        if listing is not None and policy != "none" and sid in event_ids:
+            final = listing.get("end_session")
+            try:
+                valuation = delisting_exit_valuation(
+                    sid,
+                    listing,
+                    reads.reasons.get(sid, ()),
+                    reads.mergers.get(sid, ()),
+                    final if isinstance(final, date) else None,
+                    terms,
+                    policy,
+                    counts,
+                )
+            except ValueError as err:
+                raise QuestionError(str(err)) from err
+            factor = delisting_exit_factor(valuation, float(r["last_rclose"]))
+        rows.append(
+            {
+                "security_id": sid,
+                "last_si": r["last_si"],
+                "ended": listing is not None,
+                "factor": factor,
+            }
+        )
+    schema = {
+        "security_id": pl.Utf8,
+        "last_si": pl.Int32,
+        "ended": pl.Boolean,
+        "factor": pl.Float64,
+    }
+    return pl.DataFrame(rows, schema=schema), dict(counts)
 
 
 def _flags(ctx: Ctx, conds: tuple[Condition, ...]) -> tuple[pl.Series, pl.Series]:
@@ -276,10 +427,8 @@ def run_question(
     ciks = secs.select("security_id", "cik").drop_nulls()
     f4 = sec_form4_transactions_as_of(conn, t, settings=settings) if "f4" in needs else None
     facts = statement_facts_as_of(conn, t) if "facts" in needs else None
-    common_ids: list[str] | None = None
-    if q.universe.common_only:
-        common = classifications_as_of(conn, t).filter(pl.col("security_type") == "common")
-        common_ids = common["security_id"].to_list()
+    revisions = classification_revisions_as_of(conn, t) if q.universe.common_only else None
+    stop_reads = _read_stops(conn, settings, t, cut, p, max_si)
     if release is not None:
         release()
     ctx = Ctx(p, cal, spy_id, ciks, f4, facts)
@@ -297,20 +446,24 @@ def run_question(
     u = q.universe
     elig = (pl.col("rclose") >= u.min_price) & (pl.col("dv20") >= u.min_median_dollar_volume)
     elig = elig & ~pl.col("security_id").is_in(bench)
-    if common_ids is not None:
-        elig = elig & pl.col("security_id").is_in(common_ids)
     d = p.with_columns(ev.alias("ev"), cmp_.alias("cmp")).filter(
         elig & (pl.col("ev") | pl.col("cmp"))
     )
+    if u.end is not None:
+        d = d.filter(pl.col("session") <= u.end)
+    unclassified = d.clear().select("rid")
+    if revisions is not None:
+        # each row's type is the revision known by ITS event close, never a later one
+        d, unclassified = _classified_as_of_event(d, revisions)
     if q.comparison_kind == "same_date_fail":
         days = d.filter(pl.col("ev"))["si"].unique()
         d = d.filter(pl.col("ev") | pl.col("si").is_in(days.to_list()))
-    if u.end is not None:
-        d = d.filter(pl.col("session") <= u.end)
 
+    event_ids = set(d.filter(pl.col("ev"))["security_id"].unique().to_list())
+    stops, counts = _value_stops(stop_reads, settings, event_ids)
     rows: list[Row] = []
     for h in q.horizons:
-        y = _outcome(p, max_si, h, q.outcome, spy_id)
+        y = _outcome(p, max_si, h, q.outcome, spy_id, stops)
         if cost_bp and q.outcome != "vol_change":
             y = y.with_columns(pl.col("y") - cost_bp / 1e4)  # round trip, every row alike
         dh = d.join(y, on="rid").drop_nulls("y")
@@ -324,7 +477,15 @@ def run_question(
         if q.outcome == "excess_comparison":
             m = dh.filter(pl.col("cmp")).group_by("si").agg(pl.col("y").mean().alias("m"))
             dh = dh.join(m, on="si").with_columns((pl.col("y") - pl.col("m")).alias("y"))
-        rows.append(_row(dh, h, q.comparison_kind is not None, settings.explore.eras))
+        row = _row(dh, h, q.comparison_kind is not None, settings.explore.eras)
+        ev_h = dh.filter(pl.col("ev"))
+        row = replace(
+            row,
+            delisted=int(ev_h["dl"].sum()),
+            stopped_no_record=int(ev_h["nr"].sum()),
+            unclassified=unclassified.join(y.drop_nulls("y"), on="rid").height,
+        )
+        rows.append(row)
     notes = []
     notes.append(f"{edge[1]} {edge[0]} sets the limit; reads stop at the close of {cut}")
     notes.append(
@@ -333,6 +494,14 @@ def run_question(
         "in every earlier flag. The store stamps bulk-loaded history with its load time, so a "
         "per-event-day read is not available here."
     )
+    notes += _exit_notes(rows, settings.explore.delisting_failure_return, counts)
+    if revisions is not None:
+        notes.append(
+            "events with no classification known at the event close are not common stock and "
+            "are dropped from this universe (no classification known at the event: "
+            + ", ".join(f"h{r.horizon} {r.unclassified}" for r in rows)
+            + ")"
+        )
     return Result(
         q.name,
         q.outcome,
@@ -342,6 +511,45 @@ def run_question(
         (p["session"].min(), cut),  # type: ignore[arg-type]
         notes,
     )
+
+
+def _classified_as_of_event(
+    d: pl.DataFrame, revisions: pl.DataFrame
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """`d` kept to the rows whose name was `common` by the close of the row's own session
+    (the latest classification revision with `known_at` at or before it), and the `rid`s
+    of the event rows with no revision known by then at all."""
+    rev = revisions.select(
+        "security_id",
+        pl.col("security_type").alias("stype"),
+        pl.col("known_at").dt.convert_time_zone("UTC").dt.cast_time_unit("us").alias("rev_at"),
+    ).sort("rev_at")
+    left = d.with_columns(pl.col("cl").dt.cast_time_unit("us")).sort("cl")
+    typed = left.join_asof(
+        rev, left_on="cl", right_on="rev_at", by="security_id", check_sortedness=False
+    )
+    unknown = typed.filter(pl.col("ev") & pl.col("stype").is_null()).select("rid")
+    common = typed.filter(pl.col("stype") == "common").drop("stype", "rev_at")
+    return common, unknown
+
+
+def _exit_notes(rows: list[Row], policy: str, counts: dict[str, int]) -> list[str]:
+    """The delisting-exit lines of a result: how many events were affected."""
+    per = ", ".join(
+        f"h{r.horizon} delisted {r.delisted} / bars stop with no delisting record "
+        f"{r.stopped_no_record}"
+        for r in rows
+    )
+    out = [
+        f"events exiting after their name's last bar ({per}): a delisted name exits at its "
+        f"last close times the delisting value (policy {policy}); a name whose bars stop "
+        "with no delisting record keeps its last close"
+    ]
+    if counts:
+        out.append(
+            "delisting valuation: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
+        )
+    return out
 
 
 def _row(
