@@ -515,6 +515,7 @@ from tradepartner.cli_record import _configured_secrets, scrub_text
 from tradepartner.close_gap import close_gaps
 from tradepartner.config import Cadence, Settings, clean_message, get_settings
 from tradepartner.corpus import departure_fetch
+from tradepartner.dashboard import desk_data as picks_desk
 from tradepartner.diskfloor import ingest_floor_refusal, low_disk_warning
 from tradepartner.execution import (
     book_stats,
@@ -7364,6 +7365,21 @@ def make_app(
             picks_commands.report_picks(settings=settings, clock=clock, out=typer.echo)
         except PicksRefused as err:
             raise picks_refusal(err) from None
+
+    @picks_app.command("summary")
+    def picks_summary(
+        book: Annotated[
+            list[str] | None, typer.Option("--book", help="a book id; default every book")
+        ] = None,
+    ) -> None:
+        """Print each book's headline line and numbers, as the Desk page shows them."""
+        s = settings()
+        views: list[picks_desk.BookView] = []
+        if Path(s.store.path).exists():
+            with open_read_only(s) as conn:
+                views = picks_desk.build_desk(conn, s, clock(), book)
+        for line in picks_desk.summary_lines(views):
+            typer.echo(line)
 
     @picks_app.command("pack")
     def picks_pack(
