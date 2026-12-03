@@ -20,7 +20,7 @@ import hashlib
 import json
 import math
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 from tradepartner.explore.passrule import PromotionRule, check_promotion
@@ -28,6 +28,7 @@ from tradepartner.picks.record import RecordError, _digest, _rows
 
 __all__ = [
     "FINDINGS",
+    "LookAlreadyRecorded",
     "RecordError",
     "append_finding",
     "append_status",
@@ -49,6 +50,10 @@ _OUTCOME_TARGET = {
     "excess_comparison": "return",
     "vol_change": "risk",
 }
+
+
+class LookAlreadyRecorded(RecordError):
+    """A look already has its finding (another run wrote it first)."""
 
 
 def findings_path(store_path: str | Path) -> Path:
@@ -108,6 +113,10 @@ def _append(
             if check is not None:
                 check(rows)
             prev = str(rows[-1]["hash"]) if rows else ""
+            if fh.tell() > 0:  # a final row that lost its newline must not fuse with ours
+                fh.seek(fh.tell() - 1)
+                if fh.read(1) != "\n":
+                    fh.write("\n")
             if body.get("row") == "finding":
                 body = {**body, "id": f"f-{sum(1 for r in rows if r['row'] == 'finding') + 1}"}
             row = {**body, "prev": prev, "hash": _digest(prev, body)}
@@ -136,7 +145,7 @@ def append_finding(path: Path, row: dict[str, object]) -> dict[str, object]:
         done = {str(i) for r in rows if r["row"] == "finding" for i in r["look_ids"]}  # type: ignore[attr-defined]
         again = [i for i in row["look_ids"] if i in done]  # type: ignore[attr-defined]
         if again:
-            raise RecordError(f"look {again[0]} already has a finding")
+            raise LookAlreadyRecorded(f"look {again[0]} already has a finding")
 
     return _append(path, {"row": "finding", **_clean(row)}, one_per_look)  # type: ignore[dict-item]
 
@@ -286,6 +295,29 @@ def finding_from_look(
     return row
 
 
+def _check_campaign(
+    window: tuple[str, str],
+    n_events: int,
+    n_independent: int,
+    era_signs: list[int],
+    looks_in_question: int,
+    looks_total: int,
+) -> None:
+    """Refuse an entry whose counts, window or era signs cannot be real."""
+    if n_events < 0 or n_independent < 0 or n_independent > n_events:
+        raise RecordError("events and independent events must be >= 0, independent <= events")
+    if looks_in_question < 0 or looks_total < looks_in_question:
+        raise RecordError("looks in the question must be >= 0 and no more than the looks total")
+    try:
+        start, end = (date.fromisoformat(w) for w in window)
+    except ValueError:
+        raise RecordError(f"window must be two YYYY-MM-DD dates, got {window}") from None
+    if start > end:
+        raise RecordError(f"window starts after it ends: {window}")
+    if any(e not in (-1, 0, 1) for e in era_signs):
+        raise RecordError("each era sign is -1, 0 or +1")
+
+
 def record_campaign(
     path: Path,
     *,
@@ -310,6 +342,8 @@ def record_campaign(
     The LOOKLOG is read from `folder/LOOKLOG.txt` and hashed by code; a folder without one is
     refused. Nothing but these aggregates is stored.
     """
+    _check_campaign(window, n_events, n_independent, era_signs, looks_in_question, looks_total)
+    folder = folder.resolve()
     log = folder / "LOOKLOG.txt"
     if not log.is_file():
         raise RecordError(f"no LOOKLOG.txt in {folder}")
