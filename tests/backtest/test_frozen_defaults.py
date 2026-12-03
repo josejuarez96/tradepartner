@@ -611,8 +611,15 @@ def test_momentum_and_combined_fingerprints_still_ignore_each_other_s_sections(
 # Today's readers of a `HypothesisRecord`'s `.params` outside `frozen.frozen_values` and
 # `load_frozen`. T97, T98, T100 and T111 each remove their files from this list.
 PARAMS_READERS_ALLOWLIST: set[str] = set()
-#: `.params` attributes that are not a `HypothesisRecord` (a plan-read bundle's `Settings`).
-NOT_A_RECORD = {"execution/planning.py"}
+#: `.params` attributes that are not a `HypothesisRecord` (a plan-read bundle's `Settings`;
+#: the explore command's own question and condition objects, which register nothing).
+NOT_A_RECORD = {
+    "execution/planning.py",
+    "explore/conditions.py",
+    "explore/engine.py",
+    "explore/log.py",
+    "explore/spec.py",
+}
 
 
 def test_no_module_reads_record_params_outside_the_accessor() -> None:

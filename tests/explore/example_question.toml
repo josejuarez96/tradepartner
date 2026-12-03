@@ -1,0 +1,24 @@
+# tradepartner explore run tests/explore/example_question.toml
+name = "stocks below their 200-day average while SPY is above its own"
+
+[universe]
+min_price = 5
+min_median_dollar_volume = 1_000_000
+common_only = true
+
+[[event]]
+condition = "price_vs_sma"
+n = 200
+side = "below"
+
+[[event]]
+condition = "spy_vs_sma"
+n = 200
+side = "above"
+
+[comparison]
+kind = "all_other"   # or "same_date_fail"
+
+[outcome]
+kind = "excess_spy"  # forward_return | excess_spy | excess_comparison | vol_change
+horizons = [20, 60]
