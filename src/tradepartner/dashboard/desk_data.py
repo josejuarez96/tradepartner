@@ -19,19 +19,16 @@ from pathlib import Path
 
 import duckdb
 
-from tradepartner.calendar import next_session, previous_session
 from tradepartner.config import Settings
 from tradepartner.picks import record
-from tradepartner.picks.commands import eligible, load_series, picks_dir
-from tradepartner.picks.pack import Holding, holdings
-from tradepartner.picks.rules import PickList, PicksConfig
+from tradepartner.picks.commands import picks_dir, prepare_scoring
+from tradepartner.picks.pack import Holding
+from tradepartner.picks.rules import PickList, PicksConfig, Refused, effective_targets
 from tradepartner.picks.score import (
-    Market,
     Rebalance,
     Scored,
     beta,
     daily_returns,
-    draw_paths,
     max_drawdown,
     percentile,
     simulate,
@@ -134,8 +131,12 @@ def source_ages(conn: duckdb.DuckDBPyConnection, now: datetime) -> tuple[SourceA
     return tuple(out)
 
 
-def _holding_rows(held: Sequence[Holding], latest: PickList) -> tuple[HoldingRow, ...]:
-    weight = {p.ticker: p.weight for p in latest.picks}
+def _holding_rows(
+    held: Sequence[Holding], entered: Sequence[PickList], max_hold: int | None
+) -> tuple[HoldingRow, ...]:
+    """Weights come from the last list already entered (under the book's hold limit), never
+    from a list stored for the next open."""
+    weight = effective_targets(entered, max_hold)[-1] if entered else {}
     return tuple(
         HoldingRow(h.ticker, weight.get(h.ticker, 0.0), h.entry_date, h.ret, h.reason) for h in held
     )
@@ -149,35 +150,20 @@ def _view(
     lists: list[PickList],
     now: datetime,
 ) -> BookView | None:
+    """Score one book as `picks report` does (`cfg` is selected to the book): its hold limit
+    and cost, names resolved as of their first session, point-in-time control universes and
+    borrow limits all come from `prepare_scoring`."""
     from tradepartner.picks import pack_cmd  # holdings on the report's adjusted basis
 
-    plan = [
-        Rebalance(next_session(x.list_date), {p.ticker: p.weight for p in x.picks}) for x in lists
-    ]
-    names = {t for rb in plan for t in rb.weights} | set(cfg.benchmarks)
-    market = load_series(conn, sorted(names), plan[0].session, now)
-    days = sorted({d for v in market.closes.values() for d in v if d >= plan[0].session})
-    if not days:
+    try:
+        sc = prepare_scoring(conn, cfg, lists, now)
+    except Refused:
         return None
-    universes = (
-        {rb.session: eligible(conn, previous_session(rb.session), now, cfg) for rb in plan}
-        if cfg.control_draws
-        else {}
-    )
-    paths = draw_paths(plan, universes, cfg.control_draws, cfg.control_seed)
-    extra = sorted({t for p in paths for rb in p for t in rb.weights} - names)
-    if extra:
-        more = load_series(conn, extra, plan[0].session, now)
-        market = Market(
-            {**market.opens, **more.opens},
-            {**market.closes, **more.closes},
-            {**market.dividends, **more.dividends},
-            {**market.splits, **more.splits},
-            {**market.delisted, **more.delisted},
-        )
+    plan, market, days, paths = sc.plan, sc.market, sc.days, sc.paths
+    cost_bp = cfg.book_cost_bp
 
     def run(p: list[Rebalance]) -> Scored:
-        return simulate(p, market, days, cfg.start_cash, cfg.cost_bp)
+        return simulate(p, market, days, cfg.start_cash, cost_bp)
 
     book = run(plan)
     bench: dict[str, Scored | None] = {}
@@ -195,19 +181,11 @@ def _view(
     series: dict[str, list[tuple[date, float]]] = {
         book_id: [(d, book.equity[d] / cfg.start_cash * 100) for d in sorted(book.equity)]
     }
-    for name, sc in bench.items():
-        if sc is not None:
-            series[name] = [(d, sc.equity[d] / cfg.start_cash * 100) for d in sorted(sc.equity)]
-    if book_id == cfg.book_id:
-        held = pack_cmd._holdings(conn, settings, cfg, days[-1], now)
-    else:  # raw prices (not split-adjusted) until multi-book has its own adjusted reader
-        held = holdings(
-            [x for x in lists if x.list_date < days[-1]],
-            {x.list_date: next_session(x.list_date) for x in lists},
-            market.opens,
-            market.closes,
-            days[-1],
-        )
+    for name, bs in bench.items():
+        if bs is not None:
+            series[name] = [(d, bs.equity[d] / cfg.start_cash * 100) for d in sorted(bs.equity)]
+    held = pack_cmd._holdings(conn, settings, cfg, days[-1], now)
+    entered = [x for x in lists if x.list_date < days[-1]]
     buys, sells = _changes(lists)
     return BookView(
         book_id=book_id,
@@ -221,7 +199,7 @@ def _view(
         beats=beats,
         draws=len(finals),
         chart=series,
-        holdings=_holding_rows(held, lists[-1]),
+        holdings=_holding_rows(held, entered, cfg.profile.max_hold_sessions),
         buys=buys,
         sells=sells,
         latest_list=lists[-1].list_date,
@@ -237,8 +215,8 @@ def build_desk(
 ) -> list[BookView]:
     """The view of every book with stored lists (or only `books`), oldest id first.
     Empty when no list is stored yet; a book with no stored close yet is left out."""
-    cfg = PicksConfig()
-    found = discover_books(picks_dir(settings, cfg), cfg.book_id)
+    base = PicksConfig()
+    found = discover_books(picks_dir(settings, base), base.book_id)
     out: list[BookView] = []
     for book_id, directory in sorted(found.items()):
         if books is not None and book_id not in books:
@@ -246,10 +224,20 @@ def build_desk(
         lists = record.stored_lists(directory)
         if not lists:
             continue
-        view = _view(conn, settings, cfg, book_id, lists, now)
+        view = _view(conn, settings, _book_cfg(base, book_id), book_id, lists, now)
         if view is not None:
             out.append(view)
     return out
+
+
+def _book_cfg(base: PicksConfig, book_id: str) -> PicksConfig:
+    """The config selected to the book whose records folder `book_id` names (the default
+    book's own folder when `book_id` is its account token; an unknown folder uses the default
+    book's rules)."""
+    for name, prof in base.books.items():
+        if book_id in (prof.account, prof.subdir):
+            return base.select(name)
+    return base
 
 
 def pct(value: float | None, signed: bool = True) -> str:

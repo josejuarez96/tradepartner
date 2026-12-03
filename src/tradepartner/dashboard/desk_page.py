@@ -55,8 +55,11 @@ def _cached(
     _settings: Settings,
     fingerprint: tuple[object, ...],
     hour: str,
+    _now: datetime,
 ) -> list[desk_data.BookView]:
-    return desk_data.build_desk(_conn, _settings, datetime.fromisoformat(hour))
+    """`hour` and `fingerprint` key the cache; the read time itself (`_now`, unhashed) is the
+    cutoff for stored facts, so a bar stored mid-hour shows once the store file changes."""
+    return desk_data.build_desk(_conn, _settings, _now)
 
 
 def _chart(view: desk_data.BookView, palette: theme.Palette) -> None:
@@ -127,6 +130,7 @@ def render(conn: duckdb.DuckDBPyConnection, settings: Settings | None = None) ->
         settings,
         _fingerprint(settings),
         now.replace(minute=0, second=0, microsecond=0).isoformat(),
+        now,
     )
     if not views:
         st.text("No pick lists yet. Nothing to score until the first list is stored.")
