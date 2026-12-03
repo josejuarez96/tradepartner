@@ -461,3 +461,44 @@ def test_a_row_with_an_unparseable_value_is_torn_and_reconcile_still_completes(
     reconcile.reconcile(broker, directory, "slow", NOW + timedelta(days=1), 0.01)  # no raise
     last = reconcile.last_result(directory, "slow")
     assert last is not None and "torn" in str(last["fills_store"])
+
+
+def test_an_unreadable_fills_store_is_reported_after_the_reconcile_result(
+    tmp_path: Path,
+) -> None:
+    from tradepartner.picks.guard_cmd import reconcile_book
+
+    s = Settings(_env_file=None, store={"path": str(tmp_path / "store.duckdb")})
+    directory, _ = _store_two_revisions(tmp_path)
+    (directory / reconcile.FILLS).unlink()
+    (directory / reconcile.FILLS).mkdir()  # exists but cannot be read as a file
+    assert "cannot be read" in reconcile.fills_file_problem(directory, "slow")  # no raise
+    lines: list[str] = []
+    broker = FakeBroker(
+        clock=lambda: NOW, price_of=lambda x: 50.0, paper=True,
+        assets=FakeBroker.active_assets("AAA"),
+    )  # fmt: skip
+    broker.submit(OrderRequest("o1", "AAA", Side.BUY, notional=1000.0))
+    reconcile_book(
+        "slow", settings=lambda: s, clock=lambda: NOW + timedelta(days=1),
+        broker=lambda *_a: broker, out=lines.append,
+    )  # fmt: skip
+    assert "reconciled, no breaks" in lines[0]
+    assert "ATTENTION fills store" in lines[1]
+
+
+def test_breaks_print_before_the_fills_store_note(tmp_path: Path) -> None:
+    from tradepartner.picks.guard_cmd import reconcile_book
+    from tradepartner.picks.rules import Refused
+
+    s = Settings(_env_file=None, store={"path": str(tmp_path / "store.duckdb")})
+    directory, _ = _store_two_revisions(tmp_path)
+    (directory / reconcile.FILLS).write_text('{"book": "slow", "cli')
+    empty = FakeBroker(clock=lambda: NOW, price_of=lambda x: 50.0, paper=True)  # order unknown
+    with pytest.raises(Refused) as err:
+        reconcile_book(
+            "slow", settings=lambda: s, clock=lambda: NOW + timedelta(days=1),
+            broker=lambda *_a: empty, out=lambda _l: None,
+        )  # fmt: skip
+    lines = err.value.lines
+    assert lines[0].startswith("BREAK") and "ATTENTION fills store" in lines[-1]

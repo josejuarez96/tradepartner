@@ -99,14 +99,14 @@ def reconcile_book(
     problem = reconcile.fills_file_problem(directory, book)
     note = [f"ATTENTION fills store: {problem}"] if problem else []
     if not breaks:
+        out(f"book {book}: reconciled, no breaks")
         for line in note:
             out(line)
-        out(f"book {book}: reconciled, no breaks")
         return
     raise Refused(
-        *note,
         *[f"BREAK {b.kind} {b.symbol}: {b.detail}" for b in breaks],
         f"book {book}: {len(breaks)} break(s); kill switch engaged",
+        *note,
     )
 
 

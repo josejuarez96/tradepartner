@@ -297,7 +297,14 @@ def _fill_rows(path: Path, book: str) -> tuple[list[dict[str, object]], str]:
         return [], ""
     rows: list[dict[str, object]] = []
     bad = 0
-    for ln in path.read_text(encoding="utf-8").splitlines():
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as err:
+        return [], (
+            f"{path.name} cannot be read ({err.__class__.__name__}); no fill is appended to "
+            f"it until you inspect {path}"
+        )
+    for ln in text.splitlines():
         if not ln:
             continue
         try:
