@@ -13,7 +13,7 @@ import math
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from decimal import ROUND_DOWN, Decimal
 
 from pydantic import Field
@@ -85,6 +85,7 @@ class PickList:
     picks: tuple[Pick, ...]
     model: str = ""
     prompt_version: str = ""
+    known_at: datetime | None = None
 
 
 def parse_pick_file(text: str) -> PickList:
@@ -152,6 +153,8 @@ def validate(
             out.append(f"{p.ticker}: unknown ticker")
         elif not f.asset.tradable or f.asset.status != "active":
             out.append(f"{p.ticker}: not tradable at the broker")
+        elif not f.asset.fractionable:
+            out.append(f"{p.ticker}: not fractionable (the book buys by notional)")
         if f is None or f.close is None or f.close_session is None:
             out.append(f"{p.ticker}: no price")
             continue
