@@ -1850,23 +1850,49 @@ def test_a_records_folder_cannot_leave_the_picks_folder() -> None:
 
 
 def test_picks_run_refuses_missing_paper_keys_in_one_line_naming_the_variables(
-    settings: Settings, tmp_path: Path
+    tmp_path: Path,
 ) -> None:
     """A pick book with no paper key pair prints one refusal line naming the two variables
-    to set, never a value, instead of a raw `AlpacaPaperCredentialsError` traceback (#3843)."""
+    to set, never a value, instead of a raw `AlpacaPaperCredentialsError` traceback (#3843).
+    The real `build_broker` path is used: it refuses before any client is built."""
     from typer.testing import CliRunner
 
     from tradepartner import cli
     from tradepartner.adapters.alpaca_trading_raw import AlpacaPaperCredentialsError
+    from tradepartner.execution.brokers import build_broker
 
-    def no_keys(s: Settings, clock: object, book_id: str) -> FakeBroker:
-        raise AlpacaPaperCredentialsError(f"book {book_id!r} has no paper key pair")
-
+    settings = Settings(_env_file=None, store={"path": str(tmp_path / "s.duckdb")})
     f = tmp_path / "list.txt"
     f.write_text(listing("AAA,0.05,x"))
-    app = cli.make_app(settings=lambda: settings, clock=lambda: NOW, broker=no_keys)
+    app = cli.make_app(settings=lambda: settings, clock=lambda: NOW, broker=build_broker)
     res = CliRunner().invoke(app, ["picks", "run", "--file", str(f), "--book", "control"])
     assert res.exit_code == 1, res.output
     assert "ALPACA_PAPER_BOOKS__CONTROL__API_KEY" in res.output
     assert "ALPACA_PAPER_BOOKS__CONTROL__API_SECRET" in res.output
+    assert "Traceback" not in res.output
     assert not isinstance(res.exception, AlpacaPaperCredentialsError)
+
+
+def test_picks_run_refusal_says_when_a_paper_pair_is_shared(tmp_path: Path) -> None:
+    """A book whose paper key repeats another pair's is refused with that cause (and the
+    variable names), never told to set variables that are already set, never a value (#3843)."""
+    from typer.testing import CliRunner
+
+    from tradepartner import cli
+    from tradepartner.execution.brokers import build_broker
+
+    key, secret = "PKSHARED3843KEYABCD", "SKSHARED3843SECRETABCD"  # gitleaks:allow
+    settings = Settings(
+        _env_file=None,
+        store={"path": str(tmp_path / "s.duckdb")},
+        alpaca_paper_api_key=key,
+        alpaca_paper_api_secret=secret,
+        alpaca_paper_books={"control": {"api_key": key, "api_secret": secret}},
+    )
+    f = tmp_path / "list.txt"
+    f.write_text(listing("AAA,0.05,x"))
+    app = cli.make_app(settings=lambda: settings, clock=lambda: NOW, broker=build_broker)
+    res = CliRunner().invoke(app, ["picks", "run", "--file", str(f), "--book", "control"])
+    assert res.exit_code == 1, res.output
+    assert "repeat a value" in res.output and "ALPACA_PAPER_API_KEY" in res.output
+    assert key not in res.output and secret not in res.output

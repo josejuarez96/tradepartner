@@ -19,7 +19,7 @@ from tradepartner.adapters.broker import (
     UnknownOrderError,
 )
 from tradepartner.calendar import next_session, previous_session, session_close, session_open
-from tradepartner.config import RiskConfig, Settings, paper_key_variable_names
+from tradepartner.config import RiskConfig, Settings
 from tradepartner.discovery import screens
 from tradepartner.execution.lock import LockHeld, run_lock
 from tradepartner.execution.wrapper import SuppliedOrderError, submit_supplied_orders
@@ -182,13 +182,10 @@ def run_picks(
         with run_lock(s, cfg.book_id):
             try:
                 b = broker(s, clock, cfg.book_id)
-            except AlpacaPaperCredentialsError:
-                # one refusal line naming the variables, never a value (the error names no value)
-                key, secret = paper_key_variable_names(cfg.book_id)
-                raise Refused(
-                    f"refused: book {cfg.book!r} has no paper key pair: set {key} and {secret} "
-                    "in .env (see .env.example); nothing submitted"
-                ) from None
+            except AlpacaPaperCredentialsError as err:
+                # the error names variables only, never a value (alpaca_trading_raw's contract):
+                # its own text says which case it is (missing pair, token, shared pair) (#3843)
+                raise Refused(f"refused: {err}; nothing submitted") from None
             try:
                 if _gate(s, directory, cfg, b, clock(), dry_run, out):
                     return
