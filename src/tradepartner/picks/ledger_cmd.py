@@ -313,6 +313,11 @@ def predict_from_stored(
                 run_id=f"stored-{cfg.book}-{lst.list_date}", orders={}, aged=aged,
             )  # fmt: skip
         if not bad:
+            # a list already recorded under other terms (its own horizon, or an older default)
+            # has a different id: match on what was claimed, never record a list twice
+            have = {(p.asof, p.ticker, p.source) for p in lg.predictions(directory)}
+            dropped = {r.id for r in rows if (r.asof, r.ticker, r.source) in have}
+            rows = [r for r in rows if r.id not in dropped and r.control_for not in dropped]
             bad = _append_rows(
                 directory, rows, lcfg, at, skip_existing=True, require_probability=False
             )

@@ -918,3 +918,20 @@ def test_predict_needs_exactly_one_of_file_and_from_stored(
     assert r.exit_code == 1 and "exactly one" in r.output
     r = CliRunner().invoke(_app(settings), ["picks", "predict", "--book", "fast", "--from-stored"])
     assert r.exit_code == 1 and "no stored lists" in r.output  # reported, not a crash
+
+
+def test_from_stored_skips_a_list_already_recorded_under_other_terms(
+    settings: Settings, tmp_path: Path
+) -> None:
+    _store(settings, SECTOR)
+    at = datetime(2026, 12, 4, 22, 30, tzinfo=UTC)
+    _store_lists(tmp_path, "fast", [("2026-12-04", at)])
+    own = PLAIN.replace("model: m1", "horizon: 3\nmodel: m1").replace(
+        "reason\nAAA,0.05,x", "reason,probability\nAAA,0.05,x,0.6"
+    )
+    assert _predict(settings, tmp_path, own, now=at, book="fast").exit_code == 0
+    r = CliRunner().invoke(
+        _app(settings, now=LATER), ["picks", "predict", "--book", "fast", "--from-stored"]
+    )
+    assert r.exit_code == 0, r.output
+    assert [p.horizon for p in lg.predictions(_fast_dir(tmp_path))] == [3]
