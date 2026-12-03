@@ -516,6 +516,7 @@ from tradepartner.close_gap import close_gaps
 from tradepartner.config import Cadence, Settings, clean_message, get_settings
 from tradepartner.corpus import departure_fetch
 from tradepartner.dashboard import desk_data as picks_desk
+from tradepartner.discovery import nightly as discovery_nightly
 from tradepartner.diskfloor import ingest_floor_refusal, low_disk_warning
 from tradepartner.execution import (
     book_stats,
@@ -5940,6 +5941,36 @@ def make_app(
     def explore_log() -> None:
         """Print the exploration log with its count."""
         _echo_scrubbed(explore_runner.format_log(settings()), settings())
+
+    discovery_app = typer.Typer(
+        no_args_is_help=True, help="The discovery engine's scheduled jobs (#3784)."
+    )
+    app.add_typer(discovery_app, name="discovery")
+
+    @discovery_app.command("nightly")
+    def discovery_nightly_cmd() -> None:
+        """Resolve ledgers, read guards, back up the JSONL records; one failing step alerts and
+        the rest still run. Exit 1 if any step failed."""
+        s = settings()
+        results = discovery_nightly.nightly(s, clock, typer.echo)
+        raise typer.Exit(0 if all(r.ok for r in results) else 1)
+
+    @discovery_app.command("status")
+    def discovery_status_cmd() -> None:
+        """One-line health: last nightly, each book's switch and reconcile, records backup."""
+        healthy, line = discovery_nightly.status_line(settings(), clock)
+        typer.echo(line)
+        raise typer.Exit(0 if healthy else 1)
+
+    @discovery_app.command("ping")
+    def discovery_ping_cmd(
+        job: Annotated[str, typer.Argument(help="discovery, desk or note")],
+        fail: Annotated[bool, typer.Option("--fail", help="ping the /fail URL")] = False,
+    ) -> None:
+        """Ping a job's off-Mac heartbeat (what the desk and note launchd jobs call)."""
+        if job not in discovery_nightly.JOBS:
+            raise _fail(f"unknown heartbeat job {job!r}", 2)
+        discovery_nightly.ping(settings(), job, ok=not fail)
 
     research_app = typer.Typer(
         no_args_is_help=True, help="Research labeling under ADR 0013 (run by the owner)."
