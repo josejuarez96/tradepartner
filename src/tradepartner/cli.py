@@ -5929,7 +5929,7 @@ def make_app(
             raise missing
         try:
             report = explore_runner.run_file(file, s, clock(), cost_bp)
-        except (explore_spec.QuestionError, OSError) as exc:
+        except (explore_spec.QuestionError, discovery_records.RecordError, OSError) as exc:
             raise _fail(_scrubbed(f"explore: {exc}", s), 1) from None
         except StoreLockedError as exc:
             raise _fail(_scrubbed(f"store busy: {exc}", s), 1) from None

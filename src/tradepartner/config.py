@@ -1300,6 +1300,8 @@ class ExploreConfig(_ClosedConfig):
     `pass_min_independent` (independent events per horizon) and a same sign in every
     era. `max_looks_per_question` bounds the plan rows under one `question_id` and
     `max_followups_per_question` those among them that carry `prompted_by`.
+    `explore log` calls a plan with no result `running` for `running_grace_minutes`
+    after its plan row, then `abandoned (no result)`.
     """
 
     fence_date: date | None = date(2024, 1, 1)
@@ -1314,6 +1316,7 @@ class ExploreConfig(_ClosedConfig):
     pass_min_independent: int = Field(default=100, ge=1)
     max_looks_per_question: int = Field(default=12, ge=1)
     max_followups_per_question: int = Field(default=5, ge=0)
+    running_grace_minutes: int = Field(default=60, ge=1)
 
     @model_validator(mode="after")
     def _eras_are_ordered(self) -> ExploreConfig:

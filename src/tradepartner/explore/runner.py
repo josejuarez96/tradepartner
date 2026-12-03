@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from tradepartner.config import Settings
@@ -80,8 +80,14 @@ def _backfill_findings(log: Path, settings: Settings) -> None:
             append_finding(path, finding_from_look(plans[str(res["look_id"])], res, rows))
 
 
-def format_log(settings: Settings) -> str:
-    """Every logged look, one line each, with a count (a plan with no result says so)."""
+def format_log(settings: Settings, now: datetime | None = None) -> str:
+    """Every logged look, one line each, with a count.
+
+    A plan with no result is `running` within `explore.running_grace_minutes` of its plan
+    row and `abandoned (no result)` after that.
+    """
+    now = now or datetime.now(UTC)
+    grace = timedelta(minutes=settings.explore.running_grace_minutes)
     entries = read_log(log_path(settings.store.path))
     results = {str(e["look_id"]): e for e in entries if e.get("kind") == "result"}
     plans = [e for e in entries if e.get("kind") == "plan"]
@@ -91,7 +97,12 @@ def format_log(settings: Settings) -> str:
         out.append(f"{e['at']}  {str(e['file_sha256'])[:10]}  {e['name']}  {_heads(e)}")
     for p in plans:
         r = results.get(str(p["look_id"]))
-        tail = "no result (the run raised)" if r is None else f"passed={r['passed']}  {_heads(r)}"
+        if r is not None:
+            tail = f"passed={r['passed']}  {_heads(r)}"
+        elif now - datetime.fromisoformat(str(p["at"])) <= grace:
+            tail = "running (no result yet)"
+        else:
+            tail = "abandoned (no result: the run raised or was stopped)"
         out.append(f"{p['at']}  {p['look_id']}  {p['question_id']}  {p['name']}  {tail}")
     return "\n".join(out)
 

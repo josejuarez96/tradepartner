@@ -141,8 +141,9 @@ def live_settings() -> Settings:
 
 
 def live_store_path(live: Settings | None = None) -> Path:
-    """The live store (`live_settings`' `store.path`), resolved under `PROJECT_ROOT`."""
-    path = Path((live or live_settings()).store.path)
+    """The live store (`live_settings`' `store.path`), with a leading `~` expanded
+    and a relative path resolved under `PROJECT_ROOT`."""
+    path = Path((live or live_settings()).store.path).expanduser()
     return (path if path.is_absolute() else PROJECT_ROOT / path).resolve()
 
 
@@ -159,10 +160,10 @@ def store_refusal(
     """None when the page reads the live store and no backup manifest sits
     beside it; otherwise one plain sentence saying why, with the desk command
     for `book`."""
-    page = Path(settings.store.path).resolve()
+    page = Path(settings.store.path).expanduser().resolve()
     try:
         live_path = live_store_path(live)
-    except (ValueError, OSError):  # the live config itself does not load
+    except (ValueError, OSError, RuntimeError):  # the live config does not load
         return _live_config_refusal(book)
     try:
         same = os.path.samefile(page, live_path)
@@ -243,7 +244,7 @@ def kill(settings: Settings, book: str, reason: str) -> KillResult:
         )
     dropped = (_STORE_PATH_VAR, _ENV_FILE_VAR, "STORE")
     env = {k: v for k, v in os.environ.items() if k.upper() not in dropped}
-    env[_STORE_PATH_VAR] = str(Path(settings.store.path).resolve())
+    env[_STORE_PATH_VAR] = str(Path(settings.store.path).expanduser().resolve())
     argv = [
         sys.executable,
         str(entry),
