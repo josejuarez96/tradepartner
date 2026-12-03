@@ -132,17 +132,40 @@ def _screens_step() -> str:
 
 
 def _guard_step(s: Settings, book: str) -> str:
+    """The book's switch and reconcile line; raises on a reconcile break or a torn fills
+    store (the latter needs a hand: it stops attribution's fills, so the nightly alerts)."""
+    torn = reconcile.fills_file_problem(picks_dir(s, PicksConfig().select(book)), book)
+    try:
+        line = _guard_line(s, book)
+    except RuntimeError as exc:
+        raise RuntimeError(f"{exc}; {book}: {torn}" if torn else str(exc)) from None
+    if torn:
+        raise RuntimeError(f"{line}; {book}: {torn}")
+    return line
+
+
+def _guard_line(s: Settings, book: str) -> str:
     cfg = PicksConfig().select(book)
     directory = picks_dir(s, cfg)
     state = guard.derive(guard.rows(directory, book), guard.GuardConfig())
     last = reconcile.last_result(directory, book)
     switch = guard.explain(state) if state.engaged else "switch open"
+    capped = guard.capped_symbols(guard.rows(directory, book))
+    note = (
+        f"ATTENTION liquidation skipped for {', '.join(capped)} (attempt cap; check by hand); "
+        if capped
+        else ""
+    )
     if last is None:
+        if capped:
+            raise RuntimeError(f"{book}: {note}{switch}, reconcile never")
         return f"{book}: {switch}, reconcile never"
     if not last["ok"]:
         raw = last["breaks"]
         n = len(raw) if isinstance(raw, list) else 0
-        raise RuntimeError(f"{book}: last reconcile {last['at']} has {n} break(s); {switch}")
+        raise RuntimeError(f"{book}: {note}last reconcile {last['at']} has {n} break(s); {switch}")
+    if capped:
+        raise RuntimeError(f"{book}: {note}{switch}, reconcile ok {last['at']}")
     return f"{book}: {switch}, reconcile ok {last['at']}"
 
 

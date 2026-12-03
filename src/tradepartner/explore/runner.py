@@ -8,6 +8,7 @@ from pathlib import Path
 
 from tradepartner.config import Settings
 from tradepartner.discovery.records import (
+    LookAlreadyRecorded,
     append_finding,
     finding_from_look,
     findings_path,
@@ -77,7 +78,10 @@ def _backfill_findings(log: Path, settings: Settings) -> None:
     plans = {str(r["look_id"]): r for r in rows if r.get("kind") == "plan"}
     for res in rows:
         if res.get("kind") == "result" and str(res["look_id"]) not in have:
-            append_finding(path, finding_from_look(plans[str(res["look_id"])], res, rows))
+            try:
+                append_finding(path, finding_from_look(plans[str(res["look_id"])], res, rows))
+            except LookAlreadyRecorded:
+                continue  # a run that overlapped this one wrote it first (checked under the lock)
 
 
 def format_log(settings: Settings, now: datetime | None = None) -> str:
