@@ -583,6 +583,7 @@ from tradepartner.ingest import (
 from tradepartner.netwait import wait_for_hosts
 from tradepartner.picks import commands as picks_commands
 from tradepartner.picks import guard_cmd as picks_guard_cmd
+from tradepartner.picks import ledger_cmd as picks_ledger
 from tradepartner.picks import pack_cmd as picks_pack_module
 from tradepartner.picks.rules import Refused as PicksRefused
 from tradepartner.repair import (
@@ -7608,6 +7609,61 @@ def make_app(
         """Score the stored lists from stored prices against SPY, QQQ and a random control."""
         try:
             picks_commands.report_picks(settings=settings, clock=clock, out=typer.echo, book=book)
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("predict")
+    def picks_predict(
+        file: Annotated[Path, typer.Option(help="the pick file, with horizon and comparison")],
+        book: Annotated[
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
+    ) -> None:
+        """Validate a pick file as dated predictions and append them to the book's ledger."""
+        try:
+            picks_ledger.predict_file(
+                file, settings=settings, clock=clock, out=typer.echo, book=book
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("correct")
+    def picks_correct(
+        file: Annotated[Path, typer.Option(help="a pick file with the one corrected row")],
+        id: Annotated[str, typer.Option(help="the prediction id to supersede")],
+        book: Annotated[
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
+    ) -> None:
+        """Append a corrected row that references the old one (both stay in the ledger)."""
+        try:
+            picks_ledger.correct_prediction(
+                file, id, settings=settings, clock=clock, out=typer.echo, book=book
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("resolve")
+    def picks_resolve(
+        book: Annotated[
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
+    ) -> None:
+        """Score every prediction whose horizon has ended and append its resolution."""
+        try:
+            picks_ledger.resolve_book(settings=settings, clock=clock, out=typer.echo, book=book)
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("ledger-report")
+    def picks_ledger_report(
+        book: Annotated[
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
+    ) -> None:
+        """Print the ledger's numbers by source and screen (no verdict)."""
+        try:
+            picks_ledger.report_book(settings=settings, clock=clock, out=typer.echo, book=book)
         except PicksRefused as err:
             raise picks_refusal(err) from None
 
