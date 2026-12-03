@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import statistics
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -67,19 +66,10 @@ def _fail(message: str) -> Refused:
 
 def _credentials_refusal(err: Exception) -> Refused:
     """One refusal line for a broker that could not be built for want of its paper key pair:
-    the variables the error itself names (never a value), no traceback. Matched by name, so
-    this module never imports the trading adapter (the execution boundary, ADR 0003)."""
-    names = sorted(set(_ENV_NAME.findall(str(err)))) or [
-        "ALPACA_PAPER_API_KEY",
-        "ALPACA_PAPER_API_SECRET",
-    ]
-    return Refused(
-        f"refused: no usable paper key pair: set {', '.join(names)} in .env (see .env.example); "
-        "nothing submitted"
-    )
-
-
-_ENV_NAME = re.compile(r"\bALPACA_[A-Z0-9_]+\b")
+    the adapter's own text (which names variables and the cause, never a value, by its
+    contract), with no traceback. `str(err)` needs no import, so this module never names
+    the trading adapter (the execution boundary, ADR 0003)."""
+    return Refused(f"refused: {err}; nothing submitted")
 
 
 def resolve_ids(conn: duckdb.DuckDBPyConnection, ticker: str, on: date, now: datetime) -> list[str]:

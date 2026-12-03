@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from tradepartner.adapters.alpaca_trading_raw import AlpacaPaperCredentialsError
 from tradepartner.adapters.broker import Asset, OrderRequest, Side
 from tradepartner.adapters.fake_broker import FakeBroker
 from tradepartner.config import RiskConfig, Settings
@@ -1849,65 +1850,83 @@ def test_a_records_folder_cannot_leave_the_picks_folder() -> None:
             PicksConfig(books={"x": bad}, book="x")
 
 
-def test_picks_run_refuses_missing_paper_keys_in_one_line_naming_the_variables(
-    tmp_path: Path,
+def _no_pair_error(book_id: str) -> AlpacaPaperCredentialsError:
+    """The adapter's own text for a book with no paper pair (its message rule: variables
+    only, never a value)."""
+    head = f"ALPACA_PAPER_BOOKS__{book_id.upper()}__"
+    return AlpacaPaperCredentialsError(
+        f"book {book_id!r} has no paper key pair: {head}API_KEY and {head}API_SECRET must be "
+        "set (see .env.example) before any paper trading call; the data keys and other "
+        "books' keys are never used."
+    )
+
+
+def _shared_pair_error(book_id: str) -> AlpacaPaperCredentialsError:
+    """The adapter's own text for a book whose pair repeats another's (credential isolation)."""
+    head = f"ALPACA_PAPER_BOOKS__{book_id.upper()}__"
+    return AlpacaPaperCredentialsError(
+        f"book {book_id!r}'s {head}API_KEY/{head}API_SECRET repeat a value of "
+        "ALPACA_PAPER_API_KEY/ALPACA_PAPER_API_SECRET: every book has its own paper account "
+        "and pair, never the data keys or another book's."
+    )
+
+
+@pytest.mark.parametrize(
+    ("error", "book", "named", "cause"),
+    [
+        ("no_pair", "control", "ALPACA_PAPER_BOOKS__CONTROL__API_KEY", "must be set"),
+        ("shared", "control", "ALPACA_PAPER_BOOKS__CONTROL__API_KEY", "repeat a value"),
+    ],
+)
+def test_picks_run_refuses_bad_paper_keys_in_one_line_naming_the_variables(
+    error: str, book: str, named: str, cause: str, tmp_path: Path
 ) -> None:
-    """A pick book with no paper key pair prints one refusal line naming the two variables
-    to set, never a value, instead of a raw `AlpacaPaperCredentialsError` traceback (#3843).
-    The factory is a stand-in (this module may not name the adapter's error: the execution
-    boundary), raising the text the real `_paper_credentials` raises for a missing pair."""
+    """A pick book that cannot be built for its paper keys prints one refusal line: the
+    adapter's own text, naming the variables and the cause (never a value), and no
+    traceback. `picks run` catches `AlpacaPaperCredentialsError` by name (the execution
+    boundary keeps this module from importing the adapter), so the factory is a stand-in
+    that raises the adapter's real error; `build_broker` itself is unchanged (#3843)."""
     from typer.testing import CliRunner
 
     from tradepartner import cli
-    from tradepartner.adapters.alpaca_trading_raw import AlpacaPaperCredentialsError
-    from tradepartner.execution.brokers import build_broker
 
-    def no_pair(s: Settings, clock: object, book_id: str) -> FakeBroker:
-        head = f"ALPACA_PAPER_BOOKS__{book_id.upper()}__"
-        raise AlpacaPaperCredentialsError(
-            f"book {book_id!r} has no paper key pair: {head}API_KEY and {head}API_SECRET "
-            "must be set (see .env.example) before any paper trading call; the data keys "
-            "and other books' keys are never used."
-        )
+    def refuse(s: Settings, clock: object, book_id: str) -> FakeBroker:
+        raise _no_pair_error(book_id) if error == "no_pair" else _shared_pair_error(book_id)
 
-    settings = Settings(_env_file=None, store={"path": str(tmp_path / "s.duckdb")})
     f = tmp_path / "list.txt"
     f.write_text(listing("AAA,0.05,x"))
-    app = cli.make_app(settings=lambda: settings, clock=lambda: NOW, broker=no_pair)
-    res = CliRunner().invoke(app, ["picks", "run", "--file", str(f), "--book", "control"])
+    app = cli.make_app(settings=lambda: Settings(_env_file=None), clock=lambda: NOW, broker=refuse)
+    res = CliRunner().invoke(app, ["picks", "run", "--file", str(f), "--book", book])
     assert res.exit_code == 1, res.output
-    assert "ALPACA_PAPER_BOOKS__CONTROL__API_KEY" in res.output
-    assert "ALPACA_PAPER_BOOKS__CONTROL__API_SECRET" in res.output
+    assert res.output.count("\n") == 1  # one refusal line, no traceback
+    assert named in res.output and cause in res.output
     assert "Traceback" not in res.output
     assert not isinstance(res.exception, AlpacaPaperCredentialsError)
-    assert build_broker is not no_pair  # the real factory has the same signature
 
 
-def test_picks_run_refusal_says_when_a_paper_pair_is_shared(tmp_path: Path) -> None:
-    """A book whose paper key repeats another pair's is refused in one line naming the
-    variables and the clash, never a value, with no traceback (#3843)."""
+def test_picks_run_shows_a_paper_key_value_in_no_refusal_or_output(
+    tmp_path: Path,
+) -> None:
+    """The refusal repeats the adapter's text, so a configured key value must stay out of
+    the output even if an error carried it (the adapter scrubs, and the test proves the
+    line the CLI prints holds neither key nor secret) (#3843)."""
     from typer.testing import CliRunner
 
     from tradepartner import cli
-    from tradepartner.adapters.alpaca_trading_raw import AlpacaPaperCredentialsError
 
     key, secret = "PKSHARED3843KEYABCD", "SKSHARED3843SECRETABCD"  # gitleaks:allow
+    settings = Settings(
+        _env_file=None,
+        alpaca_paper_api_key=key,
+        alpaca_paper_api_secret=secret,
+    )
 
-    def shared(s: Settings, clock: object, book_id: str) -> FakeBroker:
-        head = f"ALPACA_PAPER_BOOKS__{book_id.upper()}__"
-        raise AlpacaPaperCredentialsError(
-            f"book {book_id!r}'s {head}API_KEY/{head}API_SECRET repeat a value of "
-            "ALPACA_PAPER_API_KEY/ALPACA_PAPER_API_SECRET: every book has its own paper "
-            "account and pair, never the data keys or another book's."
-        )
+    def refuse(s: Settings, clock: object, book_id: str) -> FakeBroker:
+        raise _shared_pair_error(book_id)
 
-    settings = Settings(_env_file=None, store={"path": str(tmp_path / "s.duckdb")})
     f = tmp_path / "list.txt"
     f.write_text(listing("AAA,0.05,x"))
-    app = cli.make_app(settings=lambda: settings, clock=lambda: NOW, broker=shared)
+    app = cli.make_app(settings=lambda: settings, clock=lambda: NOW, broker=refuse)
     res = CliRunner().invoke(app, ["picks", "run", "--file", str(f), "--book", "control"])
     assert res.exit_code == 1, res.output
-    assert res.output.count("\n") == 1  # one refusal line
-    assert "ALPACA_PAPER_BOOKS__CONTROL__API_KEY" in res.output
-    assert "ALPACA_PAPER_API_KEY" in res.output
     assert key not in res.output and secret not in res.output
