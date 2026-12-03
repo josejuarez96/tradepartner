@@ -14,7 +14,7 @@ import os
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from decimal import ROUND_DOWN, Decimal
 from typing import Any, Literal
 
@@ -145,7 +145,10 @@ class PicksConfig(BaseSettings):
         accounts = [b.account for b in self.books.values()]
         if len(set(accounts)) != len(accounts):
             raise ValueError("two pick books may never share an account")
-        dirs = [b.subdir for b in self.books.values()]
+        # compare the folders the names point at: "", "." and "a/../" are the same place
+        dirs = [os.path.normpath(b.subdir or ".") for b in self.books.values()]
+        if any(os.path.isabs(d) or d == ".." or d.startswith("../") for d in dirs):
+            raise ValueError("a pick book's records folder must stay inside the picks folder")
         if len(set(dirs)) != len(dirs):
             raise ValueError("two pick books may never share a records folder")
         return self
@@ -216,6 +219,7 @@ class PickList:
     picks: tuple[Pick, ...]
     model: str = ""
     prompt_version: str = ""
+    known_at: datetime | None = None
 
 
 def parse_pick_file(text: str) -> PickList:
@@ -258,14 +262,25 @@ def validate(
     *,
     order_session: date,
     sectors: Mapping[str, str | None] | None = None,
+    aged: Iterable[str] = (),
+    positions: Mapping[str, float] | None = None,
 ) -> list[str]:
     """Every refusal, by name; an empty list means the list is acceptable. `order_session`
     is the session the orders go at: a close older than the list's own session is stale.
     The selected book's profile sets the limits: a negative weight is a short, allowed only
     where the profile allows it and only for a name the store's assets snapshot and the
     broker both mark shortable and easy to borrow. `sectors` maps a ticker to its sector
-    (None or absent: no sector data, so no sector cap on it)."""
+    (None or absent: no sector data, so no sector cap on it). A name in `aged` is closed
+    whatever the list says: it needs no borrow, and it is left out of the gross, net and
+    sector sums, which are limits on what the book will hold after the orders. So is a name
+    whose list weight is on the other side of a position in `positions` (it is only closed
+    this session). A short may not exceed `risk.max_short_weight`."""
     prof = cfg.profile
+    closing = frozenset(aged)
+    held = positions or {}
+    flipping = {t for t, q in held.items() if q != 0 and any(
+        p.ticker == t and (p.weight < 0) != (q < 0) for p in picks.picks
+    )}  # fmt: skip
     cap, gross_limit = weight_cap(cfg, risk), gross_cap(cfg, risk)
     tol = cfg.weight_tolerance
     out: list[str] = []
@@ -286,13 +301,16 @@ def validate(
         if short and not prof.allow_short:
             out.append(f"{p.ticker}: weight {p.weight} must be positive (long only)")
             continue
-        gross += abs(p.weight)
-        net += p.weight
         sector = (sectors or {}).get(p.ticker)
-        if sector is not None:
-            by_sector[sector] = by_sector.get(sector, 0.0) + abs(p.weight)
+        if p.ticker not in closing and p.ticker not in flipping:
+            gross += abs(p.weight)
+            net += p.weight
+            if sector is not None:
+                by_sector[sector] = by_sector.get(sector, 0.0) + abs(p.weight)
         if abs(p.weight) > cap:
             out.append(f"{p.ticker}: weight {p.weight} over cap {cap}")
+        if short and abs(p.weight) > risk.max_short_weight + tol:
+            out.append(f"{p.ticker}: short weight {p.weight} over max_short_weight")
         if not p.reason:
             out.append(f"{p.ticker}: no reason")
         f = facts.get(p.ticker)
@@ -300,11 +318,15 @@ def validate(
             out.append(f"{p.ticker}: unknown ticker")
         elif not f.asset.tradable or f.asset.status != "active":
             out.append(f"{p.ticker}: not tradable at the broker")
+        elif short and p.ticker in closing:
+            pass  # only ever covered: a borrow that has gone does not block the cover
         elif short:
             if f.shortable is not True:
                 out.append(f"{p.ticker}: not marked shortable and easy to borrow in the store")
             if not (f.asset.shortable and f.asset.easy_to_borrow):
                 out.append(f"{p.ticker}: not shortable and easy to borrow at the broker")
+        elif not f.asset.fractionable and not short:
+            out.append(f"{p.ticker}: not fractionable (the book buys by notional)")
         if f is None or f.close is None or f.close_session is None:
             out.append(f"{p.ticker}: no price")
             continue
@@ -504,6 +526,8 @@ def plan_orders(
         notional = float(Decimal(repr(delta)).quantize(Decimal("0.01"), rounding=ROUND_DOWN))
         spend += notional
         opens.append(order(Side.BUY, sym, PositionIntent.BUY_TO_OPEN, "buy", notional=notional))
+    if any(o.note == "short" for o in opens) and equity < risk.min_short_equity:
+        raise ValueError(f"equity {equity:.2f} under min_short_equity {risk.min_short_equity}")
     if spend > cash + proceeds:
         raise ValueError(f"buys {spend:.2f} exceed cash {cash:.2f} plus sells {proceeds:.2f}")
     orders = closes + opens

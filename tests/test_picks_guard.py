@@ -744,3 +744,14 @@ def test_concurrent_appends_keep_one_chain(tmp_path: Path) -> None:
     with ThreadPoolExecutor(8) as pool:
         list(pool.map(add, range(40)))
     assert len(guard.rows(tmp_path, "slow")) == 40
+
+
+def test_a_late_evening_fill_counts_splits_by_the_new_york_date() -> None:
+    from datetime import date
+
+    from tradepartner.picks.reconcile import _split_factor
+
+    # filled Wed 21:00 ET (Thu 02:00 UTC); the split goes ex Thu: the fill is before it
+    filled = datetime(2026, 12, 3, 2, tzinfo=UTC)
+    factor = _split_factor({"AAA": [(date(2026, 12, 3), 2.0)]}, "AAA", filled, date(2026, 12, 3))
+    assert factor == 2.0

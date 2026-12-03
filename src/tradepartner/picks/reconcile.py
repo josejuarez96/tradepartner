@@ -24,6 +24,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from tradepartner.adapters.broker import (
     Broker,
@@ -33,6 +34,8 @@ from tradepartner.adapters.broker import (
     Side,
     UnknownOrderError,
 )
+
+_NY = ZoneInfo("America/New_York")  # a split goes ex on a New York date
 
 SENT = "sent.jsonl"
 RESULTS = "reconcile.jsonl"
@@ -223,7 +226,7 @@ def _split_factor(
     if not splits or filled_at is None or on is None:
         return factor
     for ex, ratio in splits.get(symbol, ()):
-        if filled_at.astimezone(UTC).date() < ex <= on:
+        if filled_at.astimezone(_NY).date() < ex <= on:
             factor *= ratio
     return factor
 
@@ -255,7 +258,7 @@ def reconcile(
         {sym: p.quantity for sym, p in broker.positions().items()},
         tolerance,
         splits,
-        at.astimezone(UTC).date(),
+        at.astimezone(_NY).date(),
     )
     _append(
         directory / RESULTS,
