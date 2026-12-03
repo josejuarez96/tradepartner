@@ -142,7 +142,7 @@ def adapters(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
 
 
 def run(*args: str) -> Any:
-    return CliRunner().invoke(cli.make_app(), ["research", *args])
+    return CliRunner().invoke(cli.make_app(), ["analyst", *args])
 
 
 def log_lines(tmp_path: Path) -> list[dict[str, Any]]:
@@ -277,3 +277,13 @@ def test_package_reaches_no_broker_execution_store_or_paper_keys() -> None:
         assert "paper" not in source.lower().replace("research-paper", "")
         assert "get_secret_value" not in source
         assert "alpaca_api" not in source
+
+
+def test_lookups_are_not_in_the_research_group_that_holds_the_paid_label_command() -> None:
+    import typer
+
+    root = typer.main.get_command(cli.make_app())
+    research = set(root.commands["research"].commands)  # type: ignore[attr-defined]
+    analyst = set(root.commands["analyst"].commands)  # type: ignore[attr-defined]
+    assert analyst == {"filings", "filing", "search", "news", "quote", "series"}
+    assert not research & analyst

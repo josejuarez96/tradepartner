@@ -5908,6 +5908,12 @@ def make_app(
     )
     app.add_typer(research_app, name="research")
 
+    analyst_app = typer.Typer(
+        no_args_is_help=True,
+        help="Read-only primary-source lookups for an analyst agent (data keys only).",
+    )
+    app.add_typer(analyst_app, name="analyst")
+
     def _research_tool(
         command: str,
         args: dict[str, Any],
@@ -5943,7 +5949,7 @@ def make_app(
             raise _fail(out, 1)
         typer.echo(out)
 
-    @research_app.command("filings")
+    @analyst_app.command("filings")
     def research_filings(
         ticker: Annotated[str, typer.Option(help="ticker symbol")],
         form: Annotated[str, typer.Option(help="comma list of form types")] = "10-K,10-Q,8-K",
@@ -5960,7 +5966,7 @@ def make_app(
             lambda s: research_tools.filings(s, ticker, form, limit),
         )
 
-    @research_app.command("filing")
+    @analyst_app.command("filing")
     def research_filing(
         accession: Annotated[str, typer.Option(help="accession number, 0000320193-24-000123")],
         ticker: Annotated[
@@ -5980,7 +5986,7 @@ def make_app(
             lambda s: research_tools.filing(s, accession, ticker, section, max_chars),
         )
 
-    @research_app.command("search")
+    @analyst_app.command("search")
     def research_search(
         query: Annotated[str, typer.Option(help="words to find in filings")],
         ticker: Annotated[str | None, typer.Option(help="limit to one company")] = None,
@@ -5998,7 +6004,7 @@ def make_app(
             lambda s: research_tools.search(s, query, ticker, since, limit),
         )
 
-    @research_app.command("news")
+    @analyst_app.command("news")
     def research_news(
         ticker: Annotated[str, typer.Option(help="ticker symbol")],
         since: Annotated[str | None, typer.Option(help="earliest date, YYYY-MM-DD")] = None,
@@ -6015,7 +6021,7 @@ def make_app(
             lambda s: research_tools.news(s, ticker, since, limit),
         )
 
-    @research_app.command("quote")
+    @analyst_app.command("quote")
     def research_quote(
         ticker: Annotated[str, typer.Option(help="ticker symbol")],
         run_id: _ResearchRunOpt = None,
@@ -6026,7 +6032,7 @@ def make_app(
             "quote", {"ticker": ticker}, run_id, json_out, lambda s: research_tools.quote(s, ticker)
         )
 
-    @research_app.command("series")
+    @analyst_app.command("series")
     def research_series(
         series_id: Annotated[str, typer.Option("--id", help="FRED series id, e.g. DTB3")],
         since: Annotated[str | None, typer.Option(help="earliest date, YYYY-MM-DD")] = None,
