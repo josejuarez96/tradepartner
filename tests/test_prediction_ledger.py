@@ -887,7 +887,7 @@ def test_from_stored_backfills_known_at_the_store_time_and_is_idempotent(
     assert r.exit_code == 0, r.output
     p = lg.predictions(_fast_dir(tmp_path))[0]
     assert p.known_at == stored_at < datetime(2026, 12, 7, 14, 30, tzinfo=UTC)  # before the open
-    assert (p.horizon, p.comparison, p.traded) == (1, "SPY", True)
+    assert (p.horizon, p.comparison, p.traded) == (1, "SPY", False)  # no order was logged
     again = CliRunner().invoke(_app(settings, now=LATER), args)
     assert again.exit_code == 0, again.output
     assert len(lg.predictions(_fast_dir(tmp_path))) == 1
@@ -935,3 +935,128 @@ def test_from_stored_skips_a_list_already_recorded_under_other_terms(
     )
     assert r.exit_code == 0, r.output
     assert [p.horizon for p in lg.predictions(_fast_dir(tmp_path))] == [3]
+
+
+# ---- #3846 review decisions --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "edit", ['"prediction_horizon_sessions": 0', '"prediction_horizon_sessions": 61',
+             '"prediction_comparison": "QQQ"'],
+)  # fmt: skip
+def test_a_bad_prediction_term_in_picks_books_is_refused_at_config_load(
+    edit: str, monkeypatch: pytest.MonkeyPatch, settings: Settings, tmp_path: Path
+) -> None:
+    from pydantic import ValidationError
+
+    from tradepartner.picks.rules import PicksConfig
+
+    books = (
+        '{"fast": {"account": "main", "cadence": "daily", "max_names": 20, "max_lists": 130, '
+        f'"subdir": "fast", {edit}' + "}}"
+    )
+    monkeypatch.setenv("PICKS_BOOKS", books)
+    monkeypatch.setenv("PICKS_BOOK", "fast")
+    from tradepartner.picks.rules import PicksConfig as _P  # noqa: F401  (import before env)
+
+    with pytest.raises(ValidationError):
+        PicksConfig()
+    # a real run never starts: no guard row, so the kill switch is not engaged
+    r = _run_fast(settings, tmp_path, PLAIN, "--no-dry-run")
+    assert r.exit_code != 0
+    assert not (_fast_dir(tmp_path) / "guard.jsonl").exists()
+
+
+def test_a_file_using_ledger_fields_without_a_probability_is_a_plain_refusal(
+    settings: Settings, tmp_path: Path
+) -> None:
+    """It is refused before the list is stored or any order goes, and does not engage the
+    kill switch: nothing was sent, so nothing needs a human."""
+    from tradepartner.picks import guard
+
+    _store(settings, SECTOR)
+    text = PLAIN.replace("reason\nAAA,0.05,x", "reason,sell_condition\nAAA,0.05,x,gone")
+    r = _run_fast(settings, tmp_path, text, "--no-dry-run")
+    assert r.exit_code == 1 and "probability" in r.output, r.output
+    assert "kill switch engaged" not in r.output
+    assert not guard.derive(guard.rows(_fast_dir(tmp_path), "fast"), guard.GuardConfig()).engaged
+    assert not (_fast_dir(tmp_path) / "lists.jsonl").exists()
+    assert not (_fast_dir(tmp_path) / "predictions.jsonl").exists()
+
+
+def _sessions_to(end: date, n: int) -> list[date]:
+    from tradepartner.calendar import is_session
+
+    out, d = [], end
+    while len(out) < n:
+        if is_session(d):
+            out.append(d)
+        d -= timedelta(days=1)
+    return sorted(out)
+
+
+def _close_at(day: date) -> datetime:
+    return datetime(day.year, day.month, day.day, 22, 30, tzinfo=UTC)
+
+
+def _note_orders(tmp_path: Path, days: list[date], skip: set[date] = frozenset()) -> None:  # type: ignore[assignment]
+    from tradepartner.adapters.broker import OrderRequest, Side
+    from tradepartner.picks import reconcile
+
+    for d in days:
+        if d in skip:
+            continue
+        req = OrderRequest(
+            client_order_id=f"pick-fast-{d:%Y%m%d}-AAA-buy", symbol="AAA", side=Side.BUY, quantity=1
+        )
+        reconcile.note_sent(_fast_dir(tmp_path), "fast", req, _close_at(d))
+
+
+def test_from_stored_marks_traded_only_when_the_run_logged_an_order(
+    settings: Settings, tmp_path: Path
+) -> None:
+    _store(settings, SECTOR)
+    a, b = date(2026, 12, 3), date(2026, 12, 4)
+    _store_lists(tmp_path, "fast", [(a.isoformat(), _close_at(a)), (b.isoformat(), _close_at(b))])
+    _note_orders(tmp_path, [a, b], skip={b})
+    r = CliRunner().invoke(
+        _app(settings, now=LATER), ["picks", "predict", "--book", "fast", "--from-stored"]
+    )
+    assert r.exit_code == 0, r.output
+    got = {p.asof: (p.traded, p.order_ids) for p in lg.predictions(_fast_dir(tmp_path))}
+    assert got[a][0] and len(got[a][1]) == 1
+    assert got[b] == (False, ())  # listed, never shown to have been sent
+
+
+def test_from_stored_leaves_an_aged_out_name_untraded_and_a_1_session_horizon_resolves(
+    settings: Settings, tmp_path: Path
+) -> None:
+    _store(settings, SECTOR)
+    days = _sessions_to(date(2026, 12, 4), 7)
+    _store_lists(tmp_path, "fast", [(d.isoformat(), _close_at(d)) for d in days])
+    _note_orders(tmp_path, days)
+    cmd = ["picks", "predict", "--book", "fast", "--from-stored"]
+    assert CliRunner().invoke(_app(settings, now=LATER), cmd).exit_code == 0
+    rows = {p.asof: p for p in lg.predictions(_fast_dir(tmp_path))}
+    assert rows[days[0]].traded and not rows[days[-1]].traded  # held the limit by the last list
+    assert {p.horizon for p in rows.values()} == {1}
+    res = CliRunner().invoke(_app(settings, now=LATER), ["picks", "resolve", "--book", "fast"])
+    assert res.exit_code == 0 and "resolved" in res.output, res.output
+    done = lg.latest_resolution(lg.resolutions(_fast_dir(tmp_path)))
+    assert done and all(r["status"] == "resolved" for r in done.values()), done
+
+
+def test_from_stored_is_refused_while_the_run_lock_is_held(
+    settings: Settings, tmp_path: Path
+) -> None:
+    from tradepartner.execution.lock import run_lock
+    from tradepartner.picks.rules import PicksConfig
+
+    _store(settings, SECTOR)
+    _store_lists(tmp_path, "fast", [("2026-12-04", _close_at(ASOF))])
+    with run_lock(settings, PicksConfig().select("fast").book_id):
+        r = CliRunner().invoke(
+            _app(settings, now=LATER), ["picks", "predict", "--book", "fast", "--from-stored"]
+        )
+    assert r.exit_code == 1 and "refused" in r.output, r.output
+    assert not (_fast_dir(tmp_path) / lg.PREDICTIONS).exists()

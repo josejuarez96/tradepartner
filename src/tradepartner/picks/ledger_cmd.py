@@ -24,7 +24,7 @@ from tradepartner.picks.commands import (
     resolve_ids,
 )
 from tradepartner.picks.record import RecordError
-from tradepartner.picks.rules import PickList, PicksConfig, Refused, aged_out
+from tradepartner.picks.rules import LedgerRefused, PickList, PicksConfig, Refused, aged_out
 from tradepartner.picks.score import Market, Rebalance, simulate
 
 
@@ -69,12 +69,14 @@ def build_rows(
     run_id: str,
     orders: dict[str, list[str]] | None,
     aged: frozenset[str] = frozenset(),
+    require_orders: bool = False,
 ) -> tuple[list[lg.Prediction], list[str]]:
     """The predictions a pick file states, plus the lines refusing it. `orders` (ticker ->
     client order ids) means the file is being traded: a nonzero pick is `traded`, a missing
     horizon or comparison takes the book profile's default; with None (`picks predict`) both must be
     stated, per row or as a file-level line. A pick in `aged` is only closed by the hold limit,
-    so it is not a traded keep."""
+    so it is not a traded keep. With `require_orders` a pick is `traded` only when `orders`
+    holds an order id for it (a backfill, which cannot know a held keep)."""
     problems: list[str] = []
     out: list[lg.Prediction] = []
     pick_names = {p.ticker for p in picks.picks}
@@ -107,6 +109,8 @@ def build_rows(
             problems.append(f"{ticker}: comparison sector, but the store has no sector for it")
             return
         traded = orders is not None and weight != 0 and ticker not in aged
+        if require_orders and not (orders or {}).get(ticker):
+            traded = False
         out.append(
             lg.Prediction(
                 run_id=run_id,
@@ -293,6 +297,10 @@ def predict_from_stored(
         raise Refused("no stored lists for this book")
     if not Path(s.store.path).exists():
         raise Refused(f"no store at {s.store.path}")
+    from tradepartner.calendar import session_open
+    from tradepartner.picks.reconcile import sent_orders
+
+    sent = sent_orders(directory, cfg.book)
     problems: list[str] = []
     total = 0
     for i, lst in enumerate(lists):
@@ -307,10 +315,17 @@ def predict_from_stored(
         except ValueError as err:
             problems.append(f"{lst.list_date}: {err}")
             continue
+        # the orders the run logged between storing the list and the entry session's open
+        opens = session_open(next_session(lst.list_date))
+        orders: dict[str, list[str]] = {}
+        for o in sent:
+            if at <= o.at < opens:
+                orders.setdefault(o.symbol, []).append(o.client_order_id)
         with duckdb.connect(s.store.path, read_only=True) as conn:
             rows, bad = build_rows(
                 conn, lst, book=cfg.book, cfg=cfg, lcfg=lcfg, known_at=at,
-                run_id=f"stored-{cfg.book}-{lst.list_date}", orders={}, aged=aged,
+                run_id=f"stored-{cfg.book}-{lst.list_date}", orders=orders, aged=aged,
+                require_orders=True,
             )  # fmt: skip
         if not bad:
             # a list already recorded under other terms (its own horizon, or an older default)
@@ -361,7 +376,9 @@ def record_run(
             require_probability=uses_ledger_fields(picks),
         )
     if problems:
-        raise Refused(*[f"refused: {p}" for p in problems])
+        lines = [f"refused: {p}" for p in problems]
+        # the check before the list is stored is a plain refusal (nothing sent, no switch)
+        raise (Refused if write else LedgerRefused)(*lines)
     out(f"  ledger: {'recorded' if write else 'would record'} {len(rows)} predictions")
 
 

@@ -49,6 +49,11 @@ class Refused(Exception):
         self.lines = lines
 
 
+class LedgerRefused(Refused):
+    """The prediction ledger refuses the list. Raised before the list is stored or any order
+    goes, so it is a plain refusal: nothing was sent, and the kill switch stays as it was."""
+
+
 class BookProfile(BaseModel):
     """One pick book's rules. A book is one weekly or daily list of signed weights on one
     Alpaca paper account (`account` is the `ALPACA_PAPER_BOOKS__<TOKEN>__*` token, or `main`
@@ -168,6 +173,20 @@ class PicksConfig(BaseSettings):
             if old in os.environ:
                 raise Refused(f"{old} is no longer read: {new}")
         super().__init__(**kwargs)
+
+    @model_validator(mode="after")
+    def _prediction_terms_fit_the_ledger(self) -> PicksConfig:
+        """A horizon the ledger would refuse must fail at load, never in a real run."""
+        from tradepartner.picks.ledger import LedgerConfig
+
+        most = LedgerConfig().max_horizon_sessions
+        for name, prof in self.books.items():
+            if prof.prediction_horizon_sessions > most:
+                raise ValueError(
+                    f"book {name!r}: prediction_horizon_sessions {prof.prediction_horizon_sessions}"
+                    f" is above the ledger's most ({most})"
+                )
+        return self
 
     @model_validator(mode="after")
     def _books_are_separate(self) -> PicksConfig:
