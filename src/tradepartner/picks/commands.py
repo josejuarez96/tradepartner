@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import statistics
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -62,6 +63,20 @@ def picks_dir(s: Settings, cfg: PicksConfig) -> Path:
 
 def _fail(message: str) -> Refused:
     return Refused(message)
+
+
+@contextlib.contextmanager
+def _refusing_missing_paper_keys() -> Iterator[None]:
+    """Turn a broker build with no usable paper key pair into one refusal line: the adapter's
+    own text (variables and cause, never a value, by its contract), no traceback. The error
+    is matched by name because the execution boundary keeps this module from importing the
+    trading adapter (ADR 0003); that name is pinned in the test that drives `build_broker`."""
+    try:
+        yield
+    except Exception as err:
+        if type(err).__name__ != "AlpacaPaperCredentialsError":
+            raise
+        raise Refused(f"refused: {err}; nothing submitted") from None
 
 
 def resolve_ids(conn: duckdb.DuckDBPyConnection, ticker: str, on: date, now: datetime) -> list[str]:
@@ -179,7 +194,8 @@ def run_picks(
     directory = picks_dir(s, cfg)
     try:
         with run_lock(s, cfg.book_id):
-            b = broker(s, clock, cfg.book_id)
+            with _refusing_missing_paper_keys():
+                b = broker(s, clock, cfg.book_id)
             try:
                 if _gate(s, directory, cfg, b, clock(), dry_run, out):
                     return
