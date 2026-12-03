@@ -63,12 +63,14 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
     Every variable `Settings` reads is cleared, found from its fields, so a new
     key or a nested one such as `STORE__PATH` is covered without a list edit (#360).
+    `TRADEPARTNER_ENV_FILE` is kept: `tests/conftest.py` points it at a missing
+    file so a bare `Settings()` never reads the real `.env` (#3623).
     """
     fields = {name.upper() for name in Settings.model_fields}
     nested = tuple(f"{name}__" for name in fields)
     for key in list(os.environ):
         upper = key.upper()
-        if upper in fields or upper.startswith(nested) or upper == "TRADEPARTNER_ENV_FILE":
+        if upper in fields or upper.startswith(nested):
             monkeypatch.delenv(key)
 
 

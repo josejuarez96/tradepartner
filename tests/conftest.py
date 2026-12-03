@@ -37,6 +37,8 @@
   `.env` out of the test process (#3623): this module points
   `TRADEPARTNER_ENV_FILE` at a path that does not exist as soon as it is
   imported, and the fixture fails the run if a test leaks a change to it.
+  `REAL_ENV_FILE` is a tripwire: any pydantic-settings read of the project
+  `.env`, by any route, fails the test that asked for it.
 """
 
 from __future__ import annotations
@@ -56,6 +58,7 @@ from typing import Any
 import duckdb
 import pytest
 from _pytest.faulthandler import fault_handler_stderr_fd_key
+from pydantic_settings import DotEnvSettingsSource
 
 from tradepartner.adapters import edgar_raw
 from tradepartner.config import Settings
@@ -68,6 +71,37 @@ from tradepartner.store.db import configure_connection, utc_now
 # leak. Child processes inherit it through `os.environ`.
 NO_ENV_FILE = Path(__file__).resolve().parent / "no-such-dir" / "absent.env"
 os.environ["TRADEPARTNER_ENV_FILE"] = str(NO_ENV_FILE)
+
+# The project `.env` (`config._default_env_file`'s fallback). The override above stops the usual
+# route; this tripwire stops every other one: `book_actions.live_settings` names the file
+# explicitly, and a test can delete the override with a computed key. Every `.env` read in
+# pydantic-settings goes through `DotEnvSettingsSource._read_env_files`, so a test that even asks
+# for this path fails, whether or not the file exists (CI has none, the owner's laptop does).
+REAL_ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
+_read_env_files = DotEnvSettingsSource._read_env_files
+
+
+def _env_files_named(env_file: object) -> list[Path]:
+    if env_file is None:
+        return []
+    if isinstance(env_file, (str, os.PathLike)):
+        return [Path(env_file)]
+    return [Path(item) for item in env_file]  # type: ignore[attr-defined]
+
+
+def _guarded_read_env_files(self: DotEnvSettingsSource) -> Any:
+    for path in _env_files_named(self.env_file):
+        if path.expanduser().resolve() == REAL_ENV_FILE:
+            pytest.fail(
+                f"a test asked pydantic-settings to read the real {REAL_ENV_FILE} (#3623); "
+                "write a stand-in under tmp_path and point TRADEPARTNER_ENV_FILE or "
+                "book_actions.PROJECT_ROOT at it",
+                pytrace=True,
+            )
+    return _read_env_files(self)
+
+
+DotEnvSettingsSource._read_env_files = _guarded_read_env_files  # type: ignore[method-assign]
 
 _FIXTURES_UNIVERSE_DIR = Path(__file__).parent / "fixtures" / "universe"
 _FIXTURES_CHAINS_DIR = _FIXTURES_UNIVERSE_DIR / "chains"

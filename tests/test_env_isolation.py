@@ -14,10 +14,11 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import NO_ENV_FILE
+from conftest import NO_ENV_FILE, REAL_ENV_FILE
 
 from tradepartner import config
 from tradepartner.config import Settings, get_settings
+from tradepartner.dashboard import book_actions
 
 _PLANTED = "/planted/leak.duckdb"
 _TESTS_DIR = Path(__file__).resolve().parent
@@ -102,3 +103,44 @@ def test_no_test_removes_the_override() -> None:
         if any(removal in path.read_text(encoding="utf-8") for removal in _REMOVALS)
     }
     assert removers == _MAY_REMOVE_THE_OVERRIDE
+
+
+def test_the_tripwire_names_the_project_env_file() -> None:
+    assert Path(config.__file__).resolve().parents[2] / ".env" == REAL_ENV_FILE
+
+
+def test_a_settings_with_the_override_removed_hits_the_tripwire(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A computed key, as `_clean_env` in test_config.py once did, slips past the text scan below.
+    monkeypatch.delenv(_VARIABLE)
+    with pytest.raises(pytest.fail.Exception, match="#3623"):
+        Settings()
+
+
+def test_an_explicit_env_file_naming_the_project_env_hits_the_tripwire() -> None:
+    with pytest.raises(pytest.fail.Exception, match="#3623"):
+        Settings(_env_file=REAL_ENV_FILE)
+
+
+def test_the_dashboard_live_settings_hits_the_tripwire_unless_its_root_is_patched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `live_settings` names `PROJECT_ROOT / ".env"` itself and ignores the override.
+    with pytest.raises(pytest.fail.Exception, match="#3623"):
+        book_actions.live_settings()
+    (tmp_path / ".env").write_text(f"STORE__PATH={_PLANTED}\n")
+    monkeypatch.setattr(book_actions, "PROJECT_ROOT", tmp_path)
+    assert book_actions.live_settings().store.path == _PLANTED
+
+
+def test_the_tripwire_is_not_swallowed_by_except_exception() -> None:
+    caught = False
+    try:
+        try:
+            Settings(_env_file=REAL_ENV_FILE)
+        except Exception:  # what a broad handler in the code under test would do
+            caught = True
+    except pytest.fail.Exception:
+        pass
+    assert not caught

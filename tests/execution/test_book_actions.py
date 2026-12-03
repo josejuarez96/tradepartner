@@ -149,7 +149,6 @@ def test_a_home_named_page_store_is_expanded_so_the_kill_passes(
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr(book_actions, "PROJECT_ROOT", home)
     monkeypatch.delenv("STORE__PATH", raising=False)
-    monkeypatch.delenv("TRADEPARTNER_ENV_FILE", raising=False)
     (home / ".env").write_text("STORE__PATH=~/data/live.duckdb\n")
     named = Settings(_env_file=None, store={"path": "~/data/live.duckdb"})
     assert book_actions.live_store_path(named) == store
