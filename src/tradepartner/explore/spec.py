@@ -62,14 +62,15 @@ class Question:
         """
         import hashlib
 
-        p = self.params()
-        for key in ("event", "comparison_conditions"):  # AND sets: order is not a new look
-            p[key] = sorted(p[key], key=lambda c: json.dumps(c, sort_keys=True))
+        p = _canonical({**self.params(), "cost_bp": cost_bp or None})  # 0bp is no cost
+        for key in (
+            "event",
+            "comparison_conditions",
+        ):  # AND sets: order and repeats are no new look
+            seen = {json.dumps(c, sort_keys=True) for c in p[key]}
+            p[key] = sorted(seen)
         p["horizons"] = sorted(set(p["horizons"]))
-        body = json.dumps(
-            _canonical({**p, "cost_bp": cost_bp or None}),  # 0bp is no cost
-            sort_keys=True,
-        )
+        body = json.dumps(p, sort_keys=True)
         return hashlib.sha256(body.encode()).hexdigest()
 
     def require_registration(self) -> None:

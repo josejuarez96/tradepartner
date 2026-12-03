@@ -849,3 +849,11 @@ def test_log_tells_a_running_look_from_an_abandoned_one(tmp_path: Path) -> None:
     )
     assert "running (no result yet)" in format_log(s, NOW + timedelta(minutes=59))
     assert "abandoned (no result" in format_log(s, NOW + timedelta(minutes=61))
+
+
+def test_fingerprint_canonicalises_before_ordering_and_drops_repeated_conditions() -> None:
+    ret = '[[event]]\ncondition = "return"\nn = 1\nthreshold = {}\nside = "below"\n'
+    a = parse_question(_q(ret.format("-1") + ret.format("-1.5"), ALL_OTHER))
+    b = parse_question(_q(ret.format("-1.5") + ret.format("-1.0"), ALL_OTHER))
+    c = parse_question(_q(ret.format("-1") + ret.format("-1.0") + ret.format("-1.5"), ALL_OTHER))
+    assert a.fingerprint(None) == b.fingerprint(None) == c.fingerprint(None)
