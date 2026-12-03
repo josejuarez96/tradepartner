@@ -32,6 +32,7 @@ from tradepartner.calendar import is_session, last_session_of_week, next_session
 from tradepartner.config import RiskConfig
 from tradepartner.execution.risk import round_down
 
+_TICKER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9./-]{0,11}$")
 _DATE_LINE = re.compile(r"^list_date:\s*(\d{4}-\d{2}-\d{2})\s*$")
 _META_LINE = re.compile(
     r"^(model|prompt_version|screen|screen_version|candidates|cuts|horizon|comparison):\s*(.*?)\s*$"
@@ -276,6 +277,8 @@ def parse_pick_file(text: str) -> PickList:
             raise ValueError(
                 f"pick {n} ({row[0]}): horizon or probability is not a number"
             ) from None
+        if not _TICKER.match(row[0].strip()):
+            raise ValueError(f"pick {n}: {row[0].strip()[:20]!r} is not a ticker")
         picks.append(
             Pick(
                 canonical_symbol(row[0].strip()),
@@ -295,7 +298,11 @@ def parse_pick_file(text: str) -> PickList:
         raise ValueError("`horizon:` must be a whole number of sessions") from None
 
     def names(key: str) -> tuple[str, ...]:
-        return tuple(canonical_symbol(t) for t in re.split(r"[,\s]+", meta.get(key, "")) if t)
+        found = [t for t in re.split(r"[,\s]+", meta.get(key, "")) if t]
+        for t in found:
+            if not _TICKER.match(t):
+                raise ValueError(f"`{key}:` holds {t[:20]!r}, which is not a ticker")
+        return tuple(canonical_symbol(t) for t in found)
 
     return PickList(
         date.fromisoformat(m.group(1)),

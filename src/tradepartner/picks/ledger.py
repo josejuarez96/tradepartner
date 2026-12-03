@@ -170,7 +170,14 @@ def from_body(row: Mapping[str, object]) -> Prediction:
 def read_chain(path: Path) -> list[dict[str, object]]:
     """Every row of a chained file in order, bodies only, after checking the chain."""
     prev, out = "", []
-    for row in _rows(path):
+    try:
+        rows = _rows(path)
+    except ValueError:
+        raise RecordError(
+            f"{path.name} has a line that is not valid JSON (a half-written append?). It is not "
+            "repaired automatically: inspect the last line and restore or truncate it by hand"
+        ) from None
+    for row in rows:
         body = {k: v for k, v in row.items() if k not in _CHAIN_KEYS}
         if row.get("prev") != prev or row.get("hash") != _digest(prev, body):
             raise RecordError(f"{path.name} does not verify (edited or reordered)")
@@ -379,8 +386,9 @@ def paired_difference(
     a: Sequence[Scored], b: Sequence[Scored]
 ) -> tuple[float | None, float | None, int, int, int]:
     """Mean excess of `a` minus `b` over the same (screen, entry date) cells: a date's value
-    is the mean over its cells of (mean a - mean b); the SE is the spread of those date values
-    over their count. Returns (difference, se, dates, a rows used, b rows used)."""
+    is the mean over its cells of (mean a - mean b); the SE clusters those date values in
+    blocks one horizon wide (as `cluster_labels` does). Returns (difference, se, dates,
+    a rows used, b rows used)."""
     cells_a: dict[tuple[str, date], list[float]] = defaultdict(list)
     cells_b: dict[tuple[str, date], list[float]] = defaultdict(list)
     for r in a:
@@ -393,14 +401,14 @@ def paired_difference(
         by_date[key[1]].append(
             sum(cells_a[key]) / len(cells_a[key]) - sum(cells_b[key]) / len(cells_b[key])
         )
-    days = [sum(v) / len(v) for v in by_date.values()]
+    dates = sorted(by_date)
+    days = [sum(by_date[d]) / len(by_date[d]) for d in dates]
     if not days:
         return None, None, 0, 0, 0
     diff = sum(days) / len(days)
-    se = None
-    if len(days) > 1:
-        var = sum((d - diff) ** 2 for d in days) / (len(days) - 1)
-        se = math.sqrt(var / len(days))
+    # dates closer than the longest horizon share bars: one cluster per horizon-wide block
+    block = max((r.pred.horizon for r in [*a, *b]), default=1) * 7 // 5 + 1
+    se = clustered_se(days, [d.toordinal() // block for d in dates])
     return (
         diff,
         se,

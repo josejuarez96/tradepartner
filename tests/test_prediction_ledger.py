@@ -655,3 +655,31 @@ def test_a_correction_is_a_new_row_both_stay_and_reports_use_the_latest(
         _app(settings), ["picks", "correct", "--file", str(other), "--id", rows[1].id]
     )
     assert r.exit_code == 1 and "keeps the old row's date and ticker" in r.output
+
+
+def test_a_half_written_ledger_line_is_a_refusal_not_a_crash(
+    settings: Settings, tmp_path: Path
+) -> None:
+    _store(settings, SECTOR)
+    path = _dir(tmp_path) / lg.PREDICTIONS
+    path.parent.mkdir(parents=True)
+    path.write_text('{"id": "abc", "run')
+    r = _predict(settings, tmp_path, FILE)
+    assert r.exit_code == 1 and "not valid JSON" in r.output and "by hand" in r.output
+
+
+def test_control_characters_in_tickers_are_refused_at_parse() -> None:
+    bad = HEAD + "candidates: AAA, B\x1b[31mB\nticker,weight,reason,probability\nAAA,0.05,x,0.6\n"
+    with pytest.raises(ValueError, match="not a ticker"):
+        parse_pick_file(bad)
+    with pytest.raises(ValueError, match="not a ticker"):
+        parse_pick_file(HEAD + "ticker,weight,reason\n\x1b[2JAAA,0.05,x\n")
+
+
+def test_paired_se_clusters_dates_in_horizon_blocks() -> None:
+    mk = lambda src, d, x: lg.Scored(_pred(source=src, asof=d, horizon=5), x)  # noqa: E731
+    days = [date(2026, 12, 7), date(2026, 12, 8), date(2026, 12, 9)]  # one 8-day block
+    a = [mk("analyst", d, 0.1) for d in days]
+    b = [mk("screen", d, 0.0) for d in days]
+    diff, se, dates, _, _ = lg.paired_difference(a, b)
+    assert diff == pytest.approx(0.1) and dates == 3 and se is None  # one cluster: no SE

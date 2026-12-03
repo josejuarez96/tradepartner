@@ -488,7 +488,7 @@ def _report_book(
     out(
         "se rule: rows are one cluster when their entry dates fall in the same block one horizon "
         "wide, or they name the same ticker with entry dates less than a block apart (any source, "
-        "any horizon); dates = clusters"
+        "any horizon); dates = clusters. paired differences cluster their dates in the same blocks"
     )
     out("by source")
     for src in lg.SOURCES:
