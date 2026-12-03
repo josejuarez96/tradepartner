@@ -121,6 +121,7 @@ QUANT_AUDITOR = "quant-auditor"
 SAFETY_REVIEWER = "safety-reviewer"
 QUANT_PREFIXES = (
     "src/tradepartner/picks/",
+    "src/tradepartner/discovery/",
     "src/tradepartner/store/",
     "src/tradepartner/adapters/prices",
     "src/tradepartner/adapters/filings",
@@ -167,6 +168,7 @@ QUANT_PREFIXES = (
 )
 SAFETY_PREFIXES = (
     "src/tradepartner/picks/",
+    "src/tradepartner/discovery/",
     "src/tradepartner/adapters/broker",
     "src/tradepartner/adapters/fake_broker",
     "src/tradepartner/adapters/alpaca_raw",
