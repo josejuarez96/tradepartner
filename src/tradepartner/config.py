@@ -1321,6 +1321,9 @@ class ExploreConfig(_ClosedConfig):
     (`config_backtest.DELISTING_POLICIES`) valuing an exit after a name's last bar: a
     confirmed failure takes the version's shock for its exchange, a merger its
     consideration, anything else the last close (`none` is the last close throughout).
+    `frame_insider_sessions` is how many sessions of Form 4 filings an event frame counts
+    back from each event's close and `frame_drop_fraction` the fall (from the entry open)
+    that sets an event frame's `drop_h*` flag (#3784 PR 8).
     """
 
     fence_date: date | None = date(2024, 1, 1)
@@ -1339,6 +1342,8 @@ class ExploreConfig(_ClosedConfig):
     running_grace_minutes: int = Field(default=60, ge=1)
     late_bar_grace_sessions: int = Field(default=5, ge=0)
     delisting_failure_return: DelistingFailureReturn = "failure_v1"
+    frame_insider_sessions: int = Field(default=63, ge=1, le=504)
+    frame_drop_fraction: float = Field(default=0.20, gt=0, lt=1)
 
     @model_validator(mode="before")
     @classmethod

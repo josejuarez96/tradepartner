@@ -429,6 +429,41 @@ class _ExitValues:
         return out
 
 
+def valued_outcome(
+    d: pl.DataFrame,
+    p: pl.DataFrame,
+    max_si: int,
+    h: int,
+    kind: str,
+    spy_id: str | None,
+    stops: pl.DataFrame,
+    values: _ExitValues,
+    settings: Settings,
+) -> pl.DataFrame:
+    """`_outcome` with delisted exits valued: the rows of `d` whose retained window crosses
+    their delisted name's last bar take the delisting value (`values`, everything known by
+    the read limit); only the names those rows need are valued, so nothing else can refuse."""
+    y = _outcome(p, max_si, h, kind, spy_id, stops)
+    if settings.explore.delisting_failure_return != "none" and kind != "vol_change":
+        used = (
+            d.select("rid")
+            .join(y.drop_nulls("y").filter(pl.col("dl")), on="rid")
+            .join(p.select("rid", "security_id"), on="rid")
+            .select("security_id")
+            .unique()
+        )
+        if used.height:
+            fac = pl.DataFrame(
+                [
+                    {"security_id": sid, "factor": values.factor(sid)}
+                    for sid in sorted(used["security_id"].to_list())
+                ],
+                schema={"security_id": pl.Utf8, "factor": pl.Float64},
+            )
+            y = _outcome(p, max_si, h, kind, spy_id, stops, fac)
+    return y
+
+
 def _flags(ctx: Ctx, conds: tuple[Condition, ...]) -> tuple[pl.Series, pl.Series]:
     """(all true, all known) for an AND of conditions, one value per panel row."""
     hit = pl.Series([True] * ctx.p.height)
@@ -641,6 +676,8 @@ def load(
     cut: date,
     release: Callable[[], None] | None = None,
     outcomes: bool = False,
+    extra_needs: frozenset[str] = frozenset(),
+    revise_classes: bool = False,
 ) -> Loaded:
     """Read the panel and the extra tables `q` needs, as of `t`, sessions up to `cut`.
 
@@ -648,8 +685,10 @@ def load(
     event study) a common-only universe is read as classification revisions, to classify
     each event as of its own close, and the delisting reads that value exits after a last
     bar are taken; without it (a screen on one date) `common_ids` are the types known
-    at `t`."""
-    needs = q.needs()
+    at `t`. `extra_needs` adds tables (`f4`, `facts`) beyond the conditions' own, and
+    `revise_classes` reads the classification revisions even for a universe that is not
+    common-only (an event frame carries each event's industry as of its close)."""
+    needs = q.needs() | set(extra_needs)
     if "f4" in needs and not settings.events.sec_forms_read_enabled:
         raise QuestionError(
             "insider conditions need Form 4 rows, but `events.sec_forms_read_enabled` is "
@@ -694,7 +733,7 @@ def load(
     revisions: pl.DataFrame | None = None
     stop_reads: _StopReads | None = None
     if outcomes:
-        if q.universe.common_only:
+        if q.universe.common_only or revise_classes:
             revisions = classification_revisions_as_of(conn, t)
         max_si = min(int(cal["si"].max()), int(p["si"].max()))  # type: ignore[arg-type]
         stop_reads = _read_stops(conn, settings, t, cut, p, max_si)
@@ -821,26 +860,7 @@ def run_question(
     values = _ExitValues(stop_reads, settings)
     rows: list[Row] = []
     for h in q.horizons:
-        y = _outcome(p, max_si, h, q.outcome, spy_id, stops)
-        if settings.explore.delisting_failure_return != "none" and q.outcome != "vol_change":
-            # value only the exits this outcome keeps (a row in the study with a retained
-            # window that crosses its delisted name's last bar); nothing else can refuse
-            used = (
-                d.select("rid")
-                .join(y.drop_nulls("y").filter(pl.col("dl")), on="rid")
-                .join(p.select("rid", "security_id"), on="rid")
-                .select("security_id")
-                .unique()
-            )
-            if used.height:
-                fac = pl.DataFrame(
-                    [
-                        {"security_id": sid, "factor": values.factor(sid)}
-                        for sid in sorted(used["security_id"].to_list())
-                    ],
-                    schema={"security_id": pl.Utf8, "factor": pl.Float64},
-                )
-                y = _outcome(p, max_si, h, q.outcome, spy_id, stops, fac)
+        y = valued_outcome(d, p, max_si, h, q.outcome, spy_id, stops, values, settings)
         if cost_bp and q.outcome != "vol_change":
             y = y.with_columns(pl.col("y") - cost_bp / 1e4)  # round trip, every row alike
         dh = d.join(y, on="rid").drop_nulls("y")
@@ -891,23 +911,30 @@ def run_question(
     )
 
 
+def classes_as_of_event(d: pl.DataFrame, revisions: pl.DataFrame) -> pl.DataFrame:
+    """`d` with `stype` and `sic`: the latest classification revision with `known_at` at or
+    before the close of each row's own session (null when none is known by then)."""
+    rev = revisions.select(
+        "security_id",
+        pl.col("security_type").alias("stype"),
+        "sic",
+        pl.col("known_at").dt.convert_time_zone("UTC").dt.cast_time_unit("us").alias("rev_at"),
+    ).sort("rev_at")
+    left = d.with_columns(pl.col("cl").dt.cast_time_unit("us")).sort("cl")
+    return left.join_asof(
+        rev, left_on="cl", right_on="rev_at", by="security_id", check_sortedness=False
+    )
+
+
 def _classified_as_of_event(
     d: pl.DataFrame, revisions: pl.DataFrame
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """`d` kept to the rows whose name was `common` by the close of the row's own session
     (the latest classification revision with `known_at` at or before it), and the `rid`s
     of the event rows with no revision known by then at all."""
-    rev = revisions.select(
-        "security_id",
-        pl.col("security_type").alias("stype"),
-        pl.col("known_at").dt.convert_time_zone("UTC").dt.cast_time_unit("us").alias("rev_at"),
-    ).sort("rev_at")
-    left = d.with_columns(pl.col("cl").dt.cast_time_unit("us")).sort("cl")
-    typed = left.join_asof(
-        rev, left_on="cl", right_on="rev_at", by="security_id", check_sortedness=False
-    )
+    typed = classes_as_of_event(d, revisions)
     unknown = typed.filter(pl.col("ev") & pl.col("stype").is_null()).select("rid")
-    common = typed.filter(pl.col("stype") == "common").drop("stype", "rev_at")
+    common = typed.filter(pl.col("stype") == "common").drop("stype", "sic", "rev_at")
     return common, unknown
 
 

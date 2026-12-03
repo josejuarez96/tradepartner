@@ -5946,6 +5946,26 @@ def make_app(
             raise _fail(_scrubbed(str(exc), s), 1) from None
         _echo_scrubbed(report, s)
 
+    @explore_app.command("frame")
+    def explore_frame(
+        file: Annotated[
+            Path, typer.Argument(help="a TOML question file (event, universe, horizons)")
+        ],
+    ) -> None:
+        """Write the question's event frame (one parquet row per event) under discovery/frames/."""
+        s = settings()
+        if (missing := _store_missing(s)) is not None:
+            raise missing
+        try:
+            report = explore_runner.frame_file(file, s, clock())
+        except (explore_spec.QuestionError, OSError) as exc:
+            raise _fail(_scrubbed(f"explore: {exc}", s), 1) from None
+        except StoreLockedError as exc:
+            raise _fail(_scrubbed(f"store busy: {exc}", s), 1) from None
+        except schema.SchemaVersionError as exc:
+            raise _fail(_scrubbed(str(exc), s), 1) from None
+        _echo_scrubbed(report, s)
+
     @explore_app.command("log")
     def explore_log() -> None:
         """Print the exploration log with its count."""
