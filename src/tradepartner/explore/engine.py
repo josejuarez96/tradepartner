@@ -229,8 +229,8 @@ def _outcome(
             (pl.col("xsi") > pl.col("last_si")).fill_null(False).alias("past"),
         )
         .with_columns(
-            # delisted only once its Form 25 is filed by the exit session; a filing after the
-            # exit is not known to the window (the last close stands, counted)
+            # outcome measurement: delisted by the read limit, whenever the filing came;
+            # evidence after the limit leaves the last close (counted)
             (pl.col("past") & pl.col("ended").fill_null(False)).alias("dl"),
         )
         .with_columns(
@@ -302,7 +302,7 @@ def _read_stops(
     closes: dict[tuple[str, str, date], float | None] = {}
     if wanted and settings.explore.delisting_failure_return != "none":
         marks = ", ".join("?" for _ in wanted)
-        # every revision known by `t`: an exit later uses the ones known by its own close
+        # every revision known by `t`; the latest of each is used for every exit of the name
         for row in (
             conn.execute(
                 f"SELECT * FROM delisting_reasons WHERE known_at <= ? AND security_id IN ({marks})",
