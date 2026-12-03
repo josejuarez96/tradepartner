@@ -16,6 +16,7 @@ import polars as pl
 
 from tradepartner.calendar import next_session, previous_session, session_close
 from tradepartner.config import Settings
+from tradepartner.discovery import screens
 from tradepartner.picks import record
 from tradepartner.picks.commands import eligible_rows, picks_dir, resolve_ids
 from tradepartner.picks.pack import (
@@ -204,8 +205,10 @@ def _write_pack(
         "last_filing_form", "last_filing_date", "last_filing_known_at", "recent_actions",
         "insider_net_shares_30d", "insider_net_usd_30d", "insider_net_shares_90d",
         "insider_net_usd_90d", "insiders_90d", "n_8k_30d", "items_8k_30d", "n_13d_90d",
-        "delisting", "shortable", "easy_to_borrow",
+        "delisting", "shortable", "easy_to_borrow", "candidates",
     ]  # fmt: skip
+    screen_rows = _screen_rows(s, day)
+    listed = screens.candidates_by_security(screen_rows)
     path.parent.mkdir(parents=True, exist_ok=True)
     coverage = dict.fromkeys(("returns_12m", "market_cap", "any_fundamentals", "filing"), 0)
     seen_facts: set[str] = set()
@@ -239,6 +242,7 @@ def _write_pack(
                 row["last_filing_known_at"] = fl[2].date()
             row["recent_actions"] = recent_actions(acts.get(sid, []), day)
             row.update(other.get(sid, {}))
+            row["candidates"] = ";".join(listed.get(sid, []))
             coverage["returns_12m"] += rets["ret_12m"] is not None
             coverage["market_cap"] += sh is not None
             coverage["any_fundamentals"] += bool(latest)
@@ -261,11 +265,29 @@ def _write_pack(
         edgar_known_at=edgar[0] if edgar else None, facts_known_at=stmt[0] if stmt else None,
         coverage=coverage, missing_facts=[n for n in FACTS if n not in seen_facts], held=held,
         sources=sources,
-        tbill=tbill, book=cfg.book, events=events,
+        tbill=tbill, book=cfg.book, events=events, screens=_screens_text(screen_rows, day),
     )  # fmt: skip
     path.with_suffix(".md").write_text(md, encoding="utf-8")
     echo(f"{len(rows)} securities -> {path}\n{path.with_suffix('.md')}")
     echo(md)
+
+
+def _screen_rows(s: Settings, day: date) -> list[dict[str, object]]:
+    """The screen lists recorded for `day`, chain checked. Read, never computed: the record
+    written the night of `day` is the one the book and the analyst use (#3789)."""
+    try:
+        return screens.recorded(screens.screens_path(s.store.path), day)
+    except record.RecordError as exc:
+        raise _fail(f"the screen record is refused: {exc}") from None
+
+
+def _screens_text(rows: list[dict[str, object]], day: date) -> str:
+    if not rows:
+        return f"no screen list was recorded for {day}; the candidates column is empty"
+    return "\n".join(
+        f"{r['screen_id']}: {len(r['candidates'])} candidates, spec {str(r['spec_sha256'])[:12]}"  # type: ignore[arg-type]
+        for r in rows
+    )
 
 
 def _holdings(

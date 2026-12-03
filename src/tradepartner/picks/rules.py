@@ -75,7 +75,10 @@ class BookProfile(BaseModel):
 
 def _default_books() -> dict[str, BookProfile]:
     """`slow`: the weekly long-only book on the `daily` account (owner 2026-12-02). `fast`:
-    daily lists on the `main` account, shorts allowed (owner 2026-12-02)."""
+    daily lists on the `main` account, shorts allowed (owner 2026-12-02). `control`: the
+    mechanical comparison book (#3784): the top N of a recorded screen, equal weight, long
+    only, on its own `control` account token; it holds what the fast book may hold, minus
+    shorts, so the analyst's picks are compared with the screen's, not with a different risk."""
     return {
         "slow": BookProfile(account="daily", cadence="weekly", max_names=20, max_lists=26),
         "fast": BookProfile(
@@ -92,6 +95,17 @@ def _default_books() -> dict[str, BookProfile]:
             max_lists=130,
             subdir="fast",
             event_section=True,
+        ),
+        "control": BookProfile(
+            account="control",
+            cadence="daily",
+            max_names=20,
+            max_weight=0.05,
+            max_gross=1.0,
+            max_hold_sessions=5,
+            cost_bp=15.0,
+            max_lists=130,
+            subdir="control",
         ),
     }
 

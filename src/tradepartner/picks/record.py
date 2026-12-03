@@ -37,6 +37,27 @@ def _digest(prev: str, body: dict[str, object]) -> str:
     return hashlib.sha256((prev + json.dumps(body, sort_keys=True)).encode()).hexdigest()
 
 
+def append_chained(path: Path, body: dict[str, object]) -> None:
+    """Append `body` to a hash-chained JSONL file: the row also carries the hash of the row
+    before and its own, so an edit shows on the next `read_chained`."""
+    rows = _rows(path)
+    prev = str(rows[-1]["hash"]) if rows else ""
+    _append(path, {**body, "prev": prev, "hash": _digest(prev, body)})
+
+
+def read_chained(path: Path) -> list[dict[str, object]]:
+    """The bodies of a hash-chained file in order, after checking every link. Raises
+    `RecordError` for an edited, dropped or reordered row; a missing file is empty."""
+    prev, out = "", []
+    for row in _rows(path):
+        body = {k: v for k, v in row.items() if k not in ("prev", "hash")}
+        if row.get("prev") != prev or row.get("hash") != _digest(prev, body):
+            raise RecordError(f"{path.name} does not verify (edited or reordered)")
+        prev = str(row["hash"])
+        out.append(body)
+    return out
+
+
 def stored_lists(directory: Path) -> list[PickList]:
     """Every stored list in order, after checking the hash chain."""
     prev, out = "", []

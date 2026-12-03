@@ -516,6 +516,7 @@ from tradepartner.close_gap import close_gaps
 from tradepartner.config import Cadence, Settings, clean_message, get_settings
 from tradepartner.corpus import departure_fetch
 from tradepartner.dashboard import desk_data as picks_desk
+from tradepartner.discovery import commands as discovery_commands
 from tradepartner.diskfloor import ingest_floor_refusal, low_disk_warning
 from tradepartner.execution import (
     book_stats,
@@ -7646,6 +7647,50 @@ def make_app(
                 ticker=ticker,
                 echo=typer.echo,
                 book=book,
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    discovery_app = typer.Typer(
+        no_args_is_help=True, help="The discovery engine: screens and the control book's list."
+    )
+    app.add_typer(discovery_app, name="discovery")
+
+    @discovery_app.command("screen")
+    def discovery_screen(
+        file: Annotated[Path, typer.Argument(help="a screen file (explore question + [screen])")],
+        as_of: Annotated[
+            str | None, typer.Option(help="YYYY-MM-DD; read-only preview, nothing is recorded")
+        ] = None,
+    ) -> None:
+        """Evaluate a screen for the latest completed session and record its list (append-only);
+        with --as-of, only print the list for that date."""
+        try:
+            day = date.fromisoformat(as_of) if as_of else None
+        except ValueError:
+            raise _fail("--as-of must be YYYY-MM-DD", USAGE_ERROR) from None
+        try:
+            _echo_scrubbed(
+                discovery_commands.run_screen(settings(), clock, file, day, save=day is None),
+                settings(),
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @discovery_app.command("control-list")
+    def discovery_control_list(
+        screen_id: Annotated[str, typer.Argument(help="the screen's id")],
+        on: Annotated[str | None, typer.Option("--date", help="default: its latest list")] = None,
+        out: Annotated[Path | None, typer.Option(help="write the pick file here")] = None,
+    ) -> None:
+        """The control book's pick file: the top names of a screen's recorded list."""
+        try:
+            day = date.fromisoformat(on) if on else None
+        except ValueError:
+            raise _fail("--date must be YYYY-MM-DD", USAGE_ERROR) from None
+        try:
+            _echo_scrubbed(
+                discovery_commands.control_list(settings(), screen_id, day, out), settings()
             )
         except PicksRefused as err:
             raise picks_refusal(err) from None
