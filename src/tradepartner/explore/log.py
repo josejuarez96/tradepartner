@@ -41,6 +41,12 @@ def _headline(r: Row) -> dict[str, object]:
         "same_date_diff": r.same_date_diff,
         "same_date_t": r.same_date_t,
         "era_diffs": list(r.era_diffs),
+        # #3831: the same look's headline under the other delisting policy (one look, both)
+        "other_policy": r.other_policy,
+        "mean_event_other": r.mean_event_other,
+        "mean_comparison_other": r.mean_comparison_other,
+        "same_date_diff_other": r.same_date_diff_other,
+        "same_date_t_other": r.same_date_t_other,
     }
 
 

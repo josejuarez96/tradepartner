@@ -1140,3 +1140,38 @@ def test_the_delisting_policy_is_part_of_the_look(tmp_path: Path) -> None:
         "failure_v1",
         "severe_v1",
     ]
+
+
+# ---- #3831: every forward-return look also reports its result under the other policy ----
+
+
+def test_every_forward_return_look_also_reports_the_other_policy(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    from tradepartner.explore.log import format_result
+
+    # C's exits after its last bar carry no failure reason (`unknown`): failure_v1 keeps
+    # the last close, severe_v1 shocks it -0.55 on NYSE. The three delisted exits each
+    # move by -0.55 of an entry of 8 (see the neighbouring failure_v1 test).
+    _delist_c(store, None)
+    res = _run(store, _q(BELOW))
+    r = res.rows[0]
+    assert r.delisted == 3 and r.events == 8
+    assert r.mean_event == pytest.approx(1.5 / 8)
+    assert r.other_policy == "severe_v1"
+    assert r.mean_event_other == pytest.approx((1.5 - 0.55 * 3) / 8)
+    text = format_result(res, prior_runs=0, cost_bp=None)
+    assert "severe_v1" in text and "failure shock" in text
+    assert any("severe_v1" in n for n in res.other_policy_notes)
+
+
+def test_the_other_delisting_policy_is_part_of_the_same_look(tmp_path: Path) -> None:
+    db = _file_store(tmp_path)
+    q = tmp_path / "q.toml"
+    q.write_text(REG + _q(BELOW, ALL_OTHER))
+    run_file(q, _settings(path=str(db)), NOW, None)
+    rows = read_log(log_path(db))
+    assert [r["kind"] for r in rows] == ["plan", "result"]  # one look, not two
+    head = rows[1]["headline"][0]  # type: ignore[index]
+    assert head["other_policy"] == "severe_v1"
+    assert "other_policy" in head and "mean_event_other" in head
