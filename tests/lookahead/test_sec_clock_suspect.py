@@ -46,6 +46,17 @@ def test_effective_known_at_rules() -> None:
     )  # 22:00 EST
 
 
+def test_filing_dates_outside_the_calendar_never_crash_a_read() -> None:
+    old = date(1980, 1, 2)
+    odd = datetime(1980, 1, 1, 15, 0, tzinfo=UTC)  # stamped a day early: needs the calendar
+    late = datetime(1980, 1, 4, 15, 0, tzinfo=UTC)  # accepted after its filing date: suspect
+    assert effective_known_at(odd, old) == odd
+    assert effective_known_at(late, old) == late
+    conn = _store(odd, old)
+    assert len(asof.sec_filing_events_as_of(conn, odd, ["4"], settings=SETTINGS)) == 1
+    asof.sec_form4_transactions_as_of(conn, odd, settings=SETTINGS)  # no DateOutOfBounds
+
+
 def test_suspect_rows_invisible_before_filing_date_close() -> None:
     conn = _store(SUSPECT_AT, FILED)
     close = datetime(2026, 10, 29, 2, 0, tzinfo=UTC)  # 22:00 New York (EDT) on FILED

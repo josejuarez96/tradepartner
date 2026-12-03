@@ -46,8 +46,15 @@ def effective_known_at(accepted_at: datetime, filed: date) -> datetime:
     session's when the filing date is not a session). The official close would be too
     early: a filing dated that day can be accepted after it (quant-auditor, #3864)."""
     accepted = ensure_tz_aware_utc(accepted_at, field_name="accepted_at")
-    if not clock_suspect(accepted, filed):
+    try:
+        suspect = clock_suspect(accepted, filed)
+    except ValueError:  # a date outside the calendar: only the calendar-free late rule applies
+        suspect = accepted.astimezone(_NEW_YORK).date() > filed
+    if not suspect:
         return accepted
-    day = filed if is_session(filed) else next_session(filed)
+    try:
+        day = filed if is_session(filed) else next_session(filed)
+    except ValueError:
+        day = filed
     last = datetime.combine(day, EDGAR_LAST_ACCEPTANCE, tzinfo=_NEW_YORK).astimezone(UTC)
     return max(accepted, last)
