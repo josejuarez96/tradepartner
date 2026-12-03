@@ -132,6 +132,19 @@ def _screens_step() -> str:
 
 
 def _guard_step(s: Settings, book: str) -> str:
+    """The book's switch and reconcile line; raises on a reconcile break or a torn fills
+    store (the latter needs a hand: it stops attribution's fills, so the nightly alerts)."""
+    torn = reconcile.fills_file_problem(picks_dir(s, PicksConfig().select(book)), book)
+    try:
+        line = _guard_line(s, book)
+    except RuntimeError as exc:
+        raise RuntimeError(f"{exc}; {book}: {torn}" if torn else str(exc)) from None
+    if torn:
+        raise RuntimeError(f"{line}; {book}: {torn}")
+    return line
+
+
+def _guard_line(s: Settings, book: str) -> str:
     cfg = PicksConfig().select(book)
     directory = picks_dir(s, cfg)
     state = guard.derive(guard.rows(directory, book), guard.GuardConfig())
