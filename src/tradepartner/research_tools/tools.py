@@ -28,6 +28,7 @@ MAX_ROWS = 100
 MAX_SERIES_ROWS = 250
 FIELD_CHARS = 600
 SUMMARY_CHARS = 1_500
+SNIPPET_CHARS = 300
 DEFAULT_FORMS = ("10-K", "10-Q", "8-K")
 
 _TICKER = re.compile(r"[A-Za-z][A-Za-z0-9.\-]{0,9}")
@@ -52,6 +53,15 @@ class ToolResult:
     data: Any
     lines: list[str] = field(default_factory=list)
     status: int = 200
+
+
+def _sdk_status(exc: Exception) -> int:
+    """The HTTP status an SDK or HTTP error carries, else 0."""
+    for obj in (exc, getattr(exc, "response", None)):
+        code = getattr(obj, "status_code", None)
+        if isinstance(code, int):
+            return code
+    return 0
 
 
 def validate_run_id(run_id: str | None) -> str | None:
@@ -100,7 +110,9 @@ def _limit(value: int) -> int:
 
 
 def _cik(ticker: str, settings: Settings, client: httpx.Client | None) -> str:
-    payload = edgar_raw.company_tickers(settings=settings, client=client)
+    status, payload = edgar_raw.company_tickers_status(settings=settings, client=client)
+    if status != 200:
+        raise ResearchToolError(f"EDGAR ticker list answered HTTP {status}", status)
     fields = payload["fields"]
     ci, ti = fields.index("cik"), fields.index("ticker")
     for row in payload["data"]:
@@ -110,7 +122,10 @@ def _cik(ticker: str, settings: Settings, client: httpx.Client | None) -> str:
 
 
 def _recent(cik: str, settings: Settings, client: httpx.Client | None) -> list[dict[str, str]]:
-    recent = edgar_raw.submissions(cik, settings=settings, client=client)["filings"]["recent"]
+    status, payload = edgar_raw.submissions_status(cik, settings=settings, client=client)
+    if status != 200:
+        raise ResearchToolError(f"EDGAR submissions for CIK {cik} answered HTTP {status}", status)
+    recent = payload["filings"]["recent"]
     keys = ("form", "filingDate", "acceptanceDateTime", "accessionNumber", "primaryDocument")
     return [{k: str(recent[k][i]) for k in keys} for i in range(len(recent["accessionNumber"]))]
 
@@ -185,14 +200,19 @@ def filing(
             f"{accession} is not among CIK {cik}'s recent filings; "
             "pass --ticker of the issuer if it was filed by an agent"
         )
+    seen: list[int] = []
     raw = edgar_raw.filing_document_head(
         cik,
         accession,
         row["primaryDocument"],
         max_bytes=MAX_DOCUMENT_BYTES,
+        on_status=seen.append,
         settings=settings,
         client=client,
     )
+    if not seen or not 200 <= seen[-1] < 300:
+        code = seen[-1] if seen else 0
+        raise ResearchToolError(f"EDGAR document request answered HTTP {code}", code)
     document = t.html_to_text(raw.decode("utf-8", errors="replace"))
     body = document
     if section != "all":
@@ -247,8 +267,13 @@ def search(
     for h in hits:
         src = h.get("_source", {})
         doc = str(h.get("_id", ":")).split(":", 1)[-1]
+        highlight = h.get("highlight") or {}
+        snippet = t.field(
+            " ... ".join(str(x) for v in highlight.values() for x in v), SNIPPET_CHARS
+        )
         data.append(
             {
+                "snippet": snippet,
                 "form": t.field(src.get("form", ""), 20),
                 "filed": t.field(src.get("file_date", ""), 12),
                 "company": t.field(", ".join(map(str, src.get("display_names", []))), FIELD_CHARS),
@@ -256,11 +281,18 @@ def search(
                 "document": t.field(doc, 120),
             }
         )
-    lines = [f"{len(data)} hit(s) for {query!r}"] + [
-        f"{d['form']}  filed {d['filed']}  {d['company']}  {d['accession']}  {d['document']}"
-        for d in data
-    ]
-    return ToolResult({"query": query, "hits": data}, lines)
+    lines = [f"{len(data)} hit(s) for {query!r}"]
+    if not any(d["snippet"] for d in data):
+        lines.append("note: these hits carry no text snippet; read one with `analyst filing`")
+    for d in data:
+        lines.append(
+            f"{d['form']}  filed {d['filed']}  {d['company']}  {d['accession']}  {d['document']}"
+        )
+        if d["snippet"]:
+            lines.append(f"  ...{d['snippet']}...")
+    return ToolResult(
+        {"query": query, "hits": data, "snippets": any(d["snippet"] for d in data)}, lines
+    )
 
 
 def news(
@@ -283,8 +315,9 @@ def news(
         raise
     except Exception as exc:  # the SDK raises its own APIError, requests errors, ...
         raise ResearchToolError(
-            f"Alpaca news request failed ({type(exc).__name__}); "
-            "news on the data keys is unverified"
+            f"Alpaca news request failed ({type(exc).__name__}, HTTP {_sdk_status(exc)}); "
+            "news on the data keys is unverified",
+            _sdk_status(exc),
         ) from None
     items = payload.get("news", [])[:limit]
     data = [
@@ -319,7 +352,10 @@ def quote(settings: Settings, ticker: str) -> ToolResult:
     except alpaca_raw.AlpacaCredentialsError:
         raise
     except Exception as exc:
-        raise ResearchToolError(f"Alpaca bars request failed ({type(exc).__name__})") from None
+        raise ResearchToolError(
+            f"Alpaca bars request failed ({type(exc).__name__}, HTTP {_sdk_status(exc)})",
+            _sdk_status(exc),
+        ) from None
     if not bars:
         raise ResearchToolError(f"no recent daily bar for {ticker}")
     bar = bars[-1]
@@ -364,7 +400,9 @@ def series(
     except fred_raw.FredCredentialsError:
         raise
     except Exception as exc:
-        raise ResearchToolError(f"FRED request failed ({type(exc).__name__})") from None
+        raise ResearchToolError(
+            f"FRED request failed ({type(exc).__name__}: {str(exc)[:120]})", _sdk_status(exc)
+        ) from None
     rows = [
         {"date": t.field(o.get("date", ""), 12), "value": t.field(o.get("value", ""), 30)}
         for o in payload["observations"][-MAX_SERIES_ROWS:]

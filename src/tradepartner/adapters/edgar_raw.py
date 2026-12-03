@@ -582,6 +582,30 @@ def company_facts(
     return response.json()
 
 
+def company_tickers_status(
+    *, settings: Settings | None = None, client: httpx.Client | None = None
+) -> tuple[int, Any]:
+    """`company_tickers` with its HTTP status: `(status, payload)`, payload `None` unless 200."""
+    response = _get(
+        "https://www.sec.gov/files/company_tickers_exchange.json",
+        settings=settings or get_settings(),
+        client=client,
+    )
+    return response.status_code, (response.json() if response.status_code == 200 else None)
+
+
+def submissions_status(
+    cik: str, *, settings: Settings | None = None, client: httpx.Client | None = None
+) -> tuple[int, Any]:
+    """`submissions` with its HTTP status: `(status, payload)`, payload `None` unless 200."""
+    response = _get(
+        f"https://data.sec.gov/submissions/CIK{_padded_cik(cik)}.json",
+        settings=settings or get_settings(),
+        client=client,
+    )
+    return response.status_code, (response.json() if response.status_code == 200 else None)
+
+
 _FULL_TEXT_SEARCH_URL = "https://efts.sec.gov/LATEST/search-index"
 
 
@@ -942,10 +966,15 @@ def filing_document_head(
     *,
     max_bytes: int,
     stop_when: Callable[[bytes], bool] | None = None,
+    on_status: Callable[[int], None] | None = None,
     settings: Settings | None = None,
     client: httpx.Client | None = None,
 ) -> bytes:
     """The first `max_bytes` of one filing document, streamed (#1597, T184b).
+
+    `on_status`, when given, is called with the final response's HTTP status, and a
+    non-2xx response then returns `b""` without reading its body (an error page is never
+    returned as the document); without it the behaviour is unchanged.
 
     The download itself stops: chunks are read only until the buffer holds
     `max_bytes` or `stop_when(buffer)` is true (checked after each chunk),
@@ -973,6 +1002,10 @@ def filing_document_head(
             with http_client.stream("GET", url, headers=headers, timeout=timeout) as response:
                 if policy.retry_after_response(response):
                     continue
+                if on_status is not None:
+                    on_status(response.status_code)
+                    if not response.is_success:
+                        return b""
                 checked = 0
                 for chunk in response.iter_bytes():
                     buffer += chunk

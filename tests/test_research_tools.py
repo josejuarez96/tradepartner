@@ -69,11 +69,14 @@ def adapters(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
 
         return fn
 
-    monkeypatch.setattr(edgar_raw, "company_tickers", rec("tickers", TICKERS))
-    monkeypatch.setattr(edgar_raw, "submissions", rec("submissions", SUBMISSIONS))
-    monkeypatch.setattr(
-        edgar_raw, "filing_document_head", rec("doc", lambda *a, **k: BODY.encode())
-    )
+    monkeypatch.setattr(edgar_raw, "company_tickers_status", rec("tickers", (200, TICKERS)))
+    monkeypatch.setattr(edgar_raw, "submissions_status", rec("submissions", (200, SUBMISSIONS)))
+
+    def head(*a: Any, **k: Any) -> bytes:
+        k["on_status"](200)
+        return BODY.encode()
+
+    monkeypatch.setattr(edgar_raw, "filing_document_head", rec("doc", head))
     monkeypatch.setattr(
         edgar_raw,
         "full_text_search",
@@ -287,3 +290,52 @@ def test_lookups_are_not_in_the_research_group_that_holds_the_paid_label_command
     analyst = set(root.commands["analyst"].commands)  # type: ignore[attr-defined]
     assert analyst == {"filings", "filing", "search", "news", "quote", "series"}
     assert not research & analyst
+
+
+def test_error_status_is_a_clear_error_never_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def head(*a: Any, **k: Any) -> bytes:
+        k["on_status"](404)
+        return b""
+
+    monkeypatch.setattr(edgar_raw, "filing_document_head", head)
+    out = run("filing", "--accession", ACCESSION)
+    assert out.exit_code == 1 and "HTTP 404" in out.output and t.MARKER not in out.output
+    assert log_lines(tmp_path)[-1]["status"] == 404
+
+    monkeypatch.setattr(edgar_raw, "submissions_status", lambda *a, **k: (503, None))
+    out = run("filings", "--ticker", "AAPL")
+    assert out.exit_code == 1 and "HTTP 503" in out.output
+
+    monkeypatch.setattr(edgar_raw, "company_tickers_status", lambda *a, **k: (429, None))
+    assert "HTTP 429" in run("search", "--query", "x", "--ticker", "AAPL").output
+
+    class ApiError(Exception):
+        status_code = 403
+
+    def boom(*a: Any, **k: Any) -> Any:
+        raise ApiError("forbidden")
+
+    monkeypatch.setattr(alpaca_raw, "news", boom)
+    out = run("news", "--ticker", "AAPL")
+    assert out.exit_code == 1 and "HTTP 403" in out.output
+    assert log_lines(tmp_path)[-1]["status"] == 403
+
+
+def test_search_says_plainly_when_hits_carry_no_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert "no text snippet" in run("search", "--query", "x").stdout
+    payload = {
+        "hits": {
+            "hits": [
+                {
+                    "_id": f"{ACCESSION}:d.htm",
+                    "_source": {"form": "10-K", "adsh": ACCESSION},
+                    "highlight": {"text": ["<em>going concern</em> doubt <script>x</script>"]},
+                }
+            ]
+        }
+    }
+    monkeypatch.setattr(edgar_raw, "full_text_search", lambda *a, **k: (200, payload))
+    out = run("search", "--query", "going concern").stdout
+    assert "going concern doubt" in out and "no text snippet" not in out and "<em>" not in out
