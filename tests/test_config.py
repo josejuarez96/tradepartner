@@ -4067,7 +4067,10 @@ def _env_file(tmp_path: Path, text: str) -> Path:
     return path
 
 
-def test_single_underscore_spelling_of_a_nested_key_is_refused(tmp_path: Path) -> None:
+# #3790: only `ALPACA_PAPER` or an unknown section warns; other settings are refused.
+
+
+def test_single_underscore_spelling_of_a_risk_key_is_refused(tmp_path: Path) -> None:
     path = _env_file(tmp_path, "RISK_MAX_GROSS_EXPOSURE=0.4\n")
     with pytest.raises(ValueError) as exc:
         Settings(_env_file=path)
@@ -4077,32 +4080,75 @@ def test_single_underscore_spelling_of_a_nested_key_is_refused(tmp_path: Path) -
     assert "0.4" not in message
 
 
-def test_unknown_section_in_a_dotenv_key_is_refused(tmp_path: Path) -> None:
-    path = _env_file(tmp_path, "RISKS__MAX_GROSS_EXPOSURE=0.3\n")
-    with pytest.raises(ValueError) as exc:
+def test_single_underscore_spelling_of_an_alpaca_key_warns(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = _env_file(tmp_path, "ALPACA_PAPER=0.4\n")
+    with caplog.at_level("WARNING"):
         Settings(_env_file=path)
-    assert "RISKS__MAX_GROSS_EXPOSURE" in str(exc.value)
-    assert "0.3" not in str(exc.value)
+    assert "ALPACA_PAPER" in caplog.text
+    assert "ALPACA__PAPER" in caplog.text
+    assert "0.4" not in caplog.text
 
 
-def test_misspelt_key_in_process_environment_is_refused(
+def test_alpaca_paper_leftover_loads_and_warns_without_the_value(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = _env_file(tmp_path, "ALPACA_PAPER=sekrit-x\n")
+    with caplog.at_level("WARNING"):
+        settings = Settings(_env_file=path)
+    assert settings.alpaca.paper is True
+    assert "ALPACA_PAPER" in caplog.text
+    assert "sekrit-x" not in caplog.text
+
+
+def test_store_misspelling_is_still_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError) as exc:
+        Settings(_env_file=_env_file(tmp_path, "STORE_PATH=/x/secret\n"))
+    assert "STORE_PATH" in str(exc.value)
+    assert "STORE__PATH" in str(exc.value)
+    assert "/x/secret" not in str(exc.value)
+
+
+def test_unknown_section_in_a_dotenv_key_warns(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = _env_file(tmp_path, "FOO__BAR=0.3\n")
+    with caplog.at_level("WARNING"):
+        Settings(_env_file=path)
+    assert "FOO__BAR" in caplog.text
+    assert "0.3" not in caplog.text
+
+
+def test_misspelt_key_in_process_environment_warns(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("ALPACA_PAPER", "0.4")
+    with caplog.at_level("WARNING"):
+        Settings(_env_file=None)
+    assert "ALPACA__PAPER" in caplog.text
+    assert "0.4" not in caplog.text
+
+
+def test_misspelt_store_key_in_process_environment_is_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("RISK_MAX_GROSS_EXPOSURE", "0.4")
+    monkeypatch.setenv("STORE_PATH", "/x/secret")
     with pytest.raises(ValueError) as exc:
         Settings(_env_file=None)
-    assert "RISK__MAX_GROSS_EXPOSURE" in str(exc.value)
-    assert "0.4" not in str(exc.value)
+    assert "STORE__PATH" in str(exc.value)
+    assert "/x/secret" not in str(exc.value)
 
 
-def test_every_offending_key_is_named(tmp_path: Path) -> None:
-    path = _env_file(tmp_path, "RISK_MAX_GROSS_EXPOSURE=0.4\nSTORE_PATH=/x/secret\n")
-    with pytest.raises(ValueError) as exc:
+def test_a_refused_store_name_is_named_alongside_warned_ones(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = _env_file(tmp_path, "ALPACA_PAPER=0.4\nSTORE_PATH=/x/secret\n")
+    with caplog.at_level("WARNING"), pytest.raises(ValueError) as exc:
         Settings(_env_file=path)
-    message = str(exc.value)
-    assert "RISK_MAX_GROSS_EXPOSURE" in message
-    assert "STORE__PATH" in message
-    assert "/x/secret" not in message
+    assert "STORE__PATH" in str(exc.value)
+    assert "/x/secret" not in str(exc.value)
+    assert "ALPACA_PAPER" in caplog.text
 
 
 def test_legitimate_names_that_are_not_settings_fields_still_load(
@@ -4133,9 +4179,25 @@ def test_env_example_loads_cleanly_with_every_line_uncommented(tmp_path: Path) -
 
 
 def test_a_pasted_secret_line_without_equals_is_never_echoed(tmp_path: Path) -> None:
-    path = _env_file(tmp_path, "sk-live__abc123secret\nRISK_MAX_GROSS_EXPOSURE=0.4\n")
+    path = _env_file(tmp_path, "sk-live__abc123secret\nSTORE_PATH=/x\n")
     with pytest.raises(ValueError) as exc:
         Settings(_env_file=path)
-    assert "RISK_MAX_GROSS_EXPOSURE" in str(exc.value)
+    assert "STORE_PATH" in str(exc.value)
     assert "SECRET" not in str(exc.value).upper()
     Settings(_env_file=_env_file(tmp_path, "sk-live__abc123secret\n"))
+
+
+def test_misspelt_alpaca_feed_name_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError) as exc:
+        Settings(_env_file=_env_file(tmp_path, "ALPACA_HISTORICAL_FEED=sip\n"))
+    assert "ALPACA_HISTORICAL_FEED" in str(exc.value)
+    assert "sip" not in str(exc.value)
+
+
+def test_misspelt_cost_and_fill_names_are_refused(tmp_path: Path) -> None:
+    """quant-auditor on #3791: a misspelt result-changing setting must not default."""
+    for name in ("COSTS_PER_SIDE_BPS", "EXECUTION_FILL_PRICE"):
+        with pytest.raises(ValueError) as exc:
+            Settings(_env_file=_env_file(tmp_path, f"{name}=7\n"))
+        assert name in str(exc.value)
+        assert "=7" not in str(exc.value)
