@@ -742,6 +742,7 @@ class EdgarFilingSource(FilingSource):
         self._fsn_unwritten_periods: list[str] = []
         # T11f: Form 25/25-NSE primary documents skipped pre-fetch (not XML).
         self.pre_xml_delistings = 0
+        self.pre_floor_delistings = 0
         self.unstamped_delistings = 0
         # #3084: issuer HTML Form 25s read (now or before) with no class or exchange.
         self.unread_html_delistings = 0
@@ -854,6 +855,11 @@ class EdgarFilingSource(FilingSource):
         # one key, not a fetch): counted toward `_check_cross_day_pairs` only,
         # never `_check_per_document_group`'s numerator.
         self._collision_failures: set[str] = set()
+        # #3814: accessions whose failure is an SEC 5xx (transient), never quarantined.
+        self._transient_failures: set[str] = set()
+        # #3814: accessions `delistings()` skipped as before the document floor:
+        # their stored failures are not judged and are retired on write.
+        self._pre_floor_accessions: set[str] = set()
         # Accessions whose guarded fetch succeeded this run: their stale
         # failed_filings.json entries are pruned by `record_failures()`.
         self._succeeded_this_run: set[str] = set()
@@ -3439,13 +3445,20 @@ class EdgarFilingSource(FilingSource):
         `primaryDocument` that is not an `.xml` file is not downloaded:
         counted on `.pre_xml_delistings` (`parse_delisting` reads XML only,
         and the index runs from 1993, long before EDGAR's XML forms). A
-        cached parse, or a quarantined accession (T11h), makes no request."""
+        cached parse, or a quarantined accession (T11h), makes no request.
+        A filing accepted before `edgar.delisting_documents_since` (#3814)
+        keeps its index row but is neither fetched nor returned: counted on
+        `.pre_floor_delistings`."""
         if since is not None:
             since = ensure_tz_aware_utc(since, field_name="since")
         self._maybe_use_stored_index()
         self.pre_xml_delistings = 0
+        self.pre_floor_delistings = 0
         self.unstamped_delistings = 0
         self.unread_html_delistings = 0
+        delisting_floor = datetime.combine(
+            self._settings.edgar.delisting_documents_since, time.min, tzinfo=_EASTERN
+        )
         start = (self._settings.edgar.index_first_year, 1)
         last = quarter_of(self._now())
         quarters = [(y, q) for y in range(start[0], last[0] + 1) for q in range(1, 5)]
@@ -3527,6 +3540,10 @@ class EdgarFilingSource(FilingSource):
                 self.unstamped_delistings += 1
                 continue
             cik, record, accepted_at = stamped[0]
+            if accepted_at < delisting_floor:
+                self.pre_floor_delistings += 1  # #3814: index row kept, document not read
+                self._pre_floor_accessions.add(accession)
+                continue
             cached = self._load_delisting_cache(accession)
             if cached is not None:
                 self._note_cache_hit(accession)  # #610 policy 1, #3259
@@ -4130,7 +4147,9 @@ class EdgarFilingSource(FilingSource):
                 fetch = future.result
             else:
                 wait_futures(list(prefetched.values()) if prefetched else [])
-        extract = self._guarded(record.accession, record.form.removesuffix("/A"), fetch)
+        extract = self._guarded(
+            record.accession, record.form.removesuffix("/A"), fetch, record_5xx=False
+        )
         if extract is None:
             self.filename_incomplete_ciks.add(cik)
         else:
@@ -4238,25 +4257,44 @@ class EdgarFilingSource(FilingSource):
         per-document entries stay quarantined"), only `check_failures`'s
         thresholds."""
         entry = self._failure_store().get(accession)
-        if entry is None or entry.get("kind") == "collision":
-            return False  # a collision counts toward the pair rule only, never quarantine
+        if entry is None or entry.get("kind") in ("collision", "transient"):
+            # a collision counts toward the pair rule only; an SEC 5xx (#3814) is
+            # SEC's outage, not the document's fault: asked again each run
+            return False
         return bool(entry["count"] >= self._settings.edgar.max_filing_failures)
 
-    def _guarded(self, accession: str, base_form: str, fn: Callable[[], _T]) -> _T | None:
+    def _guarded(
+        self,
+        accession: str,
+        base_form: str,
+        fn: Callable[[], _T],
+        *,
+        record_5xx: bool = True,
+    ) -> _T | None:
         """Run one per-document fetch/parse, skipping (never raising) the
         four failure kinds plan T11h names: a `ValueError` from a parser (a
         malformed document, a forged fact collision, or `_ranged_header`'s
         own accession-mismatch check), or a 404/410 for the document or
-        header itself. Any other `httpx.HTTPStatusError` (a 500, say) still
-        propagates and fails the chunk. Records `accession` as attempted
+        header itself, plus (#3814) a 5xx still failing after
+        `edgar.retry_max_attempts` tries. Any other `httpx.HTTPStatusError`
+        (a 403, say) still propagates and fails the chunk. `record_5xx=False`
+        (the filename fetch, whose own #2932 policy fails a CIK closed on a
+        5xx) lets a 5xx propagate as before. Records `accession` as attempted
         this run either way (`check_failures`'s per-document denominator)."""
         self._per_document_attempted.add(accession)
         try:
             result = fn()
         except httpx.HTTPStatusError as error:
-            if error.response.status_code not in (404, 410):
-                raise
-            self._record_failure(accession, type(error).__name__, base_form, str(error))
+            status = error.response.status_code
+            if status not in (404, 410) and not (record_5xx and 500 <= status < 600):
+                raise  # a 5xx here already outlasted `edgar_raw`'s retries (#3814)
+            self._record_failure(
+                accession,
+                type(error).__name__,
+                base_form,
+                str(error),
+                transient=status >= 500,
+            )
             return None
         except edgar_raw.InvalidFilingReferenceError:
             raise  # a tripped path-safety guard is not a filing failure (#275)
@@ -4281,6 +4319,7 @@ class EdgarFilingSource(FilingSource):
         message: str,
         *,
         collision: bool = False,
+        transient: bool = False,
     ) -> None:
         """Record one skipped failure for `record_failures()` to write later.
         `collision=True` (a `facts()` key withheld, not a fetch skipped) is
@@ -4289,6 +4328,8 @@ class EdgarFilingSource(FilingSource):
         self._pending_failures[accession] = (error_class, base_form, message)
         if collision:
             self._collision_failures.add(accession)
+        if transient:
+            self._transient_failures.add(accession)
         self._update_failed_filings_count()
 
     def _update_failed_filings_count(self) -> None:
@@ -4352,6 +4393,8 @@ class EdgarFilingSource(FilingSource):
         # The run is recorded: its in-memory failures and attempts end with it.
         self._pending_failures.clear()
         self._collision_failures.clear()
+        self._transient_failures.clear()
+        self._pre_floor_accessions.clear()
         self._per_document_attempted.clear()
         self._quarantined_this_run.clear()
         self._succeeded_this_run.clear()
@@ -4376,6 +4419,8 @@ class EdgarFilingSource(FilingSource):
             # Re-read under the lock, never the copy loaded at the fetch pass:
             # an owner's hand edit (or another writer) since then is kept (#275).
             store = dict(self._load_failed_filings())
+            for accession in self._pre_floor_accessions:
+                store.pop(accession, None)  # #3814: no longer asked for: retired
             resolved = self._succeeded_this_run - self._pending_failures.keys()
             for accession in resolved - self._quarantined_this_run:
                 # It parses now: the old failure is resolved. A quarantined one
@@ -4437,7 +4482,13 @@ class EdgarFilingSource(FilingSource):
                 "last_counted_day": today,
                 # `accepted` was given for one error: a different one is reviewed again.
                 "accepted": bool(entry.get("accepted", False)) if same and entry else False,
-                "kind": "collision" if accession in self._collision_failures else "fetch",
+                "kind": (
+                    "collision"
+                    if accession in self._collision_failures
+                    else "transient"
+                    if accession in self._transient_failures
+                    else "fetch"
+                ),
             }
 
     def check_failures(self) -> None:
@@ -4475,6 +4526,7 @@ class EdgarFilingSource(FilingSource):
         reasons: list[str] = []
         self._check_filename_fetches(reasons)
         self._check_fsn_group(reasons)
+        self._check_document_5xx(reasons)
         return reasons
 
     def filing_reasons(self) -> list[str]:
@@ -4570,6 +4622,24 @@ class EdgarFilingSource(FilingSource):
         if reason:
             reasons.append(reason)
 
+    def _check_document_5xx(self, reasons: list[str]) -> None:
+        """#3814 review: persistent SEC 5xx on documents, over the same share
+        as the per-document rule, is an outage (the run's inputs are absent),
+        never fenced; an isolated 5xx stays a fenceable document failure."""
+        failures = sum(
+            1
+            for accession, (error_class, _form, message) in self._pending_failures.items()
+            if accession in self._transient_failures
+            and not self._accepted(accession, error_class, message)
+        )
+        reason = self._threshold_reason(
+            "document fetches failing with SEC 5xx",
+            failures,
+            len(self._per_document_attempted | self._quarantined_this_run),
+        )
+        if reason:
+            reasons.append(reason)
+
     def _check_per_document_group(self, reasons: list[str]) -> None:
         """Per-document's denominator is the accessions fetched or read from
         the per-document cache this run (#610 policy 1; a co-registrant's
@@ -4630,6 +4700,8 @@ class EdgarFilingSource(FilingSource):
         for accession, entry in store.items():
             if accession in self._pending_failures:
                 continue  # judged below, by this run's own error
+            if accession in self._pre_floor_accessions:
+                continue  # #3814: skipped before the floor, retired on write
             if (
                 accession in self._succeeded_this_run
                 and accession not in self._quarantined_this_run
