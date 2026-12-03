@@ -1,0 +1,570 @@
+"""`tradepartner explore` (spike, #3768): conditions, holdout cut, clustering, log."""
+
+from __future__ import annotations
+
+import json
+import math
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+
+import duckdb
+import polars as pl
+import pytest
+from typer.testing import CliRunner
+
+from tradepartner.calendar import all_sessions, session_close
+from tradepartner.cli import make_app
+from tradepartner.config import Settings
+from tradepartner.explore import stats
+from tradepartner.explore.conditions import CONDITIONS, Ctx
+from tradepartner.explore.engine import run_question
+from tradepartner.explore.log import log_path, read_log
+from tradepartner.explore.spec import QuestionError, parse_question
+from tradepartner.store import schema
+from tradepartner.store.db import configure_connection
+
+S = [d for d in all_sessions() if d >= date(2019, 1, 2)][:120]
+NOW = session_close(S[119])
+KNOWN = datetime(2019, 1, 1, tzinfo=UTC)
+
+
+def _closes() -> dict[str, list[float]]:
+    a = [10.0] * 50 + [8.0] * 4 + [12.0] * 66  # below its 5-bar mean on sessions 50..53
+    c = ([10.0] * 60 + [8.0] * 6)[:66]  # delisted: bars stop after session 65
+    return {
+        "SEC_SPY": [100.0 + 0.1 * i for i in range(120)],
+        "SEC_A": a,
+        "SEC_B": [10.0] * 120,
+        "SEC_C": c,
+    }
+
+
+def _populate(conn: duckdb.DuckDBPyConnection, holdout: date | None = None) -> None:
+    for sid, cik, bench in (
+        ("SEC_SPY", "CIK_SPY", True),
+        ("SEC_A", "CIK_A", False),
+        ("SEC_B", "CIK_B", False),
+        ("SEC_C", "CIK_C", False),
+    ):
+        conn.execute(
+            "INSERT INTO securities VALUES (?,?,?,?,?,?,?,?,FALSE)",
+            [sid, cik, sid, bench, KNOWN, KNOWN, "config", "snapshot_static"],
+        )
+        conn.execute(
+            "INSERT INTO listings VALUES (?,?,?,?,?,?,?,?,?,FALSE)",
+            [sid, sid[4:], "NYSE", "x", S[0], KNOWN, KNOWN, "config", "snapshot_static"],
+        )
+        conn.execute(
+            "INSERT INTO classifications VALUES (?,?,?,?,?,?,?,?,?)",
+            [sid, 7372, "common", "common_default", KNOWN, KNOWN, "edgar", "filing", None],
+        )
+        for i, px in enumerate(_closes()[sid]):
+            at = session_close(S[i])
+            conn.execute(
+                "INSERT INTO prices_daily VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                [sid, S[i], px, px, px, px, 1_000_000, at, at, "alpaca", "bar"],
+            )
+    if holdout is not None:
+        conn.execute(
+            "INSERT INTO hypotheses VALUES (1,'h','momentum','t','d','x','{}','y',?,?,?,?,'t')",
+            [S[0], holdout, date(2030, 1, 1), KNOWN],
+        )
+
+
+@pytest.fixture
+def store() -> duckdb.DuckDBPyConnection:
+    conn = duckdb.connect(":memory:")
+    configure_connection(conn)
+    schema.init_schema(conn)
+    _populate(conn)
+    return conn
+
+
+def _settings(read_forms: bool = False, path: str = "data/x.duckdb") -> Settings:
+    return Settings(
+        _env_file=None, events={"sec_forms_read_enabled": read_forms}, store={"path": path}
+    )
+
+
+def _q(event: str, comparison: str = "", horizons: str = "5", extra: str = "") -> str:
+    return f'name = "t"\n{event}\n{comparison}\n[outcome]\nhorizons = [{horizons}]\n{extra}'
+
+
+BELOW = '[[event]]\ncondition = "price_vs_sma"\nn = 5\nside = "below"\n'
+BIG_DROP = '[[event]]\ncondition = "return"\nn = 1\nthreshold = -0.1\nside = "below"\n'
+ALL_OTHER = "[comparison]\nkind = 'all_other'\n"
+
+
+def _run(store: duckdb.DuckDBPyConnection, text: str, **kw: object):  # type: ignore[no-untyped-def]
+    return run_question(store, _settings(**kw), parse_question(text), NOW)  # type: ignore[arg-type]
+
+
+def test_store_is_released_before_computing(store: duckdb.DuckDBPyConnection) -> None:
+    """The file lock is not held while the statistics run: release comes after the reads,
+    and nothing touches the connection afterwards."""
+    expected = (
+        _run(store, _q(BELOW, ALL_OTHER, extra="[universe]\ncommon_only = true\n")).rows[0].events
+    )
+    released: list[bool] = []
+
+    def release() -> None:
+        released.append(True)
+        store.close()
+
+    res = run_question(
+        store,
+        _settings(),
+        parse_question(_q(BELOW, ALL_OTHER, extra="[universe]\ncommon_only = true\n")),
+        NOW,
+        release=release,
+    )
+    assert released == [True]
+    assert res.rows[0].events == expected
+
+
+def test_price_condition_counts_and_hand_computed_outcome(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    r = _run(store, _q(BELOW, ALL_OTHER)).rows[0]
+    # A: sessions 50..53; C (delisted, included): 60..63
+    assert r.events == 8
+    # entry = next open, exit = close 5 sessions after the event day; delisted C carries its
+    # last close: A gains 0.5 three times and 0 once, C stays flat
+    assert r.mean_event == pytest.approx(1.5 / 8)
+    assert r.comparison_n > 0 and r.mean_comparison is not None
+
+
+def test_and_combination_narrows_events(store: duckdb.DuckDBPyConnection) -> None:
+    r = _run(store, _q(BELOW + BIG_DROP, ALL_OTHER)).rows[0]
+    assert r.events == 2  # only the day each name fell 20%
+
+
+def test_comparison_same_date_fail_only_uses_event_dates(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    r = _run(store, _q(BELOW, "[comparison]\nkind = 'same_date_fail'\n")).rows[0]
+    assert r.same_date_dates == 8 - 0 or r.same_date_dates > 0
+    assert r.comparison_n < _run(store, _q(BELOW, ALL_OTHER)).rows[0].comparison_n
+
+
+def test_other_conditions_fire(store: duckdb.DuckDBPyConnection) -> None:
+    hi = '[[event]]\ncondition = "new_extreme"\nn = 10\nside = "high"\n'
+    assert _run(store, _q(hi)).rows[0].events >= 1  # A jumps to a new high at 54
+    spy_up = '[[event]]\ncondition = "spy_vs_sma"\nn = 5\nside = "above"\n'
+    assert _run(store, _q(BELOW + spy_up)).rows[0].events == 8
+    vol = '[[event]]\ncondition = "rel_volume"\nn = 5\nmultiple = 2\n'
+    assert _run(store, _q(vol)).rows[0].events == 0  # flat volume never doubles
+    ret = '[[event]]\ncondition = "return"\nn = 1\nthreshold = 0.1\nside = "above"\n'
+    assert _run(store, _q(ret)).rows[0].events == 1  # A's jump at 54
+
+
+def test_outcome_kinds(store: duckdb.DuckDBPyConnection) -> None:
+    ex = _run(store, _q(BELOW, ALL_OTHER, extra=""))  # forward_return
+    spy = _run(store, _q(BELOW, ALL_OTHER).replace("[outcome]", "[outcome]\nkind = 'excess_spy'"))
+    assert spy.rows[0].mean_event < ex.rows[0].mean_event  # SPY rose, so excess is lower
+    vol = _run(store, _q(BELOW, ALL_OTHER).replace("[outcome]", "[outcome]\nkind = 'vol_change'"))
+    assert vol.rows[0].events > 0
+    cmp_ = _run(
+        store,
+        _q(BELOW, ALL_OTHER).replace("[outcome]", "[outcome]\nkind = 'excess_comparison'"),
+    )
+    assert cmp_.rows[0].mean_comparison == pytest.approx(0.0, abs=1e-9)
+
+
+def test_cost_is_deducted_only_when_given(store: duckdb.DuckDBPyConnection) -> None:
+    base = _run(store, _q(BELOW)).rows[0].mean_event
+    q = parse_question(_q(BELOW))
+    costed = run_question(store, _settings(), q, NOW, cost_bp=100.0).rows[0].mean_event
+    assert costed == pytest.approx(base - 0.01)
+
+
+def test_universe_filters(store: duckdb.DuckDBPyConnection) -> None:
+    r = _run(store, _q(BELOW, extra="[universe]\nmin_price = 9\n")).rows[0]
+    assert r.events == 0  # every event day closes at 8 dollars, under the floor
+    r = _run(store, _q(BELOW, extra="[universe]\nmin_price = 8\n")).rows[0]
+    assert r.events == 8
+    store.execute("UPDATE classifications SET security_type = 'etf' WHERE security_id = 'SEC_A'")
+    r = _run(store, _q(BELOW, extra="[universe]\ncommon_only = true\n")).rows[0]
+    assert r.events == 4  # only C is common now
+
+
+def test_holdout_cut_drops_events_whose_window_passes_the_boundary() -> None:
+    conn = duckdb.connect(":memory:")
+    configure_connection(conn)
+    schema.init_schema(conn)
+    _populate(conn, holdout=S[56])
+    res = run_question(conn, _settings(), parse_question(_q(BELOW, horizons="1, 5")), NOW)
+    assert res.last_session == S[55]  # nothing at or after the boundary is read
+    one, five = res.rows
+    assert one.events == 4  # A's events 50..53 all exit by 54
+    # a 5-session window from event 50 ends on 55 (kept), from 51 on 56 (dropped, not
+    # truncated); C's events (60..63) are past the cut altogether
+    assert five.events == 1
+
+
+def test_oracle_family_does_not_set_the_boundary() -> None:
+    conn = duckdb.connect(":memory:")
+    configure_connection(conn)
+    schema.init_schema(conn)
+    _populate(conn, holdout=S[56])
+    conn.execute("UPDATE hypotheses SET family = 'oracle'")
+    res = run_question(conn, _settings(), parse_question(_q(BELOW)), NOW)
+    assert res.last_session == S[119]
+
+
+def _ctx(f4: pl.DataFrame | None = None, facts: pl.DataFrame | None = None) -> Ctx:
+    sess = S[:30]
+    cal = pl.DataFrame(
+        {"session": sess, "si": list(range(30)), "cl": [session_close(d) for d in sess]}
+    ).with_columns(pl.col("si").cast(pl.Int32), pl.col("cl").dt.cast_time_unit("us"))
+    p = cal.select(
+        pl.lit("SEC_A").alias("security_id"), "si", "cl", pl.lit(10.0).alias("close")
+    ).with_row_index("rid")
+    ciks = pl.DataFrame({"security_id": ["SEC_A"], "cik": ["CIK_A"]})
+    return Ctx(p, cal, None, ciks, f4, facts)
+
+
+def test_insider_filing_known_after_the_event_day_never_triggers() -> None:
+    late = session_close(S[12])  # accepted after the S[11] close and before S[12]'s
+    f4 = pl.DataFrame(
+        {
+            "issuer_cik": ["CIK_A"],
+            "transaction_code": ["P"],
+            "shares": [1000.0],
+            "known_at": [late],
+            "date_of_original_submission": [None],
+        },
+        schema_overrides={"date_of_original_submission": pl.Date},
+    )
+    ctx = _ctx(f4=f4)
+    flag = CONDITIONS["insider_net"].build(ctx, {"n": 5, "side": "buy", "min_shares": 0.0})
+    on = [i for i, v in enumerate(flag.to_list()) if v]
+    assert on == [12, 13, 14, 15, 16]  # known at S[12]'s close: first usable on S[12]
+    sell = CONDITIONS["insider_net"].build(ctx, {"n": 5, "side": "sell", "min_shares": 0.0})
+    assert not any(sell.to_list())
+
+
+def test_insider_filing_known_before_the_panel_starts_never_triggers() -> None:
+    f4 = pl.DataFrame(
+        {
+            "issuer_cik": ["CIK_A"],
+            "transaction_code": ["P"],
+            "shares": [1000.0],
+            "known_at": [session_close(S[0]) - timedelta(days=2000)],
+            "date_of_original_submission": [None],
+        },
+        schema_overrides={"date_of_original_submission": pl.Date},
+    )
+    flag = CONDITIONS["insider_net"].build(_ctx(f4=f4), {"n": 5, "side": "buy", "min_shares": 0.0})
+    assert not any(flag.to_list())
+
+
+def test_fundamental_known_after_the_event_day_never_triggers() -> None:
+    def fact(end: date, days: int, value: float, known: datetime) -> dict[str, object]:
+        return {
+            "security_id": "SEC_A",
+            "fact_name": "revenue",
+            "period_end": end,
+            "period_days": days,
+            "value": value,
+            "known_at": known,
+        }
+
+    facts = pl.DataFrame(
+        [
+            fact(date(2018, 3, 31), 90, 100.0, datetime(2018, 5, 1, tzinfo=UTC)),
+            fact(date(2019, 3, 31), 90, 130.0, session_close(S[10])),
+        ]
+    )
+    flag = CONDITIONS["fundamental_yoy"].build(
+        _ctx(facts=facts),
+        {
+            "fact": "revenue",
+            "threshold": 0.2,
+            "side": "above",
+            "period": "quarter",
+            "max_age_days": 200,
+        },
+    )
+    vals = flag.to_list()
+    assert vals[9] is None  # not yet reported: unknown, never true
+    assert all(v is True for v in vals[10:])  # +30% year over year from its known_at on
+
+
+def test_insider_conditions_say_so_when_form4_reads_are_off(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    ins = '[[event]]\ncondition = "insider_net"\nn = 5\nside = "buy"\n'
+    with pytest.raises(QuestionError, match="sec_forms_read_enabled"):
+        _run(store, _q(ins))
+    # reads on: the empty table is a real zero, reported as zero events
+    assert _run(store, _q(ins), read_forms=True).rows[0].events == 0
+
+
+def test_clustered_standard_error_on_a_hand_computed_example() -> None:
+    # cluster A: (x=1,y=3) (x=0,y=1); cluster B: (x=1,y=5) (x=0,y=1)
+    # beta = 4 - 1 = 3; xd = +-0.5; u = -1, 0 | +1, 0; score sums -0.5, +0.5
+    # se = sqrt(2 * 0.5) / sum(xd^2) = 1 / 1
+    d, se, g = stats.cluster_diff([3, 1, 5, 1], [True, False, True, False], ["A", "A", "B", "B"])
+    assert (d, se, g) == (pytest.approx(3.0), pytest.approx(1.0), 2)
+    m, se, g = stats.cluster_mean([1.0, 3.0, 5.0, 7.0], ["A", "A", "B", "B"])
+    # cluster sums of (y - 4): -4 and +4 -> sqrt(2 * 32) / 4 = 2
+    assert (m, se, g) == (pytest.approx(4.0), pytest.approx(2.0), 2)
+
+
+def test_independent_events_use_non_overlapping_windows() -> None:
+    # same name at 0, 3, 5, 10 with a 5-session window keeps 0, 5, 10
+    assert stats.independent_events([0, 3, 5, 10], ["x"] * 4, 5) == 3
+    assert stats.independent_events([0, 1], ["x", "y"], 5) == 2
+
+
+def test_bad_question_files_are_refused() -> None:
+    with pytest.raises(QuestionError, match="unknown condition"):
+        parse_question('name="t"\n[[event]]\ncondition="nope"\n')
+    with pytest.raises(QuestionError, match="required"):
+        parse_question('name="t"\n[[event]]\ncondition="return"\nn=5\n')
+    with pytest.raises(QuestionError, match="excess_comparison"):
+        parse_question('name="t"\n' + BELOW + '[outcome]\nkind="excess_comparison"\n')
+
+
+def test_log_is_append_only_and_cli_runs_end_to_end(tmp_path: Path) -> None:
+    db = tmp_path / "data" / "s.duckdb"
+    db.parent.mkdir()
+    conn = duckdb.connect(str(db))
+    configure_connection(conn)
+    schema.init_schema(conn)
+    _populate(conn)
+    conn.close()
+    q = tmp_path / "q.toml"
+    q.write_text(_q(BELOW, ALL_OTHER))
+    s = _settings(path=str(db))
+    app = make_app(settings=lambda: s, clock=lambda: NOW)
+    r1 = CliRunner().invoke(app, ["explore", "run", str(q), "--cost-bp", "10"])
+    assert r1.exit_code == 0, r1.output
+    assert "CAVEATS" in r1.output and "this is run 1" in r1.output and "10bp" in r1.output
+    r2 = CliRunner().invoke(app, ["explore", "run", str(q)])
+    assert "this is run 2" in r2.output and "no trading costs" in r2.output
+    log = log_path(db)
+    assert log.parent == db.parent
+    lines = read_log(log)
+    assert [e["name"] for e in lines] == ["t", "t"]
+    assert lines[0]["file_sha256"] == lines[1]["file_sha256"] and lines[0]["at"].endswith("+00:00")
+    out = CliRunner().invoke(app, ["explore", "log"]).output
+    assert out.startswith("2 explore run(s) on record")
+    store_after = duckdb.connect(str(db), read_only=True)
+    assert store_after.execute("SELECT count(*) FROM hypotheses").fetchone() == (0,)
+    store_after.close()
+    first = log.read_text().splitlines()[0]
+    CliRunner().invoke(app, ["explore", "run", str(q)])
+    assert log.read_text().splitlines()[0] == first  # earlier lines are never rewritten
+    json.loads(first)
+    assert not math.isnan(lines[0]["headline"][0]["mean_event"])  # type: ignore[index]
+
+
+def test_the_example_question_file_parses() -> None:
+    q = parse_question((Path(__file__).parent / "example_question.toml").read_text())
+    assert [c.name for c in q.event] == ["price_vs_sma", "spy_vs_sma"]
+    assert q.horizons == (20, 60) and q.universe.common_only
+
+
+def test_development_boundary_and_sealed_periods_also_set_the_limit() -> None:
+    from tradepartner.store import registry
+
+    conn = duckdb.connect(":memory:")
+    configure_connection(conn)
+    schema.init_schema(conn)
+    _populate(conn)
+    registry.write_development_boundary(conn, boundary=S[40], reason="test boundary")
+    res = run_question(conn, _settings(), parse_question(_q(BELOW)), NOW)
+    assert res.last_session == S[40] and "development boundary" in res.notes[0]
+
+
+def test_sealed_research_period_sets_the_limit() -> None:
+    conn = duckdb.connect(":memory:")
+    configure_connection(conn)
+    schema.init_schema(conn)
+    _populate(conn)
+    conn.execute(
+        "INSERT INTO research_datasets VALUES (1, 'd', 'v', 'p', 's', 1, ?, ?, NULL, NULL, NULL, "
+        "'{}', '[]', ?, FALSE, NULL, 'c', FALSE, NULL, now())",
+        [S[0], S[59], json.dumps([[S[40].isoformat(), S[59].isoformat()]])],
+    )
+    res = run_question(conn, _settings(), parse_question(_q(BELOW)), NOW)
+    assert "sealed research period" in res.notes[0]
+    assert res.last_session < S[40]
+
+
+def test_flags_do_not_change_when_later_bars_are_removed() -> None:
+    """Truncation invariance: a condition on day d reads nothing after d."""
+    rows = [(i, 10 + (i * 7 % 5) + (i % 9) * 0.3, 1000 + (i * 13 % 7) * 100) for i in range(30)]
+
+    def ctx(n: int) -> Ctx:
+        sess = S[:n]
+        cal = pl.DataFrame(
+            {"session": sess, "si": list(range(n)), "cl": [session_close(d) for d in sess]}
+        ).with_columns(pl.col("si").cast(pl.Int32), pl.col("cl").dt.cast_time_unit("us"))
+        p = cal.with_columns(
+            pl.lit("SEC_A").alias("security_id"),
+            pl.Series("close", [r[1] for r in rows[:n]]),
+            pl.Series("volume", [r[2] for r in rows[:n]]),
+        ).with_row_index("rid")
+        return Ctx(p, cal, "SEC_A", pl.DataFrame({"security_id": [], "cik": []}), None, None)
+
+    cases = {
+        "price_vs_sma": {"n": 5, "side": "below"},
+        "return": {"n": 3, "threshold": 0.0, "side": "above"},
+        "new_extreme": {"n": 6, "side": "low"},
+        "rel_volume": {"n": 4, "multiple": 1.0},
+        "spy_vs_sma": {"n": 5, "side": "above"},
+    }
+    for name, params in cases.items():
+        full = CONDITIONS[name].build(ctx(30), params).to_list()
+        cut = CONDITIONS[name].build(ctx(18), params).to_list()
+        assert full[:18] == cut, name
+
+
+def test_event_set_is_unchanged_when_later_bars_are_removed() -> None:
+    """Run-level truncation invariance: eligibility (dv20, price) reads nothing ahead."""
+    k = 52
+    full = duckdb.connect(":memory:")
+    cut = duckdb.connect(":memory:")
+    for c in (full, cut):
+        configure_connection(c)
+        schema.init_schema(c)
+        _populate(c)
+    cut.execute("DELETE FROM prices_daily WHERE session > ?", [S[k]])
+    # after k the full store's volume collapses: a forward-looking dollar-volume filter
+    # would drop the events near k there but not in the truncated store
+    full.execute("UPDATE prices_daily SET volume = 1 WHERE session > ?", [S[k]])
+    floor = "[universe]\nmin_median_dollar_volume = 5000000\nend = " + f"{S[k - 1].isoformat()}\n"
+    text = _q(BELOW, horizons="1", extra=floor)
+    a = run_question(full, _settings(), parse_question(text), NOW).rows[0]
+    b = run_question(cut, _settings(), parse_question(text), NOW).rows[0]
+    assert a.events == b.events == 2  # sessions 50 and 51
+    assert a.mean_event == pytest.approx(b.mean_event)
+    # the panel itself: every dv20 up to k is the same with or without the later bars
+    from tradepartner.explore.engine import _panel
+
+    q = parse_question(text)
+    pa = _panel(full, _settings(), q, NOW, S[119])[0].filter(pl.col("si") <= k)
+    pb = _panel(cut, _settings(), q, NOW, S[119])[0].filter(pl.col("si") <= k)
+    assert pa.select("security_id", "si", "dv20").equals(pb.select("security_id", "si", "dv20"))
+
+
+def _f4(rows: list[dict[str, object]]) -> pl.DataFrame:
+    return pl.DataFrame(rows, schema_overrides={"date_of_original_submission": pl.Date})
+
+
+def _f4row(owner: str, shares: float, code: str = "P", line: int = 1) -> dict[str, object]:
+    return {
+        "issuer_cik": "CIK_A",
+        "accession": "0001-23-000001",
+        "line_no": line,
+        "filer_cik": owner,
+        "transaction_code": code,
+        "shares": shares,
+        "known_at": session_close(S[10]),
+        "date_of_original_submission": None,
+    }
+
+
+def test_joint_form4_transaction_counts_once() -> None:
+    """One 50-share purchase filed for two owners is 50 shares, not 100."""
+    f4 = _f4([_f4row("OWNER_1", 50.0), _f4row("OWNER_2", 50.0)])
+    args = {"n": 5, "side": "buy", "min_shares": 60.0}
+    assert not any(CONDITIONS["insider_net"].build(_ctx(f4=f4), args).to_list())
+    two_lines = _f4([_f4row("OWNER_1", 50.0, line=1), _f4row("OWNER_1", 50.0, line=2)])
+    assert any(CONDITIONS["insider_net"].build(_ctx(f4=two_lines), args).to_list())
+
+
+def test_a_loss_report_replaces_the_earlier_growth_signal() -> None:
+    def fact(end: date, value: float, known: datetime) -> dict[str, object]:
+        return {
+            "security_id": "SEC_A",
+            "fact_name": "income",
+            "period_end": end,
+            "period_days": 90,
+            "value": value,
+            "known_at": known,
+        }
+
+    facts = pl.DataFrame(
+        [
+            fact(date(2018, 3, 31), 100.0, datetime(2018, 5, 1, tzinfo=UTC)),
+            fact(date(2018, 6, 30), 100.0, datetime(2018, 8, 1, tzinfo=UTC)),
+            fact(date(2019, 3, 31), 150.0, session_close(S[5])),  # +50%
+            fact(date(2019, 6, 30), -20.0, session_close(S[12])),  # a loss: growth undefined
+        ]
+    )
+    args = {
+        "fact": "income",
+        "threshold": 0.2,
+        "side": "above",
+        "period": "quarter",
+        "max_age_days": 400,
+    }
+    vals = CONDITIONS["fundamental_yoy"].build(_ctx(facts=facts), args).to_list()
+    assert vals[11] is True  # the +50% report is the latest known
+    assert vals[12] is None and vals[20] is None  # the loss report is latest: unknown
+
+
+def test_same_date_comparison_dates_follow_the_retained_events() -> None:
+    conn = duckdb.connect(":memory:")
+    configure_connection(conn)
+    schema.init_schema(conn)
+    _populate(conn, holdout=S[56])
+    res = run_question(
+        conn,
+        _settings(),
+        parse_question(_q(BELOW, "[comparison]\nkind = 'same_date_fail'\n", horizons="5")),
+        NOW,
+    )
+    # only S[50] has a whole 5-session window; later event days are not comparison dates
+    assert res.rows[0].same_date_dates <= 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'name = "t"\n[[event]]\ncondition = "price_vs_sma"\nn = 5\nside = "below"\noutcome = 3\n'
+        "[outcome]\nhorizons = 5\n",
+        _q(BELOW, extra='[universe]\ncommon_only = "false"\n'),
+        _q(BELOW, extra='[universe]\nmin_price = "5"\n'),
+        _q(BELOW, extra='[universe]\nstart = "2019-01-01"\n'),
+        'name = "t"\noutcome = 5\nevent = 3\n',
+        'name = "t"\nevent = [1]\n',
+        'name = "t"\ncomparison = "x"\n' + BELOW,
+    ],
+)
+def test_question_mistakes_are_refused_not_crashed(text: str) -> None:
+    with pytest.raises(QuestionError):
+        parse_question(text)
+
+
+def test_log_numbers_parallel_runs_apart_and_records_the_dates(tmp_path: Path) -> None:
+    import threading
+
+    from tradepartner.explore.log import append_log
+
+    conn = duckdb.connect(":memory:")
+    configure_connection(conn)
+    schema.init_schema(conn)
+    _populate(conn)
+    q = parse_question(_q(BELOW))
+    res = run_question(conn, _settings(), q, NOW)
+    path = tmp_path / "log.jsonl"
+    priors: list[int] = []
+
+    def go() -> None:
+        priors.append(append_log(path, now=NOW, file_hash="h", q=q, result=res, cost_bp=None))
+
+    threads = [threading.Thread(target=go) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(priors) == list(range(8))
+    entry = read_log(path)[0]
+    assert entry["window"] == [res.window[0].isoformat(), res.window[1].isoformat()]  # type: ignore[union-attr]
+    assert entry["last_session"] == res.last_session.isoformat()
+    assert "limit_notes" in entry and "holdout_start" in entry
