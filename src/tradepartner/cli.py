@@ -578,6 +578,7 @@ from tradepartner.ingest import (
 )
 from tradepartner.netwait import wait_for_hosts
 from tradepartner.picks import commands as picks_commands
+from tradepartner.picks import guard_cmd as picks_guard_cmd
 from tradepartner.picks import pack_cmd as picks_pack_module
 from tradepartner.picks.rules import Refused as PicksRefused
 from tradepartner.repair import (
@@ -7353,6 +7354,62 @@ def make_app(
         try:
             picks_commands.run_picks(
                 file, dry_run, settings=settings, clock=clock, broker=broker, out=typer.echo
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("stop")
+    def picks_stop(
+        reason: Annotated[str, typer.Option(help="why the book is stopped")],
+        book: Annotated[
+            str | None, typer.Option(help="the pick book; default PICKS_BOOK_ID")
+        ] = None,
+    ) -> None:
+        """Engage the book's kill switch by hand; `picks run` then submits nothing."""
+        try:
+            picks_guard_cmd.stop_book(book, reason, settings=settings, clock=clock, out=typer.echo)
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("resume")
+    def picks_resume(
+        reason: Annotated[str, typer.Option(help="why it is safe to trade again")],
+        book: Annotated[
+            str | None, typer.Option(help="the pick book; default PICKS_BOOK_ID")
+        ] = None,
+    ) -> None:
+        """Release the kill switch (the only way), recording the reason."""
+        try:
+            picks_guard_cmd.resume_book(
+                book, reason, settings=settings, clock=clock, broker=broker, out=typer.echo
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("reconcile")
+    def picks_reconcile(
+        book: Annotated[
+            str | None, typer.Option(help="the pick book; default PICKS_BOOK_ID")
+        ] = None,
+    ) -> None:
+        """Compare the book's orders with the broker; a break engages the switch."""
+        try:
+            picks_guard_cmd.reconcile_book(
+                book, settings=settings, clock=clock, broker=broker, out=typer.echo
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("status")
+    def picks_status(
+        book: Annotated[
+            str | None, typer.Option(help="the pick book; default PICKS_BOOK_ID")
+        ] = None,
+    ) -> None:
+        """Positions, cash, switch state and cause, last reconcile, last run."""
+        try:
+            picks_guard_cmd.status_book(
+                book, settings=settings, clock=clock, broker=broker, out=typer.echo
             )
         except PicksRefused as err:
             raise picks_refusal(err) from None

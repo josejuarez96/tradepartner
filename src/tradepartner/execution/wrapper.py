@@ -2747,6 +2747,7 @@ def submit_supplied_orders(
     max_orders: int,
     quantity_decimals: int,
     before_submit: Callable[[OrderRequest], None] | None = None,
+    liquidating: bool = False,
 ) -> list[tuple[OrderRequest, bool]]:
     """Send a book's already-sized orders, for a book whose targets are supplied (the pick
     book, spike #3767) and that keeps no journal window. Strategy books never use it.
@@ -2759,6 +2760,9 @@ def submit_supplied_orders(
     is not sent again. `before_submit`, when given, runs just before each order that is
     actually sent, never for a refused batch or an order already placed. A cap below one
     refuses every order. Any other broker error propagates and stops the batch.
+
+    `liquidating` (the pick book's hard-loss exit) is the one way a buy is allowed: by
+    quantity, never above a short held in `positions` (a cover), so it can only close risk.
 
     Returns each request with whether this call sent it."""
     if broker.paper is not True:
@@ -2775,6 +2779,10 @@ def submit_supplied_orders(
             held = round_down(positions.get(request.symbol, 0.0), quantity_decimals)
             if request.quantity is None or request.quantity > held:
                 raise SuppliedOrderError(f"sell of {request.symbol} is not within the holding")
+        elif liquidating:
+            short = round_down(max(-positions.get(request.symbol, 0.0), 0.0), quantity_decimals)
+            if request.quantity is None or request.quantity > short:
+                raise SuppliedOrderError(f"cover of {request.symbol} is not within the short")
         elif request.notional is None:
             raise SuppliedOrderError(f"buy of {request.symbol} must be by notional")
     ordered = sorted(requests, key=lambda r: r.side is not Side.SELL)
