@@ -372,9 +372,23 @@ def _liquidate(
         del held[sym]
     decimals = s.alpaca.quantity_decimals or 0
     attempts = {sym: _closed_attempts(b, now, book, sym, held[sym], decimals) for sym in held}
+    for sym in sorted(s_ for s_, n in attempts.items() if n >= ATTEMPT_CAP):
+        # one stuck name never stops the rest (#3785): skip it, say so, record it for `status`
+        out(
+            f"  ATTENTION {sym}: {ATTEMPT_CAP} liquidation orders ended without closing it; "
+            "not retried, check by hand"
+        )
+        if not dry_run and sym not in guard.capped_symbols(guard.rows(directory, book)):
+            guard.append(directory, book, "liq_capped", now, symbol=sym, attempts=attempts[sym])
+        del held[sym], attempts[sym]
     requests = guard.liquidation_orders(held, now.date(), book, decimals, attempts)
     if not requests:
-        out(f"book {book}: stopped (hard_loss), nothing to liquidate; release with `picks resume`")
+        left = (
+            "nothing else to liquidate"
+            if guard.capped_symbols(guard.rows(directory, book))
+            else "nothing to liquidate"
+        )
+        out(f"book {book}: stopped (hard_loss), {left}; release with `picks resume`")
         return
     for r in requests:
         verb = "would " if dry_run else ""
@@ -400,6 +414,7 @@ def _liquidate(
         raise Refused(f"refused: {err}") from None
 
 
+ATTEMPT_CAP = 20
 _ENDED_UNFILLED = frozenset({OrderStatus.CANCELLED, OrderStatus.EXPIRED, OrderStatus.REJECTED})
 
 
@@ -407,9 +422,10 @@ def _closed_attempts(
     b: Broker, now: datetime, book: str, sym: str, qty: float, decimals: int
 ) -> int:
     """How many of today's liquidation orders for `sym` the broker already ended without
-    closing it. A send the broker never saw (unsure) counts as none, so its id is reused."""
+    closing it, at most `ATTEMPT_CAP`. A send the broker never saw (unsure) counts as none, so
+    its id is reused."""
     n = 0
-    while n < 20:
+    while n < ATTEMPT_CAP:
         (probe,) = guard.liquidation_orders({sym: qty}, now.date(), book, decimals, {sym: n})
         try:
             order = b.get_order(probe.client_order_id)
@@ -418,7 +434,7 @@ def _closed_attempts(
         if order.status not in _ENDED_UNFILLED:
             return n  # open, or filled (a fill that raced the holdings read is not a failure)
         n += 1
-    raise Refused(f"refused: {sym}: 20 liquidation orders ended without closing it; check by hand")
+    return n  # at the cap: the caller skips this name
 
 
 def _run(

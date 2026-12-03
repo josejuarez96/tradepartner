@@ -137,6 +137,12 @@ def _guard_step(s: Settings, book: str) -> str:
     state = guard.derive(guard.rows(directory, book), guard.GuardConfig())
     last = reconcile.last_result(directory, book)
     switch = guard.explain(state) if state.engaged else "switch open"
+    capped = guard.capped_symbols(guard.rows(directory, book))
+    if capped:
+        raise RuntimeError(
+            f"{book}: ATTENTION liquidation skipped for {', '.join(capped)} "
+            f"(attempt cap reached; check by hand); {switch}"
+        )
     if last is None:
         return f"{book}: {switch}, reconcile never"
     if not last["ok"]:

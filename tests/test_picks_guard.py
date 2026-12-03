@@ -881,3 +881,60 @@ def test_a_dry_run_on_a_stopped_book_writes_no_engage_row(
     before = len(d.rows())
     assert d.run(send=False)[0] == 0
     assert len(d.rows()) == before
+
+
+def _fail_closes(d: Desk, sym: str, qty: float, n: int) -> None:
+    """The broker ended `n` of today's liquidation orders for `sym` without closing it."""
+    for i in range(n):
+        (probe,) = guard.liquidation_orders({sym: qty}, NOW.date(), "slow", 0, {sym: i})
+        d.broker.submit(probe)
+        d.broker.cancel(probe.client_order_id)
+
+
+def test_a_name_at_the_attempt_cap_is_skipped_and_the_others_are_liquidated(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tradepartner.discovery import nightly
+
+    d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="150000")
+    hold(d, "AAA", 10.0)
+    d.broker.set_asset("BBB", Asset(True, True, "active", None, True, True, True))
+    hold(d, "BBB", -4.0)
+    _fail_closes(d, "AAA", 10.0, 20)
+    code, out = d.run()
+    assert code == 0, out
+    assert "ATTENTION" in out and "AAA" in out and "20 liquidation orders" in out
+    assert {(o.symbol, o.side) for o in d.broker.open_orders()} == {("BBB", Side.BUY)}
+    caps = [r for r in d.rows() if r["type"] == "liq_capped"]
+    assert [r["symbol"] for r in caps] == ["AAA"]
+    assert guard.derive(d.rows(), guard.GuardConfig()).cause == guard.HARD_LOSS  # still engaged
+    # a repeat run does not append the same item again, and `discovery status` shows it
+    assert d.run()[0] == 0
+    assert len([r for r in d.rows() if r["type"] == "liq_capped"]) == 1
+    s = settings
+    with pytest.raises(RuntimeError, match=r"ATTENTION.*AAA"):
+        nightly._guard_step(s, "slow")
+
+
+def test_a_resume_clears_the_capped_names(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="150000")
+    hold(d, "AAA", 10.0)
+    _fail_closes(d, "AAA", 10.0, 20)
+    assert d.run()[0] == 0
+    assert guard.capped_symbols(d.rows()) == ["AAA"]
+    assert d.do("resume", "--book", "slow", "--reason", "closed by hand")[0] == 0
+    assert guard.capped_symbols(d.rows()) == []
+
+
+def test_nineteen_failed_closes_still_retry(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="150000")
+    hold(d, "AAA", 10.0)
+    _fail_closes(d, "AAA", 10.0, 19)
+    code, out = d.run()
+    assert code == 0 and "ATTENTION" not in out, out
+    assert [o.symbol for o in d.broker.open_orders()] == ["AAA"]
+    assert guard.capped_symbols(d.rows()) == []
