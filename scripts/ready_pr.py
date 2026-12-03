@@ -180,6 +180,8 @@ SAFETY_PREFIXES = (
     "src/tradepartner/execution/",
     "src/tradepartner/errors.py",
     "src/tradepartner/llm/",
+    # read-only research commands whose fetched text reaches an LLM analyst
+    "src/tradepartner/research_tools/",
     # the real LLM input path: Claude calls and the spend ceiling (#3319)
     "src/tradepartner/research/labeling/",
     # the off-Mac ping sends to a URL kept in config

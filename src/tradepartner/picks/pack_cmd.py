@@ -14,7 +14,7 @@ from pathlib import Path
 import duckdb
 import polars as pl
 
-from tradepartner.calendar import next_session
+from tradepartner.calendar import next_session, previous_session, session_close
 from tradepartner.config import Settings
 from tradepartner.picks import record
 from tradepartner.picks.commands import eligible_rows, picks_dir, resolve_ids
@@ -25,13 +25,17 @@ from tradepartner.picks.pack import (
     Form4Row,
     Holding,
     distance_from_high,
+    events_section,
     holdings,
     insider_net,
     latest_facts,
+    movers,
     recent_actions,
     recent_filings,
+    session_return,
     summary,
     trailing_returns,
+    volume_ratio,
 )
 from tradepartner.picks.rules import PicksConfig, Refused
 from tradepartner.store.asof import (
@@ -82,10 +86,12 @@ def pack_picks(
     out: Path | None,
     ticker: str | None,
     echo: Callable[[str], None],
+    book: str = "slow",
 ) -> None:
-    """Write the eligible universe's stored facts as a CSV and a markdown summary, or
-    with `ticker` print one company's stored fundamentals history and filings."""
-    s, cfg, now = settings(), PicksConfig(), clock()
+    """Write the eligible universe's stored facts as a CSV and a markdown summary (a book
+    with an event section adds the day's movers, volume spikes and filings), or with
+    `ticker` print one company's stored fundamentals history and filings."""
+    s, cfg, now = settings(), PicksConfig().select(book), clock()
     if not Path(s.store.path).exists():
         raise _fail(f"no store at {s.store.path}")
     with duckdb.connect(s.store.path, read_only=True) as conn:
@@ -154,11 +160,15 @@ def _write_pack(
     ids = sorted({r[0] for r in rows})
     since = date.fromordinal(day.toordinal() - HISTORY_DAYS)
     adj: dict[str, dict[date, float]] = {}
+    vol: dict[str, dict[date, float]] = {}
     frame = adjusted_prices_as_of(
         conn, t, ids, include_dividends=True, settings=s, sessions_from=since
     )
-    for sid, session, close in frame.select("security_id", "session", "close").iter_rows():
+    for sid, session, close, volume in frame.select(
+        "security_id", "session", "close", "volume"
+    ).iter_rows():
         adj.setdefault(sid, {})[session] = close
+        vol.setdefault(sid, {})[session] = volume
     names = {
         r["security_id"]: (r["name"], r["cik"])
         for r in securities_as_of(conn, t, ids).iter_rows(named=True)
@@ -245,12 +255,13 @@ def _write_pack(
     ).fetchone()
     held = _holdings(conn, s, cfg, day, t)
     sources, tbill = _source_ages(conn, s, t)
+    events = _events(conn, cfg, rows, adj, vol, names, day, t) if cfg.profile.event_section else ""
     md = summary(
         as_of=day, n_universe=len(rows), price_session=price_row[0] if price_row else None,
         edgar_known_at=edgar[0] if edgar else None, facts_known_at=stmt[0] if stmt else None,
         coverage=coverage, missing_facts=[n for n in FACTS if n not in seen_facts], held=held,
         sources=sources,
-        tbill=tbill,
+        tbill=tbill, book=cfg.book, events=events,
     )  # fmt: skip
     path.with_suffix(".md").write_text(md, encoding="utf-8")
     echo(f"{len(rows)} securities -> {path}\n{path.with_suffix('.md')}")
@@ -278,7 +289,97 @@ def _holdings(
         opens.setdefault(ticker_of[sid], {})[session] = o
         closes.setdefault(ticker_of[sid], {})[session] = c
     return holdings(
-        lists, {x.list_date: next_session(x.list_date) for x in lists}, opens, closes, day
+        lists,
+        {x.list_date: next_session(x.list_date) for x in lists},
+        opens,
+        closes,
+        day,
+        cfg.profile.max_hold_sessions,
+    )
+
+
+def _events(
+    conn: duckdb.DuckDBPyConnection,
+    cfg: PicksConfig,
+    rows: list[tuple[str, str, float, float]],
+    adj: dict[str, dict[date, float]],
+    vol: dict[str, dict[date, float]],
+    names: dict[str, tuple[str, str]],
+    day: date,
+    t: datetime,
+) -> str:
+    """The event section: movers and volume spikes from the eligible universe's bars, 8-Ks
+    accepted since the previous session's close, and earnings-related filings in the last
+    `cfg.earnings_sessions` sessions. Every row is read with `known_at <= t`."""
+    tick = {r[0]: r[1] for r in rows}
+    moves = {}
+    for label, n in (("1-day", 1), ("5-day", 5)):
+        got = {
+            tick[sid]: r
+            for sid in tick
+            if (r := session_return(adj.get(sid, {}), day, n)) is not None
+        }
+        moves[label] = movers(got, cfg.event_top_n)
+    ratios = {
+        tick[sid]: x
+        for sid in tick
+        if (x := volume_ratio(vol.get(sid, {}), day, cfg.liquidity_window)) is not None
+        and x >= cfg.volume_spike_ratio
+    }
+    spikes = sorted(ratios.items(), key=lambda kv: (-kv[1], kv[0]))[: cfg.event_top_n]
+    by_cik: dict[str, list[str]] = {}
+    for sid, tk in tick.items():
+        by_cik.setdefault(names.get(sid, ("", ""))[1], []).append(tk)
+    since = session_close(previous_session(day))
+    back = day
+    for _ in range(cfg.earnings_sessions):
+        back = previous_session(back)
+    window = session_close(back)
+
+    def of(cik: str) -> list[str]:
+        return by_cik.get(cik, [])
+
+    filings: dict[str, str] | None = None
+    earnings: dict[str, str] | None = None
+    try:
+        ev = filing_events_as_of(conn, t, forms=["8-K"])
+    except duckdb.CatalogException:
+        ev = None
+    if ev is not None and ev.height:
+        filings, earnings = {}, {}
+        codes = set(cfg.earnings_items)
+        for row in ev.iter_rows(named=True):
+            items = {c for c in row["items"].split(",") if c}
+            for tk in set(of(row["cik"])):
+                if row["known_at"] > since:
+                    filings[tk] = ",".join(sorted({*filings.get(tk, "").split(","), *items} - {""}))
+                if row["known_at"] > window and items & codes:
+                    earnings[tk] = f"8-K item {','.join(sorted(items & codes))}"
+    try:
+        idx = conn.execute(
+            "SELECT DISTINCT cik, form FROM filing_index WHERE accepted_at > ? AND known_at <= ? "
+            "AND form = ANY(?)",
+            [window, t, list(cfg.earnings_forms)],
+        ).fetchall()
+    except duckdb.CatalogException:
+        idx = []
+    if idx and earnings is None:
+        earnings = {}
+    for cik, form in idx:
+        for tk in set(of(cik)):
+            prior = f"{earnings[tk]}; " if earnings and tk in earnings else ""
+            if earnings is not None:
+                earnings[tk] = f"{prior}{form}"
+    return events_section(
+        as_of=day,
+        n_universe=len(rows),
+        moves=moves,
+        spikes=spikes,
+        spike_ratio=cfg.volume_spike_ratio,
+        filings_8k=filings,
+        since=since,
+        earnings=earnings,
+        earnings_sessions=cfg.earnings_sessions,
     )
 
 
