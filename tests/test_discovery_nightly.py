@@ -411,3 +411,15 @@ def test_the_nightly_marks_a_damaged_fills_book_attention(tmp_path: Path, pings:
     assert all(r.ok for r in res)  # an attention item, not a failed step
     healthy, line = nt.status_line(s, lambda: NOW)
     assert not healthy and "slow" in line and "fills.jsonl is torn" in line
+
+
+def test_a_torn_fills_file_is_named_once_by_the_torn_reconcile_path(tmp_path: Path) -> None:
+    s = _hb(tmp_path)
+    _store(s)
+    _reconcile_row(s, "slow")  # ok, so the guard step does not raise the store's torn file
+    directory = _book_dir(s, "slow")
+    (directory / reconcile.FILLS).write_text('{"book": "slow", "client_order_id": "o1", "sym')
+    problems = nt.fills_attention(s)
+    assert len(problems) == 1 and "slow" in problems[0] and "fills.jsonl" in problems[0]
+    _reconcile_row(s, "slow", ok=False)  # the guard step raises this one itself
+    assert nt.fills_attention(s) == []

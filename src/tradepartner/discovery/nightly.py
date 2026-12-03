@@ -201,16 +201,23 @@ def _guard_line(s: Settings, book: str) -> str:
 
 
 def fills_attention(s: Settings) -> list[str]:
-    """One line per book whose last reconcile carries a `fills_store` key: its fills.jsonl is
-    damaged (#3836) and nothing is appended to it until a person repairs it."""
+    """One line per book whose fills.jsonl is damaged (#3836) and nothing is appended to it
+    until a person repairs it: the last reconcile's `fills_store` key, or for a torn file that
+    its last reconcile predates, `reconcile.fills_file_problem`. A book the guard step already
+    raises a torn store for (its last reconcile not ok) is not named again."""
     found: list[str] = []
     for book in PicksConfig().books:
+        directory = picks_dir(s, PicksConfig().select(book))
         try:
-            last = reconcile.last_result(picks_dir(s, PicksConfig().select(book)), book)
+            last = reconcile.last_result(directory, book)
         except (OSError, ValueError):  # an unreadable reconcile is the guard's finding
             continue
-        if last is not None and last.get("fills_store"):
-            found.append(f"ATTENTION {book}: {last['fills_store']}")
+        torn = reconcile.fills_file_problem(directory, book)
+        if torn and last is not None and not last["ok"]:
+            continue  # the guard step's line already carries this
+        problem = torn or (str(last["fills_store"]) if last and last.get("fills_store") else "")
+        if problem:
+            found.append(f"ATTENTION {book}: {problem}")
     return found
 
 
