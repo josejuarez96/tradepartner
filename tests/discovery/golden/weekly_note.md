@@ -14,7 +14,7 @@ How to read the numbers: excess is how much a pick beat what it was compared wit
 - analyst: mean excess +0.0040 (95% interval -0.0027 to +0.0107; n=40, n_independent=11)
 - screen: mean excess held back (n=12, n_independent=5; under the display floor of 30)
 - Analyst picks minus the unpicked screen candidates (same screen and date): +0.0030 (95% interval -0.0056 to +0.0116; n=78 rows (analyst 40, unpicked 38), n_independent=14). Can't tell yet: the gap is under 2.2 standard errors.
-- Analyst and skeptic agreement: the skeptic kept 40 of 60 drafted names (67%; n=60 drafted names, n_independent=12). That is how often two agents agree, not how often either is right.
+- Analyst and skeptic agreement: the skeptic kept 40 of 60 drafted names, rate 66.7% (95% interval 55.7% to 77.7%; n=60, n_independent=12). That is how often two agents agree, not how often either is right.
 
 ## Learned this week
 - f-1 [null, null, target return, explore] "insider buys: no effect" (n_events=400, n_independent=90)

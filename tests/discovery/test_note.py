@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+import typer.main
 from typer.testing import CliRunner
 
 from tradepartner.config import Settings
@@ -44,7 +46,7 @@ def _data() -> note.NoteData:
                     ("screen", cfg_fig(12, 5, -0.001, 0.004)),
                 ),
                 note.Paired(0.003, 0.004, 14, 40, 38),
-                note.Agreement(40, 20, 12),
+                note.Agreement(40, 20, note.Figure(60, 12, 40 / 60, 0.05)),
             ),
         ),
         attributions=(
@@ -102,8 +104,12 @@ def test_the_note_says_30_is_a_floor_and_agreement_is_not_accuracy() -> None:
     text = note.render(_data(), note.NoteConfig())
     assert "30 rows is a display floor, not evidence" in text
     assert "not how often either is right" in text
-    assert "accuracy" not in note.agreement_line(note.Agreement(40, 20, 12), note.NoteConfig())
-    assert "held back" in note.agreement_line(note.Agreement(3, 1, 2), note.NoteConfig())
+    assert "accuracy" not in note.agreement_line(
+        note.Agreement(40, 20, note.Figure(60, 12, 40 / 60, 0.05)), note.NoteConfig()
+    )
+    assert "held back" in note.agreement_line(
+        note.Agreement(3, 1, note.Figure(4, 2, 0.75, 0.1)), note.NoteConfig()
+    )
 
 
 def test_chance_passes_use_the_two_sided_bar() -> None:
@@ -289,3 +295,46 @@ def test_the_all_tag_is_a_hotspot_group_and_hostile_errors_are_inert(
     (d / lg.PREDICTIONS).write_text("\x1b[31m<script>x</script>\n")
     _, text = _note(settings, LATER)
     assert "<script>" not in text and "\x1b" not in text
+
+
+def test_every_command_the_launchd_plists_call_exists() -> None:
+    root = typer.main.get_command(_app(Settings(_env_file=None), RUN))
+    plists = sorted((Path(__file__).parents[2] / "scripts" / "launchd").glob("*.plist"))
+    assert plists
+    called = 0
+    for plist in plists:
+        for group, cmd in re.findall(
+            r"tradepartner ([a-z][a-z-]*) ([a-z][a-z-]*)", plist.read_text()
+        ):
+            called += 1
+            sub = root.commands.get(group)  # type: ignore[attr-defined]
+            assert sub is not None and cmd in sub.commands, f"{plist.name}: {group} {cmd}"  # type: ignore[attr-defined]
+    assert called >= 4
+
+
+def test_the_agreement_rate_carries_the_same_interval_as_every_other_number() -> None:
+    cfg = note.NoteConfig()
+    line = note.agreement_line(note.Agreement(40, 20, note.Figure(60, 12, 40 / 60, 0.05)), cfg)
+    assert "interval" in line and "n=60, n_independent=12" in line and "kept 40 of 60" in line
+    one = note.agreement_line(note.Agreement(40, 20, note.Figure(60, 1, 40 / 60, None)), cfg)
+    assert "no interval" in one
+
+
+def test_the_paired_independence_counts_only_the_matched_cells() -> None:
+    far = ASOF - timedelta(days=200)
+    near = [_pred(source="analyst"), _pred(source="screen", ticker="BBB", security_id="BBB")]
+    lone = _pred(asof=far, source="analyst")  # no unpicked row on its date: not in the pair
+    a = [lg.Scored(near[0], 0.01), lg.Scored(lone, 0.02)]
+    b = [lg.Scored(near[1], 0.0)]
+    assert note_cmd.matched_clusters(a, b) == 1
+    assert note.clusters([r.pred for r in [*a, *b]]) == 2  # the old count, which overstated it
+
+
+def test_hotspot_means_print_with_an_interval() -> None:
+    rows = [
+        at.attribute_one(_pred(asof=ASOF - timedelta(days=30 * i)), 0.1 + i * 1e-3, 0.0, 0.0, 0.0)
+        for i in range(8)
+    ]
+    cfg = note.NoteConfig(min_group_n=4)
+    view = note_cmd.attribution_view(rows, {"unresolved": 0, "unattributable": 0}, "slow", cfg)
+    assert view.hotspots and all("interval" in h for h in view.hotspots)

@@ -48,6 +48,17 @@ def _known(row: dict[str, object], now: datetime) -> bool:
     return datetime.fromisoformat(str(row["known_at"])) <= now
 
 
+def matched_clusters(analyst: list[lg.Scored], unpicked: list[lg.Scored]) -> int:
+    """Independent clusters among the rows the paired difference uses: those whose
+    (screen, date) cell holds both an analyst row and an unpicked row."""
+    cells = {(r.pred.screen, r.pred.asof) for r in analyst} & {
+        (r.pred.screen, r.pred.asof) for r in unpicked
+    }
+    return note.clusters(
+        [r.pred for r in [*analyst, *unpicked] if (r.pred.screen, r.pred.asof) in cells]
+    )
+
+
 def read_ledger(
     directory: Path, book: str, now: datetime, cfg: note.NoteConfig
 ) -> note.LedgerView | None:
@@ -91,11 +102,15 @@ def read_ledger(
         unresolvable=unresolvable,
         by_source=tuple(by_source),
         paired=(
-            note.Paired(diff, se, note.clusters([r.pred for r in [*analyst, *unpicked]]), n_a, n_b)
+            note.Paired(diff, se, matched_clusters(analyst, unpicked), n_a, n_b)
             if diff is not None
             else None
         ),
-        agreement=note.Agreement(len(kept), len(cut), note.clusters([*kept, *cut])),
+        agreement=note.Agreement(
+            len(kept),
+            len(cut),
+            note.figure_of([*kept, *cut], [1.0] * len(kept) + [0.0] * len(cut)),
+        ),
     )
 
 
@@ -130,9 +145,9 @@ def attribution_view(
             for r in rows
             if tag_of[h.tag](r.pred) == h.value and any(s.label == h.part for s in r.steps)
         ]
+        fig = note.Figure(h.n, note.clusters(members), h.mean, abs(h.mean / h.t))
         spots.append(
-            f"{h.tag}={lg.inert(h.value, 24)} {h.part}: {h.mean:+.4f} (t={h.t:+.1f}; n={h.n}, "
-            f"n_independent={note.clusters(members)})"
+            f"{h.tag}={lg.inert(h.value, 24)} {h.part}: {note.show(fig, cfg)} (t={h.t:+.1f})"
         )
     return note.AttributionView(
         book, len(rows), left["unresolved"], left["unattributable"], tuple(parts), tuple(spots)

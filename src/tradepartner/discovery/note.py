@@ -28,7 +28,7 @@ from statistics import NormalDist
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from tradepartner.picks.ledger import Prediction, cluster_labels, inert
+from tradepartner.picks.ledger import Prediction, cluster_labels, clustered_se, inert
 
 
 class NoteConfig(BaseSettings):
@@ -171,27 +171,38 @@ def lead_line(p: Paired, cfg: NoteConfig) -> str:
 
 @dataclass(frozen=True)
 class Agreement:
-    """Names the analyst drafted and how many the skeptic kept, across `n_independent` clusters."""
+    """Names the analyst drafted and how many the skeptic kept; `rate` is the kept share as a
+    figure (1 for a kept name, 0 for a cut) with its cluster-robust interval."""
 
     kept: int
     cut: int
-    n_independent: int
+    rate: Figure
+
+
+def figure_of(preds: Sequence[Prediction], values: Sequence[float]) -> Figure:
+    """Mean of `values` (one per prediction) with the ledger's cluster-robust se and its
+    independent-cluster count."""
+    n = len(values)
+    if n == 0:
+        return Figure(0, 0, 0.0, None)
+    labels = cluster_labels(preds)
+    span: dict[object, tuple[int, int]] = {}
+    for p, lab in zip(preds, labels, strict=True):
+        o = p.asof.toordinal()
+        lo, hi = span.get(lab, (o, o))
+        span[lab] = (min(lo, o), max(hi, o))
+    reach = max(p.horizon for p in preds) * 7 // 5 + 1
+    return Figure(n, len(set(labels)), sum(values) / n, clustered_se(values, labels, span, reach))
 
 
 def agreement_line(a: Agreement, cfg: NoteConfig) -> str:
     """Agreement between the analyst and the skeptic, said as agreement."""
     total = a.kept + a.cut
-    counts = f"n={total} drafted names, n_independent={a.n_independent}"
     if total == 0:
         return "Analyst and skeptic agreement: no drafted names recorded yet."
-    if total < cfg.min_group_n:
-        return (
-            f"Analyst and skeptic agreement: held back ({counts}; under the display floor of "
-            f"{cfg.min_group_n})."
-        )
     return (
-        f"Analyst and skeptic agreement: the skeptic kept {a.kept} of {total} drafted names "
-        f"({a.kept / total:.0%}; {counts}). That is how often two agents agree, not how often "
+        f"Analyst and skeptic agreement: the skeptic kept {a.kept} of {total} drafted names, "
+        f"rate {show(a.rate, cfg, '.1%')}. That is how often two agents agree, not how often "
         "either is right."
     )
 
