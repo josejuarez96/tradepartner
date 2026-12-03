@@ -150,12 +150,22 @@ def _guard_line(s: Settings, book: str) -> str:
     state = guard.derive(guard.rows(directory, book), guard.GuardConfig())
     last = reconcile.last_result(directory, book)
     switch = guard.explain(state) if state.engaged else "switch open"
+    capped = guard.capped_symbols(guard.rows(directory, book))
+    note = (
+        f"ATTENTION liquidation skipped for {', '.join(capped)} (attempt cap; check by hand); "
+        if capped
+        else ""
+    )
     if last is None:
+        if capped:
+            raise RuntimeError(f"{book}: {note}{switch}, reconcile never")
         return f"{book}: {switch}, reconcile never"
     if not last["ok"]:
         raw = last["breaks"]
         n = len(raw) if isinstance(raw, list) else 0
-        raise RuntimeError(f"{book}: last reconcile {last['at']} has {n} break(s); {switch}")
+        raise RuntimeError(f"{book}: {note}last reconcile {last['at']} has {n} break(s); {switch}")
+    if capped:
+        raise RuntimeError(f"{book}: {note}{switch}, reconcile ok {last['at']}")
     return f"{book}: {switch}, reconcile ok {last['at']}"
 
 
