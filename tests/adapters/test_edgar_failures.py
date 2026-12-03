@@ -956,3 +956,51 @@ def test_a_persistent_5xx_is_recorded_but_never_quarantined(tmp_path: Path) -> N
     assert store[APPLE_ACCESSION]["kind"] == "transient"
     store[APPLE_ACCESSION]["count"] = 99
     assert not source._is_quarantined(APPLE_ACCESSION)
+
+
+def test_widespread_5xx_is_an_outage_no_fence_excuses(tmp_path: Path) -> None:
+    """#3814 review: when the failure share fires on persistent document 5xx,
+    `outage_reasons` (never fenceable) names it, not only `filing_reasons`."""
+    source = _bare_source(tmp_path)
+    for n in range(5):
+        source._guarded(f"000032019326-000{n:03d}", "10-K", _raise_status(502))
+    assert any("5xx" in reason for reason in source.outage_reasons())
+
+
+def test_isolated_5xx_stays_a_fenceable_document_failure(tmp_path: Path) -> None:
+    source = _bare_source(tmp_path)
+    for n in range(5):
+        source._per_document_attempted.add(f"000032019326-100{n:03d}")  # healthy fetches
+    for n in range(100):
+        source._per_document_attempted.add(f"000032019326-200{n:03d}")
+    source._guarded("000032019326-000001", "10-K", _raise_status(502))
+    assert source.outage_reasons() == []
+
+
+def test_a_stored_pre_floor_failure_is_retired_and_not_counted(tmp_path: Path) -> None:
+    """#3814 review: a stored failure for an accession now skipped as
+    pre-floor neither feeds the cross-day pair rule nor survives a write."""
+    source = _bare_source(tmp_path)
+    old = [f"000055555{n:02d}-08-000001" for n in range(6)]
+    source._save_failed_filings(
+        {
+            a: {
+                "error_class": "ValueError",
+                "base_form": "25",
+                "message_hash": "h",
+                "message": "m",
+                "count": 3,
+                "last_counted_day": "2026-12-01",
+                "accepted": False,
+                "kind": "fetch",
+            }
+            for a in old
+        }
+    )
+    source._failed_filings_cache = None
+    assert source.filing_reasons()  # the stale entries alone fail the run today
+    source._pre_floor_accessions.update(old)
+    assert source.filing_reasons() == []
+    source._write_failure_store()
+    assert source._failure_store() == {}
+    assert json.loads(source._failed_filings_path().read_text())["entries"] == {}

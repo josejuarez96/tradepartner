@@ -857,6 +857,9 @@ class EdgarFilingSource(FilingSource):
         self._collision_failures: set[str] = set()
         # #3814: accessions whose failure is an SEC 5xx (transient), never quarantined.
         self._transient_failures: set[str] = set()
+        # #3814: accessions `delistings()` skipped as before the document floor:
+        # their stored failures are not judged and are retired on write.
+        self._pre_floor_accessions: set[str] = set()
         # Accessions whose guarded fetch succeeded this run: their stale
         # failed_filings.json entries are pruned by `record_failures()`.
         self._succeeded_this_run: set[str] = set()
@@ -3539,6 +3542,7 @@ class EdgarFilingSource(FilingSource):
             cik, record, accepted_at = stamped[0]
             if accepted_at < delisting_floor:
                 self.pre_floor_delistings += 1  # #3814: index row kept, document not read
+                self._pre_floor_accessions.add(accession)
                 continue
             cached = self._load_delisting_cache(accession)
             if cached is not None:
@@ -4390,6 +4394,7 @@ class EdgarFilingSource(FilingSource):
         self._pending_failures.clear()
         self._collision_failures.clear()
         self._transient_failures.clear()
+        self._pre_floor_accessions.clear()
         self._per_document_attempted.clear()
         self._quarantined_this_run.clear()
         self._succeeded_this_run.clear()
@@ -4414,6 +4419,8 @@ class EdgarFilingSource(FilingSource):
             # Re-read under the lock, never the copy loaded at the fetch pass:
             # an owner's hand edit (or another writer) since then is kept (#275).
             store = dict(self._load_failed_filings())
+            for accession in self._pre_floor_accessions:
+                store.pop(accession, None)  # #3814: no longer asked for: retired
             resolved = self._succeeded_this_run - self._pending_failures.keys()
             for accession in resolved - self._quarantined_this_run:
                 # It parses now: the old failure is resolved. A quarantined one
@@ -4519,6 +4526,7 @@ class EdgarFilingSource(FilingSource):
         reasons: list[str] = []
         self._check_filename_fetches(reasons)
         self._check_fsn_group(reasons)
+        self._check_document_5xx(reasons)
         return reasons
 
     def filing_reasons(self) -> list[str]:
@@ -4614,6 +4622,24 @@ class EdgarFilingSource(FilingSource):
         if reason:
             reasons.append(reason)
 
+    def _check_document_5xx(self, reasons: list[str]) -> None:
+        """#3814 review: persistent SEC 5xx on documents, over the same share
+        as the per-document rule, is an outage (the run's inputs are absent),
+        never fenced; an isolated 5xx stays a fenceable document failure."""
+        failures = sum(
+            1
+            for accession, (error_class, _form, message) in self._pending_failures.items()
+            if accession in self._transient_failures
+            and not self._accepted(accession, error_class, message)
+        )
+        reason = self._threshold_reason(
+            "document fetches failing with SEC 5xx",
+            failures,
+            len(self._per_document_attempted | self._quarantined_this_run),
+        )
+        if reason:
+            reasons.append(reason)
+
     def _check_per_document_group(self, reasons: list[str]) -> None:
         """Per-document's denominator is the accessions fetched or read from
         the per-document cache this run (#610 policy 1; a co-registrant's
@@ -4674,6 +4700,8 @@ class EdgarFilingSource(FilingSource):
         for accession, entry in store.items():
             if accession in self._pending_failures:
                 continue  # judged below, by this run's own error
+            if accession in self._pre_floor_accessions:
+                continue  # #3814: skipped before the floor, retired on write
             if (
                 accession in self._succeeded_this_run
                 and accession not in self._quarantined_this_run
