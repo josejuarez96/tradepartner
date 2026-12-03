@@ -582,6 +582,66 @@ def company_facts(
     return response.json()
 
 
+def company_tickers_status(
+    *, settings: Settings | None = None, client: httpx.Client | None = None
+) -> tuple[int, Any]:
+    """`company_tickers` with its HTTP status: `(status, payload)`, payload `None` unless 200."""
+    response = _get(
+        "https://www.sec.gov/files/company_tickers_exchange.json",
+        settings=settings or get_settings(),
+        client=client,
+    )
+    return response.status_code, (response.json() if response.status_code == 200 else None)
+
+
+def submissions_status(
+    cik: str, *, settings: Settings | None = None, client: httpx.Client | None = None
+) -> tuple[int, Any]:
+    """`submissions` with its HTTP status: `(status, payload)`, payload `None` unless 200."""
+    response = _get(
+        f"https://data.sec.gov/submissions/CIK{_padded_cik(cik)}.json",
+        settings=settings or get_settings(),
+        client=client,
+    )
+    return response.status_code, (response.json() if response.status_code == 200 else None)
+
+
+_FULL_TEXT_SEARCH_URL = "https://efts.sec.gov/LATEST/search-index"
+
+
+def full_text_search(
+    query: str,
+    *,
+    cik: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    settings: Settings | None = None,
+    client: httpx.Client | None = None,
+) -> tuple[int, Any]:
+    """EDGAR full-text search (`efts.sec.gov`), one page: `(status, payload)`.
+
+    Read-only research input. The URL is fixed here; `query`, `cik` (digits) and the
+    ISO dates `start`/`end` go only as query parameters. Unlike the other fetches, the
+    status is returned (a non-200 payload is not JSON): the caller logs it. Behind the
+    same throttle, `User-Agent` and retry policy as every request in this module.
+    """
+    if cik is not None and not re.fullmatch(r"\d{1,10}", cik):
+        raise InvalidFilingReferenceError(f"CIK must be digits, got {cik!r}")
+    params = {"q": query}
+    if cik is not None:
+        params["ciks"] = _padded_cik(cik)
+    if start is not None or end is not None:
+        params["dateRange"] = "custom"
+        if start is not None:
+            params["startdt"] = start
+        if end is not None:
+            params["enddt"] = end
+    settings = settings or get_settings()
+    url = str(httpx.URL(_FULL_TEXT_SEARCH_URL, params=params))
+    response = _get(url, settings=settings, client=client)
+    return response.status_code, (response.json() if response.status_code == 200 else None)
+
+
 _DAILY_INDEX_ROOT = "https://www.sec.gov/Archives/edgar/daily-index"
 
 
@@ -906,10 +966,15 @@ def filing_document_head(
     *,
     max_bytes: int,
     stop_when: Callable[[bytes], bool] | None = None,
+    on_status: Callable[[int], None] | None = None,
     settings: Settings | None = None,
     client: httpx.Client | None = None,
 ) -> bytes:
     """The first `max_bytes` of one filing document, streamed (#1597, T184b).
+
+    `on_status`, when given, is called with the final response's HTTP status, and a
+    non-2xx response then returns `b""` without reading its body (an error page is never
+    returned as the document); without it the behaviour is unchanged.
 
     The download itself stops: chunks are read only until the buffer holds
     `max_bytes` or `stop_when(buffer)` is true (checked after each chunk),
@@ -937,6 +1002,10 @@ def filing_document_head(
             with http_client.stream("GET", url, headers=headers, timeout=timeout) as response:
                 if policy.retry_after_response(response):
                     continue
+                if on_status is not None:
+                    on_status(response.status_code)
+                    if not response.is_success:
+                        return b""
                 checked = 0
                 for chunk in response.iter_bytes():
                     buffer += chunk
