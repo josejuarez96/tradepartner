@@ -26,6 +26,7 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
+from itertools import pairwise
 from pathlib import Path
 
 from pydantic import Field
@@ -306,9 +307,19 @@ class Stat:
     brier_n: int
 
 
-def clustered_se(values: Sequence[float], clusters: Sequence[object]) -> float | None:
+def clustered_se(
+    values: Sequence[float],
+    clusters: Sequence[object],
+    position: Mapping[object, int] | None = None,
+    reach: int = 0,
+) -> float | None:
     """Standard error of the mean with clusters (entry dates): sqrt(G/(G-1) * sum over
-    clusters of (sum of deviations)^2) / n. None with fewer than two clusters."""
+    clusters of (sum of deviations)^2) / n. None with fewer than two clusters.
+
+    Fixed blocks split windows that straddle a block edge. With `position` (a cluster's first
+    entry ordinal) and `reach` (the horizon-wide block, in days), neighbouring clusters whose
+    first dates are less than 2 * reach apart get a Bartlett-weighted (0.5) cross term, a lag-1
+    Newey-West correction over cluster sums; it only ever raises the variance."""
     n = len(values)
     groups: dict[object, float] = defaultdict(float)
     if n == 0:
@@ -319,7 +330,16 @@ def clustered_se(values: Sequence[float], clusters: Sequence[object]) -> float |
     g = len(groups)
     if g < 2:
         return None
-    return math.sqrt(g / (g - 1) * sum(s * s for s in groups.values())) / n
+    var = sum(s * s for s in groups.values())
+    if position is not None and reach > 0:
+        order = sorted(groups, key=lambda k: position[k])
+        cross = sum(
+            groups[a] * groups[b]
+            for a, b in pairwise(order)
+            if position[b] - position[a] < 2 * reach
+        )
+        var += max(cross, 0.0)  # 2 * 0.5 * adjacent products; never lowers the plain variance
+    return math.sqrt(g / (g - 1) * var) / n
 
 
 @dataclass(frozen=True)
@@ -371,11 +391,15 @@ def stat(rows: Sequence[Scored]) -> Stat:
     blocks = cluster_labels([r.pred for r in rows])
     probs = [(r.pred.probability, r.hit) for r in rows if r.pred.probability is not None]
     brier = sum((p - float(h)) ** 2 for p, h in probs) / len(probs) if probs else None
+    reach = max((r.pred.horizon for r in rows), default=1) * 7 // 5 + 1
+    first: dict[object, int] = {}
+    for r, b in zip(rows, blocks, strict=True):
+        first[b] = min(first.get(b, r.pred.asof.toordinal()), r.pred.asof.toordinal())
     return Stat(
         n,
         sum(r.hit for r in rows) / n if n else None,
         sum(xs) / n if n else None,
-        clustered_se(xs, blocks),
+        clustered_se(xs, blocks, first, reach),
         len(set(blocks)),
         brier,
         len(probs),
@@ -408,7 +432,11 @@ def paired_difference(
     diff = sum(days) / len(days)
     # dates closer than the longest horizon share bars: one cluster per horizon-wide block
     block = max((r.pred.horizon for r in [*a, *b]), default=1) * 7 // 5 + 1
-    se = clustered_se(days, [d.toordinal() // block for d in dates])
+    labels = [d.toordinal() // block for d in dates]
+    first: dict[object, int] = {}
+    for d, lab in zip(dates, labels, strict=True):
+        first[lab] = min(first.get(lab, d.toordinal()), d.toordinal())
+    se = clustered_se(days, labels, first, block)
     return (
         diff,
         se,

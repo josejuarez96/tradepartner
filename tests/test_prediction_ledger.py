@@ -683,3 +683,17 @@ def test_paired_se_clusters_dates_in_horizon_blocks() -> None:
     b = [mk("screen", d, 0.0) for d in days]
     diff, se, dates, _, _ = lg.paired_difference(a, b)
     assert diff == pytest.approx(0.1) and dates == 3 and se is None  # one cluster: no SE
+
+
+def test_se_counts_overlap_across_block_edges() -> None:
+    """Daily horizon-5 predictions: adjacent blocks share bars, so positively related
+    neighbouring clusters must widen the SE over the plain block-clustered one."""
+    values = [0.0, 0.0, 0.01, 0.01, 0.05, 0.05, 0.06, 0.06]
+    labels = ["a", "a", "b", "b", "c", "c", "d", "d"]
+    plain = lg.clustered_se(values, labels)
+    pos = {"a": 0, "b": 8, "c": 16, "d": 24}
+    wide = lg.clustered_se(values, labels, pos, 8)
+    far = lg.clustered_se(values, labels, {"a": 0, "b": 100, "c": 200, "d": 300}, 8)
+    assert plain is not None and wide is not None and far is not None
+    assert wide > plain
+    assert far == pytest.approx(plain)
