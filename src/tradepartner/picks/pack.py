@@ -7,8 +7,10 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from statistics import median
 
-from tradepartner.picks.rules import PickList
+from tradepartner.calendar import previous_session
+from tradepartner.picks.rules import PickList, effective_targets
 
 #: Trailing windows in calendar days. A base price more than `BASE_SLACK_DAYS` before the
 #: target date (a stale series) gives no return.
@@ -119,18 +121,21 @@ def recent_filings(rows: Sequence[tuple[datetime, str]], as_of: date, days: int)
 
 @dataclass(frozen=True)
 class Holding:
-    """A name the book holds now, from the stored lists."""
+    """A name the book holds now, from the stored lists. `short` is a short position."""
 
     ticker: str
     entry_date: date
     entry_price: float
     last_price: float
     reason: str
+    short: bool = False
 
     @property
     def ret(self) -> float:
-        """Return since entry on the basis the caller passes (adjusted, dividends in)."""
-        return self.last_price / self.entry_price - 1
+        """Return since entry on the basis the caller passes (adjusted, dividends in); a
+        short earns the negative of the price move."""
+        move = self.last_price / self.entry_price - 1
+        return -move if self.short else move
 
 
 def holdings(
@@ -139,26 +144,129 @@ def holdings(
     opens: Mapping[str, Mapping[date, float]],
     closes: Mapping[str, Mapping[date, float]],
     as_of: date,
+    max_hold: int | None = None,
 ) -> list[Holding]:
-    """The latest list's names that are entered by `as_of`: entry date is the first session
-    of the unbroken run of lists holding the name, entry price its open then, last price the
-    last close on or before `as_of`; the reason is the latest list's."""
+    """The latest list's names that are entered by `as_of` and not past the holding limit:
+    entry date is the first session of the unbroken run of lists holding the name on the same
+    side, entry price its open then, last price the last close on or before `as_of`; the
+    reason is the latest list's."""
     done = [x for x in lists if entry_session[x.list_date] <= as_of]
     if not done:
         return []
+    held = effective_targets(done, max_hold)
     out: list[Holding] = []
     for pick in done[-1].picks:
+        if pick.ticker not in held[-1]:
+            continue
         since = done[-1].list_date
-        for old in reversed(done[:-1]):
-            if pick.ticker not in {p.ticker for p in old.picks}:
+        for old, old_held in zip(reversed(done[:-1]), reversed(held[:-1]), strict=True):
+            if (old_held.get(pick.ticker, pick.weight) < 0) != (pick.weight < 0) or (
+                pick.ticker not in old_held
+            ):
                 break
             since = old.list_date
         entry = entry_session[since]
         price = opens.get(pick.ticker, {}).get(entry)
         last = _on_or_before(closes.get(pick.ticker, {}), as_of)
         if price and last:
-            out.append(Holding(pick.ticker, entry, price, last[1], pick.reason))
+            out.append(Holding(pick.ticker, entry, price, last[1], pick.reason, pick.weight < 0))
     return out
+
+
+def _back(day: date, sessions: int) -> date | None:
+    """The trading session `sessions` before `day` (none outside the calendar)."""
+    try:
+        for _ in range(sessions):
+            day = previous_session(day)
+    except ValueError:
+        return None
+    return day
+
+
+def session_return(series: Mapping[date, float], as_of: date, sessions: int) -> float | None:
+    """Return over the last `sessions` trading sessions, which needs a value on `as_of`
+    and on the session `sessions` before it (a stale or gappy series gives none, so a
+    multi-session move is never passed off as a one-session one)."""
+    base = _back(as_of, sessions)
+    if base is None or as_of not in series or base not in series or series[base] <= 0:
+        return None
+    return series[as_of] / series[base] - 1
+
+
+def volume_ratio(volumes: Mapping[date, float], as_of: date, window: int) -> float | None:
+    """`as_of`'s volume over the median of the `window` trading sessions before it (none
+    when `as_of` or any of those sessions has no bar, or the median is zero)."""
+    prior: list[date] = []
+    day = as_of
+    try:
+        for _ in range(window):
+            day = previous_session(day)
+            prior.append(day)
+    except ValueError:
+        return None
+    if as_of not in volumes or any(d not in volumes for d in prior):
+        return None
+    base = median(volumes[d] for d in prior)
+    return volumes[as_of] / base if base > 0 else None
+
+
+def movers(
+    values: Mapping[str, float], n: int
+) -> tuple[list[tuple[str, float]], list[tuple[str, float]]]:
+    """The `n` largest gains and the `n` largest losses (ticker, return), best first."""
+    ranked = sorted(values.items(), key=lambda kv: (-kv[1], kv[0]))
+    gains = [kv for kv in ranked if kv[1] > 0][:n]
+    losses = [kv for kv in reversed(ranked) if kv[1] < 0][:n]
+    return gains, losses
+
+
+def events_section(
+    *,
+    as_of: date,
+    n_universe: int,
+    moves: Mapping[str, tuple[list[tuple[str, float]], list[tuple[str, float]]]],
+    spikes: Sequence[tuple[str, float]],
+    spike_ratio: float,
+    filings_8k: Mapping[str, str] | None,
+    since: datetime,
+    earnings: Mapping[str, str] | None,
+    earnings_sessions: int,
+) -> str:
+    """The markdown event section for a fast book: the biggest moves and volume spikes of the
+    eligible universe as of the latest session, 8-Ks accepted since the previous close, and
+    names with a stored earnings-related filing in the last `earnings_sessions` sessions.
+    `filings_8k` / `earnings` are ticker -> description, or None when the table holds no
+    rows (said, not hidden). Volumes are the store's raw bar volume (IEX only)."""
+    lines = ["", f"## Events as of {as_of} ({n_universe} eligible securities)", ""]
+    for label, (gains, losses) in moves.items():
+        lines += [
+            f"### Largest {label} moves",
+            "- up: " + (", ".join(f"{t} {r:+.1%}" for t, r in gains) or "none"),
+            "- down: " + (", ".join(f"{t} {r:+.1%}" for t, r in losses) or "none"),
+        ]
+    lines += [
+        "",
+        f"### Volume spikes (volume over the prior-session median, at least {spike_ratio:g}x)",
+        ", ".join(f"{t} {x:.1f}x" for t, x in spikes) or "none",
+        "",
+        f"### 8-K filings accepted after {since.astimezone(UTC):%Y-%m-%d %H:%M} UTC "
+        "(the previous session's close)",
+    ]
+    if filings_8k is None:
+        lines.append("the filing_events table holds no rows: not shown")
+    else:
+        lines += [f"- {t}: {d}" for t, d in sorted(filings_8k.items())] or ["none"]
+    lines += ["", f"### Earnings-related filings in the last {earnings_sessions} sessions"]
+    if earnings is None:
+        lines.append("no filing rows stored: not shown")
+    else:
+        lines += [f"- {t}: {d}" for t, d in sorted(earnings.items())] or ["none"]
+    lines += [
+        "",
+        "Not in the store: an earnings calendar, estimates or surprises. Earnings-related means a"
+        " stored 8-K with an earnings item, or a 10-Q or 10-K, known in that window.",
+    ]
+    return "\n".join(lines) + "\n"
 
 
 def summary(
@@ -173,12 +281,14 @@ def summary(
     held: Sequence[Holding],
     sources: Sequence[str] = (),
     tbill: str = "",
+    book: str = "",
+    events: str = "",
 ) -> str:
     """The markdown summary: data age per source, coverage, and the book's holdings."""
     edgar = edgar_known_at.astimezone(UTC).date().isoformat() if edgar_known_at else "none"
     stmts = facts_known_at.astimezone(UTC).date().isoformat() if facts_known_at else "none"
     lines = [
-        f"# Pick pack as of {as_of}",
+        f"# Pick pack as of {as_of}" + (f" (book {book})" if book else ""),
         "",
         "Built only from rows the store knew at the end of that day (no look-ahead).",
         "",
@@ -197,15 +307,16 @@ def summary(
     lines += ["", "## Other sources (rows known at as_of)"]
     lines += [f"- {x}" for x in sources]
     lines += [f"- T-bill: {tbill or 'no rate stored'}"]
+    lines += [events.rstrip("\n")] if events else []
     lines += ["", "## Current pick-book holdings"]
     if held:
         lines += [
-            "| ticker | entry date | entry price | last | return | reason |",
-            "|---|---|---|---|---|---|",
+            "| ticker | side | entry date | entry price | last | return | reason |",
+            "|---|---|---|---|---|---|---|",
         ]
         lines += [
-            f"| {h.ticker} | {h.entry_date} | {h.entry_price:.2f} | {h.last_price:.2f} "
-            f"| {h.ret:+.1%} | {h.reason} |"
+            f"| {h.ticker} | {'short' if h.short else 'long'} | {h.entry_date} "
+            f"| {h.entry_price:.2f} | {h.last_price:.2f} | {h.ret:+.1%} | {h.reason} |"
             for h in held
         ]
     else:
