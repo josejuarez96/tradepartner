@@ -1319,3 +1319,34 @@ def test_the_wrapper_refuses_a_notional_buy_on_a_short_or_a_short_open_on_a_long
         submit_supplied_orders(
             b, [short], positions={"AAA": 10.0}, max_orders=5, quantity_decimals=9, allow_short=True
         )
+
+
+@pytest.mark.parametrize("name", ["PICKS_BOOK_ID", "PICKS_MAX_NAMES", "PICKS_WEEKS"])
+def test_removed_env_keys_are_refused_with_the_replacement(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tradepartner.picks.rules import Refused
+
+    monkeypatch.setenv(name, "1")
+    with pytest.raises(Refused, match="PICKS_BOOKS"):
+        PicksConfig()
+
+
+def test_fast_costs_15_bp_and_slow_10() -> None:
+    assert fast_cfg().book_cost_bp == 15.0 and PicksConfig().book_cost_bp == 10.0
+
+
+def test_a_filing_correction_row_is_not_a_recent_earnings_filing(settings: Settings) -> None:
+    import duckdb
+
+    _event_store(settings)
+    old, new = datetime(2026, 11, 20, 12, tzinfo=UTC), datetime(2026, 12, 10, 12, tzinfo=UTC)
+    with duckdb.connect(settings.store.path) as conn:
+        conn.execute(
+            "INSERT INTO filing_index (cik, accession, form, company_name, filed_on, accepted_at, "
+            "listed_on, known_at, ingested_at, source, provenance) VALUES ('0001', 'old-10q', "
+            "'10-Q', 'x', '2026-11-20', ?, '2026-11-20', ?, ?, 'x', 'filing')",
+            [old, new, new],
+        )  # an old filing re-stamped (a correction) inside the window
+    earn = _pack(settings, "fast").split("### Earnings-related filings")[1]
+    assert "AAA: 10-Q" not in earn

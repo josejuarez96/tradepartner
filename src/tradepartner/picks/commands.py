@@ -349,7 +349,10 @@ def report_picks(
     )
     out(_line("book", result.equity, cfg.start_cash))
     if prof.allow_short:
-        out("  note: borrow fees and short-proceeds rebate are not in this score")
+        out(
+            "  note: borrow fees and the short-proceeds rebate are not scored: shorts are limited "
+            "to easy-to-borrow names, which carry no fee"
+        )
     if result.gross:
         g, n = list(result.gross.values()), list(result.net.values())
         out(

@@ -10,12 +10,13 @@ from __future__ import annotations
 import csv
 import io
 import math
+import os
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import ROUND_DOWN, Decimal
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -87,11 +88,20 @@ def _default_books() -> dict[str, BookProfile]:
             max_net=1.0,
             min_net=-0.3,
             max_hold_sessions=5,
+            cost_bp=15.0,
             max_lists=130,
             subdir="fast",
             event_section=True,
         ),
     }
+
+
+#: Env names the single-book config read; set now, they are refused, never ignored.
+_REMOVED_ENV = {
+    "PICKS_BOOK_ID": "set `account` in the book's profile (`PICKS_BOOKS`, JSON)",
+    "PICKS_MAX_NAMES": "set `max_names` in the book's profile (`PICKS_BOOKS`, JSON)",
+    "PICKS_WEEKS": "set `max_lists` in the book's profile (`PICKS_BOOKS`, JSON)",
+}
 
 
 class PicksConfig(BaseSettings):
@@ -121,6 +131,12 @@ class PicksConfig(BaseSettings):
     earnings_sessions: int = Field(default=2, gt=0)
     earnings_items: tuple[str, ...] = ("2.02",)
     earnings_forms: tuple[str, ...] = ("10-Q", "10-K")
+
+    def __init__(self, **kwargs: Any) -> None:
+        for old, new in _REMOVED_ENV.items():
+            if old in os.environ:
+                raise Refused(f"{old} is no longer read: {new}")
+        super().__init__(**kwargs)
 
     @model_validator(mode="after")
     def _books_are_separate(self) -> PicksConfig:
