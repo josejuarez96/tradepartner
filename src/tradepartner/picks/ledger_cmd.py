@@ -36,7 +36,7 @@ def sectors_of(
     if not security_ids:
         return {}
     rows = conn.execute(
-        "SELECT security_id, sic FROM classifications WHERE list_contains(?, security_id) "
+        "SELECT security_id, sic FROM classifications WHERE security_id IN (SELECT unnest(?)) "
         "AND known_at <= ? AND sic IS NOT NULL QUALIFY row_number() OVER "
         "(PARTITION BY security_id ORDER BY known_at DESC) = 1",
         [list(security_ids), at],
