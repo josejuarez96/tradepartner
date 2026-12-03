@@ -1,0 +1,386 @@
+"""`tradepartner picks pack`: read-only research pack from the point-in-time store.
+
+Every value comes through the as-of readers (`prices_as_of` family, `securities_as_of`,
+`statement_facts_as_of`, `live_actions_as_of`, `latest_shares_as_of`) or a `known_at <= t`
+filter on `filing_index`, with `t` the end of the as-of day, never later than now."""
+
+from __future__ import annotations
+
+import csv
+from collections.abc import Callable
+from datetime import UTC, date, datetime, time
+from pathlib import Path
+
+import duckdb
+import polars as pl
+
+from tradepartner.calendar import next_session
+from tradepartner.config import Settings
+from tradepartner.picks import record
+from tradepartner.picks.commands import eligible_rows, picks_dir, resolve_ids
+from tradepartner.picks.pack import (
+    FACTS,
+    WINDOWS,
+    Fact,
+    Form4Row,
+    Holding,
+    distance_from_high,
+    holdings,
+    insider_net,
+    latest_facts,
+    recent_actions,
+    recent_filings,
+    summary,
+    trailing_returns,
+)
+from tradepartner.picks.rules import PicksConfig, Refused
+from tradepartner.store.asof import (
+    adjusted_prices_as_of,
+    borrow_status_as_of,
+    filing_events_as_of,
+    live_actions_as_of,
+    rates_as_of,
+    sec_filing_events_as_of,
+    sec_form4_transactions_as_of,
+    statement_facts_as_of,
+)
+from tradepartner.store.delistings import delistings_as_of
+from tradepartner.store.master import securities_as_of
+from tradepartner.universe import latest_shares_as_of
+
+HISTORY_DAYS = 400
+
+
+def _fail(message: str) -> Refused:
+    return Refused(message)
+
+
+def _t(as_of: date, now: datetime) -> datetime:
+    """End of the as-of day, never past now."""
+    return min(now, datetime.combine(as_of, time(23, 59, 59), tzinfo=UTC))
+
+
+def _facts(rows: list[dict[str, object]]) -> list[Fact]:
+    return [
+        Fact(
+            str(r["fact_name"]),
+            float(r["value"]),  # type: ignore[arg-type]
+            r["period_end"],  # type: ignore[arg-type]
+            int(r["period_days"]),  # type: ignore[call-overload]
+            str(r["form"]),
+            r["known_at"],  # type: ignore[arg-type]
+        )
+        for r in rows
+    ]
+
+
+def pack_picks(
+    *,
+    settings: Callable[[], Settings],
+    clock: Callable[[], datetime],
+    as_of: str | None,
+    out: Path | None,
+    ticker: str | None,
+    echo: Callable[[str], None],
+) -> None:
+    """Write the eligible universe's stored facts as a CSV and a markdown summary, or
+    with `ticker` print one company's stored fundamentals history and filings."""
+    s, cfg, now = settings(), PicksConfig(), clock()
+    if not Path(s.store.path).exists():
+        raise _fail(f"no store at {s.store.path}")
+    with duckdb.connect(s.store.path, read_only=True) as conn:
+        if as_of is None:
+            row = conn.execute(
+                "SELECT max(session) FROM prices_daily WHERE known_at <= ?", [now]
+            ).fetchone()
+            if not row or row[0] is None:
+                raise _fail("no stored prices")
+            day = row[0]
+        else:
+            try:
+                day = date.fromisoformat(as_of)
+            except ValueError:
+                raise _fail("--as-of must be YYYY-MM-DD") from None
+        t = _t(day, now)
+        if out is not None and out.suffix == ".md":
+            raise _fail("--out is the CSV path (the .md goes beside it)")
+        if ticker is not None:
+            _detail(conn, ticker.upper(), t, echo)
+            return
+        _write_pack(conn, s, cfg, day, t, out or picks_dir(s, cfg) / f"pack-{day}.csv", echo)
+
+
+def _detail(
+    conn: duckdb.DuckDBPyConnection, ticker: str, t: datetime, echo: Callable[[str], None]
+) -> None:
+    ids = resolve_ids(conn, ticker, t.date(), t)
+    if not ids:
+        raise _fail(f"{ticker}: not in the store as of {t.date()}")
+    facts = statement_facts_as_of(conn, t, ids)
+    echo(f"{ticker} {ids}: stored fundamentals as of {t.date()}")
+    if facts.height == 0:
+        echo("  none stored")
+    for r in facts.sort(["fact_name", "period_end"]).iter_rows(named=True):
+        echo(
+            f"  {r['fact_name']:<16} {r['period_end']} ({r['period_days']}d) {r['value']:,.0f} "
+            f"{r['form']} known {r['known_at']:%Y-%m-%d}"
+        )
+    ciks = {
+        c
+        for (c,) in conn.execute(
+            "SELECT cik FROM securities WHERE security_id = ANY(?)", [ids]
+        ).fetchall()
+    }
+    filings = conn.execute(
+        "SELECT form, filed_on, known_at FROM filing_index WHERE cik = ANY(?) AND known_at <= ? "
+        "ORDER BY accepted_at DESC LIMIT 40",
+        [sorted(ciks), t],
+    ).fetchall()
+    echo(f"stored filings ({len(filings)} shown, newest first)")
+    for form, filed, known in filings:
+        echo(f"  {filed} {form} known {known:%Y-%m-%d}")
+
+
+def _write_pack(
+    conn: duckdb.DuckDBPyConnection,
+    s: Settings,
+    cfg: PicksConfig,
+    day: date,
+    t: datetime,
+    path: Path,
+    echo: Callable[[str], None],
+) -> None:
+    rows = eligible_rows(conn, day, t, cfg)
+    ids = sorted({r[0] for r in rows})
+    since = date.fromordinal(day.toordinal() - HISTORY_DAYS)
+    adj: dict[str, dict[date, float]] = {}
+    frame = adjusted_prices_as_of(
+        conn, t, ids, include_dividends=True, settings=s, sessions_from=since
+    )
+    for sid, session, close in frame.select("security_id", "session", "close").iter_rows():
+        adj.setdefault(sid, {})[session] = close
+    names = {
+        r["security_id"]: (r["name"], r["cik"])
+        for r in securities_as_of(conn, t, ids).iter_rows(named=True)
+    }
+    shares, _ = latest_shares_as_of(conn, t, ids, s)
+    by_sec: dict[str, list[dict[str, object]]] = {}
+    for r in (
+        statement_facts_as_of(conn, t, ids)
+        .filter(pl.col("fact_name").is_in(list(FACTS)))
+        .iter_rows(named=True)
+    ):
+        by_sec.setdefault(r["security_id"], []).append(r)
+    filings = {
+        cik: (form, filed, known)
+        for cik, form, filed, known in conn.execute(
+            "SELECT cik, form, filed_on, known_at FROM filing_index WHERE known_at <= ? "
+            "QUALIFY row_number() OVER (PARTITION BY cik ORDER BY accepted_at DESC, "
+            "known_at DESC) = 1",
+            [t],
+        ).fetchall()
+    }
+    acts: dict[str, list[tuple[str, date, float]]] = {}
+    for r in live_actions_as_of(conn, t, ids).iter_rows(named=True):
+        if r["action_type"] in ("split", "dividend"):
+            acts.setdefault(r["security_id"], []).append(
+                (r["action_type"], r["ex_date"], r["ratio_or_amount"])
+            )
+    ciks = {sid: names.get(sid, ("", ""))[1] for sid in ids}
+    other = _other_sources(conn, s, ids, ciks, {r[0]: r[1] for r in rows}, day, t)
+    fields = [
+        "ticker", "name", "close", "dollar_volume", *WINDOWS, "from_52w_high", "market_cap",
+        "shares_as_of", *(f"{n}{x}" for n in FACTS for x in ("", "_period_end", "_known_at")),
+        "last_filing_form", "last_filing_date", "last_filing_known_at", "recent_actions",
+        "insider_net_shares_30d", "insider_net_usd_30d", "insider_net_shares_90d",
+        "insider_net_usd_90d", "insiders_90d", "n_8k_30d", "items_8k_30d", "n_13d_90d",
+        "delisting", "shortable", "easy_to_borrow",
+    ]  # fmt: skip
+    path.parent.mkdir(parents=True, exist_ok=True)
+    coverage = dict.fromkeys(("returns_12m", "market_cap", "any_fundamentals", "filing"), 0)
+    seen_facts: set[str] = set()
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=fields)
+        w.writeheader()
+        for sid, tick, close, dv in rows:
+            name, cik = names.get(sid, ("", ""))
+            rets = trailing_returns(adj.get(sid, {}), day)
+            row: dict[str, object] = {
+                "ticker": tick, "name": name, "close": close, "dollar_volume": round(dv),
+                **{k: v for k, v in rets.items()},
+                "from_52w_high": distance_from_high(adj.get(sid, {}), day),
+            }  # fmt: skip
+            sh = shares.get(sid)
+            if sh:
+                moved = 1.0
+                for kind, ex, ratio in acts.get(sid, []):
+                    if kind == "split" and sh[0] < ex <= day:
+                        moved *= ratio
+                row["market_cap"], row["shares_as_of"] = sh[1] * moved * close, sh[0]
+            latest = latest_facts(_facts(by_sec.get(sid, [])), t)
+            for n, f in latest.items():
+                row[n], row[f"{n}_period_end"], row[f"{n}_known_at"] = (
+                    f.value, f.period_end, f.known_at.date(),
+                )  # fmt: skip
+            seen_facts |= set(latest)
+            fl = filings.get(cik)
+            if fl:
+                row["last_filing_form"], row["last_filing_date"] = fl[0], fl[1]
+                row["last_filing_known_at"] = fl[2].date()
+            row["recent_actions"] = recent_actions(acts.get(sid, []), day)
+            row.update(other.get(sid, {}))
+            coverage["returns_12m"] += rets["ret_12m"] is not None
+            coverage["market_cap"] += sh is not None
+            coverage["any_fundamentals"] += bool(latest)
+            coverage["filing"] += fl is not None
+            w.writerow(row)
+    price_row = conn.execute(
+        "SELECT max(session) FROM prices_daily WHERE known_at <= ?", [t]
+    ).fetchone()
+    edgar = conn.execute(
+        "SELECT max(known_at) FROM filing_index WHERE known_at <= ?", [t]
+    ).fetchone()
+    stmt = conn.execute(
+        "SELECT max(known_at) FROM statement_facts WHERE known_at <= ?", [t]
+    ).fetchone()
+    held = _holdings(conn, s, cfg, day, t)
+    sources, tbill = _source_ages(conn, s, t)
+    md = summary(
+        as_of=day, n_universe=len(rows), price_session=price_row[0] if price_row else None,
+        edgar_known_at=edgar[0] if edgar else None, facts_known_at=stmt[0] if stmt else None,
+        coverage=coverage, missing_facts=[n for n in FACTS if n not in seen_facts], held=held,
+        sources=sources,
+        tbill=tbill,
+    )  # fmt: skip
+    path.with_suffix(".md").write_text(md, encoding="utf-8")
+    echo(f"{len(rows)} securities -> {path}\n{path.with_suffix('.md')}")
+    echo(md)
+
+
+def _holdings(
+    conn: duckdb.DuckDBPyConnection, s: Settings, cfg: PicksConfig, day: date, t: datetime
+) -> list[Holding]:
+    lists = [x for x in record.stored_lists(picks_dir(s, cfg)) if x.list_date < day]
+    if not lists:
+        return []
+    names = sorted({p.ticker for x in lists for p in x.picks})
+    sid_of = {n: resolve_ids(conn, n, lists[0].list_date, t) for n in names}
+    ids = sorted({i for v in sid_of.values() for i in v})
+    since = lists[0].list_date
+    # the score's basis: split-adjusted, dividends included (adjusted open and close)
+    frame = adjusted_prices_as_of(
+        conn, t, ids, include_dividends=True, settings=s, sessions_from=since
+    )
+    opens: dict[str, dict[date, float]] = {}
+    closes: dict[str, dict[date, float]] = {}
+    ticker_of = {i: n for n, v in sid_of.items() for i in v}
+    for sid, session, o, c in frame.select("security_id", "session", "open", "close").iter_rows():
+        opens.setdefault(ticker_of[sid], {})[session] = o
+        closes.setdefault(ticker_of[sid], {})[session] = c
+    return holdings(
+        lists, {x.list_date: next_session(x.list_date) for x in lists}, opens, closes, day
+    )
+
+
+_GATED = (
+    "Form 4 and 13D readers are off (`events.sec_forms_read_enabled` is false, the owner's gate)"
+)
+_13D = ["SC 13D", "SC 13D/A", "SCHEDULE 13D", "SCHEDULE 13D/A"]
+
+
+def _other_sources(
+    conn: duckdb.DuckDBPyConnection,
+    s: Settings,
+    ids: list[str],
+    ciks: dict[str, str],
+    tick: dict[str, str],
+    day: date,
+    t: datetime,
+) -> dict[str, dict[str, object]]:
+    """Per-security columns from Form 4, 8-K events, 13D, delistings and borrow status,
+    each through its as-of reader; a source that is off or empty adds nothing."""
+    by_cik: dict[str, list[str]] = {}
+    for sid, cik in ciks.items():
+        by_cik.setdefault(cik, []).append(sid)
+    out: dict[str, dict[str, object]] = {sid: {} for sid in ids}
+    wanted = set(by_cik)
+    try:
+        f4: dict[str, list[Form4Row]] = {}
+        for r in sec_form4_transactions_as_of(conn, t, settings=s).iter_rows(named=True):
+            if r["issuer_cik"] in wanted:
+                f4.setdefault(r["issuer_cik"], []).append(
+                    Form4Row(
+                        r["filer_cik"], r["transaction_code"], r["acquired_disposed"],
+                        float(r["shares"]), None if r["price"] is None else float(r["price"]),
+                        r["transaction_date"],
+                    )
+                )  # fmt: skip
+        for cik, rows in f4.items():
+            for sid in by_cik[cik]:
+                out[sid].update(insider_net(rows, day))
+        d13: dict[str, int] = {}
+        for r in sec_filing_events_as_of(conn, t, _13D, settings=s).iter_rows(named=True):
+            if (
+                r["subject_cik"] in wanted
+                and (day - r["known_at"].astimezone(UTC).date()).days < 90
+            ):
+                d13[r["subject_cik"]] = d13.get(r["subject_cik"], 0) + 1
+        for cik, n in d13.items():
+            for sid in by_cik[cik]:
+                out[sid]["n_13d_90d"] = n
+    except PermissionError:
+        pass
+    ev: dict[str, list[tuple[datetime, str]]] = {}
+    for r in filing_events_as_of(conn, t).iter_rows(named=True):
+        ev.setdefault(r["cik"], []).append((r["known_at"], r["items"]))
+    for cik, evs in ev.items():
+        for sid in by_cik.get(cik, []):
+            out[sid]["n_8k_30d"], out[sid]["items_8k_30d"] = recent_filings(evs, day, 30)
+    for r in delistings_as_of(conn, t, ids).iter_rows(named=True):
+        out[r["security_id"]]["delisting"] = f"{r['form']} effective {r['effective_on']}"
+    bs = {
+        r["symbol"]: r
+        for r in borrow_status_as_of(conn, t, sorted(set(tick.values()))).iter_rows(named=True)
+    }
+    for sid, tk in tick.items():
+        if tk in bs:
+            out[sid]["shortable"], out[sid]["easy_to_borrow"] = (
+                bs[tk]["shortable"],
+                bs[tk]["easy_to_borrow"],
+            )
+    return out
+
+
+def _source_ages(
+    conn: duckdb.DuckDBPyConnection, s: Settings, t: datetime
+) -> tuple[list[str], str]:
+    """One line per source table: populated or not, and the latest `known_at`."""
+    lines = []
+    for table in (
+        "filing_events", "sec_form4_transactions", "sec_filing_events", "delistings",
+        "borrow_status", "rates",
+    ):  # fmt: skip
+        try:
+            row = conn.execute(
+                f"SELECT count(*), max(known_at) FROM {table} WHERE known_at <= ?", [t]
+            ).fetchone()
+        except duckdb.CatalogException:
+            lines.append(f"{table}: no such table in this store")
+            continue
+        n, latest = row if row else (0, None)
+        stamp = f"latest known_at {latest.astimezone(UTC).date()}" if latest else "empty"
+        lines.append(f"{table}: {n} rows, {stamp}")
+    if not s.events.sec_forms_read_enabled:
+        lines.append(_GATED + "; their columns are left empty")
+    lines.append("not stored, so not shown: short interest, options, analyst data, news")
+    try:
+        rates = rates_as_of(conn, t, "DTB3")
+    except duckdb.CatalogException:
+        return lines, ""
+    if rates.height == 0:
+        return lines, ""
+    last = rates.row(rates.height - 1, named=True)
+    return lines, (
+        f"DTB3 {last['value']}% for {last['observation_date']} "
+        f"(known {last['known_at'].astimezone(UTC).date()})"
+    )
