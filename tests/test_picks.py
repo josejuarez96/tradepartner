@@ -15,6 +15,7 @@ from tradepartner.picks import record
 from tradepartner.picks.commands import send_orders
 from tradepartner.picks.rules import (
     Facts,
+    PickList,
     PicksConfig,
     account_guard,
     parse_pick_file,
@@ -639,3 +640,663 @@ def test_a_refused_batch_marks_nothing_opened(tmp_path: Path) -> None:
     assert record.opened_tickers(tmp_path, "daily") == set()
     send_orders(broker, orders, tmp_path, NOW, "daily", dry_run=False, positions={}, max_orders=5)
     assert record.opened_tickers(tmp_path, "daily") == {"AAA"}
+
+
+# ---- multi-book: profiles, shorts, daily cadence, per-book records, event pack ----
+
+SHORT_OK = Asset(True, True, "active", None, shortable=True, easy_to_borrow=True)
+WED = date(2026, 12, 2)
+
+
+def fast_cfg() -> PicksConfig:
+    return PicksConfig().select("fast")
+
+
+def check_fast(text: str, facts: dict[str, Facts], **kw: object) -> list[str]:
+    return validate(parse_pick_file(text), facts, fast_cfg(), RISK, order_session=MON, **kw)  # type: ignore[arg-type]
+
+
+def short_facts(store: bool | None = True, asset: Asset = SHORT_OK) -> Facts:
+    return Facts(asset, 50.0, FRI, 9e6, store)
+
+
+def test_the_two_profiles_as_built() -> None:
+    slow, fast = PicksConfig().books["slow"], PicksConfig().books["fast"]
+    assert (slow.account, slow.cadence, slow.max_names, slow.max_weight, slow.allow_short) == (
+        "daily",
+        "weekly",
+        20,
+        None,
+        False,
+    )
+    assert slow.max_lists == 26 and slow.max_hold_sessions is None
+    assert (fast.account, fast.cadence, fast.max_names, fast.max_weight, fast.allow_short) == (
+        "main",
+        "daily",
+        20,
+        0.05,
+        True,
+    )
+    assert (fast.max_gross, fast.max_net, fast.min_net, fast.max_hold_sessions) == (
+        1.0,
+        1.0,
+        -0.3,
+        5,
+    )
+    assert PicksConfig().book_id == "daily" and fast_cfg().book_id == "main"
+    assert PicksConfig().profile == slow
+
+
+def test_books_never_share_an_account_or_a_folder() -> None:
+    from pydantic import ValidationError
+
+    from tradepartner.picks.rules import BookProfile
+
+    one = BookProfile(account="daily", cadence="daily", max_names=5, max_lists=5, subdir="a")
+    two = BookProfile(account="daily", cadence="daily", max_names=5, max_lists=5, subdir="b")
+    with pytest.raises(ValidationError, match="share an account"):
+        PicksConfig(books={"x": one, "y": two}, book="x")
+    other = BookProfile(account="main", cadence="daily", max_names=5, max_lists=5, subdir="a")
+    with pytest.raises(ValidationError, match="records folder"):
+        PicksConfig(books={"x": one, "y": other}, book="x")
+    from tradepartner.picks.rules import Refused
+
+    with pytest.raises(Refused, match="unknown book"):
+        PicksConfig().select("nope")
+
+
+def test_the_slow_book_still_refuses_a_short_and_a_non_friday() -> None:
+    assert any("long only" in p for p in check(listing("AAA,-0.05,x"), {"AAA": good()}))
+
+
+def test_fast_book_takes_a_short_only_when_store_and_broker_agree() -> None:
+    text = listing("AAA,0.05,up", "BBB,-0.05,down")
+    both = {"AAA": good(), "BBB": short_facts()}
+    assert check_fast(text, both) == []
+    assert any("store" in p for p in check_fast(text, {**both, "BBB": short_facts(store=False)}))
+    assert any("store" in p for p in check_fast(text, {**both, "BBB": short_facts(store=None)}))
+    hard = Asset(True, True, "active", None, shortable=True, easy_to_borrow=False)
+    assert any("broker" in p for p in check_fast(text, {**both, "BBB": short_facts(asset=hard)}))
+
+
+def test_fast_book_exposure_limits() -> None:
+    names = [f"S{i}" for i in range(8)]
+    facts = {n: short_facts() for n in names}
+    # eight 5% shorts: net -0.40 is under -0.3
+    assert any(
+        "net exposure" in p and "under" in p
+        for p in check_fast(listing(*(f"{n},-0.05,x" for n in names)), facts)
+    )
+    # 20 longs at 5% = gross 1.0 passes; a 21st name is refused
+    longs = [f"L{i:02d}" for i in range(21)]
+    lf = {n: good() for n in longs}
+    assert check_fast(listing(*(f"{n},0.05,x" for n in longs[:20])), lf) == []
+    assert any("max_names" in p for p in check_fast(listing(*(f"{n},0.05,x" for n in longs)), lf))
+    # net over the cap: 12 longs of 0.05 = 0.6 is fine, but cap net at 0.5 in a copy
+    over = check_fast(listing("AAA,0.06,x"), {"AAA": good()})
+    assert any("over cap" in p for p in over)
+
+
+def test_a_daily_list_may_be_dated_any_session() -> None:
+    wed = listing("AAA,0.05,x").replace("12-04", "12-02")
+    facts = {"AAA": Facts(OK, 50.0, WED, 9e6)}
+    assert (
+        validate(parse_pick_file(wed), facts, fast_cfg(), RISK, order_session=date(2026, 12, 3))
+        == []
+    )
+    sat = listing("AAA,0.05,x").replace("12-04", "12-05")
+    assert any(
+        "trading session" in p
+        for p in validate(parse_pick_file(sat), {}, fast_cfg(), RISK, order_session=MON)
+    )
+    assert any(
+        "last session" in p
+        for p in validate(parse_pick_file(wed), facts, CFG, RISK, order_session=date(2026, 12, 3))
+    )
+
+
+def test_sector_cap_binds_only_named_sectors() -> None:
+    from pydantic import ValidationError  # noqa: F401
+
+    from tradepartner.picks.rules import BookProfile
+
+    prof = BookProfile(
+        account="main", cadence="daily", max_names=5, max_lists=5, sector_cap=0.06, subdir="s"
+    )
+    cfg = PicksConfig(books={"s": prof}, book="s")
+    text = listing("AAA,0.05,x", "BBB,0.05,y", "CCC,0.05,z")
+    facts = {t: good() for t in ("AAA", "BBB", "CCC")}
+    sectors = {"AAA": "73", "BBB": "73", "CCC": None}
+    got = validate(parse_pick_file(text), facts, cfg, RISK, order_session=MON, sectors=sectors)
+    assert [p for p in got if "sector" in p] == ["sector 73: weight 0.1000 over sector cap 0.06"]
+    assert not any(
+        "sector" in p for p in validate(parse_pick_file(text), facts, cfg, RISK, order_session=MON)
+    )
+
+
+def lst(day: date, *rows: tuple[str, float]) -> PickList:
+    from tradepartner.picks.rules import Pick
+
+    return PickList(day, tuple(Pick(t, w, "r") for t, w in rows), "m", "p")
+
+
+SESS = [date(2026, 11, 30), *(date(2026, 12, d) for d in (1, 2, 3, 4, 7, 8, 9, 10))]
+
+
+def test_a_position_is_closed_after_the_holding_limit_and_stays_out_until_dropped() -> None:
+    from tradepartner.picks.rules import aged_out
+
+    lists = [lst(d, ("AAA", 0.05)) for d in SESS[:7]]
+    # list of Dec 4 orders Dec 7: held Dec 1, 2, 3, 4 = 4 sessions
+    assert aged_out(lists[:4], lists[4], date(2026, 12, 7), 5) == set()
+    # list of Dec 7 orders Dec 8: held Dec 1, 2, 3, 4, 7 = 5 sessions
+    assert aged_out(lists[:5], lists[5], date(2026, 12, 8), 5) == {"AAA"}
+    # still named the next day: still out
+    assert aged_out(lists[:6], lists[6], date(2026, 12, 9), 5) == {"AAA"}
+    # a list that drops it ends the run; naming it again is a fresh entry
+    again = [*lists[:7], lst(date(2026, 12, 9), ("BBB", 0.05))]
+    assert aged_out(again, lst(date(2026, 12, 10), ("AAA", 0.05)), date(2026, 12, 11), 5) == set()
+    # no limit, no aging; a flip of side is a fresh run
+    assert aged_out(lists[:5], lists[5], date(2026, 12, 8), None) == set()
+    assert aged_out(lists[:5], lst(SESS[5], ("AAA", -0.05)), date(2026, 12, 8), 5) == set()
+
+
+def test_effective_targets_drop_aged_names_and_close_a_flip() -> None:
+    from tradepartner.picks.rules import effective_targets
+
+    lists = [lst(d, ("AAA", 0.05)) for d in SESS[:6]]
+    got = effective_targets(lists, 5)
+    assert got[4] == {"AAA": 0.05} and got[5] == {}
+    flip = effective_targets([lst(SESS[0], ("AAA", 0.05)), lst(SESS[1], ("AAA", -0.05))], None)
+    assert flip == [{"AAA": 0.05}, {}]  # closes now, opens on the next list
+
+
+def fast_plan(rows: str, positions: dict[str, float], prices: dict[str, float], **kw: object):  # type: ignore[no-untyped-def]
+    picks = parse_pick_file(listing(*rows.split(";")))
+    return plan_orders(
+        picks,
+        positions,
+        prices,
+        100_000.0,
+        100_000.0,
+        RISK,
+        fast_cfg(),
+        9,
+        MON,
+        **kw,  # type: ignore[arg-type]
+    )
+
+
+def test_plan_opens_covers_and_trims_shorts_in_whole_shares() -> None:
+    from tradepartner.adapters.broker import PositionIntent
+
+    px = {"AAA": 33.33, "BBB": 50.0, "CCC": 20.0}
+    opened = fast_plan("AAA,-0.05,x", {}, px)
+    (o,) = opened
+    assert o.request.side is Side.SELL and o.note == "short"
+    assert o.request.position_intent is PositionIntent.SELL_TO_OPEN
+    assert o.request.quantity == 150.0  # 5000 / 33.33 = 150.01, never fractional
+    covered = fast_plan("AAA,0.05,x", {"BBB": -100.0}, {**px})
+    cover = next(c for c in covered if c.request.symbol == "BBB")
+    assert cover.request.side is Side.BUY and cover.request.quantity == 100.0
+    assert cover.request.position_intent is PositionIntent.BUY_TO_CLOSE and cover.note == "cover"
+    trim = fast_plan("BBB,-0.025,x", {"BBB": -100.0}, px)  # 5000 short held, 2500 wanted
+    assert trim[0].request.quantity == 50.0 and trim[0].note == "cover"
+    more = fast_plan("BBB,-0.05,x", {"BBB": -40.0}, px)  # 2000 held, 5000 wanted
+    assert more[0].request.quantity == 60.0 and more[0].note == "short"
+
+
+def test_a_flip_only_closes_this_session() -> None:
+    px = {"AAA": 50.0, "BBB": 50.0}
+    to_short = fast_plan("AAA,-0.05,x", {"AAA": 100.0}, px)
+    assert [(o.request.symbol, o.request.side, o.note) for o in to_short] == [
+        ("AAA", Side.SELL, "sell")
+    ]
+    to_long = fast_plan("AAA,0.05,x", {"AAA": -100.0}, px)
+    assert [(o.request.symbol, o.request.side, o.note) for o in to_long] == [
+        ("AAA", Side.BUY, "cover")
+    ]
+
+
+def test_an_aged_name_is_closed_though_the_list_names_it() -> None:
+    orders = fast_plan("AAA,0.05,x", {"AAA": 100.0}, {"AAA": 50.0}, aged=frozenset({"AAA"}))
+    assert [(o.request.side, o.request.quantity) for o in orders] == [(Side.SELL, 100.0)]
+    assert fast_plan("AAA,0.05,x", {}, {"AAA": 50.0}, aged=frozenset({"AAA"})) == []
+
+
+def test_covers_count_against_cash() -> None:
+    with pytest.raises(ValueError, match="exceed cash"):
+        plan_orders(
+            parse_pick_file(listing("BBB,0.05,x")),
+            {"AAA": -1000.0},
+            {"AAA": 50.0, "BBB": 50.0},
+            100_000.0,
+            1_000.0,
+            RISK,
+            fast_cfg(),
+            9,
+            MON,
+        )
+
+
+def _short_broker() -> FakeBroker:
+    return FakeBroker(
+        clock=lambda: NOW,
+        price_of=lambda s: 50.0,
+        auto_fill=False,
+        assets={"AAA": SHORT_OK, "BBB": SHORT_OK},
+        paper=True,
+    )
+
+
+def test_a_short_is_sent_filled_and_covered_through_the_wrapper(tmp_path: Path) -> None:
+    b = _short_broker()
+    prices = {"AAA": 50.0, "BBB": 50.0}
+    opening = plan_orders(
+        parse_pick_file(listing("AAA,-0.05,x")), {}, prices, 100_000.0, 100_000.0, RISK,
+        fast_cfg(), 9, MON,
+    )  # fmt: skip
+    sent = send_orders(
+        b, opening, tmp_path, NOW, "main", dry_run=False, positions={}, max_orders=5,
+        allow_short=True,
+    )  # fmt: skip
+    assert sent == ["  sent short AAA 100.0 sh"]
+    b.simulate_fill(opening[0].request.client_order_id)
+    held = {s: p.quantity for s, p in b.positions().items()}
+    assert held == {"AAA": -100.0}
+    closing = plan_orders(
+        parse_pick_file(listing("BBB,0.05,x")), held, prices, 100_000.0, 100_000.0, RISK,
+        fast_cfg(), 9, date(2026, 12, 8),
+    )  # fmt: skip
+    out = send_orders(
+        b, closing, tmp_path, NOW, "main", dry_run=False, positions=held, max_orders=5,
+        allow_short=True,
+    )  # fmt: skip
+    assert out[0] == "  sent cover AAA 100.0 sh" and out[1].startswith("  sent buy BBB")
+    assert record.opened_tickers(tmp_path, "main") == {"AAA", "BBB"}
+
+
+def test_a_book_that_may_not_short_cannot_send_one(tmp_path: Path) -> None:
+    from tradepartner.picks.rules import Refused
+
+    b = _short_broker()
+    orders = plan_orders(
+        parse_pick_file(listing("AAA,-0.05,x")), {}, {"AAA": 50.0}, 100_000.0, 100_000.0, RISK,
+        fast_cfg(), 9, MON,
+    )  # fmt: skip
+    with pytest.raises(Refused, match="short sale"):
+        send_orders(b, orders, tmp_path, NOW, "daily", dry_run=False, positions={}, max_orders=5)
+    assert b.open_orders() == [] and record.opened_tickers(tmp_path, "daily") == set()
+
+
+def test_the_wrapper_refuses_a_cover_above_the_short_and_a_fractional_short() -> None:
+    from tradepartner.adapters.broker import OrderRequest, PositionIntent
+    from tradepartner.execution.wrapper import SuppliedOrderError, submit_supplied_orders
+
+    b = _short_broker()
+
+    def go(req: OrderRequest, held: dict[str, float]) -> object:
+        return submit_supplied_orders(
+            b, [req], positions=held, max_orders=5, quantity_decimals=9, allow_short=True
+        )
+
+    over = OrderRequest(
+        "c1", "AAA", Side.BUY, quantity=11.0, position_intent=PositionIntent.BUY_TO_CLOSE
+    )
+    with pytest.raises(SuppliedOrderError, match="within the short"):
+        go(over, {"AAA": -10.0})
+    frac = OrderRequest(
+        "s1", "AAA", Side.SELL, quantity=1.5, position_intent=PositionIntent.SELL_TO_OPEN
+    )
+    with pytest.raises(SuppliedOrderError, match="whole shares"):
+        go(frac, {})
+    flip = OrderRequest(
+        "s2", "AAA", Side.SELL, quantity=5.0, position_intent=PositionIntent.SELL_TO_OPEN
+    )
+    with pytest.raises(SuppliedOrderError, match="not allowed"):
+        go(flip, {"AAA": 10.0})  # a short open on top of a long is a flip: never
+
+
+def test_a_short_earns_the_fall_and_pays_the_dividend() -> None:
+    m = _mkt(
+        dict.fromkeys(D[:3], 100.0),
+        dict(zip(D[:3], [100.0, 90.0, 90.0], strict=True)),
+        divs={D[2]: 1.0},
+    )
+    out = simulate([Rebalance(D[0], {"A": -1.0})], m, D[:3], 1000.0, 0.0)
+    assert out.equity[D[0]] == pytest.approx(1000.0)
+    assert out.equity[D[1]] == pytest.approx(1100.0)  # 10 shares short, 10 points down
+    assert out.equity[D[2]] == pytest.approx(1090.0)  # and 10 x $1 dividend paid
+    assert out.gross[D[0]] == pytest.approx(1.0) and out.net[D[0]] == pytest.approx(-1.0)
+    assert out.net[D[1]] == pytest.approx(-900 / 1100)
+
+
+def test_a_short_through_a_split_and_a_delisting() -> None:
+    m = _mkt({D[0]: 100.0, D[1]: 50.0}, {D[0]: 100.0, D[1]: 50.0}, splits={D[1]: 2.0})
+    out = simulate([Rebalance(D[0], {"A": -0.5})], m, D[:2], 1000.0, 0.0)
+    assert out.equity[D[1]] == pytest.approx(out.equity[D[0]])
+    bars = {D[0]: 100.0, D[1]: 120.0}
+    gone = simulate(
+        [Rebalance(D[0], {"A": -0.5})], _mkt(bars, bars, delisted=(D[2], True)), D[:4], 1000.0, 0.0
+    )
+    assert gone.equity[D[3]] == pytest.approx(1000.0 + 500.0)  # a bankrupt short keeps its proceeds
+
+
+def test_a_daily_book_is_scored_session_by_session_with_costs() -> None:
+    m = _mkt(dict.fromkeys(D[:4], 100.0), dict.fromkeys(D[:4], 100.0))
+    plan = [Rebalance(d, {"A": 0.5 if i % 2 == 0 else -0.5}) for i, d in enumerate(D[:4])]
+    out = simulate(plan, m, D[:4], 1000.0, 10.0)
+    assert len(out.turnover) == 4 and out.equity[D[3]] < 1000.0  # flat prices, costs bite
+
+
+def test_control_matches_long_and_short_counts_and_weights() -> None:
+    plan = [Rebalance(MON, {"A": 0.05, "B": -0.03, "C": -0.02})]
+    pool = {MON: [f"T{i}" for i in range(30)]}
+    shortable = {MON: [f"T{i}" for i in range(5)]}
+    paths = draw_paths(plan, pool, 25, seed=3, short_universe_on=shortable)
+    assert paths == draw_paths(plan, pool, 25, seed=3, short_universe_on=shortable)
+    for p in paths:
+        w = p[0].weights
+        assert sorted(w.values()) == [-0.03, -0.02, 0.05] and len(w) == 3
+        assert all(t in shortable[MON] for t, x in w.items() if x < 0)
+        assert sum(1 for x in w.values() if x > 0) == 1
+
+
+def test_daily_lists_may_share_a_week_and_the_limit_counts_lists(tmp_path: Path) -> None:
+    mon = parse_pick_file(listing("AAA,0.05,x").replace("12-04", "12-07"))
+    tue = parse_pick_file(listing("AAA,0.05,x").replace("12-04", "12-08"))
+    assert record.store_list(tmp_path, mon, NOW, 2, weekly=False) is True
+    assert record.store_list(tmp_path, tue, NOW, 2, weekly=False) is True
+    with pytest.raises(record.RecordError, match="one list per week"):
+        record.store_list(tmp_path / "w", mon, NOW, 5)
+        record.store_list(tmp_path / "w", tue, NOW, 5)
+    wed = parse_pick_file(listing("AAA,0.05,x").replace("12-04", "12-09"))
+    with pytest.raises(record.RecordError, match="stops"):
+        record.store_list(tmp_path, wed, NOW, 2, weekly=False)
+
+
+def _app(settings: Settings, broker: FakeBroker, seen: list[str], now: datetime = NOW):  # type: ignore[no-untyped-def]
+    from tradepartner import cli
+
+    def make(s: Settings, c: object, book: str) -> FakeBroker:
+        seen.append(book)
+        return broker
+
+    return cli.make_app(settings=lambda: settings, clock=lambda: now, broker=make)  # type: ignore[arg-type]
+
+
+def _borrow(settings: Settings, rows: list[tuple[str, bool, bool]]) -> None:
+    import duckdb
+
+    known = datetime(2026, 12, 1, 12, tzinfo=UTC)
+    with duckdb.connect(settings.store.path) as conn:
+        for sym, short, easy in rows:
+            conn.execute(
+                "INSERT INTO borrow_status VALUES (?, ?, 'NYSE', 'active', TRUE, TRUE, ?, ?, 'x', "
+                "TRUE, TRUE, ?, ?, 'x', 'snapshot')",
+                [f"id-{sym}", sym, short, easy, known, known],
+            )
+
+
+def test_the_fast_book_runs_on_the_main_account_with_its_own_records(
+    settings: Settings, tmp_path: Path
+) -> None:
+    from typer.testing import CliRunner
+
+    _store_with_bars(settings, ["AAA", "SHRT"])
+    _borrow(settings, [("SHRT", True, True), ("AAA", False, False)])
+    broker = FakeBroker(
+        clock=lambda: NOW, price_of=lambda s: 50.0, auto_fill=False, paper=True,
+        assets={"AAA": OK, "SHRT": SHORT_OK},
+    )  # fmt: skip
+    seen: list[str] = []
+    f = tmp_path / "list.txt"
+    f.write_text(listing("AAA,0.05,up", "SHRT,-0.05,down"))
+    app = _app(settings, broker, seen)
+    run = ["picks", "run", "--file", str(f), "--book", "fast"]
+    dry = CliRunner().invoke(app, run)
+    assert dry.exit_code == 0, dry.output
+    assert "would buy AAA" in dry.output and "would short SHRT 100.0 sh" in dry.output
+    sent = CliRunner().invoke(app, [*run, "--no-dry-run"])
+    assert sent.exit_code == 0 and "sent short SHRT" in sent.output, sent.output
+    assert seen[-1] == "main" and len(broker.open_orders()) == 2
+    fast_dir = tmp_path / "data" / "picks" / "fast"
+    assert len(record.stored_lists(fast_dir)) == 1
+    assert not (tmp_path / "data" / "picks" / record.LISTS).exists()  # the slow book is untouched
+    assert record.opened_tickers(fast_dir, "main") == {"AAA", "SHRT"}
+
+
+def test_the_fast_book_refuses_a_short_the_store_does_not_mark_shortable(
+    settings: Settings, tmp_path: Path
+) -> None:
+    from typer.testing import CliRunner
+
+    _store_with_bars(settings, ["SHRT"])
+    _borrow(settings, [("SHRT", True, False)])  # shortable but hard to borrow
+    broker = FakeBroker(
+        clock=lambda: NOW, price_of=lambda s: 50.0, paper=True, assets={"SHRT": SHORT_OK}
+    )
+    f = tmp_path / "list.txt"
+    f.write_text(listing("SHRT,-0.05,x"))
+    res = CliRunner().invoke(
+        _app(settings, broker, []),
+        ["picks", "run", "--file", str(f), "--book", "fast", "--no-dry-run"],
+    )
+    assert res.exit_code == 1 and "store" in res.output
+    assert broker.open_orders() == []
+
+
+def test_a_book_refuses_an_account_holding_what_it_did_not_open(
+    settings: Settings, tmp_path: Path
+) -> None:
+    from typer.testing import CliRunner
+
+    _store_with_bars(settings, ["AAA"])
+    broker = FakeBroker(
+        clock=lambda: NOW,
+        price_of=lambda s: 50.0,
+        paper=True,
+        assets=FakeBroker.active_assets("AAA", "ZZZ"),
+    )
+    broker.submit(
+        __import__("tradepartner.adapters.broker", fromlist=["x"]).OrderRequest(
+            "seed", "ZZZ", Side.BUY, quantity=3.0
+        )
+    )
+    f = tmp_path / "list.txt"
+    f.write_text(listing("AAA,0.05,x"))
+    res = CliRunner().invoke(
+        _app(settings, broker, []), ["picks", "run", "--file", str(f), "--book", "fast"]
+    )
+    assert res.exit_code == 1 and "ZZZ: held but not opened by the pick book" in res.output
+
+
+def test_an_unknown_book_is_refused(settings: Settings, tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    f = tmp_path / "list.txt"
+    f.write_text(listing("AAA,0.05,x"))
+    res = CliRunner().invoke(
+        _app(settings, FakeBroker(clock=lambda: NOW, price_of=lambda s: 1.0, paper=True), []),
+        ["picks", "run", "--file", str(f), "--book", "nope"],
+    )
+    assert res.exit_code == 1 and "unknown book" in res.output
+
+
+def test_report_scores_a_fast_book_with_exposure(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    from tradepartner import cli
+
+    monkeypatch.setenv("PICKS_CONTROL_DRAWS", "3")
+    _store_with_bars(settings, ["AAA", "BBB", "CCC", "SPY", "QQQ"], days=36)
+    _borrow(settings, [(t, True, True) for t in ("AAA", "BBB", "CCC")])
+    fast = tmp_path / "data" / "picks" / "fast"
+    record.store_list(
+        fast, parse_pick_file(listing("AAA,0.05,x", "BBB,-0.05,y")), NOW, 130, weekly=False
+    )
+    nxt = parse_pick_file(listing("AAA,0.05,x").replace("12-04", "12-07"))
+    record.store_list(fast, nxt, datetime(2026, 12, 7, 22, tzinfo=UTC), 130, weekly=False)
+    later = datetime(2026, 12, 14, 12, 0, tzinfo=UTC)
+    app = cli.make_app(settings=lambda: settings, clock=lambda: later)
+    out = CliRunner().invoke(app, ["picks", "report", "--book", "fast"])
+    assert out.exit_code == 0, out.output
+    for word in ("book fast (daily)", "exposure: gross", "net mean", "random control (3 paths"):
+        assert word in out.output, out.output
+    slow = CliRunner().invoke(app, ["picks", "report"])
+    assert slow.exit_code == 1 and "no stored lists" in slow.output  # the books never mix
+
+
+def test_etfs_are_in_the_eligible_universe(settings: Settings) -> None:
+    import duckdb
+
+    from tradepartner.picks.commands import eligible_rows
+
+    _store_with_bars(settings, ["AAA", "ETFA"], days=29)
+    known = datetime(2020, 1, 1, tzinfo=UTC)
+    with duckdb.connect(settings.store.path) as conn:
+        conn.execute(
+            "INSERT INTO classifications (security_id, sic, security_type, rule, known_at, "
+            "ingested_at, source, provenance) VALUES ('ETFA', NULL, 'fund', 'title_fund', ?, ?, "
+            "'x', 'snapshot')",
+            [known, known],
+        )
+        rows = eligible_rows(conn, date(2026, 12, 4), datetime(2026, 12, 5, tzinfo=UTC), CFG)
+    assert [r[1] for r in rows] == ["AAA", "ETFA"]
+
+
+def test_event_pieces_are_pure_and_need_a_fresh_series() -> None:
+    from tradepartner.picks.pack import movers, session_return, volume_ratio
+
+    s = {date(2026, 12, 1) + timedelta(days=i): 100.0 + i for i in range(8)}
+    last = date(2026, 12, 8)
+    assert session_return(s, last, 1) == pytest.approx(107 / 106 - 1)
+    assert session_return(s, last, 5) == pytest.approx(107 / 102 - 1)
+    assert session_return(s, last, 8) is None and session_return(s, date(2026, 12, 9), 1) is None
+    vols = {date(2026, 12, 1) + timedelta(days=i): 10.0 for i in range(8)} | {last: 50.0}
+    assert volume_ratio(vols, last, 5) == pytest.approx(5.0)
+    assert volume_ratio(vols, last, 20) is None
+    gains, losses = movers({"A": 0.1, "B": -0.2, "C": 0.3, "D": -0.05}, 1)
+    assert gains == [("C", 0.3)] and losses == [("B", -0.2)]
+
+
+def _event_store(settings: Settings) -> None:
+    import duckdb
+
+    _store_with_bars(settings, ["AAA", "BBB", "CCC"], days=36)
+    early = datetime(2020, 1, 1, tzinfo=UTC)
+    with duckdb.connect(settings.store.path) as conn:
+        conn.execute(
+            "UPDATE prices_daily SET close = 60 "
+            "WHERE security_id = 'BBB' AND session = '2026-12-10'"
+        )
+        conn.execute(
+            "UPDATE prices_daily SET volume = 5000000 "
+            "WHERE security_id = 'AAA' AND session = '2026-12-10'"
+        )
+        for sid, cik in (("AAA", "0001"), ("BBB", "0002"), ("CCC", "0003")):
+            conn.execute(
+                "INSERT INTO securities (security_id, cik, name, known_at, ingested_at, source, "
+                "provenance) VALUES (?, ?, ?, ?, ?, 'x', 'snapshot')",
+                [sid, cik, f"{sid} Inc", early, early],
+            )
+        events = [
+            ("0001", "a1", "8-K", "2.02,9.01", datetime(2026, 12, 10, 15, tzinfo=UTC)),
+            (
+                "0002",
+                "a2",
+                "8-K",
+                "5.02",
+                datetime(2026, 12, 9, 10, tzinfo=UTC),
+            ),  # before the previous close
+            (
+                "0003",
+                "a3",
+                "8-K",
+                "2.02",
+                datetime(2026, 12, 11, 2, tzinfo=UTC),
+            ),  # after the as-of day
+        ]
+        for cik, acc, form, items, known in events:
+            conn.execute(
+                "INSERT INTO filing_events VALUES (?, ?, ?, ?, ?, ?, ?, 'x', 'filing')",
+                [cik, acc, form, items, known, known, known],
+            )
+        for cik, form, known in (
+            ("0002", "10-Q", datetime(2026, 12, 10, 12, tzinfo=UTC)),
+            ("0003", "10-K", datetime(2026, 12, 11, 2, tzinfo=UTC)),  # not yet known at as_of
+            ("0001", "10-K", datetime(2026, 11, 20, 12, tzinfo=UTC)),  # older than 2 sessions
+        ):
+            conn.execute(
+                "INSERT INTO filing_index (cik, accession, form, company_name, filed_on, "
+                "accepted_at, listed_on, known_at, ingested_at, source, provenance) "
+                "VALUES (?, ?, ?, 'x', ?, ?, ?, ?, ?, 'x', 'filing')",
+                [cik, f"i-{cik}", form, known.date(), known, known.date(), known, known],
+            )
+
+
+def _pack(settings: Settings, book: str, as_of: str = "2026-12-10") -> str:
+    from tradepartner.picks import pack_cmd
+
+    pack_cmd.pack_picks(
+        settings=lambda: settings,
+        clock=lambda: datetime(2026, 12, 12, 12, tzinfo=UTC),
+        as_of=as_of,
+        out=None,
+        ticker=None,
+        echo=lambda _: None,
+        book=book,
+    )
+    base = Path(settings.store.path).parent / "data" / "picks"
+    base = base / ("fast" if book == "fast" else "")
+    return (base / f"pack-{as_of}.md").read_text()
+
+
+def test_the_fast_pack_adds_events_known_by_as_of(settings: Settings) -> None:
+    _event_store(settings)
+    md = _pack(settings, "fast")
+    assert "## Events as of 2026-12-10" in md
+    one_day = md.split("### Largest 1-day moves")[1].split("###")[0]
+    assert "BBB +20.0%" in one_day
+    assert "AAA 5.0x" in md.split("### Volume spikes")[1]
+    eight_k = md.split("### 8-K filings accepted after")[1].split("###")[0]
+    assert "AAA: 2.02,9.01" in eight_k and "BBB" not in eight_k  # BBB's was before the close
+    earn = md.split("### Earnings-related filings")[1]
+    assert "AAA: 8-K item 2.02" in earn and "BBB: 10-Q" in earn
+    assert "CCC" not in eight_k and "CCC" not in earn  # known_at after as_of: invisible
+    assert "book fast" in md
+
+
+def test_events_never_show_a_filing_known_after_as_of(settings: Settings) -> None:
+    _event_store(settings)
+    # as of the 9th the 10th's filings and bars are all in the future
+    md = _pack(settings, "fast", "2026-12-09")
+    assert "AAA: 2.02" not in md and "BBB: 10-Q" not in md and "BBB +20.0%" not in md
+
+
+def test_the_slow_pack_has_no_event_section(settings: Settings) -> None:
+    _event_store(settings)
+    assert "## Events as of" not in _pack(settings, "slow")
+
+
+def test_the_fast_pack_says_when_there_are_no_filings(settings: Settings) -> None:
+    _store_with_bars(settings, ["AAA"], days=36)
+    md = _pack(settings, "fast")
+    assert "filing_events table holds no rows" in md and "no filing rows stored" in md
+
+
+def test_holdings_show_a_short_with_its_sign() -> None:
+    from tradepartner.picks.pack import holdings
+
+    lists = [lst(FRI, ("AAA", 0.05), ("BBB", -0.05))]
+    h = holdings(
+        lists,
+        {FRI: MON},
+        {"AAA": {MON: 10.0}, "BBB": {MON: 10.0}},
+        {"AAA": {MON: 10.0, date(2026, 12, 8): 11.0}, "BBB": {MON: 10.0, date(2026, 12, 8): 11.0}},
+        date(2026, 12, 8),
+    )
+    got = {x.ticker: (x.short, round(x.ret, 4)) for x in h}
+    assert got == {"AAA": (False, 0.1), "BBB": (True, -0.1)}
