@@ -97,6 +97,8 @@ class Row:
     stopped_no_record: int = 0
     # comparison rows of this horizon valued as delisted exits (same policy as the events)
     comparison_delisted: int = 0
+    # clustered SE of the same-date difference (`same_date_t` = `same_date_diff` / this)
+    same_date_se: float | None = None
 
 
 @dataclass(frozen=True)
@@ -938,6 +940,7 @@ def _row(
     diff = se = t = sd = sd_t = None
     clusters = 0
     sd_dates = 0
+    sd_se_out: float | None = None
     era_diffs: tuple[float | None, ...] = ()
     if has_comparison and e.height and c.height:
         both = dh.select("y", "blk", pl.col("ev"))
@@ -955,6 +958,7 @@ def _row(
         if sd_dates:
             dd = (per["true"] - per["false"]).to_list()
             sd, sd_se, _ = stats.cluster_mean(dd, per["blk"].to_list())
+            sd_se_out = sd_se
             sd_t = sd / sd_se if sd_se and not math.isnan(sd_se) else nan
             era_diffs = _era_diffs(per, eras or [])
     elif not has_comparison and e.height:
@@ -980,6 +984,7 @@ def _row(
         clusters,
         max(h, BLOCK_MIN),
         era_diffs,
+        same_date_se=sd_se_out,
     )
 
 
