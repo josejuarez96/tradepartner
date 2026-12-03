@@ -563,3 +563,23 @@ def test_a_void_retires_only_earlier_rows(tmp_path: Path) -> None:
     assert reconcile.sent_orders(tmp_path, "daily") == []
     reconcile.note_sent(tmp_path, "daily", req, NOW)  # a real later send of the same id
     assert [s.client_order_id for s in reconcile.sent_orders(tmp_path, "daily")] == ["o-1"]
+
+
+def test_liquidation_skips_a_name_whose_sign_the_book_does_not_share(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="150000")
+    d.broker.set_asset("AAA", Asset(True, True, "active", None, True, True, True))
+    hold(d, "AAA", -3.0)
+    d.broker.apply_account(SetPosition("AAA", 10.0))  # the account is long, the book short
+    code, out = d.run()
+    assert code == 0 and "not liquidating AAA" in out and d.broker.open_orders() == []
+
+
+def test_liquidation_refuses_without_a_store_to_check_the_window(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="150000")
+    Path(settings.store.path).unlink()
+    code, out = d.run()
+    assert code == 1 and "no store" in out and d.broker.open_orders() == []
