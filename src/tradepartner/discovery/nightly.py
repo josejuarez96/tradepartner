@@ -153,6 +153,8 @@ def _screens_step(s: Settings, clock: Callable[[], datetime], files: Sequence[st
             run_screen(s, clock, Path(name), None, save=True)
         except Refused as exc:
             problems.append(f"{name}: {exc}")
+        except (OSError, duckdb.Error) as exc:  # the store busy: the rest still run
+            problems.append(f"{name}: {type(exc).__name__}: {exc}")
     if problems:
         raise RuntimeError(
             f"{len(problems)} of {len(files)} screen(s) failed for {day}: " + "; ".join(problems)
