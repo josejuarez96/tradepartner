@@ -1,0 +1,160 @@
+"""The findings register: chain, derived status, campaigns (#3784 PR 2)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from tradepartner.cli import make_app
+from tradepartner.config import Settings
+from tradepartner.discovery.records import (
+    RecordError,
+    append_finding,
+    append_status,
+    derive_status,
+    finding_from_look,
+    record_campaign,
+    target_kind,
+    verified_rows,
+)
+
+T = datetime(2026, 12, 3, 15, tzinfo=UTC)
+
+
+def _row(kind: str = "null", look: str = "look-1") -> dict[str, object]:
+    return {
+        "known_at": T.isoformat(), "question_id": "q", "look_ids": [look], "kind": kind,
+        "target": "return", "statement": "s", "spec_sha256": "x", "frame_fingerprint": None,
+        "engine": "explore", "window": ["2019-01-01", "2023-12-31"], "effect": 0.001,
+        "same_date_effect": 0.001, "t": 1.0, "n_events": 10, "n_independent": 5,
+        "era_signs": [1, 1, 1], "incremental_oos": None, "residual_hotspots": [],
+        "data_gaps": [], "looks_in_question": 1, "looks_total": 1, "reason": "",
+        "supersedes": None,
+    }  # fmt: skip
+
+
+def test_chain_verifies_and_an_edit_refuses_appends(tmp_path: Path) -> None:
+    p = tmp_path / "d" / "findings.jsonl"
+    append_finding(p, _row())
+    append_finding(p, _row("effect", "look-2"))
+    assert [r["id"] for r in verified_rows(p)] == ["f-1", "f-2"]
+    p.write_text(p.read_text().replace('"t": 1.0', '"t": 9.0', 1))
+    with pytest.raises(RecordError, match="chain broken at row 1"):
+        append_finding(p, _row(look="look-3"))
+    with pytest.raises(RecordError):
+        verified_rows(p)
+
+
+def test_reordered_rows_refuse(tmp_path: Path) -> None:
+    p = tmp_path / "findings.jsonl"
+    append_finding(p, _row())
+    append_finding(p, _row(look="look-2"))
+    a, b = p.read_text().splitlines()
+    p.write_text(b + "\n" + a + "\n")
+    with pytest.raises(RecordError):
+        verified_rows(p)
+
+
+def test_a_look_gets_exactly_one_finding(tmp_path: Path) -> None:
+    p = tmp_path / "findings.jsonl"
+    append_finding(p, _row())
+    with pytest.raises(RecordError, match="already has a finding"):
+        append_finding(p, _row("effect"))
+    assert len(verified_rows(p)) == 1
+
+
+def test_bad_kind_or_target_is_refused(tmp_path: Path) -> None:
+    p = tmp_path / "findings.jsonl"
+    with pytest.raises(RecordError):
+        append_finding(p, {**_row(), "kind": "maybe"})
+    with pytest.raises(RecordError):
+        append_finding(p, {**_row(), "target": "vibes"})
+    assert not p.exists()
+
+
+def test_status_is_derived_from_rows_and_retired_is_final(tmp_path: Path) -> None:
+    p = tmp_path / "findings.jsonl"
+    append_finding(p, _row("null", "look-1"))
+    append_finding(p, _row("effect", "look-2"))
+    assert derive_status(verified_rows(p), "f-1") == "null"
+    assert derive_status(verified_rows(p), "f-2") == "lead"
+    with pytest.raises(RecordError, match="it is null"):
+        append_status(p, "f-1", "promote", "no", T)
+    append_status(p, "f-2", "promote", "passed", T)
+    assert derive_status(verified_rows(p), "f-2") == "screen"
+    append_status(p, "f-2", "retire", "loss budget", T)
+    assert derive_status(verified_rows(p), "f-2") == "retired"
+    with pytest.raises(RecordError):
+        append_status(p, "f-2", "promote", "again", T)
+    assert not any("status" in r for r in verified_rows(p))  # no row holds a status flag
+
+
+def test_target_kinds() -> None:
+    assert target_kind("excess_spy") == "return" and target_kind("vol_change") == "risk"
+    assert target_kind("business_revenue_growth") == "business"
+    with pytest.raises(RecordError):
+        target_kind("mystery")
+
+
+def test_finding_from_look_uses_the_weakest_horizon() -> None:
+    plan = {"look_id": "look-1", "question_id": "q", "name": "n", "fingerprint": "fp",
+            "parameters": {"outcome": "vol_change"}}  # fmt: skip
+    head = {"events": 50, "independent": 40, "diff": 0.1, "same_date_diff": 0.2,
+            "era_diffs": [0.1, -0.1, float("nan")]}  # fmt: skip
+    result = {"at": T.isoformat(), "window": ["a", "b"], "passed": False,
+              "pass_reasons": ["h5: weak"],
+              "headline": [{**head, "horizon": 5, "same_date_t": 1.0},
+                           {**head, "horizon": 20, "same_date_t": 5.0}]}  # fmt: skip
+    row = finding_from_look(plan, result, [plan | {"kind": "plan"}])
+    assert row["kind"] == "null" and row["target"] == "risk" and row["t"] == 1.0
+    assert row["era_signs"] == [1, -1, 0] and row["looks_total"] == 1
+    assert len(row["by_horizon"]) == 2  # type: ignore[arg-type]
+
+
+def test_record_campaign_keeps_aggregates_and_the_looklog_hash(tmp_path: Path) -> None:
+    folder = tmp_path / "camp"
+    folder.mkdir()
+    (folder / "LOOKLOG.txt").write_text("look 1\n")
+    p = tmp_path / "d" / "findings.jsonl"
+    row = record_campaign(
+        p, known_at=T, folder=folder, question_id="c1", statement="null", kind="null",
+        target="return", window=("2019-01-01", "2023-12-31"), effect=None, t=0.4,
+        n_events=300, n_independent=200, era_signs=[1, -1, 1], looks_in_question=5,
+        looks_total=5,
+    )  # fmt: skip
+    assert row["engine"] == "campaign" and row["look_ids"] == []
+    assert row["campaign"] == {  # type: ignore[comparison-overlap]
+        "folder": str(folder),
+        "looklog_sha256": hashlib.sha256(b"look 1\n").hexdigest(),
+    }
+    assert verified_rows(p)[0]["hash"] == row["hash"]
+    with pytest.raises(RecordError, match="LOOKLOG"):
+        record_campaign(
+            p, known_at=T, folder=tmp_path, question_id="c", statement="s", kind="null",
+            target="return", window=("a", "b"), effect=None, t=None, n_events=1,
+            n_independent=1, era_signs=[], looks_in_question=1, looks_total=1,
+        )  # fmt: skip
+
+
+def test_record_campaign_cli(tmp_path: Path) -> None:
+    folder = tmp_path / "camp"
+    folder.mkdir()
+    (folder / "LOOKLOG.txt").write_text("x")
+    s = Settings(_env_file=None, store={"path": str(tmp_path / "data" / "s.duckdb")})
+    app = make_app(settings=lambda: s, clock=lambda: T)
+    args = ["discovery", "record-campaign", str(folder), "--question-id", "c1",
+            "--statement", "s", "--kind", "null", "--target", "business",
+            "--window-start", "2019-01-01", "--window-end", "2023-12-31",
+            "--n-events", "9", "--n-independent", "9", "--looks-in-question", "2",
+            "--looks-total", "2", "--era-sign", "1", "--era-sign", "-1"]  # fmt: skip
+    r = CliRunner().invoke(app, args)
+    assert r.exit_code == 0, r.output
+    out = CliRunner().invoke(app, ["discovery", "findings"]).output
+    assert "f-1" in out and "campaign" in out and "target=business" in out
+    line = json.loads((tmp_path / "data" / "discovery" / "findings.jsonl").read_text())
+    assert line["era_signs"] == [1, -1]

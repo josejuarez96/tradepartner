@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from tradepartner.config import Settings
+from tradepartner.discovery.records import append_finding, finding_from_look, findings_path
 from tradepartner.explore.engine import run_question
 from tradepartner.explore.log import (
     append_plan,
@@ -51,9 +52,18 @@ def run_file(path: Path, settings: Settings, now: datetime, cost_bp: float | Non
     assert q.expected_sign is not None  # require_registration ran in append_plan
     verdict = evaluate(result.rows, q.expected_sign, rule)
     append_result(log, now=now, plan=plan, q=q, result=result, verdict=verdict)
+    _record_finding(log, settings, plan.look_id)
     return format_result(
         result, prior_runs=plan.prior_runs, cost_bp=cost_bp, look_id=plan.look_id, verdict=verdict
     )
+
+
+def _record_finding(log: Path, settings: Settings, look_id: str) -> None:
+    """Every answered look writes exactly one finding row, pass or null (#3784 PR 2)."""
+    rows = read_log(log)
+    plan = next(r for r in rows if r.get("kind") == "plan" and r["look_id"] == look_id)
+    result = next(r for r in rows if r.get("kind") == "result" and r["look_id"] == look_id)
+    append_finding(findings_path(settings.store.path), finding_from_look(plan, result, rows))
 
 
 def format_log(settings: Settings) -> str:
