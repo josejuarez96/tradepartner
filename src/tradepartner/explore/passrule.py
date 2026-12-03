@@ -71,7 +71,14 @@ def read_look(rows: list[Row], rule: LookRule) -> Reading:
     few = not rows
     clear = bool(rows)
     for r in rows:
-        iv = interval(r.diff, r.se, rule.interval_level)
+        # the same-date difference (market and date effects out) with its SE implied by its t;
+        # a look with no comparison has only drift against zero, so it can never be interesting
+        se = (
+            None
+            if not _finite(r.same_date_t) or not r.same_date_t
+            else abs((r.same_date_diff or math.nan) / r.same_date_t)
+        )
+        iv = interval(r.same_date_diff, se, rule.interval_level) if r.comparison_n else None
         spans.append(
             {
                 "horizon": r.horizon,
@@ -80,7 +87,9 @@ def read_look(rows: list[Row], rule: LookRule) -> Reading:
                 "level": rule.interval_level,
             }
         )
-        if iv is None or r.independent < rule.min_independent:
+        if not r.comparison_n:
+            clear = False
+        elif iv is None or r.independent < rule.min_independent:
             few = True
         elif not (iv[0] > 0 or iv[1] < 0):
             clear = False
@@ -121,6 +130,9 @@ def check_promotion(finding: dict[str, object], rule: PromotionRule) -> list[str
     sign = _sign(finding.get("same_date_effect"))
     if sign == 0:
         why.append("no same-date effect")
+    registered = {"+": 1, "-": -1}.get(str(finding.get("expected_sign")))
+    if registered is not None and sign and sign != registered:
+        why.append("the effect has the opposite sign to the one registered in the plan")
     for h in heads:
         t, name = h.get("same_date_t"), f"h{h.get('horizon')}"
         if not isinstance(t, int | float) or not math.isfinite(t) or abs(t) < rule.min_abs_t:

@@ -115,7 +115,8 @@ def test_promotion_needs_its_rule_and_the_bar(tmp_path: Path) -> None:
 
 def test_labels_map_to_finding_kinds_and_old_rows_read_as_before() -> None:
     plan = {"look_id": "look-1", "question_id": "q", "name": "n", "fingerprint": "fp",
-            "parameters": {"outcome": "excess_spy"}, "prompted_by": "look-0"}  # fmt: skip
+            "parameters": {"outcome": "excess_spy"}, "prompted_by": "look-0",
+            "expected_sign": "+"}  # fmt: skip
     head = {"horizon": 5, "events": 50, "independent": 40, "diff": 0.1, "same_date_diff": 0.2,
             "same_date_t": 2.0, "era_diffs": [0.1, 0.1, 0.1]}  # fmt: skip
     base = {"at": T.isoformat(), "window": ["a", "b"], "headline": [head]}
@@ -125,6 +126,7 @@ def test_labels_map_to_finding_kinds_and_old_rows_read_as_before() -> None:
         row = finding_from_look(plan, {**base, "label": label, "intervals": []}, plans)
         kinds[label] = row["kind"]
         assert row["label"] == label and row["followups_in_question"] == 1
+        assert row["expected_sign"] == "+"
         assert "pass" not in str(row["statement"])
     assert kinds == {"interesting": "effect", "nothing seen": "null",
                      "too few independent events": "null"}  # fmt: skip

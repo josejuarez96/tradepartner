@@ -762,15 +762,31 @@ PROMO = PromotionRule.from_config(Settings(_env_file=None).explore)
 def test_a_look_is_labelled_never_passed_or_failed() -> None:
     clear = read_look([_row()], RULE)  # diff 0.01, se 0.002: the 90% interval leaves zero
     assert clear.label == INTERESTING
-    assert clear.intervals[0]["low"] == pytest.approx(0.01 - 1.6449 * 0.002, abs=1e-5)
+    assert clear.intervals[0]["low"] == pytest.approx(0.01 - 1.6449 * (0.01 / 3.5), abs=1e-5)
     assert clear.intervals[0]["level"] == 0.90
-    assert read_look([_row(diff=0.001)], RULE).label == NOTHING  # interval spans zero
-    assert read_look([_row(diff=-0.01)], RULE).label == INTERESTING  # either sign
+    assert (
+        read_look([_row(same_date_diff=0.001, same_date_t=0.35)], RULE).label == NOTHING
+    )  # interval spans zero
+    assert read_look([_row(same_date_diff=-0.01)], RULE).label == INTERESTING  # either sign
     assert read_look([_row(independent=29)], RULE).label == TOO_FEW
-    assert read_look([_row(se=None)], RULE).label == TOO_FEW  # no interval
+    assert read_look([_row(same_date_t=None)], RULE).label == TOO_FEW  # no interval
     assert read_look([], RULE).label == TOO_FEW
     # every horizon must read clearly: one muddy horizon is not interesting
-    assert read_look([_row(), _row(horizon=20, diff=0.0005)], RULE).label == NOTHING
+    assert (
+        read_look([_row(), _row(horizon=20, same_date_diff=0.0005, same_date_t=0.2)], RULE).label
+        == NOTHING
+    )
+
+
+def test_a_look_without_a_comparison_is_never_interesting() -> None:
+    drift = _row(comparison_n=0, mean_comparison=None, median_comparison=None)
+    assert read_look([drift], RULE).label == NOTHING  # drift against zero is not an effect
+
+
+def test_promotion_honours_the_sign_registered_in_the_plan() -> None:
+    assert check_promotion(_finding(expected_sign="+"), PROMO) == []
+    assert check_promotion(_finding(expected_sign="-"), PROMO)
+    assert check_promotion(_finding(expected_sign=None), PROMO) == []  # old rows: none stored
 
 
 def test_label_thresholds_come_from_config() -> None:
@@ -779,10 +795,16 @@ def test_label_thresholds_come_from_config() -> None:
             _env_file=None, explore={"interval_level": 0.5, "label_min_independent": 10}
         ).explore
     )
-    r = _row(diff=0.001, independent=15)  # 50% interval is +-0.00135: spans zero... 0.001-0.00135<0
+    r = _row(same_date_diff=0.001, same_date_t=0.35, independent=15)  # spans zero
     assert read_look([r], loose).label == NOTHING
-    assert read_look([_row(diff=0.0014, independent=15)], loose).label == INTERESTING
-    assert read_look([_row(diff=0.0014, independent=15)], RULE).label == TOO_FEW
+    assert (
+        read_look([_row(same_date_diff=0.003, same_date_t=1.05, independent=15)], loose).label
+        == INTERESTING
+    )
+    assert (
+        read_look([_row(same_date_diff=0.003, same_date_t=1.05, independent=15)], RULE).label
+        == TOO_FEW
+    )
 
 
 def _finding(**kw: object) -> dict[str, object]:

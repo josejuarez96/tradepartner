@@ -278,6 +278,7 @@ def finding_from_look(
     }
     if label is not None:  # new rows only: old rows keep their shape
         row["label"] = label
+        row["expected_sign"] = plan.get("expected_sign")
         row["intervals"] = result.get("intervals", [])
         row["followups_in_question"] = sum(
             1 for p in plans if p["question_id"] == plan["question_id"] and p.get("prompted_by")
