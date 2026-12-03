@@ -516,6 +516,7 @@ from tradepartner.close_gap import close_gaps
 from tradepartner.config import Cadence, Settings, clean_message, get_settings
 from tradepartner.corpus import departure_fetch
 from tradepartner.dashboard import desk_data as picks_desk
+from tradepartner.discovery import attribution_cmd as discovery_attribution
 from tradepartner.diskfloor import ingest_floor_refusal, low_disk_warning
 from tradepartner.execution import (
     book_stats,
@@ -7702,6 +7703,26 @@ def make_app(
                 ticker=ticker,
                 echo=typer.echo,
                 book=book,
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    discovery_app = typer.Typer(
+        no_args_is_help=True, help="The discovery engine: screens and the control book's list."
+    )
+    app.add_typer(discovery_app, name="discovery")
+
+    @discovery_app.command("attribution")
+    def discovery_attribution_cmd(
+        book: Annotated[
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
+    ) -> None:
+        """Split resolved predictions' returns into market, sector, screen and pick parts
+        (read only; groups print at n >= 30)."""
+        try:
+            discovery_attribution.attribution_report(
+                settings=settings, clock=clock, out=typer.echo, book=book
             )
         except PicksRefused as err:
             raise picks_refusal(err) from None

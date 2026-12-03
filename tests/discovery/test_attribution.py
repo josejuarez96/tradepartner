@@ -1,0 +1,220 @@
+"""Attribution of resolved predictions (#3784 component G): parts that sum, the n >= 30
+floor, forecast kept apart from decision, and nothing read that was not known by the read time."""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+
+import duckdb
+import pytest
+from typer.testing import CliRunner
+
+from tradepartner import cli
+from tradepartner.config import Settings
+from tradepartner.discovery import attribution as at
+from tradepartner.discovery.attribution_cmd import read_rows
+from tradepartner.picks import ledger as lg
+from tradepartner.picks.rules import PicksConfig
+from tradepartner.store.schema import init_schema
+
+NOW = datetime(2026, 12, 4, 22, 0, tzinfo=UTC)  # Friday after the close
+LATER = datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
+ASOF = date(2026, 12, 4)
+E, D2, D3 = date(2026, 12, 7), date(2026, 12, 8), date(2026, 12, 9)
+DAYS = [d for d in (date(2026, 11, 6) + timedelta(days=i) for i in range(50)) if d.weekday() < 5]
+TICKERS = {"AAA": 3571, "BBB": 3572, "CCC": 3573, "DDD": 3574, "SPY": None}
+COST = 1 / 1.001  # the entry haircut every level carries
+
+
+def _pred(**kw: object) -> lg.Prediction:
+    base = {
+        "run_id": "r", "book": "slow", "asof": ASOF, "known_at": NOW, "security_id": "AAA",
+        "ticker": "AAA", "source": "analyst", "screen": "mom", "screen_version": "v1",
+        "direction": "long", "horizon": 3, "comparison": "SPY", "probability": 0.7,
+        "reason": "x", "sell_condition": "", "model": "m", "prompt_version": "p",
+    }  # fmt: skip
+    return lg.Prediction(**{**base, **kw})  # type: ignore[arg-type]
+
+
+def _store(settings: Settings, prices: dict[str, dict[date, tuple[float, float]]]) -> None:
+    with duckdb.connect(settings.store.path) as conn:
+        init_schema(conn)
+        t0 = datetime(2020, 1, 1, tzinfo=UTC)
+        for t, sic in TICKERS.items():
+            conn.execute(
+                "INSERT INTO listings (security_id, ticker, exchange, valid_from, known_at, "
+                "ingested_at, source, provenance) VALUES (?, ?, 'NYSE', '2020-01-01', ?, ?, "
+                "'x', 'snapshot')",
+                [t, t, t0, t0],
+            )
+            if sic is not None:
+                conn.execute(
+                    "INSERT INTO classifications (security_id, sic, security_type, rule, "
+                    "known_at, ingested_at, source, provenance) VALUES (?, ?, 'common', 'r', ?, "
+                    "?, 'x', 'snapshot')",
+                    [t, sic, t0, t0],
+                )
+            for d in DAYS:
+                o, c = prices.get(t, {}).get(d, (50.0, 50.0))
+                at_ = datetime(d.year, d.month, d.day, 21, 30, tzinfo=UTC)
+                conn.execute(
+                    "INSERT INTO prices_daily (security_id, session, open, high, low, close, "
+                    "volume, known_at, ingested_at, source, provenance) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 1000000, ?, ?, 'x', 'bar')",
+                    [t, d, o, max(o, c), min(o, c), c, at_, at_],
+                )
+
+
+def _app(settings: Settings, now: datetime):  # type: ignore[no-untyped-def]
+    return cli.make_app(settings=lambda: settings, clock=lambda: now)
+
+
+def _book(tmp_path: Path, preds: list[lg.Prediction]) -> None:
+    lg.append_chain(tmp_path / "data" / "picks" / lg.PREDICTIONS, [p.body() for p in preds])
+
+
+def _resolve(settings: Settings) -> None:
+    r = CliRunner().invoke(_app(settings, LATER), ["picks", "resolve"])
+    assert r.exit_code == 0, r.output
+
+
+def _attribute(settings: Settings, now: datetime, monkeypatch: pytest.MonkeyPatch) -> str:
+    monkeypatch.setenv("ATTRIBUTION_MIN_GROUP_N", "1")
+    r = CliRunner().invoke(_app(settings, now), ["discovery", "attribution"])
+    assert r.exit_code == 0, r.output
+    return r.output
+
+
+@pytest.fixture(autouse=True)
+def _no_controls(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LEDGER_CONTROL_N", "0")
+
+
+# ---- pure ------------------------------------------------------------------------------
+
+
+def test_parts_sum_to_the_total_and_a_short_flips_every_sign() -> None:
+    long = at.attribute_one(_pred(), 0.10, 0.02, 0.05, 0.04)
+    assert [s.label for s in long.steps] == [
+        "market", "sector vs market", "screen vs sector", "pick vs screen",
+    ]  # fmt: skip
+    assert sum(s.value for s in long.steps) == pytest.approx(long.total) == pytest.approx(0.10)
+    short = at.attribute_one(_pred(direction="short"), 0.10, 0.02, 0.05, 0.04)
+    assert short.total == pytest.approx(-0.10)
+    assert [s.value for s in short.steps] == pytest.approx([-s.value for s in long.steps])
+
+
+def test_a_missing_level_is_skipped_and_the_step_spans_it_by_name() -> None:
+    no_screen = at.attribute_one(_pred(screen=""), 0.10, 0.02, 0.05, None)
+    assert [s.label for s in no_screen.steps] == ["market", "sector vs market", "pick vs sector"]
+    assert sum(s.value for s in no_screen.steps) == pytest.approx(0.10)
+    bare = at.attribute_one(_pred(), 0.10, 0.02, None, None)
+    assert [s.label for s in bare.steps] == ["market", "pick vs market"]
+    assert sum(s.value for s in bare.steps) == pytest.approx(0.10)
+
+
+def test_a_group_prints_only_at_the_floor() -> None:
+    cfg = at.AttributionConfig()
+    assert cfg.min_group_n == 30
+    row = at.attribute_one(_pred(), 0.01, 0.0, 0.0, None)
+    few, held = at.attribute([row] * 29, cfg)
+    assert few == [] and held["all"] == 1
+    enough, _ = at.attribute([row] * 30, cfg)
+    assert {g.tag for g in enough} >= {"all", "source", "horizon"}
+    assert (
+        at.attribute([row] * 29 + [at.attribute_one(_pred(source="human"), 0.0, 0, 0, 0)], cfg)[0][
+            0
+        ].n
+        == 30
+    )  # 29 + 1 reaches the floor overall, but `human` alone (n=1) is held back
+
+
+def test_probability_tag_is_a_band_and_hotspots_leave_the_market_out() -> None:
+    assert at.probability_bucket(None, (0.5, 0.7)) == "none"
+    assert at.probability_bucket(0.6, (0.5, 0.7)) == "0.5-0.7"
+    assert at.probability_bucket(0.9, (0.5, 0.7)) == "0.7-1"
+    cfg = at.AttributionConfig(min_group_n=4)
+    rows = [
+        at.attribute_one(_pred(asof=ASOF - timedelta(days=30 * i)), 0.1 + i * 1e-3, 0.5, 0.0, 0.0)
+        for i in range(8)
+    ]
+    groups, _ = at.attribute(rows, cfg)
+    spots = at.hotspots(groups, cfg)
+    assert spots and all(h.part != at.MARKET for h in spots)
+
+
+# ---- the store edge ---------------------------------------------------------------------
+
+
+def test_an_all_market_loss_attributes_to_the_market(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    down = {E: (50.0, 50.0), D2: (50.0, 45.0), D3: (45.0, 45.0)}
+    _store(settings, {t: down for t in TICKERS})
+    _book(
+        tmp_path,
+        [_pred(ticker=t, security_id=t, source=s) for t, s in
+         [("AAA", "analyst"), ("BBB", "screen"), ("CCC", "screen")]],
+    )  # fmt: skip
+    _resolve(settings)
+    with duckdb.connect(settings.store.path, read_only=True) as conn:
+        rows, left = read_rows(
+            conn, tmp_path / "data" / "picks", PicksConfig().select("slow"),
+            at.AttributionConfig(), LATER,
+        )  # fmt: skip
+    assert left["unresolved"] == 0 and len(rows) == 3
+    loss = 0.9 * COST - 1
+    for r in rows:
+        steps = {s.label: s.value for s in r.steps}
+        assert r.total == pytest.approx(loss)
+        assert sum(steps.values()) == pytest.approx(r.total)
+        assert steps["market"] == pytest.approx(loss)
+        assert all(abs(v) < 1e-9 for k, v in steps.items() if k != "market")
+    out = _attribute(settings, LATER, monkeypatch)
+    assert "falsifier fired: n/a" in out
+    assert "decision quality" in out and "forecast quality" in out
+    assert "screen vs sector" in out  # the three names share a screen on the same list
+
+
+def test_nothing_resolved_after_the_read_time_is_read(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _store(settings, {})
+    _book(tmp_path, [_pred()])
+    _resolve(settings)  # the resolution row is stamped LATER (2026-12-12)
+    before = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)  # the horizon had ended, the row had not
+    out = _attribute(settings, before, monkeypatch)
+    assert "0 attributed" in out and "1 not resolved by now" in out
+    assert "attributed" in _attribute(settings, LATER, monkeypatch)
+    assert "1 attributed" in _attribute(settings, LATER, monkeypatch)
+
+
+def test_timing_reads_only_sessions_closed_by_the_read_time_and_execution_only_known_fills(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    up = {E: (50.0, 50.0), D2: (50.0, 55.0), D3: (55.0, 60.0)}
+    _store(settings, {"AAA": up})
+    _book(tmp_path, [_pred(traded=True, order_ids=("o1",))])
+    with duckdb.connect(settings.store.path) as conn:
+        conn.execute(
+            "INSERT INTO orders (client_order_id, decision_id, run_id, session, attempt, phase, "
+            "security_id, symbol, side, sells_in_flight_at_submit, known_at, ingested_at) VALUES "
+            "('o1', 1, 1, ?, 1, 'buy', 'AAA', 'AAA', 'buy', FALSE, ?, ?)",
+            [E, NOW, NOW],
+        )
+        for fid, price, known in [
+            (1, 51.0, NOW + timedelta(days=3)),
+            (2, 99.0, LATER + timedelta(days=1)),
+        ]:
+            conn.execute(
+                "INSERT INTO fills (fill_id, client_order_id, filled_at, quantity, price, "
+                "price_implied, broker_fill_id, source, known_at, ingested_at) "
+                "VALUES (?, 'o1', ?, 10, ?, FALSE, ?, 'broker_feed', ?, ?)",
+                [fid, NOW + timedelta(days=3), price, f"b{fid}", known, known],
+            )  # fmt: skip
+    _resolve(settings)
+    out = _attribute(settings, LATER, monkeypatch)
+    # filled at 51 against a 50 open: -2% of the position given up; the 99 fill is unknown yet
+    assert "fill vs next open, traded rows): -0.0200" in out
+    assert "1: " in out and "20: " not in out  # only sessions closed by the read time
