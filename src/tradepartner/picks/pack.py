@@ -214,10 +214,10 @@ def volume_ratio(volumes: Mapping[date, float], as_of: date, window: int) -> flo
 def split_adjusted_volumes(
     volumes: Mapping[date, float], splits: Sequence[tuple[date, float]], as_of: date
 ) -> dict[date, float]:
-    """`volumes` with every session before a split's `ex_date <= as_of` multiplied by its
-    ratio, later bars left out: a 3:1 split's last pre-split session reads 3x its printed
-    shares, so it and the next session do not read as each other's spike. A split dated
-    `as_of` has not taken effect on that session's bars, so it does not change them."""
+    """`volumes` to `as_of`, with every session before a split's `ex_date <= as_of` multiplied
+    by its ratio: a 3:1 split's last pre-split session reads 3x its printed shares, so it and
+    the next session do not read as each other's spike. A split dated `as_of` has not taken
+    effect on that session's bars, so it does not change them."""
     ratios = sorted((ex_date, ratio) for ex_date, ratio in splits if ex_date <= as_of)
     return {
         d: v * prod(ratio for ex_date, ratio in ratios if ex_date > d)

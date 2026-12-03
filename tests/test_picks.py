@@ -280,9 +280,7 @@ def test_opened_is_per_book(tmp_path: Path) -> None:
     assert record.opened_tickers(tmp_path, "other") == set()
 
 
-def _store_with_bars(
-    settings: Settings, tickers: list[str], days: int = 29, pct: float = 0.0
-) -> None:
+def _store_with_bars(settings: Settings, tickers: list[str], days: int = 29) -> None:
     import duckdb
 
     from tradepartner.store.schema import init_schema
@@ -305,8 +303,8 @@ def _store_with_bars(
                     "INSERT INTO prices_daily (security_id, session, open, high, low, close, "
                     "volume, "
                     "known_at, ingested_at, source, provenance) "
-                    "VALUES (?, ?, ?, ?, 49, ?, 1000000, ?, ?, 'x', 'bar')",
-                    [t, d, 50 * (1 + pct), 51 * (1 + pct), 50 * (1 + pct), at, at],
+                    "VALUES (?, ?, 50, 51, 49, 50, 1000000, ?, ?, 'x', 'bar')",
+                    [t, d, at, at],
                 )
 
 
@@ -1294,39 +1292,58 @@ def test_events_never_show_a_filing_known_after_as_of(settings: Settings) -> Non
     assert "AAA: 2.02" not in md and "BBB: 10-Q" not in md and "BBB +20.0%" not in md
 
 
-def test_a_split_is_not_a_volume_spike(settings: Settings) -> None:
-    """BBB splits 3:1 on its as-of session, before that split is known, so its raw share
-    volume triples without any unusual trading; restated on the old share count it is flat,
-    as does a second split learned only after as_of, which never restates a past bar. (Its
-    bars also carry the exact prior-session median, so a spike would rank first.)"""
-    _store_with_bars(settings, ["AAA"], days=36)
-    _store_with_bars(settings, ["BBB"], days=36, pct=5e-5)
-    early = datetime(2020, 1, 1, tzinfo=UTC)
+def test_a_split_is_not_a_volume_spike(settings: Settings, tmp_path: Path) -> None:
+    """BBB splits 3:1 on its last (39th) session, known only on the 40th: its 39th session
+    trades 8000000 shares against a 1500000 median (raw 5.3x, a spike), and the sessions before
+    it 500000, so restated to the prior share count it reads 16x. A split must restate only
+    the bars before it, never the session on its ex-date itself."""
+    _store_with_bars(settings, ["BBB"], days=57)
+    last, before = date(2026, 12, 31), date(2026, 12, 30)
+    known = datetime(last.year, last.month, last.day, 21, 30, tzinfo=UTC)
+    late = datetime(before.year, before.month, before.day, tzinfo=UTC)
     import duckdb
 
     with duckdb.connect(settings.store.path) as conn:
         conn.execute(
-            "UPDATE prices_daily SET volume = 3000000 "
-            "WHERE security_id = 'BBB' AND session = '2026-12-10'"
+            "UPDATE prices_daily SET volume = 8000000, known_at = ?, ingested_at = ? "
+            "WHERE security_id = 'BBB' AND session = ?",
+            [known + timedelta(hours=1), known + timedelta(hours=2), last],
+        )
+        conn.execute(
+            "UPDATE prices_daily SET volume = 1500000, close = 20 WHERE security_id = 'BBB' "
+            "AND session < '2026-12-24'"
+        )
+        conn.execute(
+            "UPDATE prices_daily SET volume = 500000, known_at = ?, ingested_at = ? "
+            "WHERE security_id = 'BBB' AND session < ?",
+            [late + timedelta(hours=1), late + timedelta(hours=2), before],
         )
         conn.execute(
             "INSERT INTO corporate_actions (security_id, action_type, ex_date, ratio_or_amount, "
             "announced_at, known_at, ingested_at, source, provenance, cancelled) "
-            "VALUES ('BBB', 'split', '2026-12-10', 3.0, ?, ?, ?, 'x', 'action', false)",
-            [datetime(2026, 12, 2, tzinfo=UTC), early, early],
+            "VALUES ('BBB', 'split', ?, 3.0, ?, ?, ?, 'x', 'action', false)",
+            [
+                last,
+                known + timedelta(hours=3),
+                known + timedelta(hours=3),
+                known + timedelta(hours=3),
+            ],
         )
-    # raw volume reads 3.0x on the 10th; restated on the old share count it is flat
-    assert "BBB" not in _pack(settings, "fast").split("### Volume spikes")[1].split("###")[0]
-    # a split known after as_of never restates a past bar: as of the 10th, learned on the 11th
-    late = datetime(2026, 12, 11, tzinfo=UTC)
+    from tradepartner.picks import pack_cmd
+
     with duckdb.connect(settings.store.path) as conn:
-        conn.execute(
-            "INSERT INTO corporate_actions (security_id, action_type, ex_date, ratio_or_amount, "
-            "announced_at, known_at, ingested_at, source, provenance, cancelled) "
-            "VALUES ('BBB', 'split', '2026-12-10', 2.0, ?, ?, ?, 'x', 'action', false)",
-            [late, late, late],
+        pack_cmd._write_pack(
+            conn,
+            settings,
+            PicksConfig().select("fast"),
+            last,
+            known + timedelta(hours=3),
+            tmp_path / "pack.csv",
+            lambda _: None,
         )
-    assert "BBB" not in _pack(settings, "fast").split("### Volume spikes")[1].split("###")[0]
+    text = (tmp_path / "pack.md").read_text()
+    spikes = text.split("### Volume spikes")[1]
+    assert spikes.splitlines()[1] == "BBB 5.3x"
 
 
 def test_the_slow_pack_has_no_event_section(settings: Settings) -> None:
