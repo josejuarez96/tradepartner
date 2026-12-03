@@ -34,6 +34,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from tradepartner.adapters.broker import OrderRequest, PositionIntent, Side
 from tradepartner.config import RiskConfig
 from tradepartner.execution.risk import round_down
+from tradepartner.picks import journal
 from tradepartner.picks.reconcile import Break
 from tradepartner.picks.rules import Refused
 
@@ -110,6 +111,8 @@ def append(directory: Path, book: str, kind: str, at: datetime, **fields: object
         row = {**body, "prev": prev, "hash": _digest(prev, body)}
         with (directory / GUARD).open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, sort_keys=True) + "\n")
+    # the management journal keeps a row per guard action (never raises: records only)
+    journal.note_guard(directory, book, kind, at, fields)
 
 
 def rows(directory: Path, book: str) -> list[dict[str, object]]:

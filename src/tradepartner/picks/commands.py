@@ -23,7 +23,7 @@ from tradepartner.config import RiskConfig, Settings
 from tradepartner.discovery import screens
 from tradepartner.execution.lock import LockHeld, run_lock
 from tradepartner.execution.wrapper import SuppliedOrderError, submit_supplied_orders
-from tradepartner.picks import guard, reconcile, record
+from tradepartner.picks import guard, journal, reconcile, record
 from tradepartner.picks.rules import (
     Facts,
     PickList,
@@ -199,7 +199,12 @@ def run_picks(
             try:
                 if _gate(s, directory, cfg, b, clock(), dry_run, out):
                     return
-            except Refused:
+            except Refused as err:
+                if not dry_run:
+                    journal.note(
+                        directory, book, journal.REFUSED_GATE, clock(),
+                        lines=journal.clip(err.lines),
+                    )  # fmt: skip
                 raise
             except Exception as err:
                 # a failed liquidation keeps its hard_loss cause; it is retried next run
@@ -217,6 +222,11 @@ def run_picks(
                 _run(file, dry_run, settings, clock, b, out, cfg, run_id)
             except Exception as err:
                 if not dry_run:
+                    if isinstance(err, Refused):
+                        journal.note(
+                            directory, book, journal.REFUSED_LIST, clock(), run_id=run_id,
+                            lines=journal.clip(err.lines),
+                        )  # fmt: skip
                     guard.append(directory, book, "run_end", clock(), outcome="failed")
                 _engage_failed(directory, book, clock(), dry_run, f"run {run_id}: {err}")
                 if isinstance(err, Refused) and not dry_run:
@@ -227,6 +237,8 @@ def run_picks(
             if not dry_run:
                 guard.append(directory, book, "run_end", clock(), outcome="ok")
     except LockHeld as err:
+        if not dry_run:
+            journal.note(directory, book, journal.REFUSED_LOCK, clock(), lines=[str(err)[:300]])
         raise _fail(f"refused: {err}") from None
 
 
@@ -423,6 +435,11 @@ def _liquidate(
         reconcile.note_sent(directory, book, r, now)
         record.note_opened(directory, cfg.book_id, r.symbol, now)
 
+    for r in requests:
+        journal.note(
+            directory, book, journal.LIQUIDATION, now,
+            f"liq:{r.client_order_id}", symbol=r.symbol, side=r.side.value, quantity=r.quantity,
+        )  # fmt: skip
     try:
         submit_supplied_orders(
             b,
@@ -590,6 +607,12 @@ def _run(
     if not dry_run:
         # written before any order goes, so no outcome can be observed first
         record_run(s, cfg, picks, text, now, placed, write=True, out=out, aged=frozenset(aged))
+        journal.note_plan(
+            directory, cfg.book, now, list_date=picks.list_date, session=session,
+            picks=[(p.ticker, p.weight) for p in picks.picks], cuts=picks.cuts,
+            closes=[(o.request.symbol, o.note) for o in orders if o.note in ("sell", "cover")],
+            aged=aged,
+        )  # fmt: skip
     sent_lines = send_orders(
         b,
         orders,
