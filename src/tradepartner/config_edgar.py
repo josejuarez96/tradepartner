@@ -108,6 +108,11 @@ _STATEMENT_TAGS: dict[str, tuple[str, ...]] = {
         "us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
     ),
     "depreciation_nonproduction": ("us-gaap:DepreciationAndAmortization",),
+    # #3808 (owner's word on #3797, 2026-12-03): the two debt balances, one tag
+    # each. The mixed `LongTermDebt` (current maturities included) is never
+    # stored; total debt is their sum at read time (`store.total_debt`).
+    "long_term_debt": ("us-gaap:LongTermDebtNoncurrent",),
+    "long_term_debt_current": ("us-gaap:LongTermDebtCurrent",),
 }
 
 #: Names read in a unit other than `edgar.statement_units` (#2826: EPS).

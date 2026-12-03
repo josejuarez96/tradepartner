@@ -479,8 +479,11 @@ def test_statement_tags_hold_the_frozen_and_debt_concepts() -> None:
     assert tags["operating_income"] == ["us-gaap:OperatingIncomeLoss"]
     assert tags["cash"] == ["us-gaap:CashAndCashEquivalentsAtCarryingValue"]
     assert tags["capex"] == ["us-gaap:PaymentsToAcquirePropertyPlantAndEquipment"]
-    # debt balances are not stored: a data-meaning decision awaits the owner (#3792)
-    assert not {"long_term_debt", "debt_current", "short_term_borrowings"} & set(tags)
+    # debt balances (#3808, owner 2026-12-03): the two named tags, never the mixed one
+    assert tags["long_term_debt"] == ["us-gaap:LongTermDebtNoncurrent"]
+    assert tags["long_term_debt_current"] == ["us-gaap:LongTermDebtCurrent"]
+    assert "us-gaap:LongTermDebt" not in [t for ts in tags.values() for t in ts]
+    assert not {"debt_current", "short_term_borrowings", "long_term_debt_noncurrent"} & set(tags)
     # a broader or narrower concept is never an alias (spec, "The names")
     assert tags["depreciation"] == ["us-gaap:DepreciationDepletionAndAmortization"]
     assert tags["depreciation_nonproduction"] == ["us-gaap:DepreciationAndAmortization"]

@@ -23,6 +23,7 @@ NAMES = (
     "operating_income", "cash", "capex",
     "net_income", "book_equity", "total_liabilities",
     "stock_issued", "debt_issued", "debt_repaid",
+    "long_term_debt", "long_term_debt_current",
 )  # fmt: skip
 
 
