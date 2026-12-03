@@ -52,7 +52,9 @@ def resume_book(
             state = guard.derive(guard.rows(directory, book), guard.GuardConfig())
             if not state.engaged:
                 raise Refused(f"refused: book {book} is not stopped")
-            equity = broker(s, clock, book).account().equity
+            b = broker(s, clock, book)
+            equity = b.account().equity
+            voided = reconcile.void_missing(b, directory, book, clock())
             if equity <= 0:
                 raise Refused(f"refused: account equity {equity} is not positive")
             guard.append(
@@ -63,6 +65,7 @@ def resume_book(
                 reason=reason.strip(),
                 equity=equity,
                 released=state.cause,
+                voided_orders=voided,
             )
     except LockHeld as err:
         raise Refused(f"refused: {err}") from None

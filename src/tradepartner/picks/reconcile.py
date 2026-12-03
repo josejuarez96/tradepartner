@@ -92,15 +92,40 @@ def note_sent(directory: Path, book: str, request: OrderRequest, at: datetime) -
 
 def sent_orders(directory: Path, book: str) -> list[Sent]:
     """The book's logged orders in write order."""
-    return [
-        Sent(
-            str(r["client_order_id"]),
-            str(r["symbol"]),
-            Side(str(r["side"])),
-            datetime.fromisoformat(str(r["at"])),
+    rows_ = _read(directory / SENT, book)
+    voided = {str(r["client_order_id"]) for r in rows_ if r.get("void")}
+    out: list[Sent] = []
+    seen: set[str] = set()
+    for r in rows_:
+        cid = str(r["client_order_id"])
+        if r.get("void") or cid in voided or cid in seen:
+            continue
+        seen.add(cid)
+        out.append(
+            Sent(cid, str(r["symbol"]), Side(str(r["side"])), datetime.fromisoformat(str(r["at"])))
         )
-        for r in _read(directory / SENT, book)
-    ]
+    return out
+
+
+def void_missing(broker: Broker, directory: Path, book: str, at: datetime) -> list[str]:
+    """On a `picks resume`: retire logged orders the broker has no record of (the send was
+    refused or never made), so they stop breaking every reconciliation. Returns their ids."""
+    gone: list[str] = []
+    for s in sent_orders(directory, book):
+        try:
+            broker.get_order(s.client_order_id)
+        except UnknownOrderError:
+            gone.append(s.client_order_id)
+            _append(
+                directory / SENT,
+                {
+                    "book": book,
+                    "client_order_id": s.client_order_id,
+                    "void": True,
+                    "at": at.astimezone(UTC).isoformat(),
+                },
+            )
+    return gone
 
 
 def check(

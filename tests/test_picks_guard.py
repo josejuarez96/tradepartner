@@ -299,6 +299,10 @@ def test_hard_loss_plans_only_a_full_liquidation(
     settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="150000")
+    from tradepartner.picks import record
+
+    record.note_opened(d.dir, "daily", "AAA", NOW)
+    record.note_opened(d.dir, "daily", "BBB", NOW)
     d.broker.apply_account(SetPosition("AAA", 10.0))
     d.broker.apply_account(SetPosition("BBB", -4.0))
     dry_code, dry_out = d.run(send=False)
@@ -467,3 +471,51 @@ def test_picks_modules_import_no_llm() -> None:
             if isinstance(node, ast.ImportFrom):
                 mods = [node.module or ""]
             assert not any("research" in m.split(".") or "llm" in m for m in mods), path
+
+
+def test_hard_loss_never_touches_a_position_the_book_did_not_open(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="150000")
+    from tradepartner.picks import record
+
+    record.note_opened(d.dir, "daily", "AAA", NOW)
+    d.broker.apply_account(SetPosition("AAA", 10.0))
+    d.broker.apply_account(SetPosition("BBB", 7.0))  # the strategy book's
+    code, out = d.run()
+    assert code == 0 and "not liquidating BBB" in out
+    assert [o.symbol for o in d.broker.open_orders()] == ["AAA"]
+
+
+def test_liquidation_skips_a_name_with_an_open_order_and_retries_after_a_broker_error(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tradepartner.picks import record
+
+    d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="150000")
+    record.note_opened(d.dir, "daily", "AAA", NOW)
+    d.broker.apply_account(SetPosition("AAA", 10.0))
+    d.broker.script_call_fault("submit", RuntimeError("down"))
+    assert (
+        CliRunner().invoke(d.app, ["picks", "run", "--file", str(d.file), "--no-dry-run"]).exit_code
+        != 0
+    )
+    assert guard.derive(d.rows(), guard.GuardConfig()).cause == guard.HARD_LOSS
+    d.now = NOW + timedelta(days=1)  # a new UTC day: a new id, but nothing is open yet
+    assert d.run()[0] == 0 and len(d.broker.open_orders()) == 1
+    d.now = NOW + timedelta(days=2)
+    assert "still open" in d.run()[1] and len(d.broker.open_orders()) == 1
+
+
+def test_resume_retires_orders_the_broker_never_had_and_duplicates_count_once(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = make_desk(settings, tmp_path, monkeypatch)
+    reconcile.note_sent(d.dir, "daily", OrderRequest("lost-1", "AAA", Side.BUY, notional=1.0), NOW)
+    reconcile.note_sent(d.dir, "daily", OrderRequest("lost-1", "AAA", Side.BUY, notional=1.0), NOW)
+    assert len(reconcile.sent_orders(d.dir, "daily")) == 1
+    code, out = d.run()
+    assert code == 1 and "missing_order" in out
+    assert d.do("resume", "--reason", "send was refused")[0] == 0
+    assert reconcile.sent_orders(d.dir, "daily") == []
+    assert d.run()[0] == 0

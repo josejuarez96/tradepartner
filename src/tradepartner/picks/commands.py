@@ -119,7 +119,9 @@ def run_picks(
             except Refused:
                 raise
             except Exception as err:
-                _engage_failed(directory, book, clock(), dry_run, f"guard check failed: {err}")
+                # a failed liquidation keeps its hard_loss cause; it is retried next run
+                if not guard.derive(guard.rows(directory, book), guard.GuardConfig()).engaged:
+                    _engage_failed(directory, book, clock(), dry_run, f"guard check failed: {err}")
                 raise
             run_id = f"{book}-{clock().astimezone(UTC):%Y%m%dT%H%M%S%f}"
             if not dry_run:
@@ -196,7 +198,14 @@ def _liquidate(
     out: Callable[[str], None],
 ) -> None:
     """Sell every long and cover every short the account holds, nothing else."""
-    held = {sym: p.quantity for sym, p in b.positions().items()}
+    mine = record.opened_tickers(directory, book)
+    everything = {sym: p.quantity for sym, p in b.positions().items()}
+    for sym in sorted(set(everything) - mine):
+        out(f"  not liquidating {sym}: the pick book never opened it")
+    busy = {o.symbol for o in b.open_orders()}
+    for sym in sorted(busy & mine & set(everything)):
+        out(f"  not liquidating {sym}: an order for it is still open")
+    held = {sym: q for sym, q in everything.items() if sym in mine and sym not in busy}
     decimals = s.alpaca.quantity_decimals or 0
     requests = guard.liquidation_orders(held, now.date(), book, decimals)
     if not requests:
