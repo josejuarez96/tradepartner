@@ -198,6 +198,11 @@ def test_timing_reads_only_sessions_closed_by_the_read_time_and_execution_only_k
     _book(tmp_path, [_pred(traded=True, order_ids=("o1",))])
     with duckdb.connect(settings.store.path) as conn:
         conn.execute(
+            "INSERT INTO paper_runs (run_id, window_id, started_at, invoked_by, code_version, "
+            "known_at, ingested_at) VALUES (1, 1, ?, 'tty', 'v', ?, ?)",
+            [NOW, NOW, NOW],
+        )
+        conn.execute(
             "INSERT INTO orders (client_order_id, decision_id, run_id, session, attempt, phase, "
             "security_id, symbol, side, sells_in_flight_at_submit, known_at, ingested_at) VALUES "
             "('o1', 1, 1, ?, 1, 'buy', 'AAA', 'AAA', 'buy', FALSE, ?, ?)",

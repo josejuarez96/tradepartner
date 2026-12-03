@@ -22,6 +22,7 @@ from tradepartner.picks.ledger_cmd import _sessions, sector_pool, sectors_of, wi
 from tradepartner.picks.record import RecordError
 from tradepartner.picks.rules import PicksConfig, Refused
 from tradepartner.picks.score import Market
+from tradepartner.store.journal import live_fills_at
 
 SPY = "SPY"
 
@@ -42,17 +43,27 @@ def _avg(
 def fill_vwap(
     conn: duckdb.DuckDBPyConnection, order_ids: Sequence[str], side: str, now: datetime
 ) -> float | None:
-    """Volume-weighted fill price of the entry-side orders `order_ids`, from fills not
-    superseded and known by `now` (None if there are none)."""
+    """Volume-weighted fill price of the entry-side orders `order_ids`, through the journal's
+    as-of reader (`live_fills_at`: superseded fills hidden, nothing known after `now`). None
+    when there are no such fills."""
     if not order_ids:
         return None
-    row = conn.execute(
-        "SELECT sum(f.quantity * f.price) / sum(f.quantity) FROM fills f JOIN orders o USING "
-        "(client_order_id) WHERE f.client_order_id IN (SELECT unnest(?)) AND o.side = ? "
-        "AND f.superseded_by IS NULL AND f.known_at <= ?",
-        [list(order_ids), side, now],
-    ).fetchone()
-    return None if row is None or row[0] is None else float(row[0])
+    sides = dict(
+        conn.execute(
+            "SELECT client_order_id, side FROM orders WHERE client_order_id IN (SELECT unnest(?)) "
+            "AND known_at <= ?",
+            [list(order_ids), now],
+        ).fetchall()
+    )
+    fills = live_fills_at(conn, now)
+    legs = [
+        (float(q), float(px))
+        for oid in order_ids
+        if sides.get(oid) == side
+        for _, q, px in fills.get(oid, [])
+    ]
+    qty = sum(q for q, _ in legs)
+    return sum(q * px for q, px in legs) / qty if qty > 0 else None
 
 
 def read_rows(
