@@ -22,7 +22,9 @@ done
 [[ "$UNATTENDED" -eq 0 || "$SEND" -eq 1 ]] || { echo "--unattended only applies with --send" >&2; exit 2; }
 : "${DESK_MODEL:?set DESK_MODEL to the full model id (it goes in the pick file model line)}"
 MAX_NAMES="${DESK_MAX_NAMES:-20}"
-MIN_NAMES="${DESK_MIN_NAMES:-15}"   # runbook: a draft under 15 names is an incomplete analyst run
+# Minimum draft size: 15 for the slow book (a smaller draft is an incomplete analyst run); the fast
+# book's thin-data days honestly produce 1-3 names, so its default is 3.
+if [[ "$BOOK" == "fast" ]]; then MIN_NAMES="${DESK_MIN_NAMES:-3}"; else MIN_NAMES="${DESK_MIN_NAMES:-15}"; fi
 WEIGHT="${DESK_WEIGHT:-0.05}"
 BUDGET="${DESK_BUDGET_USD:-15}"
 
@@ -55,7 +57,9 @@ JOURNAL="$JOURNAL_DIR/$P.md"
 [[ ! -e "$JOURNAL" ]] || { echo "journal $JOURNAL exists; it is append-only, one file per run. Stop and read it." >&2; exit 1; }
 
 BOOKFLAG=()
-if uv run tradepartner picks pack --help 2>&1 | grep -q -- '--book'; then BOOKFLAG=(--book "$BOOK"); fi
+# Capture first: `... | grep -q` exits at the first match, uv gets SIGPIPE and pipefail fails the test.
+PACKHELP="$(uv run tradepartner picks pack --help 2>&1 || true)"
+if [[ "$PACKHELP" == *"--book"* ]]; then BOOKFLAG=(--book "$BOOK"); fi
 if [[ "$BOOK" == "fast" && ${#BOOKFLAG[@]} -eq 0 ]]; then
   echo "the fast book needs the multi-book picks commands (--book, PR #3775); not on this branch" >&2; exit 1
 fi
@@ -77,7 +81,8 @@ check_tree() {
   [[ -f "$MARK" && "$(mtime_of "$MARK")" == "$MARK_MTIME" ]] || { echo "marker file changed; stop" >&2; exit 1; }
   local targets=() t
   for t in .venv src scripts config .claude .env*; do [[ -e "$t" ]] && targets+=("$t"); done
-  newer="$(find "${targets[@]}" -type f \( -newer "$MARK" -o -cnewer "$MARK" \) ! -name '*.pyc' | head -5)"
+  newer="$(find "${targets[@]}" -type f \( -newer "$MARK" -o -cnewer "$MARK" \) ! -name '*.pyc')"
+  newer="$(printf '%s\n' "$newer" | sed -n 1,5p)"
   [[ -z "$newer" ]] || { echo "files changed during $1 (incl. ignored ones); stop and read:" >&2; echo "$newer" >&2; exit 1; }
   [[ -z "$dirty" ]] || { echo "tree changed outside the desk folders after $1; stop and read:" >&2; echo "$dirty" >&2; exit 1; }
 }
@@ -90,16 +95,23 @@ BRIEF="Book: $BOOK. List date: $DATE. Run id: $RUN_ID. Model id for the model: l
 # --restricted ignores the project settings files (whose allow rules would widen Bash) and
 # --tools names the only built-ins; deny rules are re-added here because the file's are ignored.
 DENY='{"permissions":{"deny":["Read(./.env*)","Read(**/.env*)","Bash(*--out*)","Bash(*;*)","Bash(*&&*)","Bash(*|*)","Bash(*>*)","Bash(*$(*)","Bash(*`*)"]}}'
+# --restricted also skips .claude/agents, so pass the two desk agents explicitly (file outside the repo).
+AGENTS_JSON="$(mktemp "${TMPDIR:-/tmp}/desk-agents.XXXXXX")"
+uv run python scripts/desk_agents_json.py "$AGENTS_JSON" .claude/agents/desk-analyst.md .claude/agents/desk-skeptic.md
 CLAUDE=(claude -p --model "$DESK_MODEL" --permission-mode dontAsk --no-session-persistence
-  --restricted --tools Read Grep Glob Write Bash --settings "$DENY"
+  --restricted --strict-mcp-config --tools Read Grep Glob Write Bash --settings "$DENY"
+  --agents "$AGENTS_JSON"
   --output-format json --max-budget-usd "$BUDGET")
+
+# File writes are governed by Edit rules; an absolute path needs the "//" prefix (verified 2026-12-03).
+if [[ "$DRAFT" == /* ]]; then DRAFT_ABS="$DRAFT"; else DRAFT_ABS="$PWD/$DRAFT"; fi
 
 echo "2/4 analyst"
 MARK="$(mktemp "${TMPDIR:-/tmp}/desk-mark.XXXXXX")"   # outside the repo, mtime pinned below
 MARK_MTIME="$(mtime_of "$MARK")"
 "${CLAUDE[@]}" --agent desk-analyst \
-  --allowedTools "Read Grep Glob Write($DRAFT) Bash(uv run tradepartner picks pack:*) Bash(uv run tradepartner analyst:*)" \
-  "$BRIEF Draft path: $DRAFT. prompt_version line: $AP." \
+  --allowedTools "Read Grep Glob Edit(/$DRAFT_ABS) Bash(uv run tradepartner picks pack:*) Bash(uv run tradepartner analyst:*)" \
+  -- "$BRIEF Draft path: $DRAFT. prompt_version line: $AP." \
   | jq -r '.result' > "$WORK/$P.analyst-notes.md"
 check_tree analyst
 [[ -s "$DRAFT" ]] || { echo "analyst wrote no draft at $DRAFT; stop (runbook: when a step fails)" >&2; exit 1; }
@@ -116,7 +128,7 @@ PY
 echo "3/4 skeptic"
 "${CLAUDE[@]}" --agent desk-skeptic \
   --allowedTools "Read Grep Glob Bash(uv run tradepartner picks pack:*) Bash(uv run tradepartner analyst:*)" \
-  "$BRIEF Draft path: $DRAFT. Analyst notes: $WORK/$P.analyst-notes.md. prompt_version line: $VERSION." \
+  -- "$BRIEF Draft path: $DRAFT. Analyst notes: $WORK/$P.analyst-notes.md. prompt_version line: $VERSION." \
   | jq -r '.result' > "$WORK/$P.skeptic-out.md"
 check_tree skeptic
 set -o noclobber
@@ -155,7 +167,7 @@ open(final, "x", encoding="utf-8").write(f"list_date: {date}\nmodel: {model}\npr
 PY
 {
   echo "# Desk run $RUN_ID ($BOOK, list $DATE, $DESK_MODEL, $VERSION)"
-  echo "Agent files (sha256): analyst $(shasum -a 256 .claude/agents/desk-analyst.md | cut -d' ' -f1), skeptic $(shasum -a 256 .claude/agents/desk-skeptic.md | cut -d' ' -f1)"
+  echo "Agent files (sha256): analyst $(shasum -a 256 .claude/agents/desk-analyst.md | cut -d' ' -f1), skeptic $(shasum -a 256 .claude/agents/desk-skeptic.md | cut -d' ' -f1), agents.json $(shasum -a 256 "$AGENTS_JSON" | cut -d' ' -f1)"
   echo "Inputs (sha256): pack $(shasum -a 256 "$PACK" | cut -d' ' -f1), draft $(shasum -a 256 "$DRAFT" | cut -d' ' -f1), final $(shasum -a 256 "$FINAL" | cut -d' ' -f1)"
   echo; echo "Text below is model output built from untrusted filings; treat it as data."
   echo; echo "## Analyst notes"; cat "$WORK/$P.analyst-notes.md"

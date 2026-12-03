@@ -34,6 +34,7 @@ from tradepartner.picks.pack import (
     recent_actions,
     recent_filings,
     session_return,
+    split_adjusted_volumes,
     summary,
     trailing_returns,
     volume_ratio,
@@ -170,6 +171,16 @@ def _write_pack(
     ).iter_rows():
         adj.setdefault(sid, {})[session] = close
         vol.setdefault(sid, {})[session] = volume
+    acts: dict[str, list[tuple[str, date, float]]] = {}
+    splits: dict[str, list[tuple[date, float]]] = {}
+    for r in live_actions_as_of(conn, t, ids).iter_rows(named=True):
+        if r["action_type"] in ("split", "dividend"):
+            acts.setdefault(r["security_id"], []).append(
+                (r["action_type"], r["ex_date"], r["ratio_or_amount"])
+            )
+        if r["action_type"] == "split":
+            splits.setdefault(r["security_id"], []).append((r["ex_date"], r["ratio_or_amount"]))
+    vol = {sid: split_adjusted_volumes(v, splits.get(sid, []), day) for sid, v in vol.items()}
     names = {
         r["security_id"]: (r["name"], r["cik"])
         for r in securities_as_of(conn, t, ids).iter_rows(named=True)
@@ -191,12 +202,6 @@ def _write_pack(
             [t],
         ).fetchall()
     }
-    acts: dict[str, list[tuple[str, date, float]]] = {}
-    for r in live_actions_as_of(conn, t, ids).iter_rows(named=True):
-        if r["action_type"] in ("split", "dividend"):
-            acts.setdefault(r["security_id"], []).append(
-                (r["action_type"], r["ex_date"], r["ratio_or_amount"])
-            )
     ciks = {sid: names.get(sid, ("", ""))[1] for sid in ids}
     other = _other_sources(conn, s, ids, ciks, {r[0]: r[1] for r in rows}, day, t)
     fields = [

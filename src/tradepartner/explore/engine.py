@@ -1,9 +1,10 @@
 """Run a question over ONE read-only store connection; writes nothing.
 
 Rules (stated once, they are the caveats the output prints):
-* Reads happen as of the close of the last session before the earliest registered
-  holdout start (`hypotheses.holdout_start`, oracle family aside), so nothing known at or
-  after that boundary is read. With no registration there is no cut.
+* Reads happen as of the close of the last session before the earliest of the config
+  fence (`explore.fence_date`) and any registered holdout start (`hypotheses.holdout_start`,
+  oracle family aside), so nothing known at or after that boundary is read. With neither
+  the run is refused (#3784).
 * Entry is the next session's open after the event day; exit is the close `h` sessions
   after the event day (a name whose bars stop keeps its last close).
 * An event whose exit would fall after the last readable session is dropped, not
@@ -63,6 +64,8 @@ class Row:
     same_date_dates: int
     clusters: int
     block: int = 21
+    # same-date mean difference inside each configured era (None: no dates there)
+    era_diffs: tuple[float | None, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -76,20 +79,27 @@ class Result:
     notes: list[str] = field(default_factory=list)
 
 
-def read_limit(conn: duckdb.DuckDBPyConnection) -> tuple[date, str] | None:
-    """The first day that may NOT be read, and the edge that sets it, or None.
+def read_limit(conn: duckdb.DuckDBPyConnection, fence: date | None = None) -> tuple[date, str]:
+    """The first day that may NOT be read, and the edge that sets it.
 
-    The earliest of: the holdout start of any registered non-oracle hypothesis, the day
+    The earliest of: the config fence date, the holdout start of any registered non-oracle
+    hypothesis, the day
     after the development boundary (ADR 0016: no in-sample read passes it) and the start
-    of any research dataset's sealed period. A store without those tables has no edge.
+    of any research dataset's sealed period. With no config fence and no registered
+    holdout the read is refused (`QuestionError`): an unfenced read could reach the
+    holdout.
     """
     edges: list[tuple[date, str]] = []
+    hypothesis_edge = False
+    if fence is not None:
+        edges.append((fence, "config fence"))
     try:
         row = conn.execute(
             "SELECT MIN(holdout_start) FROM hypotheses WHERE family <> ?", [ORACLE_FAMILY]
         ).fetchone()
         if row is not None and row[0] is not None:
             edges.append((row[0], "holdout start"))
+            hypothesis_edge = True
     except duckdb.CatalogException:
         pass
     boundary = registry.boundary_date(conn)
@@ -99,7 +109,12 @@ def read_limit(conn: duckdb.DuckDBPyConnection) -> tuple[date, str] | None:
         for (raw,) in conn.execute("SELECT sealed_periods_json FROM research_datasets").fetchall():
             for start, _end in json.loads(raw or "[]"):
                 edges.append((date.fromisoformat(start), "sealed research period"))
-    return min(edges) if edges else None
+    if fence is None and not hypothesis_edge:
+        raise QuestionError(
+            "no holdout fence: set `explore.fence_date` or register a hypothesis "
+            "(`hypotheses.holdout_start`); an explore read without one is refused"
+        )
+    return min(edges)
 
 
 def _has(conn: duckdb.DuckDBPyConnection, table: str) -> bool:
@@ -303,8 +318,8 @@ def run_question(
     `release`, when given, is called once every store read is done and before any
     computing, so a long run does not hold the store's file lock (paper run, ingest).
     """
-    edge = read_limit(conn)
-    boundary = None if edge is None else edge[0]
+    edge = read_limit(conn, settings.explore.fence_date)
+    boundary = edge[0]
     cut = _cut(boundary, now)
     t = session_close(cut)
     ld = load(conn, settings, q, t, cut, release)
@@ -349,10 +364,9 @@ def run_question(
         if q.outcome == "excess_comparison":
             m = dh.filter(pl.col("cmp")).group_by("si").agg(pl.col("y").mean().alias("m"))
             dh = dh.join(m, on="si").with_columns((pl.col("y") - pl.col("m")).alias("y"))
-        rows.append(_row(dh, h, q.comparison_kind is not None))
+        rows.append(_row(dh, h, q.comparison_kind is not None, settings.explore.eras))
     notes = []
-    if edge is not None:
-        notes.append(f"{edge[1]} {edge[0]} sets the limit; reads stop at the close of {cut}")
+    notes.append(f"{edge[1]} {edge[0]} sets the limit; reads stop at the close of {cut}")
     notes.append(
         "Prices are read as of the end of the window, not as of each event day: a bar revised "
         "after its session (a correction, a later split or dividend) shows its revised value "
@@ -370,7 +384,9 @@ def run_question(
     )
 
 
-def _row(dh: pl.DataFrame, h: int, has_comparison: bool) -> Row:
+def _row(
+    dh: pl.DataFrame, h: int, has_comparison: bool, eras: list[tuple[date, date]] | None = None
+) -> Row:
     e = dh.filter(pl.col("ev"))
     c = dh.filter(pl.col("cmp"))
     nan = float("nan")
@@ -379,6 +395,7 @@ def _row(dh: pl.DataFrame, h: int, has_comparison: bool) -> Row:
     diff = se = t = sd = sd_t = None
     clusters = 0
     sd_dates = 0
+    era_diffs: tuple[float | None, ...] = ()
     if has_comparison and e.height and c.height:
         both = dh.select("y", "blk", pl.col("ev"))
         diff, se, clusters = stats.cluster_diff(
@@ -387,8 +404,8 @@ def _row(dh: pl.DataFrame, h: int, has_comparison: bool) -> Row:
         t = diff / se if se and not math.isnan(se) else nan
         per = (
             dh.group_by("si", "blk", "ev")
-            .agg(pl.col("y").mean())
-            .pivot(on="ev", index=["si", "blk"], values="y")
+            .agg(pl.col("y").mean(), pl.col("session").first())
+            .pivot(on="ev", index=["si", "blk", "session"], values="y", aggregate_function="first")
             .drop_nulls()
         )
         sd_dates = per.height
@@ -396,6 +413,7 @@ def _row(dh: pl.DataFrame, h: int, has_comparison: bool) -> Row:
             dd = (per["true"] - per["false"]).to_list()
             sd, sd_se, _ = stats.cluster_mean(dd, per["blk"].to_list())
             sd_t = sd / sd_se if sd_se and not math.isnan(sd_se) else nan
+            era_diffs = _era_diffs(per, eras or [])
     elif not has_comparison and e.height:
         diff, se, clusters = stats.cluster_mean(e["y"].to_list(), e["blk"].to_list())
         t = diff / se if se and not math.isnan(se) else nan
@@ -418,4 +436,14 @@ def _row(dh: pl.DataFrame, h: int, has_comparison: bool) -> Row:
         sd_dates,
         clusters,
         max(h, BLOCK_MIN),
+        era_diffs,
     )
+
+
+def _era_diffs(per: pl.DataFrame, eras: list[tuple[date, date]]) -> tuple[float | None, ...]:
+    """Mean same-date difference over the dates inside each era (None with no dates)."""
+    out: list[float | None] = []
+    for lo, hi in eras:
+        sub = per.filter((pl.col("session") >= lo) & (pl.col("session") <= hi))
+        out.append(None if sub.is_empty() else float((sub["true"] - sub["false"]).mean()))  # type: ignore[arg-type]
+    return tuple(out)
