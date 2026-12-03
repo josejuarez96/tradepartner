@@ -368,3 +368,31 @@ def test_flags_do_not_change_when_later_bars_are_removed() -> None:
         full = CONDITIONS[name].build(ctx(30), params).to_list()
         cut = CONDITIONS[name].build(ctx(18), params).to_list()
         assert full[:18] == cut, name
+
+
+def test_event_set_is_unchanged_when_later_bars_are_removed() -> None:
+    """Run-level truncation invariance: eligibility (dv20, price) reads nothing ahead."""
+    k = 52
+    full = duckdb.connect(":memory:")
+    cut = duckdb.connect(":memory:")
+    for c in (full, cut):
+        configure_connection(c)
+        schema.init_schema(c)
+        _populate(c)
+    cut.execute("DELETE FROM prices_daily WHERE session > ?", [S[k]])
+    # after k the full store's volume collapses: a forward-looking dollar-volume filter
+    # would drop the events near k there but not in the truncated store
+    full.execute("UPDATE prices_daily SET volume = 1 WHERE session > ?", [S[k]])
+    floor = "[universe]\nmin_median_dollar_volume = 5000000\nend = " + f"{S[k - 1].isoformat()}\n"
+    text = _q(BELOW, horizons="1", extra=floor)
+    a = run_question(full, _settings(), parse_question(text), NOW).rows[0]
+    b = run_question(cut, _settings(), parse_question(text), NOW).rows[0]
+    assert a.events == b.events == 2  # sessions 50 and 51
+    assert a.mean_event == pytest.approx(b.mean_event)
+    # the panel itself: every dv20 up to k is the same with or without the later bars
+    from tradepartner.explore.engine import _panel
+
+    q = parse_question(text)
+    pa = _panel(full, _settings(), q, NOW, S[119])[0].filter(pl.col("si") <= k)
+    pb = _panel(cut, _settings(), q, NOW, S[119])[0].filter(pl.col("si") <= k)
+    assert pa.select("security_id", "si", "dv20").equals(pb.select("security_id", "si", "dv20"))
