@@ -24,12 +24,15 @@ from __future__ import annotations
 
 import json
 import math
+from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
+from typing import Any
 
 import duckdb
+import numpy as np
 import polars as pl
 
 from tradepartner.backtest.delisting_value import (
@@ -46,6 +49,7 @@ from tradepartner.explore.conditions import CONDITIONS, Ctx
 from tradepartner.explore.spec import Condition, Question, QuestionError
 from tradepartner.store import registry
 from tradepartner.store.asof import (
+    _adjustment_events_as_of,
     adjusted_prices_as_of,
     packaged_dividend_reviews,
     prices_as_of,
@@ -481,6 +485,137 @@ def _panel(
     return p, cal, raw
 
 
+class _EventPrices:
+    """Evaluate event-vintage prices one security at a time."""
+
+    def __init__(self, p: pl.DataFrame, raw: pl.DataFrame, actions: pl.DataFrame) -> None:
+        base = (
+            p.select("rid", "security_id", "session", "cl")
+            .join(raw.select("security_id", "session", "close"), on=["security_id", "session"])
+            .sort("rid")
+        )
+        self.length = base.height
+        self.spans: dict[str, tuple[int, list[date], list[datetime], np.ndarray[Any, Any]]] = {}
+        for key, part in base.partition_by(
+            "security_id", as_dict=True, maintain_order=True
+        ).items():
+            frame = part.sort("rid")
+            self.spans[key[0]] = (
+                int(frame["rid"][0]),
+                frame["session"].to_list(),
+                frame["cl"].to_list(),
+                frame["close"].to_numpy(),
+            )
+        revisions: dict[tuple[str, str, str | date], list[dict[str, Any]]] = defaultdict(list)
+        for action in actions.iter_rows(named=True):
+            key = (
+                (action["security_id"], action["source_action_id"], "")
+                if action["source_action_id"]
+                else (action["security_id"], action["action_type"], action["ex_date"])
+            )
+            revisions[key].append(action)
+        self.active: dict[str, list[tuple[dict[str, Any], datetime | None]]] = defaultdict(list)
+        for history in revisions.values():
+            own = sorted((a for a in history if a.get("_own", 0) == 0), key=lambda a: a["known_at"])
+            inherited = sorted(
+                (a for a in history if a.get("_own", 0) != 0), key=lambda a: a["known_at"]
+            )
+            for rows in (inherited, own):
+                for i, action in enumerate(rows):
+                    if action["cancelled"] or action["factor"] is None:
+                        continue
+                    next_known = rows[i + 1]["known_at"] if i + 1 < len(rows) else None
+                    if rows is inherited and own:
+                        next_known = (
+                            min(next_known, own[0]["known_at"])
+                            if next_known
+                            else own[0]["known_at"]
+                        )
+                    self.active[action["security_id"]].append((action, next_known))
+
+    def for_security(self, sid: str, n: int) -> np.ndarray[Any, Any]:
+        """Rows are lags 0..n; columns are event days of one security."""
+        _start, days, closes, raw = self.spans[sid]
+        size = len(raw)
+        window = np.full((n + 1, size), np.nan)
+        for lag in range(n + 1):
+            if lag < size:
+                window[lag, lag:] = raw[: size - lag]
+            delta = np.zeros(size + 1)
+            for action, next_known in self.active.get(sid, []):
+                first = bisect_left(days, action["ex_date"])
+                lower = max(first, bisect_left(closes, action["known_at"]))
+                upper = min(first + lag, size)
+                if next_known is not None:
+                    upper = min(upper, bisect_left(closes, next_known))
+                if lower < upper:
+                    factor = float(action["factor"])
+                    if not math.isfinite(factor) or factor <= 0:
+                        raise ValueError("invalid historical corporate-action factor")
+                    log_factor = math.log(factor)
+                    delta[lower] += log_factor
+                    delta[upper] -= log_factor
+            window[lag] *= np.exp(np.cumsum(delta[:-1]))
+        return window
+
+    def evaluate(self, name: str, n: int, side: str, threshold: float = 0.0) -> pl.Series:
+        """Return a nullable flag per panel row with bounded working memory."""
+        result: list[bool | None] = [None] * self.length
+        for sid, (start, days, _closes, _raw) in self.spans.items():
+            if n > len(days) or (name == "return" and n >= len(days)):
+                continue
+            w = self.for_security(sid, n)
+            if name == "return":
+                score = w[0] / w[n] - 1
+                hit = score < threshold if side == "below" else score > threshold
+                valid = np.isfinite(score)
+            else:
+                sample = w[:n]
+                valid = np.isfinite(sample).all(axis=0)
+                if name == "price_vs_sma":
+                    ref = np.mean(sample, axis=0)
+                    hit = w[0] < ref if side == "below" else w[0] > ref
+                else:
+                    ref = np.max(sample, axis=0) if side == "high" else np.min(sample, axis=0)
+                    hit = w[0] >= ref if side == "high" else w[0] <= ref
+            result[start : start + len(days)] = [
+                bool(flag) if good else None for flag, good in zip(hit, valid, strict=True)
+            ]
+        return pl.Series(result)
+
+
+def _price_windows(p: pl.DataFrame, raw: pl.DataFrame, actions: pl.DataFrame) -> _EventPrices:
+    """Build an in-memory event-vintage price evaluator."""
+    return _EventPrices(p, raw, actions)
+
+
+def _late_bar_keys(
+    conn: duckdb.DuckDBPyConnection, t: datetime, sessions: list[date], grace: int
+) -> set[tuple[str, date]]:
+    """Latest revised bars learned after the configured session grace.
+
+    Requiring a prior revision excludes an initial bulk load, even when its
+    import stamped every historical row at the load time.
+    """
+    if not sessions:
+        return set()
+    rows = conn.execute(
+        "SELECT security_id, session, arg_max(ingested_at, known_at) AS stored, "
+        "count(*) AS revisions "
+        "FROM prices_daily WHERE known_at <= ? AND session <= ? "
+        "GROUP BY security_id, session HAVING count(*) > 1",
+        [t, sessions[-1]],
+    ).fetchall()
+    index = {day: i for i, day in enumerate(sessions)}
+    return {
+        (sid, day)
+        for sid, day, stored, _count in rows
+        if day in index
+        and index[day] + grace < len(sessions)
+        and stored > session_close(sessions[index[day] + grace])
+    }
+
+
 @dataclass(frozen=True)
 class Loaded:
     """Everything a question reads from the store, taken as of one instant."""
@@ -495,6 +630,7 @@ class Loaded:
     # as of its own close) and the delisting reads that value outcomes after a last bar
     revisions: pl.DataFrame | None = None
     stop_reads: _StopReads | None = None
+    late_bars: set[tuple[str, date]] = field(default_factory=set)
 
 
 def load(
@@ -520,7 +656,34 @@ def load(
             "off in the config; enable it (owner's setting) and rerun. No events were "
             "computed, which is not the same as zero events."
         )
-    p, cal, _ = _panel(conn, settings, q, t, cut)
+    p, cal, raw = _panel(conn, settings, q, t, cut)
+    price_conditions = [
+        c
+        for c in (*q.event, *q.comparison)
+        if c.name in {"price_vs_sma", "return", "new_extreme", "spy_vs_sma"}
+    ]
+    width = max((int(c.params["n"]) for c in price_conditions), default=0)
+    windows = (
+        _price_windows(
+            p,
+            raw,
+            _adjustment_events_as_of(
+                conn, t, settings, dividend_reviews=packaged_dividend_reviews()
+            ),
+        )
+        if width
+        else None
+    )
+    late_bars = (
+        _late_bar_keys(
+            conn,
+            t,
+            [d for d in all_sessions() if d <= cut],
+            settings.explore.late_bar_grace_sessions,
+        )
+        if outcomes
+        else set()
+    )
     spy_id = _spy_id(conn, settings.ingest.reference_symbol)
     secs = securities_as_of(conn, t)
     bench = secs.filter(pl.col("benchmark"))["security_id"].to_list()
@@ -540,8 +703,8 @@ def load(
         common_ids = common["security_id"].to_list()
     if release is not None:
         release()
-    ctx = Ctx(p, cal, spy_id, ciks, f4, facts)
-    return Loaded(p, cal, spy_id, ctx, bench, common_ids, revisions, stop_reads)
+    ctx = Ctx(p, cal, spy_id, ciks, f4, facts, windows)
+    return Loaded(p, cal, spy_id, ctx, bench, common_ids, revisions, stop_reads, late_bars)
 
 
 def eligibility(q: Question, bench: list[str], common_ids: list[str] | None) -> pl.Expr:
@@ -610,6 +773,50 @@ def run_question(
         days = d.filter(pl.col("ev"))["si"].unique()
         d = d.filter(pl.col("ev") | pl.col("si").is_in(days.to_list()))
 
+    width = max(
+        [
+            19,  # median dollar volume always reads 20 bars
+            *(
+                int(c.params["n"]) - (c.name in {"price_vs_sma", "new_extreme"})
+                for c in q.event
+                if "n" in c.params and c.name != "spy_vs_sma"
+            ),
+        ]
+    )
+    late = pl.Series(
+        "late",
+        [(sid, day) in ld.late_bars for sid, day in p.select("security_id", "session").iter_rows()],
+    )
+    dependencies = p.with_columns(late).select(
+        "rid",
+        "security_id",
+        "si",
+        pl.col("late")
+        .cast(pl.Int8)
+        .rolling_max(width + 1, min_samples=1)
+        .over("security_id")
+        .alias("late"),
+    )
+    spy_width = max((int(c.params["n"]) for c in q.event if c.name == "spy_vs_sma"), default=0)
+    spy_days: list[int] = []
+    if spy_width and spy_id is not None:
+        spy_days = (
+            p.with_columns(late)
+            .filter(pl.col("security_id") == spy_id)
+            .select(
+                "si",
+                pl.col("late").cast(pl.Int8).rolling_max(spy_width, min_samples=1).alias("late"),
+            )
+            .filter(pl.col("late") == 1)["si"]
+            .to_list()
+        )
+    late_count = (
+        d.filter(pl.col("ev"))
+        .join(dependencies.select("rid", "si", "late"), on="rid", suffix="_dep")
+        .filter((pl.col("late") == 1) | pl.col("si_dep").is_in(spy_days))
+        .height
+    )
+
     stops = _stops_frame(stop_reads)
     values = _ExitValues(stop_reads, settings)
     rows: list[Row] = []
@@ -660,10 +867,10 @@ def run_question(
     notes = []
     notes.append(f"{edge[1]} {edge[0]} sets the limit; reads stop at the close of {cut}")
     notes.append(
-        "Prices are read as of the end of the window, not as of each event day: a bar revised "
-        "after its session (a correction, a later split or dividend) shows its revised value "
-        "in every earlier flag. The store stamps bulk-loaded history with its load time, so a "
-        "per-event-day read is not available here."
+        "Event flags and price features use raw bars with splits and dividends effective "
+        "and known by each event close; outcomes use prices known by the read limit. "
+        f"{late_count} event flags use late bar corrections "
+        f"(more than {settings.explore.late_bar_grace_sessions} sessions after the bar)."
     )
     notes += _exit_notes(rows, settings.explore.delisting_failure_return, dict(values.counts))
     if revisions is not None:

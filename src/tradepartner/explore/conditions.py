@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
 
 import polars as pl
 
@@ -31,6 +31,14 @@ class Ctx:
     ciks: pl.DataFrame  # security_id, cik
     f4: pl.DataFrame | None = None
     facts: pl.DataFrame | None = None
+    price_windows: PriceWindows | None = None
+
+
+class PriceWindows(Protocol):
+    """An in-memory event-vintage price evaluator, aligned to the panel."""
+
+    def evaluate(self, name: str, n: int, side: str, threshold: float = 0.0) -> pl.Series:
+        """Return a nullable Boolean flag per panel row."""
 
 
 @dataclass(frozen=True)
@@ -57,15 +65,21 @@ def _sma(n: int) -> pl.Expr:
 
 
 def _price_vs_sma(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    if ctx.price_windows is not None:
+        return ctx.price_windows.evaluate("price_vs_sma", a["n"], a["side"])
     return _series(ctx, _side(pl.col("close"), _sma(a["n"]), a["side"]))
 
 
 def _ret(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    if ctx.price_windows is not None:
+        return ctx.price_windows.evaluate("return", a["n"], a["side"], a["threshold"])
     r = pl.col("close") / _over(pl.col("close").shift(a["n"])) - 1
     return _series(ctx, _side(r, pl.lit(a["threshold"]), a["side"]))
 
 
 def _extreme(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    if ctx.price_windows is not None:
+        return ctx.price_windows.evaluate("new_extreme", a["n"], a["side"])
     hi = a["side"] == "high"
     roll = pl.col("close").rolling_max if hi else pl.col("close").rolling_min
     ref = _over(roll(a["n"], min_samples=a["n"]))
@@ -83,6 +97,14 @@ def _rel_volume(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
 def _spy_vs_sma(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
     if ctx.spy_id is None:
         raise ValueError("the market filter needs the SPY benchmark in the store")
+    if ctx.price_windows is not None:
+        flags = ctx.price_windows.evaluate("price_vs_sma", a["n"], a["side"])
+        spy = (
+            ctx.p.with_columns(flags.alias("f"))
+            .filter(pl.col("security_id") == ctx.spy_id)
+            .select("si", "f")
+        )
+        return ctx.p.select("si").join(spy, on="si", how="left")["f"]
     spy = ctx.p.filter(pl.col("security_id") == ctx.spy_id).select(
         "si", _side(pl.col("close"), _sma(a["n"]), a["side"]).alias("f")
     )

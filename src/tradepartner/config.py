@@ -1337,6 +1337,7 @@ class ExploreConfig(_ClosedConfig):
     promote_min_independent: int = Field(default=100, ge=1)
     promote_min_era_share: float = Field(default=0.5, ge=0, lt=1)
     running_grace_minutes: int = Field(default=60, ge=1)
+    late_bar_grace_sessions: int = Field(default=5, ge=0)
     delisting_failure_return: DelistingFailureReturn = "failure_v1"
 
     @model_validator(mode="before")

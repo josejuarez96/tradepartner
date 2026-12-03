@@ -169,6 +169,11 @@ def test_other_conditions_fire(store: duckdb.DuckDBPyConnection) -> None:
     assert _run(store, _q(ret)).rows[0].events == 1  # A's jump at 54
 
 
+def test_a_standalone_spy_condition_runs(store: duckdb.DuckDBPyConnection) -> None:
+    spy_up = '[[event]]\ncondition = "spy_vs_sma"\nn = 5\nside = "above"\n'
+    assert _run(store, _q(spy_up)).rows[0].events > 0
+
+
 def test_outcome_kinds(store: duckdb.DuckDBPyConnection) -> None:
     ex = _run(store, _q(BELOW, ALL_OTHER, extra=""))  # forward_return
     spy = _run(store, _q(BELOW, ALL_OTHER).replace("[outcome]", "[outcome]\nkind = 'excess_spy'"))
@@ -1226,6 +1231,91 @@ def test_the_delisting_policy_is_part_of_the_look(tmp_path: Path) -> None:
         "failure_v1",
         "severe_v1",
     ]
+
+
+@pytest.mark.parametrize("known_before", [False, True])
+def test_split_changes_a_flag_only_when_known_by_the_event(
+    store: duckdb.DuckDBPyConnection, known_before: bool
+) -> None:
+    from tradepartner.explore.engine import event_flags, load
+
+    q = parse_question(_q(BIG_DROP))
+    before = load(store, _settings(), q, NOW, S[119])
+    original = event_flags(before, q)[0][before.p["security_id"].to_list().index("SEC_A") + 50]
+    assert original
+    known = session_close(S[49] if known_before else S[51])
+    store.execute(
+        "INSERT INTO corporate_actions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ["SEC_A", "split", S[50], 2.0, None, "split-50", False, known, known, "alpaca", "action"],
+    )
+    after = load(store, _settings(), q, NOW, S[119])
+    changed = event_flags(after, q)[0][after.p["security_id"].to_list().index("SEC_A") + 50]
+    assert changed is (not known_before)
+
+
+def test_late_bar_revision_is_counted_in_look_notes(store: duckdb.DuckDBPyConnection) -> None:
+    late = session_close(S[60])
+    store.execute(
+        "INSERT INTO prices_daily VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ["SEC_A", S[50], 7.0, 7.0, 7.0, 7.0, 1_000_000, late, late, "alpaca", "bar"],
+    )
+    result = _run(store, _q(BIG_DROP))
+    assert any("late bar corrections" in note and "1" in note for note in result.notes)
+
+
+def test_bulk_loaded_bar_is_not_counted_as_a_correction(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    stamp = session_close(S[60])
+    store.execute(
+        "UPDATE prices_daily SET known_at = ?, ingested_at = ? "
+        "WHERE security_id = 'SEC_A' AND session = ?",
+        [stamp, stamp, S[50]],
+    )
+    result = _run(store, _q(BIG_DROP))
+    assert any("0 event flags use late bar corrections" in note for note in result.notes)
+
+
+def test_retyped_action_revision_is_kept_to_retire_an_old_split(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    from tradepartner.store.asof import _adjustment_events_as_of
+
+    for kind, known in (("split", session_close(S[49])), ("other", session_close(S[51]))):
+        store.execute(
+            "INSERT INTO corporate_actions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                "SEC_A",
+                kind,
+                S[50],
+                2.0,
+                None,
+                "retyped-50",
+                False,
+                known,
+                known,
+                "alpaca",
+                "action",
+            ],
+        )
+    actions = _adjustment_events_as_of(store, NOW, _settings())
+    found = actions.filter(pl.col("source_action_id") == "retyped-50")
+    assert found["action_type"].to_list() == ["split", "other"]
+    assert found["factor"].to_list() == [0.5, None]
+
+
+def test_same_spec_rerun_has_same_fingerprint(tmp_path: Path) -> None:
+    fingerprints = []
+    for name in ("first", "rerun"):
+        directory = tmp_path / name
+        directory.mkdir()
+        db = _file_store(directory)
+        spec = directory / "question.toml"
+        spec.write_text(REG + _q(BIG_DROP))
+        run_file(spec, _settings(path=str(db)), NOW, None)
+        plan = next(row for row in read_log(log_path(db)) if row.get("kind") == "plan")
+        fingerprints.append(plan["fingerprint"])
+    assert fingerprints[0] == fingerprints[1]
 
 
 @pytest.mark.parametrize(
