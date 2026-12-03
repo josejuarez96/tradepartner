@@ -1295,9 +1295,10 @@ def test_events_never_show_a_filing_known_after_as_of(settings: Settings) -> Non
 
 
 def test_a_split_is_not_a_volume_spike(settings: Settings) -> None:
-    """BBB splits 3:1 on its as-of session, before the split is known, so its raw share
-    volume triples without any unusual trading; restated on the old share count it is flat.
-    (Its bars also carry the exact prior-session median, so a spike would rank first.)"""
+    """BBB splits 3:1 on its as-of session, before that split is known, so its raw share
+    volume triples without any unusual trading; restated on the old share count it is flat,
+    as does a second split learned only after as_of, which never restates a past bar. (Its
+    bars also carry the exact prior-session median, so a spike would rank first.)"""
     _store_with_bars(settings, ["AAA"], days=36)
     _store_with_bars(settings, ["BBB"], days=36, pct=5e-5)
     early = datetime(2020, 1, 1, tzinfo=UTC)
@@ -1314,11 +1315,18 @@ def test_a_split_is_not_a_volume_spike(settings: Settings) -> None:
             "VALUES ('BBB', 'split', '2026-12-10', 3.0, ?, ?, ?, 'x', 'action', false)",
             [datetime(2026, 12, 2, tzinfo=UTC), early, early],
         )
-    before, after = _pack(settings, "fast", "2026-12-09"), _pack(settings, "fast")
-    # on the 9th the split is not yet known
-    assert "BBB" not in before.split("### Volume spikes")[1].split("###")[0]
-    # on the 10th raw volume reads 3.0x; restated on the old share count it is flat
-    assert "BBB" not in after.split("### Volume spikes")[1].split("###")[0]
+    # raw volume reads 3.0x on the 10th; restated on the old share count it is flat
+    assert "BBB" not in _pack(settings, "fast").split("### Volume spikes")[1].split("###")[0]
+    # a split known after as_of never restates a past bar: as of the 10th, learned on the 11th
+    late = datetime(2026, 12, 11, tzinfo=UTC)
+    with duckdb.connect(settings.store.path) as conn:
+        conn.execute(
+            "INSERT INTO corporate_actions (security_id, action_type, ex_date, ratio_or_amount, "
+            "announced_at, known_at, ingested_at, source, provenance, cancelled) "
+            "VALUES ('BBB', 'split', '2026-12-10', 2.0, ?, ?, ?, 'x', 'action', false)",
+            [late, late, late],
+        )
+    assert "BBB" not in _pack(settings, "fast").split("### Volume spikes")[1].split("###")[0]
 
 
 def test_the_slow_pack_has_no_event_section(settings: Settings) -> None:
