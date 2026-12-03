@@ -289,8 +289,14 @@ def finding_from_look(
         row["label"] = label
         row["expected_sign"] = plan.get("expected_sign")
         row["intervals"] = result.get("intervals", [])
-        row["followups_in_question"] = sum(
-            1 for p in plans if p["question_id"] == plan["question_id"] and p.get("prompted_by")
+        # the counts saved with the result (what its report printed), not those of the plans
+        # present when this finding is written, which a parallel look may have grown
+        row["looks_in_question"] = result.get("looks_in_question", row["looks_in_question"])
+        row["followups_in_question"] = result.get(
+            "followups_in_question",
+            sum(
+                1 for p in plans if p["question_id"] == plan["question_id"] and p.get("prompted_by")
+            ),
         )
     return row
 

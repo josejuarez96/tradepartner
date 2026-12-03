@@ -748,6 +748,7 @@ def _row(**kw: object) -> Row:
         "t": 5.0,
         "same_date_diff": 0.01,
         "same_date_t": 3.5,
+        "same_date_se": 0.01 / 3.5,
         "same_date_dates": 200,
         "clusters": 30,
         "era_diffs": (0.01, 0.02, 0.005),
@@ -765,15 +766,17 @@ def test_a_look_is_labelled_never_passed_or_failed() -> None:
     assert clear.intervals[0]["low"] == pytest.approx(0.01 - 1.6449 * (0.01 / 3.5), abs=1e-5)
     assert clear.intervals[0]["level"] == 0.90
     assert (
-        read_look([_row(same_date_diff=0.001, same_date_t=0.35)], RULE).label == NOTHING
+        read_look([_row(same_date_diff=0.001, same_date_se=0.00286)], RULE).label == NOTHING
     )  # interval spans zero
     assert read_look([_row(same_date_diff=-0.01)], RULE).label == INTERESTING  # either sign
     assert read_look([_row(independent=29)], RULE).label == TOO_FEW
-    assert read_look([_row(same_date_t=None)], RULE).label == TOO_FEW  # no interval
+    assert read_look([_row(same_date_se=None)], RULE).label == TOO_FEW  # no interval
     assert read_look([], RULE).label == TOO_FEW
     # every horizon must read clearly: one muddy horizon is not interesting
     assert (
-        read_look([_row(), _row(horizon=20, same_date_diff=0.0005, same_date_t=0.2)], RULE).label
+        read_look(
+            [_row(), _row(horizon=20, same_date_diff=0.0005, same_date_se=0.0025)], RULE
+        ).label
         == NOTHING
     )
 
@@ -789,20 +792,37 @@ def test_promotion_honours_the_sign_registered_in_the_plan() -> None:
     assert check_promotion(_finding(expected_sign=None), PROMO) == []  # old rows: none stored
 
 
+def test_a_zero_same_date_effect_keeps_its_interval() -> None:
+    zero = _row(same_date_diff=0.0, same_date_t=0.0, same_date_se=0.002)
+    reading = read_look([zero], RULE)
+    assert reading.label == NOTHING and reading.intervals[0]["low"] is not None
+
+
+def test_the_event_floor_applies_without_a_comparison_too() -> None:
+    few = _row(comparison_n=0, mean_comparison=None, median_comparison=None, independent=5)
+    assert read_look([few], RULE).label == TOO_FEW
+    assert read_look([_row(events=0, independent=0)], RULE).label == TOO_FEW
+
+
+def test_the_plan_row_keeps_the_era_dates(tmp_path: Path) -> None:
+    rule = LookRule.from_config(Settings(_env_file=None).explore).as_json()
+    assert rule["eras"][0] == ["2016-01-01", "2018-12-31"]  # type: ignore[index]
+
+
 def test_label_thresholds_come_from_config() -> None:
     loose = LookRule.from_config(
         Settings(
             _env_file=None, explore={"interval_level": 0.5, "label_min_independent": 10}
         ).explore
     )
-    r = _row(same_date_diff=0.001, same_date_t=0.35, independent=15)  # spans zero
+    r = _row(same_date_diff=0.001, same_date_se=0.00286, independent=15)  # spans zero
     assert read_look([r], loose).label == NOTHING
     assert (
-        read_look([_row(same_date_diff=0.003, same_date_t=1.05, independent=15)], loose).label
+        read_look([_row(same_date_diff=0.003, same_date_se=0.00286, independent=15)], loose).label
         == INTERESTING
     )
     assert (
-        read_look([_row(same_date_diff=0.003, same_date_t=1.05, independent=15)], RULE).label
+        read_look([_row(same_date_diff=0.003, same_date_se=0.00286, independent=15)], RULE).label
         == TOO_FEW
     )
 

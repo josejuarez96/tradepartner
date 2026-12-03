@@ -130,6 +130,11 @@ def test_labels_map_to_finding_kinds_and_old_rows_read_as_before() -> None:
         assert "pass" not in str(row["statement"])
     assert kinds == {"interesting": "effect", "nothing seen": "null",
                      "too few independent events": "null"}  # fmt: skip
+    # a look that finished before another follow-up started keeps the counts its result saved
+    saved = {**base, "label": "nothing seen", "looks_in_question": 1, "followups_in_question": 0}
+    later = [{**plan, "kind": "plan"}, {**plan, "look_id": "look-2", "kind": "plan"}]
+    row = finding_from_look(plan, saved, later)
+    assert row["looks_in_question"] == 1 and row["followups_in_question"] == 0
     old = finding_from_look(plan, {**base, "passed": True, "pass_reasons": []}, plans)
     assert old["kind"] == "effect" and "label" not in old and "followups_in_question" not in old
     old_null = finding_from_look(plan, {**base, "passed": False, "pass_reasons": ["x"]}, plans)

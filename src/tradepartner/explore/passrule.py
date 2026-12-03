@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass
+from datetime import date
 from statistics import NormalDist
 
 from tradepartner.config import ExploreConfig
@@ -35,13 +36,17 @@ class LookRule:
 
     interval_level: float
     min_independent: int
+    # not a bar any more; kept so saved era signs can be read against their dates
+    eras: tuple[tuple[date, date], ...] = ()
 
     @classmethod
     def from_config(cls, cfg: ExploreConfig) -> LookRule:
-        return cls(cfg.interval_level, cfg.label_min_independent)
+        return cls(cfg.interval_level, cfg.label_min_independent, tuple(cfg.eras))
 
     def as_json(self) -> dict[str, object]:
-        return asdict(self)
+        d = asdict(self)
+        d["eras"] = [[a.isoformat(), b.isoformat()] for a, b in self.eras]
+        return d
 
 
 @dataclass(frozen=True)
@@ -71,14 +76,13 @@ def read_look(rows: list[Row], rule: LookRule) -> Reading:
     few = not rows
     clear = bool(rows)
     for r in rows:
-        # the same-date difference (market and date effects out) with its SE implied by its t;
+        # the same-date difference (market and date effects out) with its own clustered SE;
         # a look with no comparison has only drift against zero, so it can never be interesting
-        se = (
-            None
-            if not _finite(r.same_date_t) or not r.same_date_t
-            else abs((r.same_date_diff or math.nan) / r.same_date_t)
+        iv = (
+            interval(r.same_date_diff, r.same_date_se, rule.interval_level)
+            if r.comparison_n
+            else None
         )
-        iv = interval(r.same_date_diff, se, rule.interval_level) if r.comparison_n else None
         spans.append(
             {
                 "horizon": r.horizon,
@@ -87,9 +91,11 @@ def read_look(rows: list[Row], rule: LookRule) -> Reading:
                 "level": rule.interval_level,
             }
         )
-        if not r.comparison_n:
+        if r.independent < rule.min_independent:
+            few = True  # the event floor comes first, with or without a comparison
+        elif not r.comparison_n:
             clear = False
-        elif iv is None or r.independent < rule.min_independent:
+        elif iv is None:
             few = True
         elif not (iv[0] > 0 or iv[1] < 0):
             clear = False
