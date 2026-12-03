@@ -878,9 +878,6 @@ def test_engine_reports_same_date_effect_per_era(store: duckdb.DuckDBPyConnectio
 def test_bad_era_config_is_refused() -> None:
     with pytest.raises(ValueError, match="ordered"):
         Settings(_env_file=None, explore={"eras": [(date(2020, 1, 1), date(2019, 1, 1))]})
-    for old in ("max_looks_per_question", "max_followups_per_question", "pass_min_abs_t"):
-        with pytest.raises(ValueError, match=old):  # removed keys are refused, not ignored
-            Settings(_env_file=None, explore={old: 3})
 
 
 def test_fingerprint_ignores_order_of_conditions_horizons_and_zero_cost() -> None:
@@ -1209,3 +1206,37 @@ def test_the_delisting_policy_is_part_of_the_look(tmp_path: Path) -> None:
         "failure_v1",
         "severe_v1",
     ]
+
+
+@pytest.mark.parametrize(
+    ("key", "new"),
+    [
+        ("PASS_MIN_ABS_T", "promote_min_abs_t"),
+        ("PASS_MIN_INDEPENDENT", "promote_min_independent"),
+        ("MAX_LOOKS_PER_QUESTION", "never capped"),
+        ("MAX_FOLLOWUPS_PER_QUESTION", "never capped"),
+    ],
+)
+def test_deprecated_explore_env_keys_warn_and_are_ignored(
+    key: str, new: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr("tradepartner.config._WARNED_EXPLORE_KEYS", set())
+    monkeypatch.setenv(f"EXPLORE__{key}", "987")
+    with caplog.at_level("WARNING"):
+        s = Settings(_env_file=None)
+    assert s.explore == Settings(_env_file=None, explore={}).explore.model_copy()
+    text = " ".join(r.getMessage() for r in caplog.records)
+    assert key.lower() in text and new in text and "987" not in text  # name, never the value
+    assert text.count(key.lower()) == 1
+
+
+def test_deprecated_explore_keys_in_an_env_file_warn_and_are_ignored(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("tradepartner.config._WARNED_EXPLORE_KEYS", set())
+    env = tmp_path / ".env"
+    env.write_text("EXPLORE__PASS_MIN_ABS_T=3\nEXPLORE__MAX_LOOKS_PER_QUESTION=12\n")
+    with caplog.at_level("WARNING"):
+        s = Settings(_env_file=env)
+    assert s.explore.promote_min_abs_t == 2.0
+    assert "pass_min_abs_t" in caplog.text and "max_looks_per_question" in caplog.text
