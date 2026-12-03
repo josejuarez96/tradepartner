@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import fcntl
 import json
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import IO
 
+from tradepartner.config import ExploreConfig
 from tradepartner.explore.engine import Result, Row
-from tradepartner.explore.spec import Question
+from tradepartner.explore.passrule import PassRule, Verdict
+from tradepartner.explore.spec import Question, QuestionError
 
 LOG_NAME = "exploration_log.jsonl"
 
@@ -35,36 +39,136 @@ def _headline(r: Row) -> dict[str, object]:
         "diff": r.diff,
         "t": r.t,
         "same_date_diff": r.same_date_diff,
+        "same_date_t": r.same_date_t,
+        "era_diffs": list(r.era_diffs),
     }
 
 
-def append_log(
-    path: Path, *, now: datetime, file_hash: str, q: Question, result: Result, cost_bp: float | None
-) -> int:
-    """Append one line for this run and return how many runs the log held before it."""
+@dataclass(frozen=True)
+class Plan:
+    """What `append_plan` hands back: the look's id and how many runs came before it."""
+
+    look_id: str
+    prior_runs: int
+
+
+def _locked_lines(fh: IO[str]) -> list[dict[str, object]]:
+    fh.seek(0)
+    return [json.loads(ln) for ln in fh.read().splitlines() if ln.strip()]
+
+
+def _prior_result(rows: list[dict[str, object]], fingerprint: str) -> dict[str, object] | None:
+    """The result row of an earlier look with this fingerprint, if one was answered."""
+    ids = {
+        r["look_id"] for r in rows if r.get("kind") == "plan" and r["fingerprint"] == fingerprint
+    }
+    for r in rows:
+        if r.get("kind") == "result" and r["look_id"] in ids:
+            return r
+    return None
+
+
+def _show_prior(r: dict[str, object]) -> str:
+    heads = "; ".join(
+        f"h{h['horizon']} n={h['events']} same-date t={h['same_date_t']}"
+        for h in r["headline"]  # type: ignore[attr-defined]
+    )
+    return f"{r['look_id']} at {r['at']}: passed={r['passed']}; {heads}"
+
+
+def append_plan(
+    path: Path,
+    *,
+    now: datetime,
+    text: str,
+    file_hash: str,
+    q: Question,
+    cost_bp: float | None,
+    rule: PassRule,
+    cfg: ExploreConfig,
+) -> Plan:
+    """Refuse a duplicate or an over-budget look, else append its plan row (before any read).
+
+    The check and the append share one file lock, so parallel runs cannot both slip in.
+    Raises `QuestionError`; nothing is written then.
+    """
+    q.require_registration()
+    fingerprint = q.fingerprint(cost_bp, cfg.delisting_failure_return)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+", encoding="utf-8") as fh:  # append: earlier lines are never rewritten
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            rows = _locked_lines(fh)
+            if (prior := _prior_result(rows, fingerprint)) is not None:
+                raise QuestionError(
+                    "duplicate look: this spec was already answered; prior result: "
+                    + _show_prior(prior)
+                )
+            plans = [r for r in rows if r.get("kind") == "plan"]
+            mine = [r for r in plans if r["question_id"] == q.question_id]
+            if len(mine) >= cfg.max_looks_per_question:
+                raise QuestionError(
+                    f"look budget spent: question {q.question_id!r} has "
+                    f"{len(mine)} of {cfg.max_looks_per_question} looks"
+                )
+            follow = [r for r in mine if r.get("prompted_by")]
+            if q.prompted_by and len(follow) >= cfg.max_followups_per_question:
+                raise QuestionError(
+                    f"follow-up budget spent: question {q.question_id!r} has "
+                    f"{len(follow)} of {cfg.max_followups_per_question} prompted looks"
+                )
+            look_id = f"look-{len(plans) + 1}"
+            answered = sum(1 for r in rows if r.get("kind") == "result" or "kind" not in r)
+            line = {
+                "kind": "plan",
+                "look_id": look_id,
+                "at": now.isoformat(),
+                "question_id": q.question_id,
+                "name": q.name,
+                "proposer": q.proposer,
+                "prompted_by": q.prompted_by,
+                "expected_sign": "+" if q.expected_sign == 1 else "-",
+                "pass_rule": rule.as_json(),
+                "spec_text": text,
+                "file_sha256": file_hash,
+                "fingerprint": fingerprint,
+                "parameters": {
+                    **q.params(),
+                    "cost_bp": cost_bp,
+                    "delisting_failure_return": cfg.delisting_failure_return,
+                },
+            }
+            fh.write(json.dumps(line, sort_keys=True, allow_nan=True) + "\n")
+            fh.flush()
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+    return Plan(look_id, answered)
+
+
+def append_result(
+    path: Path, *, now: datetime, plan: Plan, q: Question, result: Result, verdict: Verdict
+) -> None:
+    """Append the result row that answers `plan`; `passed` is the code's verdict."""
     line = {
+        "kind": "result",
+        "look_id": plan.look_id,
         "at": now.isoformat(),
-        "file_sha256": file_hash,
         "name": q.name,
-        "parameters": {**q.params(), "cost_bp": cost_bp},
         "window": [None if d is None else d.isoformat() for d in result.window],
         "last_session": result.last_session.isoformat(),
         "holdout_start": None if result.holdout_start is None else result.holdout_start.isoformat(),
         "limit_notes": result.notes,
         "headline": [_headline(r) for r in result.rows],
+        "passed": verdict.passed,
+        "pass_reasons": verdict.reasons,
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # one lock around count-and-append, so parallel runs never share a run number
-    with path.open("a+", encoding="utf-8") as fh:  # append: earlier lines are never rewritten
+    with path.open("a", encoding="utf-8") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         try:
-            fh.seek(0)
-            prior = sum(1 for ln in fh.read().splitlines() if ln.strip())
             fh.write(json.dumps(line, sort_keys=True, allow_nan=True) + "\n")
             fh.flush()
         finally:
             fcntl.flock(fh, fcntl.LOCK_UN)
-    return prior
 
 
 def _bp(x: float | None) -> str:
@@ -75,13 +179,25 @@ def _vol(x: float | None) -> str:
     return "n/a" if x is None or x != x else f"{x:+.4f}"
 
 
-def format_result(res: Result, *, prior_runs: int, cost_bp: float | None) -> str:
+def format_result(
+    res: Result,
+    *,
+    prior_runs: int,
+    cost_bp: float | None,
+    look_id: str = "",
+    verdict: Verdict | None = None,
+) -> str:
     """The table plus the always-printed caveats."""
     fmt = _vol if res.outcome == "vol_change" else _bp
     lines = [
         f"explore: {res.name}   outcome: {res.outcome}   window: {res.window[0]} .. {res.window[1]}"
     ]
     lines += res.notes
+    if verdict is not None:
+        lines.append(
+            f"{look_id}: {'PASSED' if verdict.passed else 'did not pass'} (computed by code)"
+        )
+        lines += [f"  - {x}" for x in verdict.reasons]
     for r in res.rows:
         lines += [
             f"\nhorizon {r.horizon} sessions",
@@ -116,9 +232,12 @@ def format_result(res: Result, *, prior_runs: int, cost_bp: float | None) -> str
         "questions finds some by chance.",
         f"  - {costs}; it applies to events and comparison alike, so the difference is "
         "unchanged by it.",
-        "  - Names are classified and mapped to filers as of the read limit, not each event "
-        "date; events with no next bar are dropped and a name whose bars stop keeps its "
-        "last close (no delisting return).",
+        "  - Names are mapped to filers as of the read limit, not each event date; a "
+        "common-only universe is classified as of each event's close. Events with no next "
+        "bar are dropped. A delisted name's exit is valued by the delisting policy "
+        "(affected events are counted above); a name whose bars stop with no delisting "
+        "record keeps its last close. The failure shock is a long-side value: a negative mean "
+        "is not a short edge.",
         f"  - Prior explore runs on record: {prior_runs}; this is run {prior_runs + 1}. "
         "Count them when you weigh a result.",
         "  - Entry next open, exit close after the horizon; events whose window passes the "

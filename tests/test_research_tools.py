@@ -15,6 +15,7 @@ from typer.testing import CliRunner
 from tradepartner import cli
 from tradepartner.adapters import alpaca_raw, edgar_raw, fred_raw
 from tradepartner.research_tools import text as t
+from tradepartner.research_tools import tools
 
 REPO = Path(__file__).resolve().parents[1]
 PACKAGE = REPO / "src" / "tradepartner" / "research_tools"
@@ -388,4 +389,86 @@ def test_filing_found_on_an_older_submissions_page(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(edgar_raw, "submissions_status", lambda *a, **k: (200, paged))
     monkeypatch.setattr(edgar_raw, "submissions_page", lambda name, **k: older)
     out = run("filing", "--accession", old)
+    assert out.exit_code == 0 and "2015-11-01" in out.output
+
+
+def test_a_malformed_older_page_is_a_clean_error_and_the_call_is_logged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paged = {
+        "filings": {
+            "recent": SUBMISSIONS["filings"]["recent"],
+            "files": [{"name": "CIK0000320193-submissions-001.json"}],
+        }
+    }
+    malformed = {"filings": {"recent": {}}}
+    monkeypatch.setattr(edgar_raw, "submissions_status", lambda *a, **k: (200, paged))
+    monkeypatch.setattr(edgar_raw, "submissions_page", lambda name, **k: malformed)
+    out = run("filing", "--accession", "0000320193-15-000001")
+    assert out.exit_code == 1
+    assert isinstance(out.exception, SystemExit)
+    assert "malformed" in out.output
+    assert "Traceback" not in out.output
+    assert out.output.startswith("research filing failed:")
+    assert log_lines(tmp_path)[-1]["command"] == "filing"
+    assert log_lines(tmp_path)[-1]["status"] == 0
+
+
+def test_a_malformed_files_list_is_a_clean_error_and_the_call_is_logged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paged = {
+        "filings": {
+            "recent": SUBMISSIONS["filings"]["recent"],
+            "files": "CIK0000320193-submissions-001.json",
+        }
+    }
+    monkeypatch.setattr(edgar_raw, "submissions_status", lambda *a, **k: (200, paged))
+    out = run("filing", "--accession", "0000320193-15-000001")
+    assert out.exit_code == 1
+    assert isinstance(out.exception, SystemExit)
+    assert "malformed" in out.output
+    assert out.output.startswith("research filing failed:")
+    assert log_lines(tmp_path)[-1]["command"] == "filing"
+
+
+def test_older_page_walk_stops_at_the_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cap = tools.MAX_OLDER_PAGES
+    pages = [{"name": f"CIK0000320193-submissions-{i:03d}.json"} for i in range(1, cap + 6)]
+    paged = {"filings": {"recent": SUBMISSIONS["filings"]["recent"], "files": pages}}
+    fetched: list[str] = []
+
+    def page(name: str, **k: Any) -> Any:
+        fetched.append(name)
+        return SUBMISSIONS["filings"]["recent"]
+
+    monkeypatch.setattr(edgar_raw, "submissions_status", lambda *a, **k: (200, paged))
+    monkeypatch.setattr(edgar_raw, "submissions_page", page)
+    out = run("filing", "--accession", "0000320193-15-000001")
+    assert out.exit_code == 1
+    assert len(fetched) == cap
+    assert fetched == [p["name"] for p in pages[:cap]]
+
+
+def test_a_malformed_entry_beyond_the_cap_does_not_block_a_hit_on_page_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cap = tools.MAX_OLDER_PAGES
+    pages: list[dict[str, str]] = [
+        {"name": f"CIK0000320193-submissions-{i:03d}.json"} for i in range(1, cap + 1)
+    ]
+    pages.append({"nom": "no name key"})
+    paged = {"filings": {"recent": SUBMISSIONS["filings"]["recent"], "files": pages}}
+    older = {
+        "form": ["10-K"],
+        "filingDate": ["2015-11-01"],
+        "acceptanceDateTime": ["2015-11-01T16:30:42.000Z"],
+        "accessionNumber": ["0000320193-15-000001"],
+        "primaryDocument": ["old.htm"],
+    }
+    monkeypatch.setattr(edgar_raw, "submissions_status", lambda *a, **k: (200, paged))
+    monkeypatch.setattr(edgar_raw, "submissions_page", lambda name, **k: older)
+    out = run("filing", "--accession", "0000320193-15-000001")
     assert out.exit_code == 0 and "2015-11-01" in out.output

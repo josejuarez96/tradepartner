@@ -178,10 +178,12 @@ def register_argv(path: Path) -> list[str]:
 
 def store_refusal(settings: Settings, live: Settings) -> str | None:
     """None when the page reads the live store with no backup manifest beside it."""
-    page = Path(settings.store.path).resolve()
+    page, refused = book_actions.page_store_path(settings)
+    if page is None or refused is not None:
+        return refused
     try:
         same = os.path.samefile(page, book_actions.live_store_path(live))
-    except (ValueError, OSError):
+    except (ValueError, OSError, RuntimeError):
         same = False
     if not same:
         return "This page is reading a store that is not the live store, so nothing runs."
@@ -193,8 +195,11 @@ def store_refusal(settings: Settings, live: Settings) -> str | None:
 
 
 def log_path(settings: Settings) -> Path:
-    """`<store.path>.lab-run.log`, absolute."""
-    store = Path(settings.store.path).resolve()
+    """`<store.path>.lab-run.log`, absolute. A page store path whose step names an
+    unknown `~user` does not resolve; its last components stay, nothing is created."""
+    store, refused = book_actions.page_store_path(settings)
+    if store is None or refused is not None:  # keep the page's own text
+        return Path(settings.store.path).with_name(f"{Path(settings.store.path).name}{LOG_SUFFIX}")
     return store.with_name(f"{store.name}{LOG_SUFFIX}")
 
 
@@ -283,7 +288,7 @@ def scrubbed_tail(path: Path, settings: Settings, *, max_bytes: int = TAIL_BYTES
 
 def _child_env(settings: Settings) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k.upper() not in _STORE_VARS}
-    env["STORE__PATH"] = str(Path(settings.store.path).resolve())
+    env["STORE__PATH"] = str(book_actions.page_store_path(settings)[0])
     return env
 
 

@@ -334,3 +334,14 @@ def test_the_default_names_are_additive_over_a_store_that_holds_the_eight() -> N
     for name in ("operating_income", "cash", "capex"):
         assert name in result.added
     assert not set(PRE_2826_STATEMENT_FACTS) & set(result.added)
+
+
+def test_delisting_floor_is_hashed_only_off_its_default() -> None:
+    """#3814: the default floor leaves the hash as it was; a changed one moves it."""
+    from datetime import date
+
+    settings = Settings(_env_file=None)
+    base = module.build_fingerprint(settings).hash
+    edgar = settings.edgar.model_copy(update={"delisting_documents_since": date(2018, 1, 1)})
+    moved = module.build_fingerprint(settings.model_copy(update={"edgar": edgar})).hash
+    assert moved != base

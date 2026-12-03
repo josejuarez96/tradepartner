@@ -1,6 +1,6 @@
 # Runbook: scheduling the daily ingest and paper run
 
-Owner-run. This page installs `tradepartner ingest` and `tradepartner paper run` as launchd jobs on the Mac that holds the real store, and covers the owner's operating procedure for a scheduled `paper run`: what each alert means, the kill/resume procedure, and when `abandon` is the right call. Agents never run any of this. The store, `.env` and the jobs all live in the main checkout, which agents do not enter ([teams.md](../ways-of-working/teams.md)). It also shows how to collect the evidence that closes Phase 2 plan T22: five consecutive scheduled `ok` ingest runs ([data-foundation spec](../specs/data-foundation.md), exit criteria).
+Owner-run. This page installs `tradepartner ingest` and `tradepartner paper run` as launchd jobs on the Mac that holds the real store, and covers the owner's operating procedure for a scheduled `paper run`: what each alert means, the kill/resume procedure, and when `abandon` is the right call. Build-team agents never run any of this and never enter the main checkout ([teams.md](../ways-of-working/teams.md)). The one exception is the scheduled desk and researcher agents of the discovery engine (see [The discovery jobs](#the-discovery-jobs)). The store, `.env` and the jobs all live in the main checkout. It also shows how to collect the evidence that closes Phase 2 plan T22: five consecutive scheduled `ok` ingest runs ([data-foundation spec](../specs/data-foundation.md), exit criteria).
 
 The `collect` plist is a placeholder until the event collectors merge (last section).
 
@@ -201,6 +201,28 @@ The same setting is in System Settings: Battery (a laptop) or Energy (a desktop)
 - **A restart needs your login.** After a restart the Mac stops at the login screen (or the FileVault unlock) and no LaunchAgent runs until you log in. Log in after any restart, then check the next morning's `paper status --all`.
 - **If you would rather let the Mac sleep,** you accept that one of the two jobs runs late: pick `sudo pmset repeat wake MTWRFSU 18:28:00` and the paper run does not happen on time, or a wake at 08:00 and the ingest does not. This runbook does not recommend either.
 - **Check the first week's log.** A run that started without network, because Wi-Fi had not reconnected yet, fails its sources and shows it there. If the Mac was restarted, that is the likely cause.
+
+## The discovery jobs
+
+Owner's word on [#3784](https://github.com/josejuarez96/tradepartner/issues/3784), 2026-12-03 ("agree with the plan", covering section 6, question 1): **the scheduled desk and researcher agents run unattended in the production checkout**, headless, with the restricted tool lists in `.claude/agents/` and `scripts/desk_run.sh`, **paper only**. The desk sends paper orders without a typed confirmation (`--send --unattended`); every order still passes the deterministic risk rules in `picks run`, and an agent run that fails or is rate-limited means no list and no orders (ADR 0008 amendment, point 2). No agent reads `.env`, holds a broker key or touches the store directly. Build-team agents still never run these jobs by hand or enter the checkout.
+
+Sample plists (not installed; read the comment at the top of each) are in `scripts/launchd/`. Times are the Mac's local time, which must be US Eastern, and the Mac must be awake and logged in as for the ingest above.
+
+| When (ET) | Plist | Runs | Heartbeat job |
+|---|---|---|---|
+| Daily 19:15 | `com.tradepartner.discovery-nightly` | `tradepartner discovery nightly` | `discovery` |
+| Mon-Fri 19:45 | `com.tradepartner.desk-fast` | `desk_run.sh --book fast --send --unattended` | `desk` |
+| Friday 20:15 | `com.tradepartner.desk-slow` | `desk_run.sh --book slow --send --unattended` | `desk` |
+| Saturday 09:00 | `com.tradepartner.researcher` | `research_run.sh` | none yet |
+| Saturday 10:00 | `com.tradepartner.note` | `tradepartner discovery note` | `note` |
+
+Two of these call things that do not exist yet: `research_run.sh` (engine PR 11) and `discovery note` (engine PR 6). Do not load those two plists until they land. launchd cannot say "trading days", so the desk plists fire on their weekdays and first run `tradepartner discovery trading-day` (the XNYS calendar, US Eastern date): on a market holiday it exits 3, the plist skips the run and sends the `desk` success ping, so a holiday is not a failure. Any other non-zero exit sends `/fail`.
+
+**`discovery nightly`.** After the 18:30 ingest it runs five kinds of step, each isolated: resolve every book's prediction ledger, run recorded screens (skipped until the screens module lands), read each book's kill switch and last reconcile (a break fails the step), and copy the append-only JSONL records (`data/picks/**`, `discovery/**`, `exploration_log.jsonl`) to `backups/records/` beside the store, with a `manifest.json` of sizes and SHA-256. `store backup` copies only the DuckDB file, so this is the only copy of those records. The copy is append-only: a record file that shrank or whose earlier bytes changed is refused and its backup kept. A failing step writes one `run_failed` alert (macOS and email, once per day per step), the other steps still run, the exit code is 1 and the `discovery` heartbeat gets `/fail`. A rerun the same day writes nothing new. To clear a refusal after you have checked a record file by hand, move that file's copy under `backups/records/files/` aside; the next nightly copies the file afresh.
+
+**`discovery status`** prints one line, `discovery OK: ...` (exit 0) or `discovery ATTENTION: ...` (exit 1): the last nightly's day and outcome, each book's switch and reconcile, and how many files the records backup holds. Run it with `paper status --all` each morning.
+
+**Heartbeats.** Set `ALERT_HEARTBEAT_URL_DISCOVERY`, `ALERT_HEARTBEAT_URL_DESK` and `ALERT_HEARTBEAT_URL_NOTE` in `.env` (one check each, as for the ingest; `.env.example` lists them). The desk and note plists call `tradepartner discovery ping <job>` (`--fail` after a failure). A note that never runs is itself alerted, by its check going late.
 
 ## Logs
 
