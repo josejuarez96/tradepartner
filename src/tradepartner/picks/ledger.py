@@ -51,9 +51,6 @@ class LedgerConfig(BaseSettings):
 
     model_config = SettingsConfigDict(env_prefix="LEDGER_", extra="ignore")
 
-    #: used by `picks run` for a pick that states none (`picks predict` demands one)
-    default_horizon_sessions: int = Field(default=5, gt=0)
-    default_comparison: str = "SPY"
     max_horizon_sessions: int = Field(default=60, gt=0)
     #: random same-sector names recorded beside each analyst prediction, and their seed
     control_n: int = Field(default=5, ge=0)
