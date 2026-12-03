@@ -154,7 +154,8 @@ def read_management(
     """One book's management view from its journal rows known by `now` (pure)."""
     since = now - timedelta(days=cfg.look_back_days)
     risks = [r for r in rows if r["row"] == journal_risk.RISK]
-    paths = [r for r in rows if r["row"] == journal_risk.PATH]
+    # only names the book held: not random controls, skeptic cuts or unpicked candidates
+    paths = [r for r in rows if r["row"] == journal_risk.PATH and r.get("traded") is True]
     counts: dict[str, list[int]] = {}
     for r in rows:
         if r["row"] != journal.INTERVENTION:

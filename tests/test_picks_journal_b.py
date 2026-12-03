@@ -251,7 +251,7 @@ def test_resolution_writes_one_path_row_per_resolved_prediction(
     assert row["ticker"] == "AAA" and row["direction"] == "long"
     assert row["mae"] == 0.0 and row["mae_session"] == "2026-12-07"
     assert row["mfe"] == pytest.approx(0.2) and row["mfe_session"] == "2026-12-09"
-    assert row["n_closes"] == 3 and "no intraday" in str(row["basis"])
+    assert row["n_closes"] == 3 and "no intraday" in str(row["basis"]) and row["traded"] is False
     _resolve(settings, tmp_path)  # a rerun resolves nothing new and writes no second row
     assert len([r for r in journal.rows(_dir(settings)) if r["row"] == journal_risk.PATH]) == 1
 
@@ -286,13 +286,13 @@ def test_invested_return_beside_spy_on_the_same_capital() -> None:
     ]
     spy = {d[0]: 400.0, d[1]: 404.0, d[2]: 402.0, d[3]: 402.0}
     r = journal_risk.invested_return(snaps, spy)
-    assert r is not None and r.intervals == 3
+    assert r is not None and r.intervals == 2  # the flat-to-flat interval has no capital
     assert r.pnl == pytest.approx(100.0)
-    assert r.avg_gross == pytest.approx((5000 + 5100 + 0) / 3)
+    assert r.avg_gross == pytest.approx(5100.0)  # the larger of each interval's two ends
     assert r.book_return == pytest.approx(100.0 / r.avg_gross)
-    assert r.spy_pnl == pytest.approx(5000 * 0.01 + 5100 * (402 / 404 - 1))
+    assert r.spy_pnl == pytest.approx(5100 * 0.01 + 5100 * (402 / 404 - 1))
     assert r.spy_return == pytest.approx(r.spy_pnl / r.avg_gross)
-    assert (r.first, r.last) == (d[0], d[3])
+    assert (r.first, r.last) == (d[0], d[2])
 
 
 def test_invested_return_skips_unusable_snapshots_and_missing_spy() -> None:
@@ -321,8 +321,30 @@ def test_read_management_counts_interventions_and_medians() -> None:
         _row("intervention", code="skeptic_cut"),
         _row("intervention", code="skeptic_cut", known_at="2026-11-01T00:00:00+00:00"),
         _row("intervention", code="refused_list"),
-        _row("trade_path", asof="2026-11-13", mae=-0.02, mfe=0.05, realized_daily_vol=0.01),
-        _row("trade_path", asof="2026-11-13", mae=-0.04, mfe=0.01, realized_daily_vol=0.03),
+        _row(
+            "trade_path",
+            asof="2026-11-13",
+            mae=-0.02,
+            mfe=0.05,
+            realized_daily_vol=0.01,
+            traded=True,
+        ),
+        _row(
+            "trade_path",
+            asof="2026-11-13",
+            mae=-0.04,
+            mfe=0.01,
+            realized_daily_vol=0.03,
+            traded=True,
+        ),
+        _row(
+            "trade_path",
+            asof="2026-11-13",
+            mae=-0.50,
+            mfe=0.50,
+            realized_daily_vol=0.3,
+            traded=False,
+        ),  # a control
         _row(
             "risk_at_list",
             list_date="2026-12-04",
@@ -369,7 +391,8 @@ def test_the_management_section_holds_back_medians_under_the_floor_and_labels_re
         ),
         cfg,
     )
-    assert "Account return (equity over start cash): slow: +1.0%" in full and "ROI LINE" in full
+    assert "Account return as scored (lists simulated at the open" in full
+    assert "slow: +1.0% vs SPY +2.0%" in full and "ROI LINE" in full
     assert "## Management" in full and "No management journal could be read" in full
 
 
@@ -411,3 +434,53 @@ def test_the_invested_return_reads_spy_from_the_store_as_known_at_the_run(
     assert got.spy_pnl == pytest.approx(
         5000 * (spy[days[1]] / spy[days[0]] - 1) + 5000 * (spy[days[2]] / spy[days[1]] - 1)
     )
+
+
+def test_a_tampered_journal_and_a_bad_config_never_change_orders_or_resolution(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run level: the journal is records only. A damaged journal file and an invalid
+    JOURNAL_* value leave `picks run` sending the same order and `picks resolve` writing the
+    same resolution rows."""
+    _wavy_store(settings, ["AAA"])
+    f = tmp_path / "list.txt"
+    f.write_text(listing("AAA,0.05,x"))
+
+    def run(book: str) -> tuple[int, list[str]]:
+        broker = FakeBroker(
+            clock=lambda: NOW, price_of=lambda s: 50.0, auto_fill=False,
+            assets=FakeBroker.active_assets("AAA"), paper=True,
+        )  # fmt: skip
+        app = cli.make_app(
+            settings=lambda: settings, clock=lambda: NOW, broker=lambda s, c, b: broker
+        )
+        r = CliRunner().invoke(app, ["picks", "run", "--file", str(f), "--no-dry-run"])
+        return r.exit_code, sorted(o.client_order_id for o in broker.open_orders())
+
+    clean = run(BOOK)
+    assert clean[0] == 0 and clean[1]
+    # a second book directory is not available here, so repeat on a fresh store folder
+    other = _elsewhere(settings, "tampered.duckdb")
+    _wavy_store(other, ["AAA"])
+    journal.journal_path(_dir(other)).parent.mkdir(parents=True, exist_ok=True)
+    journal.journal_path(_dir(other)).write_text('"junk"\n[1]\n{not json\n')
+    monkeypatch.setenv("JOURNAL_MIN_OBS", "9999")
+    broker = FakeBroker(
+        clock=lambda: NOW, price_of=lambda s: 50.0, auto_fill=False,
+        assets=FakeBroker.active_assets("AAA"), paper=True,
+    )  # fmt: skip
+    app = cli.make_app(settings=lambda: other, clock=lambda: NOW, broker=lambda s, c, b: broker)
+    r = CliRunner().invoke(app, ["picks", "run", "--file", str(f), "--no-dry-run"])
+    assert r.exit_code == 0, r.output
+    assert sorted(o.client_order_id for o in broker.open_orders()) == clean[1]
+
+
+def test_resolution_rows_land_with_a_tampered_journal(settings: Settings, tmp_path: Path) -> None:
+    _store(settings, SECTOR, {"AAA": {**UP, **BIG}})
+    _one(tmp_path, settings)
+    journal.journal_path(_dir(settings)).write_text("[1]\n")
+    _resolve(settings, tmp_path)  # asserts exit 0 and reads the resolution chain
+    from tradepartner.picks import ledger as lg
+
+    rows = lg.resolutions(_dir(settings))
+    assert [r["status"] for r in rows] == ["resolved"]

@@ -370,7 +370,11 @@ def render(d: NoteData, cfg: NoteConfig) -> str:
     ]
     if d.books:
         for b in d.books:
-            out += [f"- Account return (equity over start cash): {b.sentence}"]
+            label = (
+                "Account return as scored (lists simulated at the open, after costs, "
+                "equity over start cash)"
+            )
+            out += [f"- {label}: {b.sentence}"]
             if b.invested:
                 out.append(f"  - {b.invested}")
             out += [f"  - {b.detail}", f"  - Switch: {b.switch}"]
@@ -477,7 +481,8 @@ def management_lines(d: NoteData, cfg: NoteConfig) -> list[str]:
             out.append(
                 f"- Risk at the {r.list_date} list ({r.n_names} names, {r.basis}): the biggest "
                 f"weight is {_tok(r.top_weight[0])} at {r.top_weight[1]:.1%} of gross; the biggest "
-                f"risk is {_tok(r.top_risk[0])} at {r.top_risk[1]:.1%} of book variance. "
+                f"risk is {_tok(r.top_risk[0])} at {r.top_risk[1]:.1%} of book variance "
+                f"(absolute contribution). "
                 f"Effective names by weight {r.eff_names_weight:.1f}, by risk "
                 f"{r.eff_names_risk:.1f}."
             )
@@ -513,7 +518,8 @@ def invested_line(r: InvestedReturn) -> str:
         f"Return on invested capital, {r.first} to {r.last} ({r.intervals} snapshot intervals, "
         f"average gross ${r.avg_gross:,.0f}): book {r.book_return:+.2%} (P&L ${r.pnl:+,.0f}), "
         f"SPY on the same capital {r.spy_return:+.2%} (${r.spy_pnl:+,.0f}), difference "
-        f"{r.book_return - r.spy_return:+.2%}. Price return, from the journal's own snapshots; "
+        f"{r.book_return - r.spy_return:+.2%}. Price return, from the book's own fills "
+        "in the journal's snapshots; "
         "a short window is a gauge, not evidence."
     )
 

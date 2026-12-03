@@ -295,9 +295,12 @@ def invested_return(
 
     Consecutive usable snapshots (equity and every mark known) form intervals; an interval
     needs a SPY close on both sessions. Over each: the book's P&L is the change in equity,
-    and SPY's P&L is the interval's opening gross dollars times SPY's price return, so SPY
-    is held on the same capital the book had at risk. The returns divide the summed P&L by
-    the mean opening gross dollars. None with no usable interval."""
+    and SPY's P&L is the interval's capital times SPY's price return, so SPY is held on the
+    same capital the book had at risk. The capital of an interval is the larger of its
+    opening and closing gross dollars (a name bought from flat during the interval has
+    P&L, so it needs capital, and so does the SPY it is compared with); an interval with no
+    capital at either end is skipped. The returns divide the summed P&L by the mean capital.
+    None with no usable interval."""
     usable: list[tuple[date, float, float]] = []
     for s in sorted(snapshots, key=lambda r: str(r["session"])):
         eq = s.get("equity")
@@ -316,13 +319,14 @@ def invested_return(
     pnl = spy = gross_sum = 0.0
     n = 0
     first = last = None
-    for (a, ea, ga), (b, eb, _gb) in pairwise(usable):
+    for (a, ea, ga), (b, eb, gb) in pairwise(usable):
         ca, cb = spy_closes.get(a), spy_closes.get(b)
-        if ca is None or cb is None or ca <= 0:
+        cap = max(ga, gb)
+        if ca is None or cb is None or ca <= 0 or cap <= 0:
             continue
         pnl += eb - ea
-        spy += ga * (cb / ca - 1.0)
-        gross_sum += ga
+        spy += cap * (cb / ca - 1.0)
+        gross_sum += cap
         n += 1
         first, last = first or a, b
     if n == 0 or first is None or last is None or gross_sum <= 0:

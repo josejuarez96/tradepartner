@@ -462,6 +462,7 @@ def _note_paths(
                     "prediction_id": p.id,
                     "ticker": p.ticker,
                     "source": p.source,
+                    "traded": p.traded,
                     "direction": p.direction,
                     "asof": p.asof.isoformat(),
                     "entry_session": days[0].isoformat(),

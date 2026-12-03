@@ -5,7 +5,7 @@ Week ending 2026-12-04; everything below is as known at 2026-12-04 22:00 UTC.
 How to read the numbers: excess is how much a pick beat what it was compared with (positive is good). n counts rows; n_independent counts rows that do not share days or names, which is the honest sample size. An interval that includes zero means no real difference can be seen. 30 rows is a display floor, not evidence: it only decides when a number is printed, and a number above it still has to clear its interval to mean anything.
 
 ## Books against SPY
-- Account return (equity over start cash): slow: +1.2% vs SPY +0.8% since 2026-11-02, 5 lists, beats 61 of 100 random lists
+- Account return as scored (lists simulated at the open, after costs, equity over start cash): slow: +1.2% vs SPY +0.8% since 2026-11-02, 5 lists, beats 61 of 100 random lists
   - Return on invested capital, 2026-11-02 to 2026-12-04 (22 snapshot intervals, average gross $9,000): book +1.50% (P&L $+135), SPY on the same capital +0.90% ($+81), difference +0.60%. Price return, from the journal's own snapshots; a short window is a gauge, not evidence.
   - drawdown 3.1% against SPY 2.0%
   - Switch: switch open, reconcile ok 2026-12-04T21:00:00+00:00
@@ -20,7 +20,7 @@ How to read the numbers: excess is how much a pick beat what it was compared wit
 ## Management
 - How positions were managed, beside what was predicted. Daily bars only: the worst and best close say nothing about the order of moves inside a session.
 ### Book slow
-- Risk at the 2026-12-04 list (20 names, sample correlations): the biggest weight is AAA at 5.0% of gross; the biggest risk is BBB at 12.0% of book variance. Effective names by weight 20.0, by risk 14.5.
+- Risk at the 2026-12-04 list (20 names, sample correlations): the biggest weight is AAA at 5.0% of gross; the biggest risk is BBB at 12.0% of book variance (absolute contribution). Effective names by weight 20.0, by risk 14.5.
 - Trade path of 34 resolved predictions (9 entry dates): median worst close -3.1%, median best close +4.2%, median realized daily volatility 1.8%.
 - Interventions by reason (this week / to date): aged_out 2/5, skeptic_cut 4/31.
 
