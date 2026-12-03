@@ -774,12 +774,14 @@ def run_question(
         d = d.filter(pl.col("ev") | pl.col("si").is_in(days.to_list()))
 
     width = max(
-        19,  # median dollar volume always reads 20 bars
-        *(
-            int(c.params["n"]) - (c.name in {"price_vs_sma", "new_extreme"})
-            for c in q.event
-            if "n" in c.params and c.name != "spy_vs_sma"
-        ),
+        [
+            19,  # median dollar volume always reads 20 bars
+            *(
+                int(c.params["n"]) - (c.name in {"price_vs_sma", "new_extreme"})
+                for c in q.event
+                if "n" in c.params and c.name != "spy_vs_sma"
+            ),
+        ]
     )
     late = pl.Series(
         "late",

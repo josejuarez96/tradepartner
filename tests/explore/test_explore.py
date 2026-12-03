@@ -169,6 +169,11 @@ def test_other_conditions_fire(store: duckdb.DuckDBPyConnection) -> None:
     assert _run(store, _q(ret)).rows[0].events == 1  # A's jump at 54
 
 
+def test_a_standalone_spy_condition_runs(store: duckdb.DuckDBPyConnection) -> None:
+    spy_up = '[[event]]\ncondition = "spy_vs_sma"\nn = 5\nside = "above"\n'
+    assert _run(store, _q(spy_up)).rows[0].events > 0
+
+
 def test_outcome_kinds(store: duckdb.DuckDBPyConnection) -> None:
     ex = _run(store, _q(BELOW, ALL_OTHER, extra=""))  # forward_return
     spy = _run(store, _q(BELOW, ALL_OTHER).replace("[outcome]", "[outcome]\nkind = 'excess_spy'"))
