@@ -150,6 +150,8 @@ QUANT_PREFIXES = (
     "src/tradepartner/corpus/",
     # the research package: event studies, gates and the labeling job (#3319)
     "src/tradepartner/research/",
+    # the exploratory event command reads the as-of readers and the holdout line (#3768)
+    "src/tradepartner/explore/",
     # store repairs and retractions rewrite stored facts (#3319)
     "src/tradepartner/repair",
     "src/tradepartner/retract.py",
@@ -231,6 +233,8 @@ NO_REVIEW_PATHS = (
     "src/tradepartner/adapters/__init__.py",
     "src/tradepartner/dashboard/__init__.py",
     "src/tradepartner/dashboard/backtest_page.py",
+    "src/tradepartner/dashboard/desk_data.py",
+    "src/tradepartner/dashboard/desk_page.py",
     "src/tradepartner/dashboard/header.py",
     "src/tradepartner/dashboard/health_page.py",
     "src/tradepartner/dashboard/home_page.py",

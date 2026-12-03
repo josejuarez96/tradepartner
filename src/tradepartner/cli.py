@@ -515,6 +515,7 @@ from tradepartner.cli_record import _configured_secrets, scrub_text
 from tradepartner.close_gap import close_gaps
 from tradepartner.config import Cadence, Settings, clean_message, get_settings
 from tradepartner.corpus import departure_fetch
+from tradepartner.dashboard import desk_data as picks_desk
 from tradepartner.diskfloor import ingest_floor_refusal, low_disk_warning
 from tradepartner.execution import (
     book_stats,
@@ -544,6 +545,8 @@ from tradepartner.execution.reconcile import BREAKS as RECONCILE_BREAKS
 from tradepartner.execution.reconcile import FILLS_LAGGING as RECONCILE_FILLS_LAGGING
 from tradepartner.execution.reconcile import OK as RECONCILE_OK
 from tradepartner.execution.wrapper import CRASH_EXIT_CODE, WRITE_FAILED_EXIT_CODE
+from tradepartner.explore import runner as explore_runner
+from tradepartner.explore import spec as explore_spec
 from tradepartner.health import (
     COVERAGE_REFERENCE_NAMES,
     FIGI_TYPES_DISAGREEMENTS,
@@ -5906,6 +5909,37 @@ def make_app(
         _echo_scrubbed(f"  counts {result.counts_path}", s)
         typer.echo("  " + ", ".join(f"{k} {v}" for k, v in counts.items()))
 
+    explore_app = typer.Typer(
+        no_args_is_help=True, help="Exploratory event questions (reads only, registers nothing)."
+    )
+    app.add_typer(explore_app, name="explore")
+
+    @explore_app.command("run")
+    def explore_run(
+        file: Annotated[Path, typer.Argument(help="a TOML question file")],
+        cost_bp: Annotated[
+            float | None, typer.Option("--cost-bp", help="round-trip cost in bp, off by default")
+        ] = None,
+    ) -> None:
+        """Answer a question file from the as-of readers; never writes to the store."""
+        s = settings()
+        if (missing := _store_missing(s)) is not None:
+            raise missing
+        try:
+            report = explore_runner.run_file(file, s, clock(), cost_bp)
+        except (explore_spec.QuestionError, OSError) as exc:
+            raise _fail(_scrubbed(f"explore: {exc}", s), 1) from None
+        except StoreLockedError as exc:
+            raise _fail(_scrubbed(f"store busy: {exc}", s), 1) from None
+        except schema.SchemaVersionError as exc:
+            raise _fail(_scrubbed(str(exc), s), 1) from None
+        _echo_scrubbed(report, s)
+
+    @explore_app.command("log")
+    def explore_log() -> None:
+        """Print the exploration log with its count."""
+        _echo_scrubbed(explore_runner.format_log(settings()), settings())
+
     research_app = typer.Typer(
         no_args_is_help=True, help="Research labeling under ADR 0013 (run by the owner)."
     )
@@ -7575,6 +7609,21 @@ def make_app(
             picks_commands.report_picks(settings=settings, clock=clock, out=typer.echo, book=book)
         except PicksRefused as err:
             raise picks_refusal(err) from None
+
+    @picks_app.command("summary")
+    def picks_summary(
+        book: Annotated[
+            list[str] | None, typer.Option("--book", help="a book id; default every book")
+        ] = None,
+    ) -> None:
+        """Print each book's headline line and numbers, as the Desk page shows them."""
+        s = settings()
+        views: list[picks_desk.BookView] = []
+        if Path(s.store.path).exists():
+            with open_read_only(s) as conn:
+                views = picks_desk.build_desk(conn, s, clock(), book)
+        for line in picks_desk.summary_lines(views):
+            typer.echo(line)
 
     @picks_app.command("pack")
     def picks_pack(
