@@ -50,7 +50,7 @@ def _safe_scrub(text: str, settings: Settings) -> str:
 
 
 def _slot_path(settings: Settings) -> Path:
-    return Path(f"{settings.store.path}.lab-run.json")
+    return Path(f"{Path(settings.store.path).expanduser()}.lab-run.json")
 
 
 def register_refusal(file: LabFile) -> str | None:

@@ -1,0 +1,340 @@
+"""`tradepartner discovery nightly|status|ping` (#3784 section 3, engine PR 5).
+
+`nightly` runs after the 18:30 ET ingest as a list of isolated steps: resolve each pick
+book's prediction ledger (#3777), run recorded screens (skipped until #3804's module is on
+main), read each book's guard and last reconcile, and copy the append-only JSONL records to
+the backup folder (`records_backup.py`). A step that raises is caught, its failure is
+alerted through `execution/alerts.py` (kind `run_failed`, no run, one alert per day and
+step) and the remaining steps still run. The off-Mac heartbeat `discovery` is pinged ok only
+when every step passed. A rerun on the same day writes no new record, backup file or alert.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime
+from functools import partial
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from tradepartner import heartbeat
+from tradepartner.calendar import is_session
+from tradepartner.cli_record import _configured_secrets, scrub_text
+from tradepartner.config import Settings
+from tradepartner.discovery import records_backup
+from tradepartner.execution.alerts import Alerter
+from tradepartner.picks import guard, journal_cmd, reconcile
+from tradepartner.picks import ledger_cmd as picks_ledger
+from tradepartner.picks.commands import picks_dir
+from tradepartner.picks.rules import PicksConfig
+from tradepartner.store.db import open_for_write
+
+NEW_YORK = ZoneInfo("America/New_York")
+STATE_NAME = "discovery_nightly.json"
+SCREENS_MODULE = "tradepartner.discovery.screens"
+
+
+class DiscoveryConfig(BaseSettings):
+    """Where the nightly job keeps its copy; from `DISCOVERY_*` env vars."""
+
+    model_config = SettingsConfigDict(env_prefix="DISCOVERY_", extra="ignore")
+
+    #: relative to the store's folder (or absolute)
+    backup_dir: str = "backups/records"
+    #: the record folders and files copied, relative to the store's folder
+    discovery_dir: str = "discovery"
+    explore_log: str = "exploration_log.jsonl"
+    #: a nightly older than this many days makes `status` say ATTENTION
+    max_nightly_age_days: int = Field(default=3, ge=1)
+
+
+@dataclass(frozen=True)
+class StepResult:
+    """One step's outcome: `detail` is a short line, the failure text when not ok."""
+
+    name: str
+    ok: bool
+    detail: str
+
+
+Step = tuple[str, Callable[[], str]]
+
+
+def store_folder(s: Settings) -> Path:
+    """The folder that holds the store and, beside it, every record."""
+    return Path(s.store.path).parent
+
+
+def _session_date(now: datetime) -> date:
+    return now.astimezone(NEW_YORK).date()
+
+
+def _alert_token(name: str) -> str:
+    return "discovery" + "".join(c for c in name if c.isalnum())
+
+
+def alert_failure(s: Settings, clock: Callable[[], datetime], step: str, message: str) -> bool:
+    """Journal and deliver one `run_failed` alert for the step (deduplicated per day and
+    step by `Alerter`). Returns False when even that failed (store busy): the heartbeat
+    `/fail` and the exit code are then the signal."""
+    try:
+        with open_for_write(s) as conn:
+            Alerter(s, conn, clock).write(
+                "run_failed",
+                None,
+                _session_date(clock()),
+                f"discovery nightly step {step} failed: {message}",
+                book_id=_alert_token(step),
+            )
+    except Exception:  # an alert that cannot be written must not stop the other steps
+        return False
+    return True
+
+
+def run_steps(
+    steps: Sequence[Step],
+    *,
+    on_failure: Callable[[str, str], None],
+    out: Callable[[str], None],
+) -> list[StepResult]:
+    """Run every step; one raising never stops the rest."""
+    results: list[StepResult] = []
+    for name, fn in steps:
+        try:
+            detail = fn()
+            results.append(StepResult(name, True, detail))
+            out(f"ok   {name}: {detail}")
+        except Exception as exc:
+            text = str(exc) or type(exc).__name__
+            results.append(StepResult(name, False, text))
+            out(f"FAIL {name}: {text}")
+            on_failure(name, text)
+    return results
+
+
+def _resolve_step(s: Settings, clock: Callable[[], datetime], book: str) -> str:
+    lines: list[str] = []
+    picks_ledger.resolve_book(settings=lambda: s, clock=clock, out=lines.append, book=book)
+    return lines[-1] if lines else "nothing to resolve"
+
+
+def _screens_step() -> str:
+    # TODO(#3804): call the screens module's nightly entry once it is on main.
+    if importlib.util.find_spec(SCREENS_MODULE) is None:
+        return "skipped: discovery.screens is not on main yet (#3804)"
+    return "skipped: no nightly entry wired yet (TODO #3804)"
+
+
+def _guard_step(s: Settings, book: str) -> str:
+    """The book's switch and reconcile line; raises on a reconcile break or a torn fills
+    store (the latter needs a hand: it stops attribution's fills, so the nightly alerts)."""
+    torn = reconcile.fills_file_problem(picks_dir(s, PicksConfig().select(book)), book)
+    try:
+        line = _guard_line(s, book)
+    except RuntimeError as exc:
+        raise RuntimeError(f"{exc}; {book}: {torn}" if torn else str(exc)) from None
+    if torn:
+        raise RuntimeError(f"{line}; {book}: {torn}")
+    return line
+
+
+def _guard_line(s: Settings, book: str) -> str:
+    cfg = PicksConfig().select(book)
+    directory = picks_dir(s, cfg)
+    state = guard.derive(guard.rows(directory, book), guard.GuardConfig())
+    last = reconcile.last_result(directory, book)
+    switch = guard.explain(state) if state.engaged else "switch open"
+    capped = guard.capped_symbols(guard.rows(directory, book))
+    note = (
+        f"ATTENTION liquidation skipped for {', '.join(capped)} (attempt cap; check by hand); "
+        if capped
+        else ""
+    )
+    if last is None:
+        if capped:
+            raise RuntimeError(f"{book}: {note}{switch}, reconcile never")
+        return f"{book}: {switch}, reconcile never"
+    if not last["ok"]:
+        raw = last["breaks"]
+        n = len(raw) if isinstance(raw, list) else 0
+        raise RuntimeError(f"{book}: {note}last reconcile {last['at']} has {n} break(s); {switch}")
+    if capped:
+        raise RuntimeError(f"{book}: {note}{switch}, reconcile ok {last['at']}")
+    return f"{book}: {switch}, reconcile ok {last['at']}"
+
+
+def record_sources(s: Settings, dcfg: DiscoveryConfig) -> list[str]:
+    """What the backup copies, relative to the store folder: every book's records folder,
+    the discovery folder and the exploration log."""
+    sources: list[str] = []
+    for name in PicksConfig().books:
+        data_dir = PicksConfig().select(name).data_dir
+        if Path(data_dir).is_absolute():
+            raise RuntimeError(f"book {name}: an absolute data_dir cannot be backed up")
+        sources.append(data_dir)
+    sources += [dcfg.discovery_dir, dcfg.explore_log]
+    return list(dict.fromkeys(sources))
+
+
+def backup_dir(s: Settings, dcfg: DiscoveryConfig) -> Path:
+    """The backup folder (absolute as given, else beside the store)."""
+    p = Path(dcfg.backup_dir)
+    return p if p.is_absolute() else store_folder(s) / p
+
+
+def _backup_step(s: Settings, clock: Callable[[], datetime], dcfg: DiscoveryConfig) -> str:
+    result = records_backup.backup_records(
+        store_folder(s), record_sources(s, dcfg), backup_dir(s, dcfg), now=clock()
+    )
+    if not result.ok:
+        raise RuntimeError("; ".join(result.refused))
+    return f"{result.files} file(s) held, {len(result.copied)} copied now"
+
+
+def default_steps(
+    s: Settings, clock: Callable[[], datetime], dcfg: DiscoveryConfig | None = None
+) -> list[Step]:
+    """The nightly steps, in order."""
+    dcfg = dcfg or DiscoveryConfig()
+    books = list(PicksConfig().books)
+    steps: list[Step] = [(f"resolve {b}", partial(_resolve_step, s, clock, b)) for b in books]
+    steps.append(("screens", _screens_step))
+    steps += [(f"guard {b}", partial(_guard_step, s, b)) for b in books]
+    steps += [(f"journal {b}", partial(journal_cmd.snapshot_step, s, clock, b)) for b in books]
+    steps.append(("backup records", lambda: _backup_step(s, clock, dcfg)))
+    return steps
+
+
+def _write_state(s: Settings, session: date, failed: list[str]) -> None:
+    """The last nightly's outcome by day, rewritten only when it changes."""
+    path = store_folder(s) / "data" / STATE_NAME
+    body = {"session": session.isoformat(), "failed": failed}
+    if path.is_file():
+        try:
+            if json.loads(path.read_text(encoding="utf-8")) == body:
+                return
+        except ValueError:
+            pass  # corrupt: rewritten below (the caller has alerted)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(body) + "\n", encoding="utf-8")
+
+
+def nightly(
+    s: Settings,
+    clock: Callable[[], datetime],
+    out: Callable[[str], None],
+    *,
+    steps: Sequence[Step] | None = None,
+) -> list[StepResult]:
+    """Run the nightly steps, alert each failure, ping the heartbeat, record the outcome."""
+    secrets = _configured_secrets(s)
+
+    def safe_out(line: str) -> None:
+        out(scrub_text(line, secrets=secrets)[0])
+
+    chosen = steps if steps is not None else default_steps(s, clock)
+
+    def on_failure(name: str, text: str) -> None:
+        if not alert_failure(s, clock, name, text):
+            safe_out(f"alert for {name} could not be written; the heartbeat /fail is the signal")
+
+    results = run_steps(chosen, on_failure=on_failure, out=safe_out)
+    state_path = store_folder(s) / "data" / STATE_NAME
+    try:
+        if state_path.is_file():
+            json.loads(state_path.read_text(encoding="utf-8"))
+    except ValueError:
+        on_failure("state file", "the last-nightly state file is unreadable; it is rewritten")
+    failed = [r.name for r in results if not r.ok]
+    try:
+        _write_state(s, _session_date(clock()), failed)
+    except OSError as exc:
+        text = f"could not record the outcome: {type(exc).__name__}"
+        results.append(StepResult("record outcome", False, text))
+        failed.append("record outcome")
+        safe_out(f"FAIL record outcome: {text}")
+        on_failure("record outcome", text)
+    heartbeat.ping(s, "discovery", ok=not failed)
+    return results
+
+
+def status_line(s: Settings, clock: Callable[[], datetime]) -> tuple[bool, str]:
+    """One health line and whether it is healthy (reads only)."""
+    dcfg = DiscoveryConfig()
+    parts: list[str] = []
+    healthy = True
+    state_path = store_folder(s) / "data" / STATE_NAME
+    today = _session_date(clock())
+    if not state_path.is_file():
+        healthy = False
+        parts.append("nightly never ran")
+    else:
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            age = (today - date.fromisoformat(state["session"])).days
+            failed_steps = list(state["failed"])
+        except (ValueError, KeyError, TypeError):
+            state, age, failed_steps = None, 0, []
+            healthy = False
+            parts.append("nightly state file unreadable")
+        if state is None:
+            pass
+        elif failed_steps:
+            healthy = False
+            parts.append(f"nightly {state['session']} FAILED ({', '.join(failed_steps)})")
+        elif age > dcfg.max_nightly_age_days:
+            healthy = False
+            parts.append(f"nightly {state['session']} is {age} days old")
+        else:
+            parts.append(f"nightly {state['session']} ok")
+    for book in PicksConfig().books:
+        try:
+            parts.append(_guard_step(s, book))
+        except Exception as exc:  # a broken chain or a reconcile break is a finding, not a crash
+            healthy = False
+            parts.append(f"{book}: {exc}")
+    try:
+        held = len(records_backup.read_manifest(backup_dir(s, dcfg)))
+    except (OSError, ValueError, AttributeError, TypeError):
+        healthy = False
+        parts.append("records backup manifest cannot be read")
+    else:
+        if held == 0:
+            healthy = False
+        parts.append(f"records backup {held} file(s)")
+    return healthy, f"discovery {'OK' if healthy else 'ATTENTION'}: " + " | ".join(parts)
+
+
+def is_trading_day(clock: Callable[[], datetime]) -> bool:
+    """Whether today (US Eastern) is an XNYS session, by the trading calendar."""
+    return is_session(_session_date(clock()))
+
+
+JOBS: tuple[heartbeat.Job, ...] = ("discovery", "desk", "note")
+
+
+def ping(s: Settings, job: str, *, ok: bool) -> bool:
+    """Ping the named job's heartbeat (for the desk and note launchd jobs)."""
+    for known in JOBS:
+        if job == known:
+            return heartbeat.ping(s, known, ok=ok)
+    raise ValueError(f"unknown heartbeat job {job!r}")
+
+
+__all__ = [
+    "JOBS",
+    "DiscoveryConfig",
+    "StepResult",
+    "alert_failure",
+    "default_steps",
+    "nightly",
+    "ping",
+    "run_steps",
+    "status_line",
+]

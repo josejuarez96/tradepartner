@@ -208,6 +208,13 @@ def _runs_without(name: str) -> list[dict[str, Any]]:
         [],
         _runs_without("checks"),
         _runs_without("pytest-shard (7)"),
+        # a PR run that tested only the files its diff maps to (#3795): ten targeted shards
+        # are not the full suite, so main must run it
+        [
+            _run("checks-fast"),
+            *(_run(f"pytest-targeted ({i})") for i in range(SHARDS)),
+            _run("checks"),
+        ],
         # a docs-only run: shards skipped, checks green; the tree was never tested
         [
             _run("checks-fast"),
@@ -234,6 +241,7 @@ def _runs_without(name: str) -> list[dict[str, Any]]:
         "none",
         "no-checks",
         "missing-shard",
+        "targeted-shards",
         "docs-only",
         "skipped-shard",
         "failed-shard",
