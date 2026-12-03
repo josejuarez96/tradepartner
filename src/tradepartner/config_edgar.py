@@ -244,6 +244,12 @@ class EdgarConfig(BaseModel):
     # the three may be empty, nor any fact's fallback list (#1037): an empty one
     # would silently read no statement facts at all.
     statement_facts_enabled: bool = True
+    # #3550: when a filing rule (the per-document share or the cross-day pair rule)
+    # fires, fence the CIKs of this run's failed filings (their stored rows stay as
+    # stored, nothing new is written for them) and commit every other CIK, instead
+    # of failing the whole night. An outage rule (filename fetches, FSN) still fails
+    # the run. False restores the refusal: any rule fails the run.
+    fence_failed_filings: bool = True
     statement_tags: dict[str, Annotated[list[str], Field(min_length=1)]] = Field(
         default_factory=lambda: {name: list(tags) for name, tags in _STATEMENT_TAGS.items()},
         min_length=1,
