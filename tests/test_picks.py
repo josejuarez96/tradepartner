@@ -11,7 +11,7 @@ import pytest
 from tradepartner.adapters.broker import Asset, OrderRequest, Side
 from tradepartner.adapters.fake_broker import FakeBroker
 from tradepartner.config import RiskConfig, Settings
-from tradepartner.picks import record
+from tradepartner.picks import reconcile, record
 from tradepartner.picks.commands import send_orders
 from tradepartner.picks.rules import (
     Facts,
@@ -1108,7 +1108,8 @@ def test_a_book_refuses_an_account_holding_what_it_did_not_open(
     res = CliRunner().invoke(
         _app(settings, broker, []), ["picks", "run", "--file", str(f), "--book", "fast"]
     )
-    assert res.exit_code == 1 and "ZZZ: held but not opened by the pick book" in res.output
+    # the guard's reconciliation now stops it first, on the same fact
+    assert res.exit_code == 1 and "unknown_position ZZZ" in res.output
 
 
 def test_an_unknown_book_is_refused(settings: Settings, tmp_path: Path) -> None:
@@ -1427,8 +1428,10 @@ def test_a_split_before_the_open_refuses_the_list(settings: Settings, tmp_path: 
         )
     # the broker may or may not have applied the split yet: a held quantity cannot be trusted
     broker = _paper_broker(price_of=lambda s: 25.0, auto_fill=True)
-    broker.submit(OrderRequest("seed", "AAA", Side.BUY, quantity=200.0))
+    seed = OrderRequest("seed", "AAA", Side.BUY, quantity=200.0)
+    broker.submit(seed)
     record.note_opened(tmp_path / "data" / "picks", "daily", "AAA", NOW)
+    reconcile.note_sent(tmp_path / "data" / "picks", "slow", seed, NOW)
     f = tmp_path / "list.txt"
     f.write_text(listing("AAA,0.05,x"))
     res = CliRunner().invoke(_run_app(settings, broker), ["picks", "run", "--file", str(f)])
@@ -1564,8 +1567,10 @@ def test_a_pending_split_refuses_a_fast_list_too(settings: Settings, tmp_path: P
             [known, known],
         )
     broker = _paper_broker(price_of=lambda s: 25.0, auto_fill=True)
-    broker.submit(OrderRequest("seed", "AAA", Side.BUY, quantity=200.0))
+    seed = OrderRequest("seed", "AAA", Side.BUY, quantity=200.0)
+    broker.submit(seed)
     record.note_opened(tmp_path / "data" / "picks" / "fast", "main", "AAA", NOW)
+    reconcile.note_sent(tmp_path / "data" / "picks" / "fast", "fast", seed, NOW)
     f = tmp_path / "list.txt"
     f.write_text(listing("AAA,0.05,x"))
     res = CliRunner().invoke(

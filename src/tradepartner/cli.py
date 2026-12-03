@@ -515,6 +515,7 @@ from tradepartner.cli_record import _configured_secrets, scrub_text
 from tradepartner.close_gap import close_gaps
 from tradepartner.config import Cadence, Settings, clean_message, get_settings
 from tradepartner.corpus import departure_fetch
+from tradepartner.dashboard import desk_data as picks_desk
 from tradepartner.diskfloor import ingest_floor_refusal, low_disk_warning
 from tradepartner.execution import (
     book_stats,
@@ -578,6 +579,7 @@ from tradepartner.ingest import (
 )
 from tradepartner.netwait import wait_for_hosts
 from tradepartner.picks import commands as picks_commands
+from tradepartner.picks import guard_cmd as picks_guard_cmd
 from tradepartner.picks import ledger_cmd as picks_ledger
 from tradepartner.picks import pack_cmd as picks_pack_module
 from tradepartner.picks.rules import Refused as PicksRefused
@@ -7512,6 +7514,58 @@ def make_app(
         except PicksRefused as err:
             raise picks_refusal(err) from None
 
+    @picks_app.command("stop")
+    def picks_stop(
+        reason: Annotated[str, typer.Option(help="why the book is stopped")],
+        book: Annotated[str, typer.Option(help="pick book: slow (weekly) or fast (daily)")],
+    ) -> None:
+        """Engage the book's kill switch by hand; `picks run` then submits nothing."""
+        try:
+            picks_guard_cmd.stop_book(book, reason, settings=settings, clock=clock, out=typer.echo)
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("resume")
+    def picks_resume(
+        reason: Annotated[str, typer.Option(help="why it is safe to trade again")],
+        book: Annotated[str, typer.Option(help="pick book: slow (weekly) or fast (daily)")],
+    ) -> None:
+        """Release the kill switch (the only way), recording the reason."""
+        try:
+            picks_guard_cmd.resume_book(
+                book, reason, settings=settings, clock=clock, broker=broker, out=typer.echo
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("reconcile")
+    def picks_reconcile(
+        book: Annotated[
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
+    ) -> None:
+        """Compare the book's orders with the broker; a break engages the switch."""
+        try:
+            picks_guard_cmd.reconcile_book(
+                book, settings=settings, clock=clock, broker=broker, out=typer.echo
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("status")
+    def picks_status(
+        book: Annotated[
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
+    ) -> None:
+        """Positions, cash, switch state and cause, last reconcile, last run."""
+        try:
+            picks_guard_cmd.status_book(
+                book, settings=settings, clock=clock, broker=broker, out=typer.echo
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
     @picks_app.command("report")
     def picks_report(
         book: Annotated[
@@ -7578,6 +7632,21 @@ def make_app(
             picks_ledger.report_book(settings=settings, clock=clock, out=typer.echo, book=book)
         except PicksRefused as err:
             raise picks_refusal(err) from None
+
+    @picks_app.command("summary")
+    def picks_summary(
+        book: Annotated[
+            list[str] | None, typer.Option("--book", help="a book id; default every book")
+        ] = None,
+    ) -> None:
+        """Print each book's headline line and numbers, as the Desk page shows them."""
+        s = settings()
+        views: list[picks_desk.BookView] = []
+        if Path(s.store.path).exists():
+            with open_read_only(s) as conn:
+                views = picks_desk.build_desk(conn, s, clock(), book)
+        for line in picks_desk.summary_lines(views):
+            typer.echo(line)
 
     @picks_app.command("pack")
     def picks_pack(
