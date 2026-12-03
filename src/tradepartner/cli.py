@@ -7800,11 +7800,6 @@ def make_app(
         except PicksRefused as err:
             raise picks_refusal(err) from None
 
-    discovery_app = typer.Typer(
-        no_args_is_help=True, help="The discovery engine: screens and the control book's list."
-    )
-    app.add_typer(discovery_app, name="discovery")
-
     @discovery_app.command("screen")
     def discovery_screen(
         file: Annotated[Path, typer.Argument(help="a screen file (explore question + [screen])")],
