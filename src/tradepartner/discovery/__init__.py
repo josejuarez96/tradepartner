@@ -1,1 +1,1 @@
-"""The discovery engine's records (#3784): the findings register."""
+"""The discovery engine (#3784): screens, the findings register and its scheduled edge."""

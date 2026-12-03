@@ -158,6 +158,8 @@ QUANT_PREFIXES = (
     "src/tradepartner/research/",
     # the exploratory event command reads the as-of readers and the holdout line (#3768)
     "src/tradepartner/explore/",
+    # screens and the control book's list read the same readers and feed a pick book (#3801)
+    "src/tradepartner/discovery/",
     # store repairs and retractions rewrite stored facts (#3319)
     "src/tradepartner/repair",
     "src/tradepartner/retract.py",

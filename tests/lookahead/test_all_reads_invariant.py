@@ -97,6 +97,9 @@ def _adapters() -> dict[str, Read]:
         "listing_ends_as_of": lambda c, t: delistings.listing_ends_as_of(c, t, _SETTINGS),
         "delisting_reasons_as_of": lambda c, t: delisting_reasons.delisting_reasons_as_of(c, t),
         "classifications_as_of": lambda c, t: classify.classifications_as_of(c, t),
+        "classification_revisions_as_of": lambda c, t: classify.classification_revisions_as_of(
+            c, t
+        ),
         "universe_as_of": _universe,
     }
 

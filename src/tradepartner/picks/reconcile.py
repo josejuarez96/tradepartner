@@ -19,8 +19,10 @@ Another book's rows are never read.
 
 from __future__ import annotations
 
+import fcntl
 import json
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -39,6 +41,7 @@ NEW_YORK = ZoneInfo("America/New_York")  # a split goes ex on a New York date
 
 SENT = "sent.jsonl"
 RESULTS = "reconcile.jsonl"
+FILLS = "fills.jsonl"
 
 UNKNOWN_POSITION = "unknown_position"
 QUANTITY_MISMATCH = "quantity_mismatch"
@@ -55,6 +58,17 @@ class Sent:
     symbol: str
     side: Side
     at: datetime
+
+
+@dataclass(frozen=True)
+class RecordedFill:
+    """One of the book's own fills as `reconcile` stored it."""
+
+    side: str
+    quantity: float
+    price: float
+    filled_at: datetime
+    known_at: datetime
 
 
 @dataclass(frozen=True)
@@ -250,6 +264,7 @@ def reconcile(
             orders[s.client_order_id] = None
     since = min((s.at for s in sent), default=None)
     fills = broker.fills(since) if since is not None else []
+    _, fills_problem = note_fills(directory, book, sent, fills, at)
     breaks = check(
         sent,
         orders,
@@ -268,9 +283,116 @@ def reconcile(
             "ok": not breaks,
             "orders_checked": len(sent),
             "breaks": [[b.kind, b.symbol, b.detail] for b in breaks],
+            **({"fills_store": fills_problem} if fills_problem else {}),
         },
     )
     return breaks
+
+
+def _fill_rows(path: Path, book: str) -> tuple[list[dict[str, object]], str]:
+    """The book's rows of `fills.jsonl` and a problem line: a line that is not valid JSON or
+    lacks a field (a write cut off mid-line) is skipped and named, never raised, so the
+    broker reconciliation that stores fills cannot be stopped by this file."""
+    if not path.exists():
+        return [], ""
+    rows: list[dict[str, object]] = []
+    bad = 0
+    for ln in path.read_text(encoding="utf-8").splitlines():
+        if not ln:
+            continue
+        try:
+            r = json.loads(ln)
+            if r.get("book") == book:
+                for key in ("client_order_id", "side", "quantity", "price", "filled_at"):
+                    r[key]
+                datetime.fromisoformat(str(r["known_at"]))
+                rows.append(r)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            bad += 1
+    problem = (
+        f"{path.name} is torn: {bad} line(s) cannot be read (a write cut off?); no fill is "
+        f"appended to it until you inspect {path} and restore or truncate it by hand"
+        if bad
+        else ""
+    )
+    return rows, problem
+
+
+def fills_file_problem(directory: Path, book: str) -> str:
+    """A line naming `fills.jsonl` when it holds a torn line, else an empty string."""
+    return _fill_rows(directory / FILLS, book)[1]
+
+
+@contextmanager
+def _fills_lock(directory: Path) -> Iterator[None]:
+    """An exclusive lock on the fills file's own lock file, held across the read of what is
+    stored and the append (two overlapping runs never both store the same fill)."""
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / f"{FILLS}.lock").open("a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def note_fills(
+    directory: Path, book: str, sent: Sequence[Sent], fills: Iterable[Fill], at: datetime
+) -> tuple[int, str]:
+    """Append the book's own fills (orders in its `sent.jsonl`) not yet in `fills.jsonl`,
+    each stamped `known_at = at` (when the book learned of it, never earlier), once per
+    broker fill id, under a lock held across the read and the append. Returns (how many were
+    added, a problem line). A torn file is refused with a line naming it and nothing is
+    appended; this never raises, so the reconciliation that calls it always completes."""
+    ids = {s.client_order_id for s in sent}
+    path = directory / FILLS
+    try:
+        with _fills_lock(directory):
+            rows, problem = _fill_rows(path, book)
+            if problem:
+                return 0, problem
+            seen = {str(r["broker_fill_id"]) for r in rows if "broker_fill_id" in r}
+            added = 0
+            for f in fills:
+                if f.client_order_id in ids and f.broker_fill_id not in seen:
+                    seen.add(f.broker_fill_id)
+                    added += 1
+                    _append(
+                        path,
+                        {
+                            "book": book,
+                            "client_order_id": f.client_order_id,
+                            "symbol": f.symbol,
+                            "side": f.side.value,
+                            "quantity": f.quantity,
+                            "price": f.price,
+                            "filled_at": f.filled_at.astimezone(UTC).isoformat(),
+                            "broker_fill_id": f.broker_fill_id,
+                            "known_at": at.astimezone(UTC).isoformat(),
+                        },
+                    )
+            return added, ""
+    except OSError as err:
+        return 0, f"{FILLS} not written: {err.__class__.__name__}"
+
+
+def recorded_fills(directory: Path, book: str, now: datetime) -> dict[str, list[RecordedFill]]:
+    """The book's stored fills by client order id, only those the book knew by `now`
+    (a torn line is skipped; `fills_file_problem` names it)."""
+    out: dict[str, list[RecordedFill]] = {}
+    for r in _fill_rows(directory / FILLS, book)[0]:
+        known = datetime.fromisoformat(str(r["known_at"]))
+        if known <= now:
+            out.setdefault(str(r["client_order_id"]), []).append(
+                RecordedFill(
+                    str(r["side"]),
+                    float(str(r["quantity"])),
+                    float(str(r["price"])),
+                    datetime.fromisoformat(str(r["filled_at"])),
+                    known,
+                )
+            )
+    return out
 
 
 def last_result(directory: Path, book: str) -> dict[str, object] | None:

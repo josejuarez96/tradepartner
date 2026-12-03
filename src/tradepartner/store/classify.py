@@ -750,3 +750,20 @@ def classifications_as_of(
     sorted by `security_id`. A bare date raises `TypeError`, a naive
     datetime `ValueError` (same rules as `store.asof`)."""
     return _latest_as_of(conn, "classifications", ("security_id",), _validate_t(t), security_ids)
+
+
+def classification_revisions_as_of(conn: duckdb.DuckDBPyConnection, t: datetime) -> pl.DataFrame:
+    """Every `classifications` revision known by `t` as `security_id`, `security_type`,
+    `known_at`, sorted by `(security_id, known_at)`, for a reader that needs the type
+    each name had at many earlier instants (a join as of each event's own close).
+
+    Where two rules stamp one name at one `known_at`, the later-sorting rule's row is
+    kept, so the choice does not depend on row order. A bare date raises `TypeError`, a
+    naive datetime `ValueError` (same rules as `store.asof`)."""
+    t = _validate_t(t)
+    return conn.execute(
+        "SELECT security_id, security_type, known_at FROM classifications WHERE known_at <= ? "
+        "QUALIFY ROW_NUMBER() OVER (PARTITION BY security_id, known_at ORDER BY rule DESC) = 1 "
+        "ORDER BY security_id, known_at",
+        [t],
+    ).pl()

@@ -857,3 +857,286 @@ def test_fingerprint_canonicalises_before_ordering_and_drops_repeated_conditions
     b = parse_question(_q(ret.format("-1.5") + ret.format("-1.0"), ALL_OTHER))
     c = parse_question(_q(ret.format("-1") + ret.format("-1.0") + ret.format("-1.5"), ALL_OTHER))
     assert a.fingerprint(None) == b.fingerprint(None) == c.fingerprint(None)
+
+
+# ---- #3826: classification as of the event date, and a delisting return ----
+
+COMMON_ONLY = "[universe]\ncommon_only = true\n"
+
+
+def _reclassify(conn: duckdb.DuckDBPyConnection, sid: str, kind: str, known: datetime) -> None:
+    conn.execute(
+        "INSERT INTO classifications VALUES (?,?,?,?,?,?,?,?,?)",
+        [sid, 7372, kind, "later_rule", known, known, "edgar", "filing", None],
+    )
+
+
+def test_a_later_reclassification_does_not_change_earlier_events(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    before = _run(store, _q(BELOW, ALL_OTHER, extra=COMMON_ONLY)).rows[0]
+    # A becomes an ETF long after all of its events (50..53), C after its own (60..63)
+    _reclassify(store, "SEC_A", "etf", session_close(S[100]))
+    _reclassify(store, "SEC_C", "warrant", session_close(S[110]))
+    after = _run(store, _q(BELOW, ALL_OTHER, extra=COMMON_ONLY)).rows[0]
+    assert after.events == before.events == 8
+    assert after.mean_event == pytest.approx(before.mean_event)
+    # comparison rows dated after a reclassification are classified as of their own date
+    assert after.comparison_n < before.comparison_n
+    assert after.same_date_diff is not None
+
+
+def test_a_reclassification_applies_from_the_close_it_was_known(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    # A is an ETF from the close of S[52]: its events on S[50] and S[51] stand, S[52] and
+    # S[53] do not (known at the event close counts)
+    _reclassify(store, "SEC_A", "etf", session_close(S[52]))
+    r = _run(store, _q(BELOW, extra=COMMON_ONLY)).rows[0]
+    assert r.events == 2 + 4
+
+
+def test_a_name_with_no_classification_known_at_the_event_is_not_common_and_is_counted(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    store.execute("DELETE FROM classifications WHERE security_id = 'SEC_A'")
+    _reclassify(store, "SEC_A", "common", session_close(S[80]))  # known only after its events
+    res = _run(store, _q(BELOW, extra=COMMON_ONLY))
+    assert res.rows[0].events == 4  # C only
+    assert res.rows[0].unclassified == 4
+    assert any("no classification known at the event" in n for n in res.notes)
+    # without common_only nothing is classified or counted
+    assert _run(store, _q(BELOW)).rows[0].unclassified == 0
+
+
+def _delist_c(conn: duckdb.DuckDBPyConnection, reason: str | None, exchange: str = "NYSE") -> None:
+    filed = session_close(S[65]) + timedelta(hours=2)
+    conn.execute(
+        "INSERT INTO delistings (security_id, form, class_title, exchange, filed_at, "
+        "effective_on, known_at, ingested_at, source, provenance) VALUES "
+        "('SEC_C', '25', 'Common Stock', ?, ?, ?, ?, ?, 'edgar', 'filing')",
+        [exchange, filed, S[66], filed, filed],
+    )
+    if reason is not None:
+        conn.execute(
+            "INSERT INTO delisting_reasons VALUES ('SEC_C','25','Common Stock',?,?,?,'8-K','acc',"
+            "'eightk_item',?,?,?,'edgar','filing')",
+            [exchange, filed, reason, filed, filed, filed],
+        )
+
+
+def test_a_delisted_for_cause_name_inside_the_horizon_gets_the_delisting_value(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    _delist_c(store, "performance_failure")
+    res = _run(store, _q(BELOW, extra="[universe]\n"))
+    r = res.rows[0]
+    # C's events at 61..63 exit after its last bar (65): -30% (failure_v1 on NYSE), the one
+    # at 60 exits on the last bar itself. A gains 0.5 three times and 0 once.
+    assert r.delisted == 3
+    assert r.events == 8
+    assert r.mean_event == pytest.approx((1.5 + 0.0 + 3 * -0.3 + 0.0) / 8)
+    assert any("3 event(s) ... delist" in n or "delist" in n for n in res.notes)
+
+
+def test_a_delisting_without_a_failure_reason_keeps_the_last_close_but_is_counted(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    _delist_c(store, "voluntary_other")
+    r = _run(store, _q(BELOW)).rows[0]
+    assert r.delisted == 3
+    assert r.mean_event == pytest.approx(1.5 / 8)
+
+
+def test_the_policy_none_is_the_last_close(store: duckdb.DuckDBPyConnection) -> None:
+    _delist_c(store, "performance_failure")
+    s = Settings(_env_file=None, explore={"delisting_failure_return": "none"})
+    r = run_question(store, s, parse_question(_q(BELOW)), NOW).rows[0]
+    assert r.mean_event == pytest.approx(1.5 / 8)
+
+
+def test_a_shock_on_an_exchange_outside_the_policy_map_is_refused(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    store.execute("UPDATE listings SET exchange = 'OTC' WHERE security_id = 'SEC_C'")
+    _delist_c(store, "performance_failure", exchange="OTC")
+    with pytest.raises(QuestionError, match="OTC"):
+        _run(store, _q(BELOW))
+
+
+def test_a_name_whose_bars_stop_with_no_delisting_record_is_not_valued_as_delisted(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    res = _run(store, _q(BELOW))  # C's bars stop at 65 but nothing says it delisted
+    assert res.rows[0].delisted == 0
+    assert any("bars stop" in n and "no delisting record" in n for n in res.notes)
+
+
+def test_delisting_data_known_after_the_cut_changes_nothing(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    base = _run(store, _q(BELOW)).rows[0]
+    filed = NOW + timedelta(days=30)
+    store.execute(
+        "INSERT INTO delistings (security_id, form, class_title, exchange, filed_at, "
+        "effective_on, known_at, ingested_at, source, provenance) VALUES "
+        "('SEC_C', '25', 'Common Stock', 'NYSE', ?, ?, ?, ?, 'edgar', 'filing')",
+        [filed, S[66], filed, filed],
+    )
+    again = _run(store, _q(BELOW)).rows[0]
+    # evidence that arrives only after the read limit: the last close stands, counted
+    assert again.mean_event == pytest.approx(base.mean_event) and again.delisted == 0
+    assert again.stopped_no_record == 3
+
+
+def test_the_printed_caveat_no_longer_claims_either_flaw() -> None:
+    from tradepartner.explore.log import format_result
+
+    text = format_result(_run_plain(), prior_runs=0, cost_bp=None)
+    assert "classified and mapped to filers as of the read limit" not in text
+    assert "no delisting return" not in text
+
+
+def _run_plain():  # type: ignore[no-untyped-def]
+    conn = duckdb.connect(":memory:")
+    configure_connection(conn)
+    schema.init_schema(conn)
+    _populate(conn)
+    return _run(conn, _q(BELOW))
+
+
+def test_a_comparison_only_delisted_name_is_valued_like_an_event_name(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    """A fires events; C never does but is in the all-other comparison group."""
+    only_a = '[[event]]\ncondition = "return"\nn = 1\nthreshold = 0.1\nside = "above"\n'
+    base = _run(store, _q(only_a, ALL_OTHER)).rows[0].mean_comparison
+    _delist_c(store, "performance_failure")
+    r = _run(store, _q(only_a, ALL_OTHER)).rows[0]
+    assert r.mean_comparison is not None and base is not None
+    assert r.mean_comparison < base and r.comparison_delisted > 0
+
+
+def test_a_delisting_filed_long_after_the_exit_but_before_the_limit_still_values_it(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    filed = session_close(S[110])
+    store.execute(
+        "INSERT INTO delistings (security_id, form, class_title, exchange, filed_at, "
+        "effective_on, known_at, ingested_at, source, provenance) VALUES "
+        "('SEC_C', '25', 'Common Stock', 'NYSE', ?, ?, ?, ?, 'edgar', 'filing')",
+        [filed, S[110], filed, filed],
+    )
+    store.execute(
+        "INSERT INTO delisting_reasons VALUES ('SEC_C','25','Common Stock','NYSE',?,"
+        "'performance_failure','8-K','acc','eightk_item',?,?,?,'edgar','filing')",
+        [filed, filed, filed, filed],
+    )
+    r = _run(store, _q(BELOW)).rows[0]
+    assert r.delisted == 3 and r.stopped_no_record == 0
+    assert r.mean_event == pytest.approx((1.5 - 0.3 * 3) / 8)
+
+
+# ---- #3826 review: filing time of day, evidence as of each exit, unused values, policy ----
+
+
+def _delist_c_at(
+    conn: duckdb.DuckDBPyConnection,
+    filed: datetime,
+    reason: str | None = None,
+    reason_known: datetime | None = None,
+    exchange: str = "NYSE",
+) -> None:
+    conn.execute(
+        "INSERT INTO delistings (security_id, form, class_title, exchange, filed_at, "
+        "effective_on, known_at, ingested_at, source, provenance) VALUES "
+        "('SEC_C', '25', 'Common Stock', ?, ?, ?, ?, ?, 'edgar', 'filing')",
+        [exchange, filed, S[66], filed, filed],
+    )
+    if reason is not None:
+        known = reason_known or filed
+        conn.execute(
+            "INSERT INTO delisting_reasons VALUES ('SEC_C','25','Common Stock',?,?,?,'8-K','acc',"
+            "'eightk_item',?,?,?,'edgar','filing')",
+            [exchange, filed, reason, known, known, known],
+        )
+
+
+def test_a_filing_after_an_exit_session_closes_still_values_that_exit(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    # outcome measurement: a holder bears the delisting loss whenever the Form 25 is public
+    # (filed after S[66]'s close, still before the read limit)
+    _delist_c_at(store, session_close(S[66]) + timedelta(hours=1), "performance_failure")
+    res = _run(store, _q(BELOW))
+    r = res.rows[0]
+    assert r.delisted == 3 and r.stopped_no_record == 0
+    assert r.mean_event == pytest.approx((1.5 + 0.0 - 0.3 * 3) / 8)
+    assert any("valued from everything known by the read limit" in n for n in res.notes)
+
+
+def test_a_reason_learned_after_an_exit_still_values_that_exit(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    _delist_c_at(
+        store,
+        session_close(S[65]) + timedelta(hours=2),
+        "performance_failure",
+        reason_known=session_close(S[67]),
+    )
+    r = _run(store, _q(BELOW)).rows[0]
+    assert r.delisted == 3
+    assert r.mean_event == pytest.approx((1.5 + 0.0 - 0.3 * 3) / 8)
+
+
+def test_merger_terms_known_by_the_limit_value_every_exit(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    filed = session_close(S[65]) + timedelta(hours=2)
+    _delist_c_at(store, filed, "merger_acquisition")
+    late = session_close(S[67])
+    store.execute(
+        "INSERT INTO mergers (security_id, kind, acquirer_security_id, acquiree_symbol, "
+        "acquiree_cusip, acquirer_symbol, acquirer_cusip, share_ratio, cash_per_share, "
+        "effective_date, process_date, payable_date, source_action_id, known_at, ingested_at, "
+        "source, provenance) VALUES ('SEC_C','cash',NULL,'C','1','Q','2',NULL,16.0,?,?,NULL,"
+        "'m1',?,?,'alpaca','action')",
+        [S[66], S[66], late, late],
+    )
+    r = _run(store, _q(BELOW)).rows[0]
+    # $16 cash against the raw last close of 8 on all three exits after the last bar
+    assert r.mean_event == pytest.approx((1.5 + 0.0 + 3 * 1.0) / 8)
+
+
+def test_a_value_no_outcome_reads_never_refuses_the_question(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    store.execute("UPDATE listings SET exchange = 'OTC' WHERE security_id = 'SEC_C'")
+    _delist_c(store, "performance_failure", exchange="OTC")
+    # horizon 1: every window ends on or before C's last bar, so nothing is valued
+    assert _run(store, _q(BELOW, horizons="1")).rows[0].events == 8
+    # vol_change never reads the delisting value
+    vol = _q(BELOW).replace("[outcome]", "[outcome]\nkind = 'vol_change'")
+    assert _run(store, vol).rows[0].events > 0
+    with pytest.raises(QuestionError, match="OTC"):
+        _run(store, _q(BELOW))  # horizon 5 crosses the last bar: refused, as before
+
+
+def test_the_delisting_policy_is_part_of_the_look(tmp_path: Path) -> None:
+    db = _file_store(tmp_path)
+    q = tmp_path / "q.toml"
+    q.write_text(REG + _q(BELOW, ALL_OTHER))
+    run_file(q, _settings(path=str(db)), NOW, None)
+    other = Settings(
+        _env_file=None,
+        store={"path": str(db)},
+        explore={"delisting_failure_return": "severe_v1"},
+    )
+    run_file(q, other, NOW, None)  # a different policy is a different look, not a duplicate
+    with pytest.raises(QuestionError, match="duplicate look"):
+        run_file(q, other, NOW, None)
+    plans = [r for r in read_log(log_path(db)) if r.get("kind") == "plan"]
+    assert [p["parameters"]["delisting_failure_return"] for p in plans] == [
+        "failure_v1",
+        "severe_v1",
+    ]

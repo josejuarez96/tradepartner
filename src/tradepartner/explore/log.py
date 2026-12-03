@@ -93,7 +93,7 @@ def append_plan(
     Raises `QuestionError`; nothing is written then.
     """
     q.require_registration()
-    fingerprint = q.fingerprint(cost_bp)
+    fingerprint = q.fingerprint(cost_bp, cfg.delisting_failure_return)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+", encoding="utf-8") as fh:  # append: earlier lines are never rewritten
         fcntl.flock(fh, fcntl.LOCK_EX)
@@ -132,7 +132,11 @@ def append_plan(
                 "spec_text": text,
                 "file_sha256": file_hash,
                 "fingerprint": fingerprint,
-                "parameters": {**q.params(), "cost_bp": cost_bp},
+                "parameters": {
+                    **q.params(),
+                    "cost_bp": cost_bp,
+                    "delisting_failure_return": cfg.delisting_failure_return,
+                },
             }
             fh.write(json.dumps(line, sort_keys=True, allow_nan=True) + "\n")
             fh.flush()
@@ -228,9 +232,12 @@ def format_result(
         "questions finds some by chance.",
         f"  - {costs}; it applies to events and comparison alike, so the difference is "
         "unchanged by it.",
-        "  - Names are classified and mapped to filers as of the read limit, not each event "
-        "date; events with no next bar are dropped and a name whose bars stop keeps its "
-        "last close (no delisting return).",
+        "  - Names are mapped to filers as of the read limit, not each event date; a "
+        "common-only universe is classified as of each event's close. Events with no next "
+        "bar are dropped. A delisted name's exit is valued by the delisting policy "
+        "(affected events are counted above); a name whose bars stop with no delisting "
+        "record keeps its last close. The failure shock is a long-side value: a negative mean "
+        "is not a short edge.",
         f"  - Prior explore runs on record: {prior_runs}; this is run {prior_runs + 1}. "
         "Count them when you weigh a result.",
         "  - Entry next open, exit close after the horizon; events whose window passes the "

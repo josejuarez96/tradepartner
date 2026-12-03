@@ -619,6 +619,7 @@ NOT_A_RECORD = {
     "explore/engine.py",
     "explore/log.py",
     "explore/spec.py",
+    "discovery/screens.py",  # its `.params` are a screen spec's, not a record's
 }
 
 
