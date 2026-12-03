@@ -89,6 +89,7 @@ STORED_STATEMENT_KEYS = ("edgar.statement_tags", "edgar.statement_fact_units")
 # Explicit decisions for the pin test. Transport, fetch policy, failure
 # reporting, and health thresholds do not change a builder's derived rows.
 EXCLUDED_SETTINGS_KEYS = (
+    "edgar.fence_failed_filings",  # #3550: failure policy; a fenced CIK keeps its stored rows
     "master.chain_max_price_ratio",
     "edgar.cache_dir",
     "edgar.requests_per_second",
