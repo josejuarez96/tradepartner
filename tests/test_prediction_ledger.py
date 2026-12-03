@@ -926,7 +926,7 @@ def test_from_stored_skips_a_list_already_recorded_under_other_terms(
     _store(settings, SECTOR)
     at = datetime(2026, 12, 4, 22, 30, tzinfo=UTC)
     _store_lists(tmp_path, "fast", [("2026-12-04", at)])
-    own = PLAIN.replace("model: m1", "horizon: 3\nmodel: m1").replace(
+    own = PLAIN.replace("model: m1", "horizon: 3\ncomparison: SPY\nmodel: m1").replace(
         "reason\nAAA,0.05,x", "reason,probability\nAAA,0.05,x,0.6"
     )
     assert _predict(settings, tmp_path, own, now=at, book="fast").exit_code == 0
