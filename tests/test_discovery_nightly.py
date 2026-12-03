@@ -421,5 +421,17 @@ def test_a_torn_fills_file_is_named_once_by_the_torn_reconcile_path(tmp_path: Pa
     (directory / reconcile.FILLS).write_text('{"book": "slow", "client_order_id": "o1", "sym')
     problems = nt.fills_attention(s)
     assert len(problems) == 1 and "slow" in problems[0] and "fills.jsonl" in problems[0]
-    _reconcile_row(s, "slow", ok=False)  # the guard step raises this one itself
-    assert nt.fills_attention(s) == []
+
+
+def test_a_recorded_torn_store_is_named_even_when_the_reconcile_is_ok(tmp_path: Path) -> None:
+    s = _hb(tmp_path)
+    _store(s)
+    _reconcile_row(s, "slow", ok=True, breaks=[], fills_store="fills.jsonl is torn: 1 line")
+    (nt.picks_dir(s, PicksConfig().select("slow")) / reconcile.FILLS).parent.mkdir(
+        parents=True, exist_ok=True
+    )
+    (nt.picks_dir(s, PicksConfig().select("slow")) / reconcile.FILLS).write_text("{torn")
+    _healthy, line = nt.status_line(s, lambda: NOW)
+    # the guard step also raises the same file's problem; the ATTENTION item is separate
+    assert line.count("fills.jsonl is torn") >= 1
+    assert [p for p in nt.fills_attention(s) if p.startswith("ATTENTION slow")]
