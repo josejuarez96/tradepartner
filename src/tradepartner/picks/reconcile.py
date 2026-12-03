@@ -92,19 +92,30 @@ def note_sent(directory: Path, book: str, request: OrderRequest, at: datetime) -
 
 def sent_orders(directory: Path, book: str) -> list[Sent]:
     """The book's logged orders in write order."""
-    rows_ = _read(directory / SENT, book)
-    voided = {str(r["client_order_id"]) for r in rows_ if r.get("void")}
-    out: list[Sent] = []
-    seen: set[str] = set()
-    for r in rows_:
+    out: dict[str, Sent] = {}
+    for r in _read(directory / SENT, book):  # write order: a void retires only earlier rows
         cid = str(r["client_order_id"])
-        if r.get("void") or cid in voided or cid in seen:
+        if r.get("void"):
+            out.pop(cid, None)
+        elif cid not in out:
+            out[cid] = Sent(
+                cid, str(r["symbol"]), Side(str(r["side"])), datetime.fromisoformat(str(r["at"]))
+            )
+    return list(out.values())
+
+
+def book_holdings(broker: Broker, directory: Path, book: str) -> dict[str, float]:
+    """What the book's own filled orders say it holds (signed sum of their filled
+    quantities as the broker reports them), never more than the book itself traded."""
+    held: dict[str, float] = {}
+    for s in sent_orders(directory, book):
+        try:
+            o = broker.get_order(s.client_order_id)
+        except UnknownOrderError:
             continue
-        seen.add(cid)
-        out.append(
-            Sent(cid, str(r["symbol"]), Side(str(r["side"])), datetime.fromisoformat(str(r["at"])))
-        )
-    return out
+        sign = 1.0 if s.side is Side.BUY else -1.0
+        held[s.symbol] = held.get(s.symbol, 0.0) + sign * (o.filled_quantity or 0.0)
+    return held
 
 
 def void_missing(broker: Broker, directory: Path, book: str, at: datetime) -> list[str]:

@@ -10,7 +10,7 @@ from test_picks import NOW, _store_with_bars, listing
 from typer.testing import CliRunner
 
 from tradepartner import cli
-from tradepartner.adapters.broker import Fill, Order, OrderRequest, OrderStatus, Side
+from tradepartner.adapters.broker import Asset, Fill, Order, OrderRequest, OrderStatus, Side
 from tradepartner.adapters.fake_broker import FakeBroker, SetPosition
 from tradepartner.config import RiskConfig, Settings
 from tradepartner.picks import guard, reconcile
@@ -295,16 +295,27 @@ def test_drawdown_engages_and_blocks(
     assert "ENGAGED (drawdown)" in d.run()[1]
 
 
+def hold(d: Desk, sym: str, qty: float) -> None:
+    """The book itself traded `qty` of `sym` (negative: a short), filled at the broker."""
+    from tradepartner.adapters.broker import PositionIntent
+    from tradepartner.picks import record
+
+    side = Side.BUY if qty > 0 else Side.SELL
+    intent = PositionIntent.BUY_TO_OPEN if qty > 0 else PositionIntent.SELL_TO_OPEN
+    req = OrderRequest(f"seed-{sym}", sym, side, quantity=abs(qty), position_intent=intent)
+    d.broker.submit(req)
+    d.broker.simulate_fill(req.client_order_id)
+    reconcile.note_sent(d.dir, "daily", req, NOW)
+    record.note_opened(d.dir, "daily", sym, NOW)
+
+
 def test_hard_loss_plans_only_a_full_liquidation(
     settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="150000")
-    from tradepartner.picks import record
-
-    record.note_opened(d.dir, "daily", "AAA", NOW)
-    record.note_opened(d.dir, "daily", "BBB", NOW)
-    d.broker.apply_account(SetPosition("AAA", 10.0))
-    d.broker.apply_account(SetPosition("BBB", -4.0))
+    hold(d, "AAA", 10.0)
+    d.broker.set_asset("BBB", Asset(True, True, "active", None, True, True, True))
+    hold(d, "BBB", -4.0)
     dry_code, dry_out = d.run(send=False)
     assert dry_code == 0 and "would liquidate sell AAA 10.0" in dry_out
     assert "hard loss line crossed" in dry_out
@@ -477,10 +488,7 @@ def test_hard_loss_never_touches_a_position_the_book_did_not_open(
     settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="150000")
-    from tradepartner.picks import record
-
-    record.note_opened(d.dir, "daily", "AAA", NOW)
-    d.broker.apply_account(SetPosition("AAA", 10.0))
+    hold(d, "AAA", 10.0)
     d.broker.apply_account(SetPosition("BBB", 7.0))  # the strategy book's
     code, out = d.run()
     assert code == 0 and "not liquidating BBB" in out
@@ -490,11 +498,8 @@ def test_hard_loss_never_touches_a_position_the_book_did_not_open(
 def test_liquidation_skips_a_name_with_an_open_order_and_retries_after_a_broker_error(
     settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from tradepartner.picks import record
-
     d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="150000")
-    record.note_opened(d.dir, "daily", "AAA", NOW)
-    d.broker.apply_account(SetPosition("AAA", 10.0))
+    hold(d, "AAA", 10.0)
     d.broker.script_call_fault("submit", RuntimeError("down"))
     assert (
         CliRunner().invoke(d.app, ["picks", "run", "--file", str(d.file), "--no-dry-run"]).exit_code
@@ -519,3 +524,42 @@ def test_resume_retires_orders_the_broker_never_had_and_duplicates_count_once(
     assert d.do("resume", "--reason", "send was refused")[0] == 0
     assert reconcile.sent_orders(d.dir, "daily") == []
     assert d.run()[0] == 0
+
+
+def test_liquidation_is_capped_at_what_the_book_itself_traded(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="150000")
+    d.broker.submit(OrderRequest("pick-daily-x-AAA", "AAA", Side.BUY, quantity=4.0))
+    d.broker.simulate_fill("pick-daily-x-AAA")
+    reconcile.note_sent(
+        d.dir, "daily", OrderRequest("pick-daily-x-AAA", "AAA", Side.BUY, quantity=4.0), NOW
+    )
+    from tradepartner.picks import record
+
+    record.note_opened(d.dir, "daily", "AAA", NOW)
+    d.broker.apply_account(SetPosition("AAA", 10.0))  # 6 more came from elsewhere
+    assert d.run()[0] == 0
+    (o,) = d.broker.open_orders()
+    assert (o.symbol, o.quantity) == ("AAA", 4.0)
+
+
+def test_liquidation_refuses_while_the_strategy_window_is_open(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import patch
+
+    d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="150000")
+    with patch("tradepartner.picks.commands.open_window", return_value=object()):
+        code, out = d.run()
+    assert code == 1 and "open paper window" in out and d.broker.open_orders() == []
+
+
+def test_a_void_retires_only_earlier_rows(tmp_path: Path) -> None:
+    req = OrderRequest("o-1", "AAA", Side.BUY, notional=1.0)
+    reconcile.note_sent(tmp_path, "daily", req, NOW)
+    b = FakeBroker(clock=lambda: NOW, price_of=lambda s: 50.0, paper=True)
+    assert reconcile.void_missing(b, tmp_path, "daily", NOW) == ["o-1"]
+    assert reconcile.sent_orders(tmp_path, "daily") == []
+    reconcile.note_sent(tmp_path, "daily", req, NOW)  # a real later send of the same id
+    assert [s.client_order_id for s in reconcile.sent_orders(tmp_path, "daily")] == ["o-1"]

@@ -198,10 +198,27 @@ def _liquidate(
     out: Callable[[str], None],
 ) -> None:
     """Sell every long and cover every short the account holds, nothing else."""
+    if Path(s.store.path).exists():
+        with duckdb.connect(s.store.path, read_only=True) as conn:
+            if open_window(conn, book) is not None:
+                raise Refused(
+                    "refused: the strategy book has an open paper window on this account; "
+                    "liquidating could sell its positions. Close it or resolve by hand."
+                )
     mine = record.opened_tickers(directory, book)
-    everything = {sym: p.quantity for sym, p in b.positions().items()}
-    for sym in sorted(set(everything) - mine):
-        out(f"  not liquidating {sym}: the pick book never opened it")
+    own = reconcile.book_holdings(b, directory, book)
+    raw = {sym: p.quantity for sym, p in b.positions().items()}
+    everything = {}
+    for sym, q in raw.items():
+        mine_q = own.get(sym, 0.0)
+        capped = min(q, mine_q) if q > 0 else max(q, mine_q)
+        if sym not in mine or capped == 0:
+            out(f"  not liquidating {sym}: the pick book never opened it")
+        elif capped != q:
+            out(f"  {sym}: liquidating {capped:g} of {q:g}; the rest is not the book's")
+            everything[sym] = capped
+        else:
+            everything[sym] = q
     busy = {o.symbol for o in b.open_orders()}
     for sym in sorted(busy & mine & set(everything)):
         out(f"  not liquidating {sym}: an order for it is still open")
