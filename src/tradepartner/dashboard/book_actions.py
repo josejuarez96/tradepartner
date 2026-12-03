@@ -140,16 +140,21 @@ def live_settings() -> Settings:
     return _LiveSettings(**source)
 
 
-def page_store_path(settings: Settings, book: str = "<book>") -> tuple[Path | None, str | None]:
+def page_store_path(settings: Settings, book: str | None = None) -> tuple[Path | None, str | None]:
     """The page's store path made absolute by expanding a leading `~`, or
     (None, one refused sentence) when the home directory is unknown: an unexpanded
-    `~user` allows nothing, so no reader of the page's store path has to raise."""
+    `~user` allows nothing, so no reader of the page's store path has to raise.
+    `book` names the desk command for the Book page; `None` for a page that never
+    kills (the Lab), whose refusal says only that nothing runs."""
     try:
         return Path(settings.store.path).expanduser().resolve(), None
     except RuntimeError:  # an unknown `~user`: the home directory cannot be found
-        return None, (
-            f"This page's store path cannot be expanded ({settings.store.path!r}), so it "
-            f"cannot stop a book. At the desk, run `{desk_command(book)}`."
+        detail = "so nothing runs."
+        if book is not None:
+            detail = f"so it cannot stop a book. At the desk, run `{desk_command(book)}`."
+        return (
+            None,
+            f"This page's store path cannot be expanded ({settings.store.path!r}), {detail}",
         )
 
 
