@@ -328,7 +328,7 @@ def _resolve(settings: Settings, tmp_path: Path, now: datetime = LATER):  # type
 
 
 def _one(tmp_path: Path, settings: Settings, extra: str = "") -> None:
-    text = HEAD + extra + "ticker,weight,reason\nAAA,0.05,x\n"
+    text = HEAD + extra + "ticker,weight,reason,probability\nAAA,0.05,x,0.6\n"
     assert _predict(settings, tmp_path, text).exit_code == 0
 
 
@@ -428,8 +428,8 @@ def test_short_sign_and_sector_and_same_screen_comparisons(
 ) -> None:
     _store(settings, SECTOR, {"AAA": UP, "CCC": {E: (50, 50), D2: (50, 60), D3: (60, 70)}})
     both = (
-        "ticker,weight,reason,direction,comparison\nAAA,-0.05,x,short,sector\n"
-        "CCC,0.05,x,long,same_screen\n"
+        "ticker,weight,reason,direction,comparison,probability\n"
+        "AAA,-0.05,x,short,sector,0.6\nCCC,0.05,x,long,same_screen,0.6\n"
     )
     assert _predict(settings, tmp_path, HEAD + "candidates: AAA, BBB, CCC\n" + both).exit_code == 0
     _, res = _resolve(settings, tmp_path)
@@ -555,7 +555,7 @@ def test_the_sector_peer_universe_is_as_of_the_predictions_known_at(
                     "INSERT INTO prices_daily VALUES (?, ?, ?, ?, ?, ?, 1000000, ?, ?, 'x', 'bar')",
                     [t, d, px, px, px, px, late, late],
                 )
-    text = HEAD.replace("SPY", "sector") + "ticker,weight,reason\nAAA,0.05,x\n"
+    text = HEAD.replace("SPY", "sector") + "ticker,weight,reason,probability\nAAA,0.05,x,0.6\n"
     assert _predict(settings, tmp_path, text).exit_code == 0
     _, res = _resolve(settings, tmp_path)
     assert float(str(res["AAA"]["excess"])) == pytest.approx(COST, abs=1e-4)  # LATE never a peer
@@ -600,4 +600,58 @@ def test_the_report_counts_unresolvable_by_source(settings: Settings, tmp_path: 
     _one(tmp_path, settings)
     _resolve(settings, tmp_path)
     r = CliRunner().invoke(_app(settings, LATER), ["picks", "ledger-report"])
-    assert "unresolvable=1" in r.output and "not adjusted" in r.output, r.output
+    assert "unresolvable=1" in r.output and "se rule" in r.output, r.output
+
+
+def test_probability_is_required_for_analyst_and_human_only(
+    settings: Settings, tmp_path: Path
+) -> None:
+    _store(settings, SECTOR)
+    plain = HEAD + "ticker,weight,reason\nAAA,0.05,x\n"
+    r = _predict(settings, tmp_path, plain)
+    assert r.exit_code == 1 and "probability is required for source analyst" in r.output
+    r = _predict(settings, tmp_path, HEAD + "ticker,weight,reason,source\nAAA,0.05,x,human\n")
+    assert r.exit_code == 1 and "required for source human" in r.output
+    ok = HEAD + "ticker,weight,reason,source\nAAA,0.05,x,mechanical\n"
+    assert _predict(settings, tmp_path, ok).exit_code == 0
+
+
+def test_one_name_at_several_horizons_or_sources_is_one_cluster() -> None:
+    d1, d2, d3 = date(2026, 12, 4), date(2026, 12, 7), date(2026, 12, 28)
+    a = _pred(ticker="AAA", asof=d1, horizon=3)
+    b = _pred(ticker="AAA", source="human", asof=d1, horizon=10)
+    c = _pred(ticker="BBB", asof=d2, horizon=3)  # a different name, next block over
+    far = _pred(ticker="AAA", asof=d3, horizon=3)
+    lab = lg.cluster_labels([a, b, c, far])
+    assert lab[0] == lab[1] and lab[3] != lab[0]
+    assert (
+        lg.cluster_labels([a, _pred(ticker="BBB", asof=d1)])[0]
+        == lg.cluster_labels([a, _pred(ticker="BBB", asof=d1)])[1]
+    )  # same date block: one cluster
+
+
+def test_a_correction_is_a_new_row_both_stay_and_reports_use_the_latest(
+    settings: Settings, tmp_path: Path
+) -> None:
+    _store(settings, SECTOR, {"AAA": UP})
+    _one(tmp_path, settings)
+    old = lg.predictions(_dir(tmp_path))[0]
+    f = tmp_path / "fix.txt"
+    f.write_text(HEAD + "ticker,weight,reason,probability\nAAA,0.05,revised,0.9\n")
+    run = ["picks", "correct", "--file", str(f), "--id", old.id]
+    r = CliRunner().invoke(_app(settings), run)
+    assert r.exit_code == 0, r.output
+    rows = lg.predictions(_dir(tmp_path))
+    assert len(rows) == 2 and rows[0] == old and rows[1].corrects == old.id
+    assert rows[1].probability == 0.9 and rows[1].source == old.source
+    again = CliRunner().invoke(_app(settings), run)  # the old row is already superseded
+    assert again.exit_code == 1 and "already corrected" in again.output
+    _resolve(settings, tmp_path)
+    rep = CliRunner().invoke(_app(settings, LATER), ["picks", "ledger-report"])
+    assert "1 predictions, 1 resolved" in rep.output and "brier=0.0100" in rep.output, rep.output
+    other = tmp_path / "other.txt"
+    other.write_text(HEAD + "ticker,weight,reason,probability\nBBB,0.05,x,0.9\n")
+    r = CliRunner().invoke(
+        _app(settings), ["picks", "correct", "--file", str(other), "--id", rows[1].id]
+    )
+    assert r.exit_code == 1 and "keeps the old row's date and ticker" in r.output

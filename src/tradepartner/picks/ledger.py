@@ -37,6 +37,8 @@ from tradepartner.picks.record import RecordError, _append, _digest, _rows
 PREDICTIONS = "predictions.jsonl"
 RESOLUTIONS = "resolutions.jsonl"
 SOURCES = ("screen", "analyst", "skeptic_cut", "mechanical", "human", "random_control")
+#: sources whose rows must state a probability (the Brier comparison needs it)
+PROBABILITY_SOURCES = ("analyst", "human")
 COMPARISONS = ("sector", "SPY", "same_screen")
 DIRECTIONS = ("long", "short")
 CLAIM = "beats_comparison"
@@ -213,6 +215,7 @@ def check(
     have: set[str],
     now: datetime,
     known_ids: Mapping[str, Prediction],
+    require_probability: bool = True,
 ) -> list[str]:
     """Refusals for one prediction, as lines. `have` holds the stored ids plus those of the
     batch so far; `known_ids` the stored ids a correction may name."""
@@ -230,6 +233,8 @@ def check(
         bad.append(f"{who}: comparison must be one of {', '.join(COMPARISONS)}")
     if p.comparison == "same_screen" and not p.screen:
         bad.append(f"{who}: comparison same_screen needs a `screen:` line")
+    if require_probability and p.source in PROBABILITY_SOURCES and p.probability is None:
+        bad.append(f"{who}: a stated probability is required for source {p.source}")
     if p.probability is not None and not (
         math.isfinite(p.probability) and 0.0 <= p.probability <= 1.0
     ):
@@ -323,13 +328,40 @@ class Scored:
         return self.excess > 0
 
 
+def cluster_labels(preds: Sequence[Prediction]) -> list[int]:
+    """Dependence clusters for the standard error. Entry dates fall into blocks one horizon
+    wide (rows whose windows overlap share bars); rows in one block are one cluster, and so
+    are rows of the same name (any source, any horizon) whose entry dates are less than a
+    block apart. Clusters are the connected pieces of those two links."""
+    block = max((p.horizon for p in preds), default=1) * 7 // 5 + 1
+    parent = list(range(len(preds)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union(i: int, j: int) -> None:
+        parent[find(i)] = find(j)
+
+    first_in_block: dict[int, int] = {}
+    last_of_name: dict[str, int] = {}
+    for i in sorted(range(len(preds)), key=lambda k: preds[k].asof):
+        key = preds[i].asof.toordinal() // block
+        union(i, first_in_block.setdefault(key, i))
+        prev = last_of_name.get(preds[i].ticker)
+        if prev is not None and (preds[i].asof - preds[prev].asof).days < block:
+            union(i, prev)
+        last_of_name[preds[i].ticker] = i
+    return [find(i) for i in range(len(preds))]
+
+
 def stat(rows: Sequence[Scored]) -> Stat:
     """Count, hit rate, mean excess, clustered SE and Brier score of `rows`."""
     n = len(rows)
     xs = [r.excess for r in rows]
-    # entry dates closer than the longest horizon share bars: cluster them as one block
-    block = max((r.pred.horizon for r in rows), default=1) * 7 // 5 + 1
-    blocks = [r.pred.asof.toordinal() // block for r in rows]
+    blocks = cluster_labels([r.pred for r in rows])
     probs = [(r.pred.probability, r.hit) for r in rows if r.pred.probability is not None]
     brier = sum((p - float(h)) ** 2 for p, h in probs) / len(probs) if probs else None
     return Stat(
@@ -379,13 +411,18 @@ def paired_difference(
 
 
 def control_percentile(
-    analyst: Sequence[Scored], controls: Sequence[Scored]
+    analyst: Sequence[Scored],
+    controls: Sequence[Scored],
+    successor: Mapping[str, str] | None = None,
 ) -> tuple[float | None, int]:
     """Mean over analyst predictions that have resolved controls of the share of those
     controls with a lower excess, and how many predictions that covers."""
     by_parent: dict[str, list[float]] = defaultdict(list)
     for c in controls:
-        by_parent[c.pred.control_for].append(c.excess)
+        parent = c.pred.control_for
+        while successor and parent in successor:  # a corrected parent keeps its controls
+            parent = successor[parent]
+        by_parent[parent].append(c.excess)
     shares = [
         sum(1 for x in by_parent[r.pred.id] if x < r.excess) / len(by_parent[r.pred.id])
         for r in analyst

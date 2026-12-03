@@ -7394,6 +7394,22 @@ def make_app(
         except PicksRefused as err:
             raise picks_refusal(err) from None
 
+    @picks_app.command("correct")
+    def picks_correct(
+        file: Annotated[Path, typer.Option(help="a pick file with the one corrected row")],
+        id: Annotated[str, typer.Option(help="the prediction id to supersede")],
+        book: Annotated[
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
+    ) -> None:
+        """Append a corrected row that references the old one (both stay in the ledger)."""
+        try:
+            picks_ledger.correct_prediction(
+                file, id, settings=settings, clock=clock, out=typer.echo, book=book
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
     @picks_app.command("resolve")
     def picks_resolve(
         book: Annotated[

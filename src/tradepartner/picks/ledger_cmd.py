@@ -180,6 +180,7 @@ def _append_rows(
     *,
     skip_existing: bool,
     write: bool = True,
+    require_probability: bool = True,
 ) -> list[str]:
     """Check and append `rows`; all or none. Returns the refusal lines (nothing written)."""
     path = directory / lg.PREDICTIONS
@@ -191,7 +192,9 @@ def _append_rows(
         rows = [r for r in rows if r.id not in stored]
     have, problems = set(stored), []
     for r in rows:
-        problems += lg.check(r, lcfg, have=have, now=now, known_ids=stored)
+        problems += lg.check(
+            r, lcfg, have=have, now=now, known_ids=stored, require_probability=require_probability
+        )
         have.add(r.id)
     if not problems and write:
         try:
@@ -199,6 +202,22 @@ def _append_rows(
         except RecordError as err:
             raise Refused(f"refused: {err}") from None
     return problems
+
+
+def uses_ledger_fields(picks: PickList) -> bool:
+    """True when a pick file states anything the ledger added to the format."""
+    return bool(
+        picks.screen
+        or picks.candidates
+        or picks.cuts
+        or picks.horizon is not None
+        or picks.comparison
+        or any(
+            (p.horizon, p.comparison, p.probability, p.sell_condition, p.source, p.direction)
+            != (None, None, None, "", "", "")
+            for p in picks.picks
+        )
+    )
 
 
 def run_id_of(file_text: str) -> str:
@@ -272,7 +291,16 @@ def record_run(
             run_id=run_id_of(text), orders=orders,
         )  # fmt: skip
     if not problems:
-        problems = _append_rows(picks_dir(s, cfg), rows, lcfg, now, skip_existing=True, write=write)
+        problems = _append_rows(
+            picks_dir(s, cfg),
+            rows,
+            lcfg,
+            now,
+            skip_existing=True,
+            write=write,
+            # an old plain pick file has no probabilities; one using ledger fields must
+            require_probability=uses_ledger_fields(picks),
+        )
     if problems:
         raise Refused(*[f"refused: {p}" for p in problems])
     out(f"  ledger: {'recorded' if write else 'would record'} {len(rows)} predictions")
@@ -458,8 +486,9 @@ def _report_book(
     )
     out("excess = direction-adjusted return minus the comparison's return over the same sessions")
     out(
-        "se is clustered by blocks of entry dates one horizon wide (dates = blocks); one name "
-        "picked at several horizons is not adjusted"
+        "se rule: rows are one cluster when their entry dates fall in the same block one horizon "
+        "wide, or they name the same ticker with entry dates less than a block apart (any source, "
+        "any horizon); dates = clusters"
     )
     out("by source")
     for src in lg.SOURCES:
@@ -489,7 +518,9 @@ def _report_book(
     )
     paired("  traded keeps minus skeptic cuts", keeps, cuts, "keeps", "cuts")
     pct, covered = lg.control_percentile(
-        analyst, [r for r in scored if r.pred.source == "random_control"]
+        analyst,
+        [r for r in scored if r.pred.source == "random_control"],
+        {p.corrects: p.id for p in preds if p.corrects},
     )
     out(f"  analyst mean percentile among its random controls: {lg._f(pct, '.3f')} (n={covered})")
     if lcfg.sample_rows and analyst:
@@ -500,6 +531,79 @@ def _report_book(
                 f"  {p.asof} {p.ticker} {p.direction} h={p.horizon} vs {p.comparison} "
                 f"excess={r.excess:+.4f} reason={lg.inert(p.reason, lcfg.reason_chars)}"
             )
+
+
+def _correct(
+    file: Path,
+    pid: str,
+    *,
+    settings: Callable[[], Settings],
+    clock: Callable[[], datetime],
+    out: Callable[[str], None],
+    book: str,
+) -> None:
+    from tradepartner.picks.rules import parse_pick_file
+
+    s, now = settings(), clock()
+    cfg, lcfg = PicksConfig().select(book), lg.LedgerConfig()
+    directory = picks_dir(s, cfg)
+    stored = {p.id: p for p in lg.predictions(directory)}
+    old = stored.get(pid)
+    if old is None:
+        raise Refused(f"refused: no stored prediction {lg.inert(pid, 20)}")
+    if any(p.corrects == pid for p in stored.values()):
+        raise Refused("refused: that prediction is already corrected; correct the latest row")
+    try:
+        text = file.read_text(encoding="utf-8")
+        picks = parse_pick_file(text)
+    except (OSError, ValueError) as err:
+        raise Refused(f"bad pick file: {err}") from None
+    if picks.candidates or picks.cuts or len(picks.picks) != 1:
+        raise Refused("refused: a correction file holds exactly one pick row and no candidates")
+    if picks.list_date != old.asof or picks.picks[0].ticker != old.ticker:
+        raise Refused("refused: a correction keeps the old row's date and ticker")
+    with duckdb.connect(s.store.path, read_only=True) as conn:
+        rows, problems = build_rows(
+            conn, picks, book=book, cfg=cfg, lcfg=lcfg, known_at=now,
+            run_id=run_id_of(text), orders=None,
+        )  # fmt: skip
+    new = [
+        replace(
+            r,
+            source=old.source,
+            corrects=pid,
+            traded=old.traded,
+            order_ids=old.order_ids,
+            control_for=old.control_for,
+        )
+        for r in rows
+        if r.source != "random_control"
+    ]
+    if not problems:
+        problems = _append_rows(directory, new, lcfg, now, skip_existing=False)
+    if problems:
+        raise Refused(*[f"refused: {p}" for p in problems])
+    out(f"recorded correction {new[0].id} of {pid}; both rows stay in the chain")
+
+
+def correct_prediction(
+    file: Path,
+    pid: str,
+    *,
+    settings: Callable[[], Settings],
+    clock: Callable[[], datetime],
+    out: Callable[[str], None],
+    book: str,
+) -> None:
+    """Append a new row that supersedes prediction `pid` (holds the book's run lock)."""
+    cfg = PicksConfig().select(book)
+    _locked(
+        settings(),
+        cfg,
+        lambda: _guard(
+            lambda: _correct(file, pid, settings=settings, clock=clock, out=out, book=book)
+        ),
+    )
 
 
 def _guard(fn: Callable[[], None]) -> None:
