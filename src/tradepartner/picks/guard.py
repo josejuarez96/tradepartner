@@ -180,6 +180,18 @@ def explain(state: SwitchState) -> str:
     return f"kill switch ENGAGED ({state.cause}){since}{why}"
 
 
+def run_is_open(book_rows: Iterable[Mapping[str, object]], run_id: str) -> bool:
+    """Whether `run_id` has a `run_start` in the record and no `run_end` after it (pure):
+    the only kind of run that may send orders."""
+    open_ = False
+    for r in book_rows:
+        if r["type"] == "run_start" and r.get("run_id") == run_id:
+            open_ = True
+        elif r["type"] == "run_end" and open_:
+            open_ = False
+    return open_
+
+
 def engaged_apart_from(book_rows: Iterable[Mapping[str, object]], run_id: str) -> bool:
     """Whether the switch is engaged by anything but this run's own `run_start` (pure): a
     stop or engage written after the run began, or one it missed at its gate."""
