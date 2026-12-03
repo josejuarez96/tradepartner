@@ -322,3 +322,14 @@ def test_statement_version_cache_versions_rules_and_schema_are_not_additive(
     with monkeypatch.context() as patch:
         patch.setattr(schema, "CURRENT_SCHEMA_VERSION", schema.CURRENT_SCHEMA_VERSION + 1)
         assert _refused(change, row)
+
+
+def test_delisting_floor_is_hashed_only_off_its_default() -> None:
+    """#3814: the default floor leaves the hash as it was; a changed one moves it."""
+    from datetime import date
+
+    settings = Settings(_env_file=None)
+    base = module.build_fingerprint(settings).hash
+    edgar = settings.edgar.model_copy(update={"delisting_documents_since": date(2018, 1, 1)})
+    moved = module.build_fingerprint(settings.model_copy(update={"edgar": edgar})).hash
+    assert moved != base
