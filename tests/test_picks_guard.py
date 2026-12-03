@@ -263,12 +263,12 @@ def test_manual_stop_blocks_run_and_says_why_then_resume_releases(
     settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     d = make_desk(settings, tmp_path, monkeypatch)
-    assert d.do("stop", "--reason", "owner is away")[0] == 0
+    assert d.do("stop", "--book", "slow", "--reason", "owner is away")[0] == 0
     code, out = d.run()
     assert code == 1 and "ENGAGED (manual)" in out and "owner is away" in out
     assert d.broker.open_orders() == []
     assert d.run(send=False)[0] == 1  # a dry run is refused the same way
-    assert d.do("resume", "--reason", "back")[0] == 0
+    assert d.do("resume", "--book", "slow", "--reason", "back")[0] == 0
     resumed = [r for r in d.rows() if r["type"] == "resume"]
     assert len(resumed) == 1 and resumed[0]["reason"] == "back" and resumed[0]["equity"] == 100000.0
     assert d.run()[0] == 0 and len(d.broker.open_orders()) == 1
@@ -278,8 +278,8 @@ def test_stop_and_resume_need_a_reason_and_resume_needs_an_engaged_switch(
     settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     d = make_desk(settings, tmp_path, monkeypatch)
-    assert d.do("stop", "--reason", " ")[0] == 1
-    code, out = d.do("resume", "--reason", "x")
+    assert d.do("stop", "--book", "slow", "--reason", " ")[0] == 1
+    code, out = d.do("resume", "--book", "slow", "--reason", "x")
     assert code == 1 and "not stopped" in out
 
 
@@ -335,7 +335,7 @@ def test_hard_loss_with_nothing_held_submits_nothing_and_resume_resets(
     d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="150000")
     assert d.run()[0] == 0 and d.broker.open_orders() == []
     assert d.run()[0] == 0 and "nothing to liquidate" in d.run()[1]
-    assert d.do("resume", "--reason", "accept the loss")[0] == 0
+    assert d.do("resume", "--book", "slow", "--reason", "accept the loss")[0] == 0
     monkeypatch.delenv("PICKS_GUARD_START_CAPITAL")
     code, out = d.run()  # reference is now the 100k at resume
     assert code == 0 and "sent buy AAA" in out, out
@@ -362,7 +362,7 @@ def test_a_crashed_run_blocks_the_next(
     guard.append(d.dir, "slow", "run_start", NOW - timedelta(hours=1), run_id="gone")
     code, out = d.run()
     assert code == 1 and "run_crashed" in out and "never ended" in out
-    assert d.do("resume", "--reason", "looked")[0] == 0
+    assert d.do("resume", "--book", "slow", "--reason", "looked")[0] == 0
     assert d.run()[0] == 0
 
 
@@ -448,7 +448,7 @@ def test_status_shows_positions_cash_switch_reconcile_and_run(
     code, out = d.do("status")
     assert code == 0 and "kill switch: open" in out and "last reconcile: never" in out
     assert d.run()[0] == 0
-    d.do("stop", "--reason", "pause")
+    d.do("stop", "--book", "slow", "--reason", "pause")
     code, out = d.do("status")
     assert code == 0
     for word in ("equity $100,000.00", "cash $", "positions:", "ENGAGED (manual)", "pause"):
@@ -523,7 +523,7 @@ def test_resume_retires_orders_the_broker_never_had_and_duplicates_count_once(
     assert len(reconcile.sent_orders(d.dir, "slow")) == 1
     code, out = d.run()
     assert code == 1 and "missing_order" in out
-    assert d.do("resume", "--reason", "send was refused")[0] == 0
+    assert d.do("resume", "--book", "slow", "--reason", "send was refused")[0] == 0
     assert reconcile.sent_orders(d.dir, "slow") == []
     assert d.run()[0] == 0
 
@@ -605,7 +605,7 @@ def test_a_short_that_matches_the_book_reconciles_and_a_flip_or_loss_is_a_mismat
     d.broker.apply_account(SetPosition("BBB", 4.0))  # long where the book is short
     code, out = d.do("reconcile")
     assert code == 1 and "quantity_mismatch BBB: broker holds 4, orders filled -4" in out
-    assert d.do("resume", "--reason", "x")[0] == 0
+    assert d.do("resume", "--book", "slow", "--reason", "x")[0] == 0
     d.broker.apply_account(SetPosition("BBB", None))  # the short vanished
     assert "quantity_mismatch BBB" in d.do("reconcile")[1]
 
@@ -661,7 +661,7 @@ def test_split_from_the_store_is_applied_by_the_run(
     d.now = datetime(ex.year, ex.month, ex.day, 14, 0, tzinfo=_UTC)
     d.broker.apply_account(SetPosition("AAA", 20.0))
     assert d.do("reconcile")[0] == 1  # no split stored: a break
-    assert d.do("resume", "--reason", "x")[0] == 0
+    assert d.do("resume", "--book", "slow", "--reason", "x")[0] == 0
     with duckdb.connect(settings.store.path) as conn:
         cols = [r[0] for r in conn.execute("DESCRIBE corporate_actions").fetchall()]
         assert "ratio_or_amount" in cols
@@ -725,3 +725,22 @@ def test_a_hard_loss_covers_shorts_and_sells_longs(
     assert r.exit_code == 0, r.output
     got = {(o.symbol, o.side): o.quantity for o in d.broker.open_orders()}
     assert got == {("BBB", Side.BUY): 4.0, ("AAA", Side.SELL): 10.0}
+
+
+def test_stop_and_resume_name_their_book(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = make_desk(settings, tmp_path, monkeypatch)
+    assert d.do("stop", "--reason", "x")[0] != 0  # no --book: refused, nothing halted by guess
+    assert d.do("resume", "--reason", "x")[0] != 0
+
+
+def test_concurrent_appends_keep_one_chain(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    def add(i: int) -> None:
+        guard.append(tmp_path, "slow", "equity", T0, equity=100.0 + i)
+
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(add, range(40)))
+    assert len(guard.rows(tmp_path, "slow")) == 40

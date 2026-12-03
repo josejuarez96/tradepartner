@@ -7370,9 +7370,7 @@ def make_app(
     @picks_app.command("stop")
     def picks_stop(
         reason: Annotated[str, typer.Option(help="why the book is stopped")],
-        book: Annotated[
-            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
-        ] = "slow",
+        book: Annotated[str, typer.Option(help="pick book: slow (weekly) or fast (daily)")],
     ) -> None:
         """Engage the book's kill switch by hand; `picks run` then submits nothing."""
         try:
@@ -7383,9 +7381,7 @@ def make_app(
     @picks_app.command("resume")
     def picks_resume(
         reason: Annotated[str, typer.Option(help="why it is safe to trade again")],
-        book: Annotated[
-            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
-        ] = "slow",
+        book: Annotated[str, typer.Option(help="pick book: slow (weekly) or fast (daily)")],
     ) -> None:
         """Release the kill switch (the only way), recording the reason."""
         try:

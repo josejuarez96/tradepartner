@@ -19,6 +19,7 @@ run plans only a full liquidation (`liquidation_orders`): sell every long, cover
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import math
@@ -100,12 +101,15 @@ def append(directory: Path, book: str, kind: str, at: datetime, **fields: object
     if at.tzinfo is None or at.utcoffset() is None:
         raise ValueError("at must be tz-aware")
     directory.mkdir(parents=True, exist_ok=True)
-    existing = _lines(directory)
-    prev = str(existing[-1]["hash"]) if existing else ""
     body = {"book": book, "type": kind, "at": _now(at), **fields}
-    with (directory / GUARD).open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps({**body, "prev": prev, "hash": _digest(prev, body)}, sort_keys=True))
-        fh.write("\n")
+    # one writer at a time (a stop may land mid-run), so the chain never forks
+    with (directory / (GUARD + ".lock")).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        existing = _lines(directory)
+        prev = str(existing[-1]["hash"]) if existing else ""
+        row = {**body, "prev": prev, "hash": _digest(prev, body)}
+        with (directory / GUARD).open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, sort_keys=True) + "\n")
 
 
 def rows(directory: Path, book: str) -> list[dict[str, object]]:
