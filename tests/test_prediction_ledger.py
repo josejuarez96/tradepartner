@@ -1056,3 +1056,22 @@ def test_backfill_is_refused_while_the_run_lock_is_held(settings: Settings, tmp_
         )
     assert r.exit_code == 1 and "refused" in r.output, r.output
     assert not (_fast_dir(tmp_path) / lg.PREDICTIONS).exists()
+
+
+def test_backfill_does_not_double_a_control_list_recorded_as_analyst_before(
+    settings: Settings, tmp_path: Path
+) -> None:
+    """Greptile P1 (#3846): the control book's old rows are source analyst; the backfill now
+    says mechanical. The same pick on the same date is one claim, whatever its source."""
+    _store(settings, SECTOR)
+    at = _close_at(ASOF)
+    _store_lists(tmp_path, "control", [("2026-12-04", at)])
+    old = _pred(book="control", source="analyst", horizon=5, known_at=at, probability=None)
+    cdir = tmp_path / "data" / "picks" / "control"
+    lg.append_chain(cdir / lg.PREDICTIONS, [old.body()])
+    r = CliRunner().invoke(
+        _app(settings, now=LATER), ["picks", "predict", "--book", "control", "--backfill"]
+    )
+    assert r.exit_code == 0, r.output
+    rows = lg.predictions(cdir)
+    assert [(p.ticker, p.source) for p in rows] == [("AAA", "analyst")]

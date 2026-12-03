@@ -329,9 +329,17 @@ def predict_backfill(
             )  # fmt: skip
         if not bad:
             # a list already recorded under other terms (its own horizon, or an older default)
-            # has a different id: match on what was claimed, never record a list twice
-            have = {(p.asof, p.ticker, p.source) for p in lg.predictions(directory)}
-            dropped = {r.id for r in rows if (r.asof, r.ticker, r.source) in have}
+            # has a different id: match on the pick (date and ticker, whatever its source: the
+            # control book's old rows are `analyst`), never record a list twice. A stored
+            # random control is not a pick and never blocks one.
+            have = {
+                (p.asof, p.ticker)
+                for p in lg.predictions(directory)
+                if p.source != "random_control"
+            }
+            dropped = {
+                r.id for r in rows if r.source != "random_control" and (r.asof, r.ticker) in have
+            }
             rows = [r for r in rows if r.id not in dropped and r.control_for not in dropped]
             bad = _append_rows(
                 directory, rows, lcfg, at, skip_existing=True, require_probability=False
