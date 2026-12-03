@@ -755,3 +755,105 @@ def test_a_late_evening_fill_counts_splits_by_the_new_york_date() -> None:
     filled = datetime(2026, 12, 3, 2, tzinfo=UTC)
     factor = _split_factor({"AAA": [(date(2026, 12, 3), 2.0)]}, "AAA", filled, date(2026, 12, 3))
     assert factor == 2.0
+
+
+# --- Greptile P1s on #3774 ----------------------------------------------------
+
+
+def test_a_stop_during_a_run_stops_the_remaining_orders(tmp_path: Path) -> None:
+    from test_picks import CFG, MON, RISK
+
+    from tradepartner.picks.commands import send_orders
+    from tradepartner.picks.rules import Refused, parse_pick_file, plan_orders
+
+    broker = FakeBroker(
+        clock=lambda: NOW,
+        price_of=lambda s: 50.0,
+        auto_fill=False,
+        assets=FakeBroker.active_assets("AAA", "BBB"),
+        paper=True,
+    )
+    picks = parse_pick_file(listing("AAA,0.05,x", "BBB,0.05,y"))
+    orders = plan_orders(
+        picks, {}, {"AAA": 50.0, "BBB": 50.0}, 100_000.0, 100_000.0, RISK, CFG, 9, MON
+    )
+    assert len(orders) == 2
+    guard.append(tmp_path, "slow", "run_start", NOW, run_id="r1")
+    calls: list[int] = []
+
+    def clock() -> datetime:
+        calls.append(1)
+        if len(calls) == 2:  # the owner stops the book between the two sends
+            guard.append(tmp_path, "slow", "stop", NOW, reason="owner")
+        return NOW
+
+    with pytest.raises(Refused, match="kill switch"):
+        send_orders(
+            broker,
+            orders,
+            tmp_path,
+            NOW,
+            "daily",
+            dry_run=False,
+            positions={},
+            max_orders=5,
+            clock=clock,
+            stop_at=NOW + timedelta(hours=1),
+            book="slow",
+            run_id="r1",
+        )
+    assert [o.symbol for o in broker.open_orders()] == ["AAA"]
+
+
+def test_a_stopped_book_still_liquidates_on_a_hard_loss(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="150000")
+    hold(d, "AAA", 10.0)
+    assert d.do("stop", "--book", "slow", "--reason", "away")[0] == 0
+    code, out = d.run()
+    assert code == 0 and "liquidate sell AAA 10.0" in out, out
+    assert guard.derive(d.rows(), guard.GuardConfig()).cause == guard.HARD_LOSS
+    (o,) = d.broker.open_orders()
+    assert (o.symbol, o.side) == ("AAA", Side.SELL)
+
+
+def test_a_stopped_book_without_a_hard_loss_stays_refused(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = make_desk(settings, tmp_path, monkeypatch)
+    hold(d, "AAA", 10.0)
+    assert d.do("stop", "--book", "slow", "--reason", "away")[0] == 0
+    code, out = d.run()
+    assert code == 1 and "ENGAGED (manual)" in out and d.broker.open_orders() == []
+
+
+def test_a_cancelled_liquidation_is_retried_with_a_new_recorded_id(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="150000")
+    hold(d, "AAA", 10.0)
+    assert d.run()[0] == 0
+    (first,) = d.broker.open_orders()
+    d.broker.cancel(first.client_order_id)
+    code, out = d.run()  # same day: the old id is terminal, the position is still open
+    assert code == 0, out
+    (second,) = d.broker.open_orders()
+    assert second.client_order_id != first.client_order_id and second.quantity == 10.0
+    ids = {s.client_order_id for s in reconcile.sent_orders(d.dir, "slow")}
+    assert second.client_order_id in ids
+    assert d.run()[0] == 0 and len(d.broker.open_orders()) == 1  # an open one is not doubled
+
+
+def test_holdings_with_no_order_log_are_refused_with_a_clear_message(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tradepartner.picks import record
+
+    d = make_desk(settings, tmp_path, monkeypatch)
+    d.broker.apply_account(SetPosition("AAA", 10.0))
+    record.note_opened(d.dir, "daily", "AAA", NOW)  # opened before the order log existed
+    code, out = d.run()
+    assert code == 1 and "before the order log" in out and "AAA" in out, out
+    assert d.broker.open_orders() == []
+    assert not guard.derive(d.rows(), guard.GuardConfig()).engaged  # no switch to release

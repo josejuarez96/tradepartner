@@ -10,9 +10,14 @@ from pathlib import Path
 import duckdb
 
 from tradepartner.adapters.alpaca_prices import alpaca_symbol
-from tradepartner.adapters.broker import Broker, OrderRequest
+from tradepartner.adapters.broker import (
+    TERMINAL_STATUSES,
+    Broker,
+    OrderRequest,
+    UnknownOrderError,
+)
 from tradepartner.calendar import next_session, previous_session, session_close, session_open
-from tradepartner.config import Settings
+from tradepartner.config import RiskConfig, Settings
 from tradepartner.execution.lock import LockHeld, run_lock
 from tradepartner.execution.wrapper import SuppliedOrderError, submit_supplied_orders
 from tradepartner.picks import guard, reconcile, record
@@ -186,8 +191,12 @@ def run_picks(
             run_id = f"{book}-{clock().astimezone(UTC):%Y%m%dT%H%M%S%f}"
             if not dry_run:
                 guard.append(directory, book, "run_start", clock(), run_id=run_id)
+                if guard.engaged_apart_from(guard.rows(directory, book), run_id):
+                    # a stop landed between the gate and the start
+                    guard.append(directory, book, "run_end", clock(), outcome="failed")
+                    raise Refused("kill switch engaged; nothing submitted")
             try:
-                _run(file, dry_run, settings, clock, b, out, cfg)
+                _run(file, dry_run, settings, clock, b, out, cfg, run_id)
             except Exception as err:
                 if not dry_run:
                     guard.append(directory, book, "run_end", clock(), outcome="failed")
@@ -259,6 +268,12 @@ def _gate(
         if state.cause == guard.HARD_LOSS:
             _liquidate(s, directory, cfg, b, now, dry_run, out)
             return True
+        if _hard_loss_while_stopped(b, state, gcfg, risk):
+            reason = f"equity below the hard loss line while stopped ({guard.explain(state)})"
+            guard.append(directory, book, "engage", now, cause=guard.HARD_LOSS, reason=reason)
+            out("hard loss line crossed while stopped; liquidating, nothing else")
+            _liquidate(s, directory, cfg, b, now, dry_run, out)
+            return True
         raise Refused(guard.explain(state), "nothing submitted; release with `picks resume`")
     equity = b.account().equity
     cause = guard.triggers(state, equity, gcfg, risk)
@@ -271,6 +286,7 @@ def _gate(
             _liquidate(s, directory, cfg, b, now, dry_run, out)
             return True
         raise Refused(f"kill switch engaged ({cause}): {reason}", "nothing submitted")
+    _refuse_unlogged_holdings(directory, cfg, b)
     breaks = reconcile_now(s, directory, cfg, b, now)
     if breaks:
         guard.engage_on_breaks(directory, book, breaks, now)
@@ -279,6 +295,30 @@ def _gate(
             "kill switch engaged (reconcile_break); nothing submitted",
         )
     return False
+
+
+def _hard_loss_while_stopped(
+    b: Broker, state: guard.SwitchState, gcfg: guard.GuardConfig, risk: RiskConfig
+) -> bool:
+    """Whether a book already stopped for another cause is also past the hard loss line. A
+    broker read that fails leaves the stop as it is (the refusal still stands)."""
+    try:
+        return guard.triggers(state, b.account().equity, gcfg, risk) == guard.HARD_LOSS
+    except Exception:
+        return False
+
+
+def _refuse_unlogged_holdings(directory: Path, cfg: PicksConfig, b: Broker) -> None:
+    """A name the book opened before its order log existed has no `sent.jsonl` row, so the
+    guard cannot verify or liquidate it. Refuse with the way out, without engaging."""
+    logged = {x.symbol for x in reconcile.sent_orders(directory, cfg.book)}
+    legacy = sorted((set(b.positions()) & record.opened_tickers(directory, cfg.book_id)) - logged)
+    if legacy:
+        raise Refused(
+            f"refused: {', '.join(legacy)} opened before the order log existed (no sent.jsonl "
+            f"row for book {cfg.book}), so the guard cannot verify them",
+            "close them by hand at the broker, then run again; nothing submitted",
+        )
 
 
 def _liquidate(
@@ -328,7 +368,8 @@ def _liquidate(
         out(f"  not liquidating {sym}: an order for it is still open")
         del held[sym]
     decimals = s.alpaca.quantity_decimals or 0
-    requests = guard.liquidation_orders(held, now.date(), book, decimals)
+    attempts = {sym: _closed_attempts(b, now, book, sym, held[sym], decimals) for sym in held}
+    requests = guard.liquidation_orders(held, now.date(), book, decimals, attempts)
     if not requests:
         out(f"book {book}: stopped (hard_loss), nothing to liquidate; release with `picks resume`")
         return
@@ -356,6 +397,24 @@ def _liquidate(
         raise Refused(f"refused: {err}") from None
 
 
+def _closed_attempts(
+    b: Broker, now: datetime, book: str, sym: str, qty: float, decimals: int
+) -> int:
+    """How many of today's liquidation orders for `sym` the broker already ended without
+    closing it. A send the broker never saw (unsure) counts as none, so its id is reused."""
+    n = 0
+    while n < 20:
+        (probe,) = guard.liquidation_orders({sym: qty}, now.date(), book, decimals, {sym: n})
+        try:
+            order = b.get_order(probe.client_order_id)
+        except UnknownOrderError:
+            return n
+        if order.status not in TERMINAL_STATUSES:
+            return n
+        n += 1
+    return n
+
+
 def _run(
     file: Path,
     dry_run: bool,
@@ -364,6 +423,7 @@ def _run(
     b: Broker,
     out: Callable[[str], None],
     cfg: PicksConfig,
+    run_id: str | None = None,
 ) -> None:
     s, now = settings(), clock()
     risk = s.risk
@@ -476,6 +536,7 @@ def _run(
         clock=clock,
         stop_at=opens_at,
         book=cfg.book,
+        run_id=None if dry_run else run_id,
     )
     for line in sent_lines:
         out(line)
@@ -770,6 +831,7 @@ def send_orders(
     clock: Callable[[], datetime] | None = None,
     stop_at: datetime | None = None,
     book: str | None = None,
+    run_id: str | None = None,
 ) -> list[str]:
     """Send each order once through the execution wrapper's supplied-order entry point (a
     repeated client order id is never sent again); with `dry_run` only describe them.
@@ -790,6 +852,11 @@ def send_orders(
         # the clock is read again before every real send: a slow run must not cross the open
         if clock is not None and stop_at is not None and clock() >= stop_at:
             raise Refused("the session opened mid-batch; the remaining orders were not sent")
+        if run_id is not None and guard.engaged_apart_from(
+            guard.rows(directory, book or book_id), run_id
+        ):
+            # `picks stop` writes without the run lock: re-read the switch before every send
+            raise Refused("the kill switch was engaged mid-run; the remaining orders were not sent")
         reconcile.note_sent(directory, book or book_id, r, now)
         record.note_opened(directory, book_id, r.symbol, now)
 

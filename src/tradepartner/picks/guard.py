@@ -180,18 +180,34 @@ def explain(state: SwitchState) -> str:
     return f"kill switch ENGAGED ({state.cause}){since}{why}"
 
 
+def engaged_apart_from(book_rows: Iterable[Mapping[str, object]], run_id: str) -> bool:
+    """Whether the switch is engaged by anything but this run's own `run_start` (pure): a
+    stop or engage written after the run began, or one it missed at its gate."""
+    return derive(
+        [r for r in book_rows if not (r["type"] == "run_start" and r.get("run_id") == run_id)],
+        GuardConfig(),
+    ).engaged
+
+
 def liquidation_orders(
-    positions: Mapping[str, float], on: date, book_id: str, quantity_decimals: int
+    positions: Mapping[str, float],
+    on: date,
+    book_id: str,
+    quantity_decimals: int,
+    attempts: Mapping[str, int] | None = None,
 ) -> list[OrderRequest]:
     """Sell every long and buy back every short, by quantity rounded down to
-    `quantity_decimals`; ids are deterministic per day, so a repeat is never a second order."""
+    `quantity_decimals`; ids are deterministic per day, so a repeat is never a second order.
+    `attempts` maps a symbol to how many earlier orders of the day ended without closing it
+    (cancelled, rejected, expired): a retry gets a new id suffix, an unsure send keeps its id."""
     out: list[OrderRequest] = []
     for sym, qty in sorted(positions.items()):
         size = round_down(abs(qty), quantity_decimals)
         if size <= 0:
             continue
         side = Side.SELL if qty > 0 else Side.BUY
-        oid = f"pick-{book_id}-liq-{on:%Y%m%d}-{sym}-{side.value}"
+        n = (attempts or {}).get(sym, 0)
+        oid = f"pick-{book_id}-liq-{on:%Y%m%d}-{sym}-{side.value}" + (f"-r{n}" if n else "")
         intent = PositionIntent.SELL_TO_CLOSE if qty > 0 else PositionIntent.BUY_TO_CLOSE
         out.append(OrderRequest(oid, sym, side, quantity=size, position_intent=intent))
     return out
