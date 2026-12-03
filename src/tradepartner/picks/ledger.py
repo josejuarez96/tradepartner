@@ -327,14 +327,17 @@ def stat(rows: Sequence[Scored]) -> Stat:
     """Count, hit rate, mean excess, clustered SE and Brier score of `rows`."""
     n = len(rows)
     xs = [r.excess for r in rows]
+    # entry dates closer than the longest horizon share bars: cluster them as one block
+    block = max((r.pred.horizon for r in rows), default=1) * 7 // 5 + 1
+    blocks = [r.pred.asof.toordinal() // block for r in rows]
     probs = [(r.pred.probability, r.hit) for r in rows if r.pred.probability is not None]
     brier = sum((p - float(h)) ** 2 for p, h in probs) / len(probs) if probs else None
     return Stat(
         n,
         sum(r.hit for r in rows) / n if n else None,
         sum(xs) / n if n else None,
-        clustered_se(xs, [r.pred.asof for r in rows]),
-        len({r.pred.asof for r in rows}),
+        clustered_se(xs, blocks),
+        len(set(blocks)),
         brier,
         len(probs),
     )

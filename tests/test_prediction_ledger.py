@@ -550,7 +550,7 @@ def test_the_sector_peer_universe_is_as_of_the_predictions_known_at(
                 [t, sic, late, late],
             )
             for d in DAYS:
-                px = 50.0 if d < E else 500.0
+                px = 50.0 if d <= E else 100.0
                 conn.execute(
                     "INSERT INTO prices_daily VALUES (?, ?, ?, ?, ?, ?, 1000000, ?, ?, 'x', 'bar')",
                     [t, d, px, px, px, px, late, late],

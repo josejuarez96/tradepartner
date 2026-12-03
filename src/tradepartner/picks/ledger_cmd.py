@@ -458,8 +458,8 @@ def _report_book(
     )
     out("excess = direction-adjusted return minus the comparison's return over the same sessions")
     out(
-        "se is clustered by entry date; overlapping horizons and one name picked at several "
-        "horizons are not adjusted"
+        "se is clustered by blocks of entry dates one horizon wide (dates = blocks); one name "
+        "picked at several horizons is not adjusted"
     )
     out("by source")
     for src in lg.SOURCES:
