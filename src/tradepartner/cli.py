@@ -6108,7 +6108,9 @@ def make_app(
         ticker: Annotated[
             str | None, typer.Option(help="the issuer, when an agent filed it")
         ] = None,
-        section: Annotated[str, typer.Option(help="mdna, risk or all")] = "all",
+        section: Annotated[
+            str, typer.Option(help="mdna, risk, 8k (an 8-K's items) or all")
+        ] = "all",
         max_chars: Annotated[int, typer.Option(help="most characters to print")] = 20_000,
         run_id: _ResearchRunOpt = None,
         json_out: _ResearchJsonOpt = False,
