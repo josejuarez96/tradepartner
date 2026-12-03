@@ -76,11 +76,16 @@ class BookProfile(BaseModel):
     max_lists: int = Field(gt=0)
     subdir: str = ""
     event_section: bool = False
+    #: `screen`: `picks run` takes only the list a recorded screen produces (the control book)
+    list_source: Literal["any", "screen"] = "any"
 
 
 def _default_books() -> dict[str, BookProfile]:
     """`slow`: the weekly long-only book on the `daily` account (owner 2026-12-02). `fast`:
-    daily lists on the `main` account, shorts allowed (owner 2026-12-02)."""
+    daily lists on the `main` account, shorts allowed (owner 2026-12-02). `control`: the
+    mechanical comparison book (#3784): the top N of a recorded screen, equal weight, long
+    only, on its own `control` account token; it holds what the fast book may hold, minus
+    shorts, so the analyst's picks are compared with the screen's, not with a different risk."""
     return {
         "slow": BookProfile(account="daily", cadence="weekly", max_names=20, max_lists=26),
         "fast": BookProfile(
@@ -97,6 +102,18 @@ def _default_books() -> dict[str, BookProfile]:
             max_lists=130,
             subdir="fast",
             event_section=True,
+        ),
+        "control": BookProfile(
+            account="control",
+            cadence="daily",
+            max_names=20,
+            max_weight=0.05,
+            max_gross=1.0,
+            max_hold_sessions=5,
+            cost_bp=15.0,
+            max_lists=130,
+            subdir="control",
+            list_source="screen",
         ),
     }
 
@@ -125,6 +142,9 @@ class PicksConfig(BaseSettings):
     benchmarks: tuple[str, ...] = ("SPY", "QQQ")
     start_cash: float = Field(default=100_000.0, gt=0)
     cost_bp: float = Field(default=10.0, ge=0)
+    #: a screen is recorded only when the day's bars cover at least this share of the
+    #: previous session's names (a night whose ingest has not landed is not recorded)
+    screen_min_coverage: float = Field(default=0.9, gt=0, le=1)
     control_draws: int = Field(default=200, ge=0)
     control_seed: int = 0
     data_dir: str = "data/picks"
