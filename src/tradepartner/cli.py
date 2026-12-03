@@ -5935,14 +5935,17 @@ def make_app(
             status, out = exc.status, f"research {command} failed: {exc}"
         except (alpaca_raw.AlpacaCredentialsError, fred_raw.FredCredentialsError) as exc:
             out = f"research {command} failed: {exc}"
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            out = f"research {command} failed: EDGAR or data host answered HTTP {status}"
         except (httpx.HTTPError, OSError, ValueError, RuntimeError, KeyError) as exc:
             out = f"research {command} failed: {type(exc).__name__}"
         out = _scrubbed(out, s)
         research_tools.append_log_quietly(
             research_tools.log_path(s),
             command=command,
-            args=args,
-            run_id=run_id,
+            args={k: _scrubbed(str(v), s) if isinstance(v, str) else v for k, v in args.items()},
+            run_id=None if run_id is None else _scrubbed(run_id, s),
             status=status,
             text=out,
         )

@@ -339,3 +339,53 @@ def test_search_says_plainly_when_hits_carry_no_text(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(edgar_raw, "full_text_search", lambda *a, **k: (200, payload))
     out = run("search", "--query", "going concern").stdout
     assert "going concern doubt" in out and "no text snippet" not in out and "<em>" not in out
+
+
+def test_a_pasted_key_in_arguments_or_run_id_never_reaches_the_log(tmp_path: Path) -> None:
+    for args in (
+        ("quote", "--ticker", "PKTESTKEY000000000000"),
+        ("search", "--query", "test-secret-value-0000"),
+        ("quote", "--ticker", "AAPL", "--run-id", "PKTESTKEY000000000000"),
+    ):
+        assert run(*args).exit_code != 0
+    text = (tmp_path / "data" / "research_calls.jsonl").read_text()
+    assert len(text.splitlines()) == 3
+    assert "PKTESTKEY" not in text and "test-secret-value" not in text
+
+
+def test_an_http_error_from_the_adapter_keeps_its_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    def refuse(*a: Any, **k: Any) -> Any:
+        request = httpx.Request("GET", "https://data.sec.gov/x")
+        raise httpx.HTTPStatusError(
+            "x", request=request, response=httpx.Response(404, request=request)
+        )
+
+    monkeypatch.setattr(edgar_raw, "submissions_status", refuse)
+    out = run("filings", "--ticker", "AAPL")
+    assert out.exit_code == 1 and "HTTP 404" in out.output
+    assert log_lines(tmp_path)[-1]["status"] == 404
+
+
+def test_filing_found_on_an_older_submissions_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    old = "0000320193-15-000001"
+    paged = {
+        "filings": {
+            "recent": SUBMISSIONS["filings"]["recent"],
+            "files": [{"name": "CIK0000320193-submissions-001.json"}],
+        }
+    }
+    older = {
+        "form": ["10-K"],
+        "filingDate": ["2015-11-01"],
+        "acceptanceDateTime": ["2015-11-01T16:30:42.000Z"],
+        "accessionNumber": [old],
+        "primaryDocument": ["old.htm"],
+    }
+    monkeypatch.setattr(edgar_raw, "submissions_status", lambda *a, **k: (200, paged))
+    monkeypatch.setattr(edgar_raw, "submissions_page", lambda name, **k: older)
+    out = run("filing", "--accession", old)
+    assert out.exit_code == 0 and "2015-11-01" in out.output

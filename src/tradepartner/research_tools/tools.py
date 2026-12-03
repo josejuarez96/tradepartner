@@ -121,13 +121,39 @@ def _cik(ticker: str, settings: Settings, client: httpx.Client | None) -> str:
     raise ResearchToolError(f"no SEC registrant for ticker {ticker}")
 
 
-def _recent(cik: str, settings: Settings, client: httpx.Client | None) -> list[dict[str, str]]:
+_ROW_KEYS = ("form", "filingDate", "acceptanceDateTime", "accessionNumber", "primaryDocument")
+
+
+def _rows(block: dict[str, Any]) -> list[dict[str, str]]:
+    return [{k: str(block[k][i]) for k in _ROW_KEYS} for i in range(len(block["accessionNumber"]))]
+
+
+def _submissions(cik: str, settings: Settings, client: httpx.Client | None) -> dict[str, Any]:
     status, payload = edgar_raw.submissions_status(cik, settings=settings, client=client)
     if status != 200:
         raise ResearchToolError(f"EDGAR submissions for CIK {cik} answered HTTP {status}", status)
-    recent = payload["filings"]["recent"]
-    keys = ("form", "filingDate", "acceptanceDateTime", "accessionNumber", "primaryDocument")
-    return [{k: str(recent[k][i]) for k in keys} for i in range(len(recent["accessionNumber"]))]
+    return dict(payload)
+
+
+def _recent(cik: str, settings: Settings, client: httpx.Client | None) -> list[dict[str, str]]:
+    return _rows(_submissions(cik, settings, client)["filings"]["recent"])
+
+
+def _find_filing(
+    cik: str, accession: str, settings: Settings, client: httpx.Client | None
+) -> dict[str, str] | None:
+    """The filing's row: from the recent list, else from the older pages the issuer's
+    submissions name (`search` can return filings that have left the recent list)."""
+    payload = _submissions(cik, settings, client)
+    for row in _rows(payload["filings"]["recent"]):
+        if row["accessionNumber"] == accession:
+            return row
+    for page in payload["filings"].get("files", []):
+        older = edgar_raw.submissions_page(str(page["name"]), settings=settings, client=client)
+        for row in _rows(older):
+            if row["accessionNumber"] == accession:
+                return row
+    return None
 
 
 def _doc_url(cik: str, row: dict[str, str]) -> str:
@@ -192,12 +218,10 @@ def filing(
     if not 1 <= max_chars <= MAX_FILING_CHARS:
         raise ResearchToolError(f"--max-chars must be 1 to {MAX_FILING_CHARS}")
     cik = _cik(_ticker(ticker), settings, client) if ticker else str(int(accession[:10]))
-    row = next(
-        (r for r in _recent(cik, settings, client) if r["accessionNumber"] == accession), None
-    )
+    row = _find_filing(cik, accession, settings, client)
     if row is None:
         raise ResearchToolError(
-            f"{accession} is not among CIK {cik}'s recent filings; "
+            f"{accession} is not among CIK {cik}'s filings; "
             "pass --ticker of the issuer if it was filed by an agent"
         )
     seen: list[int] = []
