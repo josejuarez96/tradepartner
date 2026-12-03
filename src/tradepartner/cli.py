@@ -7711,16 +7711,33 @@ def make_app(
 
     @picks_app.command("predict")
     def picks_predict(
-        file: Annotated[Path, typer.Option(help="the pick file, with horizon and comparison")],
+        file: Annotated[
+            Path | None, typer.Option(help="the pick file, with horizon and comparison")
+        ] = None,
         book: Annotated[
             str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
         ] = "slow",
+        backfill: Annotated[
+            bool,
+            typer.Option(
+                "--backfill",
+                help="record the book's already stored lists (no file); stored rows are skipped",
+            ),
+        ] = False,
     ) -> None:
         """Validate a pick file as dated predictions and append them to the book's ledger."""
         try:
-            picks_ledger.predict_file(
-                file, settings=settings, clock=clock, out=typer.echo, book=book
-            )
+            if backfill == (file is not None):
+                raise PicksRefused("refused: give exactly one of --file and --backfill")
+            if backfill:
+                picks_ledger.predict_stored(
+                    settings=settings, clock=clock, out=typer.echo, book=book
+                )
+            else:
+                assert file is not None
+                picks_ledger.predict_file(
+                    file, settings=settings, clock=clock, out=typer.echo, book=book
+                )
         except PicksRefused as err:
             raise picks_refusal(err) from None
 
