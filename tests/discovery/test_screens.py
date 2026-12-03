@@ -614,3 +614,20 @@ def test_revised_and_zero_volume_rows_do_not_shorten_the_lookback(
         [S[60]],
     )
     assert screens._lookback_start(store, sp, day, at(day)) == before
+
+
+def test_a_revision_to_zero_volume_drops_the_session_from_the_lookback(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    sp = spec()
+    day = S[119]
+    before = screens._lookback_start(store, sp, day, at(day))
+    # every name's latest revision of S[100] has no volume: the panel read drops that session
+    store.execute(
+        "INSERT INTO prices_daily SELECT security_id, session, open, high, low, close, 0, "
+        "known_at + INTERVAL 1 HOUR, ingested_at + INTERVAL 1 HOUR, source, provenance "
+        "FROM prices_daily WHERE session = ?",
+        [S[100]],
+    )
+    after = screens._lookback_start(store, sp, day, at(day))
+    assert before is not None and after is not None and after < before

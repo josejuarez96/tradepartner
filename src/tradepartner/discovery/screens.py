@@ -165,11 +165,11 @@ def _lookback_start(
     if spec.rank.n is not None:
         widest = max(widest, spec.rank.n + 1)
     row = conn.execute(
-        "WITH r AS (SELECT security_id, session FROM prices_daily WHERE session <= ? "
-        "AND known_at <= ? AND volume > 0 QUALIFY row_number() OVER ("
+        "WITH r AS (SELECT security_id, session, volume FROM prices_daily WHERE session <= ? "
+        "AND known_at <= ? QUALIFY row_number() OVER ("
         "PARTITION BY security_id, session ORDER BY known_at DESC) = 1), "
         "b AS (SELECT security_id, session, row_number() OVER ("
-        "PARTITION BY security_id ORDER BY session DESC) AS rn FROM r) "
+        "PARTITION BY security_id ORDER BY session DESC) AS rn FROM r WHERE volume > 0) "
         "SELECT min(session) FROM b WHERE rn = ? AND security_id IN "
         "(SELECT security_id FROM b WHERE rn = 1 AND session = ?)",
         [day, t, widest + MARGIN_SESSIONS, day],
