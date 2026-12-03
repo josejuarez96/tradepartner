@@ -4042,7 +4042,7 @@ def _env_file(tmp_path: Path, text: str) -> Path:
     return path
 
 
-# #3790: only a misspelt `store` setting is refused; every other unknown name warns.
+# #3790: only an `alpaca` misspelling or an unknown section warns; other settings are refused.
 
 
 def test_single_underscore_spelling_of_a_risk_key_is_refused(tmp_path: Path) -> None:
@@ -4055,14 +4055,14 @@ def test_single_underscore_spelling_of_a_risk_key_is_refused(tmp_path: Path) -> 
     assert "0.4" not in message
 
 
-def test_single_underscore_spelling_of_a_ui_key_warns(
+def test_single_underscore_spelling_of_an_alpaca_key_warns(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    path = _env_file(tmp_path, "UI_KILL_WAIT_MARGIN_SECONDS=0.4\n")
+    path = _env_file(tmp_path, "ALPACA_PAPER=0.4\n")
     with caplog.at_level("WARNING"):
         Settings(_env_file=path)
-    assert "UI_KILL_WAIT_MARGIN_SECONDS" in caplog.text
-    assert "UI__KILL_WAIT_MARGIN_SECONDS" in caplog.text
+    assert "ALPACA_PAPER" in caplog.text
+    assert "ALPACA__PAPER" in caplog.text
     assert "0.4" not in caplog.text
 
 
@@ -4098,10 +4098,10 @@ def test_unknown_section_in_a_dotenv_key_warns(
 def test_misspelt_key_in_process_environment_warns(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    monkeypatch.setenv("UI_KILL_WAIT_MARGIN_SECONDS", "0.4")
+    monkeypatch.setenv("ALPACA_PAPER", "0.4")
     with caplog.at_level("WARNING"):
         Settings(_env_file=None)
-    assert "UI__KILL_WAIT_MARGIN_SECONDS" in caplog.text
+    assert "ALPACA__PAPER" in caplog.text
     assert "0.4" not in caplog.text
 
 
@@ -4118,12 +4118,12 @@ def test_misspelt_store_key_in_process_environment_is_refused(
 def test_a_refused_store_name_is_named_alongside_warned_ones(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    path = _env_file(tmp_path, "UI_KILL_WAIT_MARGIN_SECONDS=0.4\nSTORE_PATH=/x/secret\n")
+    path = _env_file(tmp_path, "ALPACA_PAPER=0.4\nSTORE_PATH=/x/secret\n")
     with caplog.at_level("WARNING"), pytest.raises(ValueError) as exc:
         Settings(_env_file=path)
     assert "STORE__PATH" in str(exc.value)
     assert "/x/secret" not in str(exc.value)
-    assert "UI_KILL_WAIT_MARGIN_SECONDS" in caplog.text
+    assert "ALPACA_PAPER" in caplog.text
 
 
 def test_legitimate_names_that_are_not_settings_fields_still_load(
@@ -4160,3 +4160,12 @@ def test_a_pasted_secret_line_without_equals_is_never_echoed(tmp_path: Path) -> 
     assert "STORE_PATH" in str(exc.value)
     assert "SECRET" not in str(exc.value).upper()
     Settings(_env_file=_env_file(tmp_path, "sk-live__abc123secret\n"))
+
+
+def test_misspelt_cost_and_fill_names_are_refused(tmp_path: Path) -> None:
+    """quant-auditor on #3791: a misspelt result-changing setting must not default."""
+    for name in ("COSTS_PER_SIDE_BPS", "EXECUTION_FILL_PRICE"):
+        with pytest.raises(ValueError) as exc:
+            Settings(_env_file=_env_file(tmp_path, f"{name}=7\n"))
+        assert name in str(exc.value)
+        assert "=7" not in str(exc.value)
