@@ -333,11 +333,11 @@ class EdgarConfig(BaseModel):
     # T184 (#1597, spec amendment 2026-10-12): pre-2019 listings read from a
     # filing's own file names and its primary document's text. While the switch
     # is off the EDGAR `FilingSource` answers `filename_listings` as it does
-    # today (no answer: T184b owns the fetch, T184c the confirmation rule,
-    # T184e the write), makes no request and writes no cache entry, and the
-    # store changes nothing. It stays off until the real-store run has passed
-    # and #1597's open questions 22 to 24 are answered (T184h's gate).
-    filename_listings: bool = False
+    # today (no answer), makes no request and writes no cache entry, and the
+    # store changes nothing. On from the release `pre2019-listings-1597`
+    # (T184h): the real-store run has passed and #1597's open questions 22 to
+    # 24 are answered. `EDGAR__FILENAME_LISTINGS=false` turns it off.
+    filename_listings: bool = True
     # The oldest year read: the amendment's rows are a 10-K's own, and the
     # window starts at FSN's 2015 so no reading is asked for a filing the
     # FSN data sets do not cover.

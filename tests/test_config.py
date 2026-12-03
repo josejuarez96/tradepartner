@@ -351,17 +351,20 @@ def test_edgar_cover_split_contexts_is_on_by_default_and_settable(
     assert Settings(_env_file=None).edgar.cover_split_contexts is False
 
 
-def test_edgar_filename_listings_are_off_by_default_and_settable(
+def test_edgar_filename_listings_are_on_by_default_and_settable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#1597 (T184): off until the real-store run has passed and the
-    amendment's open questions 22 to 24 are answered (T184h's gate)."""
+    """#1597 (T184h): on from the release `pre2019-listings-1597`, once the
+    real-store run passed and open questions 22 to 24 were answered; the
+    environment can still switch it off."""
     s = Settings(_env_file=None)
-    assert s.edgar.filename_listings is False
+    assert s.edgar.filename_listings is True
     assert s.edgar.filename_listings_since == date(2015, 1, 1)
     assert s.edgar.filename_listing_forms == ["10-K", "10-KT"]
     assert s.edgar.filename_document_max_bytes == 4_000_000
     assert s.edgar.filename_listings_refused == []
+    monkeypatch.setenv("EDGAR__FILENAME_LISTINGS", "false")
+    assert Settings(_env_file=None).edgar.filename_listings is False
     monkeypatch.setenv("EDGAR__FILENAME_LISTINGS", "true")
     monkeypatch.setenv("EDGAR__FILENAME_LISTINGS_SINCE", "2013-06-30")
     monkeypatch.setenv("EDGAR__FILENAME_LISTING_FORMS", '["10-K"]')
