@@ -206,3 +206,27 @@ def test_trading_day_command_exits_0_on_a_session_and_3_on_a_holiday(tmp_path: P
     ):
         app = cli.make_app(settings=lambda: s, clock=lambda now=now: now)
         assert runner.invoke(app, ["discovery", "trading-day"]).exit_code == code
+
+
+def test_an_unreadable_backup_manifest_gives_the_attention_line(tmp_path: Path) -> None:
+    s = _hb(tmp_path)
+    _store(s)
+    nt.nightly(s, lambda: NOW, lambda _: None, steps=[("a", lambda: "ok")])
+    manifest = tmp_path / "backups" / "records" / "manifest.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text("{torn")
+    healthy, line = nt.status_line(s, lambda: NOW)
+    assert not healthy and line.startswith("discovery ATTENTION") and "manifest" in line
+
+
+def test_a_failed_state_write_is_a_failed_result_an_alert_and_a_fail_ping(
+    tmp_path: Path, pings: list[str]
+) -> None:
+    s = _hb(tmp_path, alert_heartbeat_url_discovery=URL)
+    _store(s)
+    (tmp_path / "data").write_text("a file where the state folder should be")
+    out: list[str] = []
+    res = nt.nightly(s, lambda: NOW, out.append, steps=[("a", lambda: "ok")])
+    assert [r.name for r in res if not r.ok] == ["record outcome"]
+    assert _alert_count(s, "record outcome") == 1
+    assert pings == [URL + "/fail"]

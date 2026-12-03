@@ -86,3 +86,37 @@ def test_a_naive_clock_is_refused(tmp_path: Path) -> None:
     root, dest = _tree(tmp_path)
     with pytest.raises(ValueError):
         rb.backup_records(root, SOURCES, dest, now=datetime(2026, 12, 4))  # noqa: DTZ001
+
+
+def test_a_held_lock_refuses_an_overlapping_pass_and_changes_nothing(tmp_path: Path) -> None:
+    import fcntl
+
+    root, dest = _tree(tmp_path)
+    dest.mkdir(parents=True)
+    with (dest / ".lock").open("w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        with pytest.raises(OSError, match="busy"):
+            rb.backup_records(root, SOURCES, dest, now=NOW, lock_timeout=0)
+    assert not (dest / "manifest.json").exists() and not (dest / "files").exists()
+    assert rb.backup_records(root, SOURCES, dest, now=NOW, lock_timeout=0).ok  # lock released
+
+
+def test_a_torn_last_line_is_not_copied_and_a_later_truncation_is_not_refused(
+    tmp_path: Path,
+) -> None:
+    root, dest = _tree(tmp_path)
+    log = root / "exploration_log.jsonl"
+    log.write_text('{"d":1}\n{"d":2')  # a torn append
+    rb.backup_records(root, SOURCES, dest, now=NOW)
+    assert (dest / "files/exploration_log.jsonl").read_text() == '{"d":1}\n'
+    log.write_text('{"d":1}\n{"d":2}\n')  # the append completes
+    res = rb.backup_records(root, SOURCES, dest, now=NOW)
+    assert res.ok and (dest / "files/exploration_log.jsonl").read_text() == '{"d":1}\n{"d":2}\n'
+
+
+def test_a_source_that_contains_the_backup_is_refused(tmp_path: Path) -> None:
+    root, _ = _tree(tmp_path)
+    with pytest.raises(ValueError, match="backup"):
+        rb.backup_records(root, ["."], root / "backups" / "records", now=NOW)
+    with pytest.raises(ValueError, match="backup"):
+        rb.backup_records(root, ["discovery"], root / "discovery" / "bak", now=NOW)

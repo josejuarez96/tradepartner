@@ -221,17 +221,21 @@ def nightly(
             safe_out(f"alert for {name} could not be written; the heartbeat /fail is the signal")
 
     results = run_steps(chosen, on_failure=on_failure, out=safe_out)
-    failed = [r.name for r in results if not r.ok]
     state_path = store_folder(s) / "data" / STATE_NAME
     try:
         if state_path.is_file():
             json.loads(state_path.read_text(encoding="utf-8"))
     except ValueError:
         on_failure("state file", "the last-nightly state file is unreadable; it is rewritten")
+    failed = [r.name for r in results if not r.ok]
     try:
         _write_state(s, _session_date(clock()), failed)
     except OSError as exc:
-        safe_out(f"could not record the outcome: {type(exc).__name__}")
+        text = f"could not record the outcome: {type(exc).__name__}"
+        results.append(StepResult("record outcome", False, text))
+        failed.append("record outcome")
+        safe_out(f"FAIL record outcome: {text}")
+        on_failure("record outcome", text)
     heartbeat.ping(s, "discovery", ok=not failed)
     return results
 
@@ -271,10 +275,15 @@ def status_line(s: Settings, clock: Callable[[], datetime]) -> tuple[bool, str]:
         except Exception as exc:  # a broken chain or a reconcile break is a finding, not a crash
             healthy = False
             parts.append(f"{book}: {exc}")
-    held = len(records_backup.read_manifest(backup_dir(s, dcfg)))
-    if held == 0:
+    try:
+        held = len(records_backup.read_manifest(backup_dir(s, dcfg)))
+    except (OSError, ValueError, AttributeError, TypeError):
         healthy = False
-    parts.append(f"records backup {held} file(s)")
+        parts.append("records backup manifest cannot be read")
+    else:
+        if held == 0:
+            healthy = False
+        parts.append(f"records backup {held} file(s)")
     return healthy, f"discovery {'OK' if healthy else 'ATTENTION'}: " + " | ".join(parts)
 
 

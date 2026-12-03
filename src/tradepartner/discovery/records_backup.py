@@ -12,19 +12,30 @@ damaged record can never overwrite the one good copy. A file in the manifest who
 has vanished is also reported. Idempotent: an unchanged file is not rewritten, and the
 manifest is rewritten only when its file list changes, so a rerun writes nothing.
 Writes go to a temporary name, are fsynced, verified by SHA-256, then renamed.
+
+Only whole lines are copied (a torn last line waits for its newline), so a half-written
+append is never frozen into the copy. The whole read/check/write pass holds an exclusive
+lock on `<dest>/.lock`, so an overlapping run waits (or, past `lock_timeout`, fails as busy)
+instead of truncating or overwriting a newer copy. A source that contains the backup folder
+is refused, so the backup can never copy itself.
 """
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
-from collections.abc import Sequence
+import time
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
 MANIFEST = "manifest.json"
+LOCK = ".lock"
+LOCK_TIMEOUT_SECONDS = 120.0
 
 
 @dataclass(frozen=True)
@@ -64,10 +75,37 @@ def _write_atomic(path: Path, data: bytes) -> None:
     tmp.replace(path)
 
 
-def _sources(root: Path, sources: Sequence[str]) -> list[Path]:
+@contextmanager
+def _locked(dest: Path, timeout: float) -> Iterator[None]:
+    dest.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout
+    with (dest / LOCK).open("a") as fh:
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise OSError(f"records backup busy: {dest / LOCK} is held") from None
+                time.sleep(0.2)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def _whole_lines(data: bytes) -> bytes:
+    """`data` up to and including its last newline (a torn last line is left out)."""
+    return data[: data.rfind(b"\n") + 1]
+
+
+def _sources(root: Path, sources: Sequence[str], dest: Path) -> list[Path]:
     found: set[Path] = set()
+    dest_real = dest.resolve()
     for name in sources:
         p = root / name
+        if p.is_dir() and (p.resolve() == dest_real or p.resolve() in dest_real.parents):
+            raise ValueError(f"source {name!r} contains the backup folder {dest}")
         if p.is_dir():
             found.update(f for f in p.rglob("*.jsonl") if f.is_file())
         elif p.is_file():
@@ -85,21 +123,35 @@ def read_manifest(dest: Path) -> dict[str, dict[str, object]]:
 
 
 def backup_records(
-    root: Path, sources: Sequence[str], dest: Path, *, now: datetime
+    root: Path,
+    sources: Sequence[str],
+    dest: Path,
+    *,
+    now: datetime,
+    lock_timeout: float = LOCK_TIMEOUT_SECONDS,
 ) -> RecordsBackup:
-    """Mirror the `*.jsonl` files under `sources` (relative to `root`) into `dest`."""
+    """Mirror the `*.jsonl` files under `sources` (relative to `root`) into `dest`.
+
+    Holds the destination lock for the whole pass; raises OSError when it stays held past
+    `lock_timeout` seconds."""
     if now.tzinfo is None:
         raise ValueError("now must be tz-aware")
+    found = _sources(root, sources, dest)
+    with _locked(dest, lock_timeout):
+        return _backup_locked(root, found, dest, now)
+
+
+def _backup_locked(root: Path, found: list[Path], dest: Path, now: datetime) -> RecordsBackup:
     previous = read_manifest(dest)
     table: dict[str, dict[str, object]] = {}
     copied: list[str] = []
     refused: list[str] = []
     unchanged = 0
     seen: set[str] = set()
-    for src in _sources(root, sources):
+    for src in found:
         rel = src.relative_to(root).as_posix()
         seen.add(rel)
-        data = src.read_bytes()
+        data = _whole_lines(src.read_bytes())
         target = dest / "files" / rel
         old = target.read_bytes() if target.is_file() else None
         if old is None or (len(data) > len(old) and data.startswith(old)):
