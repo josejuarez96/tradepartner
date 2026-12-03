@@ -495,3 +495,29 @@ def test_the_form4_join_only_pairs_filings_inside_each_events_window(
         _form4(store, f"h{i}", f"H{i}", at, tdate=at.date(), line=i)
     base = _build(store).frame
     assert base.filter(pl.col("event_date") == S[50])["ins_buy_filers"].max() == 1
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("max_prior_close_gap_sessions", 9),
+        ("max_dividend_to_prior_close", 0.5),
+        ("apply_spin_offs", True),
+    ],
+)
+def test_each_adjust_setting_changes_the_fingerprint(
+    store: duckdb.DuckDBPyConnection, field: str, value: object
+) -> None:
+    base = _build(store).fingerprint
+    settings = Settings(
+        _env_file=None, events={"sec_forms_read_enabled": True}, adjust={field: value}
+    )
+    assert fm.build_frame(store, settings, parse_question(SPEC), NOW).fingerprint != base
+
+
+def test_the_adjust_test_list_covers_every_adjust_setting() -> None:
+    """A new `adjust` setting must be added to the parametrised test above."""
+    from tradepartner.config_data import AdjustConfig
+
+    covered = {"max_prior_close_gap_sessions", "max_dividend_to_prior_close", "apply_spin_offs"}
+    assert set(AdjustConfig.model_fields) == covered
