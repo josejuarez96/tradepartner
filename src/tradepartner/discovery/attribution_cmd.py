@@ -19,7 +19,7 @@ from tradepartner.discovery import attribution as at
 from tradepartner.picks import ledger as lg
 from tradepartner.picks.commands import load_series, picks_dir
 from tradepartner.picks.ledger_cmd import _sessions, sector_pool, sectors_of, window_return
-from tradepartner.picks.reconcile import recorded_fills
+from tradepartner.picks.reconcile import fills_file_problem, recorded_fills
 from tradepartner.picks.record import RecordError
 from tradepartner.picks.rules import PicksConfig, Refused
 from tradepartner.picks.score import Market
@@ -239,3 +239,6 @@ def attribution_report(
         raise Refused(f"refused: {err}") from None
     for line in render(rows, left, acfg, book, now):
         out(line)
+    problem = fills_file_problem(directory, book)
+    if problem:
+        out(f"warning: {problem}")

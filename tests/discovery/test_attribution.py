@@ -278,3 +278,53 @@ def test_a_part_below_the_floor_prints_n_a() -> None:
 
     assert "n/a (only 2 rows" in _m(at.Mean(2, 0.01, 0.01), 30)
     assert _m(at.Mean(30, 0.01, 0.01), 30).startswith("+0.0100")
+
+
+def test_a_torn_fills_file_is_refused_with_its_name_and_reconcile_still_completes(
+    tmp_path: Path,
+) -> None:
+    directory = _picks_fill(tmp_path, 51.0, NOW)
+    path = directory / reconcile.FILLS
+    good = path.read_text()
+    path.write_text(good + '{"book": "slow", "client_order_id": "o1", "sym')  # cut off mid-write
+    req = OrderRequest("o2", "AAA", Side.BUY, notional=1000.0)
+    reconcile.note_sent(directory, "slow", req, NOW)
+    broker = FakeBroker(
+        clock=lambda: NOW, price_of=lambda s: 52.0, paper=True,
+        assets=FakeBroker.active_assets("AAA"),
+    )  # fmt: skip
+    broker.submit(OrderRequest("o1", "AAA", Side.BUY, notional=1000.0))
+    broker.submit(req)
+    breaks = reconcile.reconcile(broker, directory, "slow", NOW + timedelta(days=1), 0.01)
+    assert isinstance(breaks, list)  # the book's own reconcile finished
+    assert path.read_text() == good + '{"book": "slow", "client_order_id": "o1", "sym'  # untouched
+    last = reconcile.last_result(directory, "slow")
+    assert last is not None and "fills.jsonl" in str(last["fills_store"])
+    assert "torn" in str(last["fills_store"])
+    # the reader skips the cut-off line and still returns the intact row
+    assert [f.price for f in reconcile.recorded_fills(directory, "slow", LATER)["o1"]] == [51.0]
+    assert "fills.jsonl" in reconcile.fills_file_problem(directory, "slow")
+
+
+def test_a_clean_reconcile_adds_no_fills_store_note(tmp_path: Path) -> None:
+    directory = _picks_fill(tmp_path, 51.0, NOW)
+    last = reconcile.last_result(directory, "slow")
+    assert last is not None and "fills_store" not in last
+    assert reconcile.fills_file_problem(directory, "slow") == ""
+
+
+def test_note_fills_holds_a_lock_across_the_read_and_the_append(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl
+
+    held: list[bool] = []
+    real = fcntl.flock
+
+    def spy(fd: int, op: int) -> None:
+        held.append(op == fcntl.LOCK_EX)
+        real(fd, op)
+
+    monkeypatch.setattr(reconcile.fcntl, "flock", spy)
+    _picks_fill(tmp_path, 51.0, NOW)
+    assert True in held  # an exclusive lock was taken around the read-then-append
