@@ -691,9 +691,22 @@ def test_se_counts_overlap_across_block_edges() -> None:
     values = [0.0, 0.0, 0.01, 0.01, 0.05, 0.05, 0.06, 0.06]
     labels = ["a", "a", "b", "b", "c", "c", "d", "d"]
     plain = lg.clustered_se(values, labels)
-    pos = {"a": 0, "b": 8, "c": 16, "d": 24}
+    pos = {"a": (0, 7), "b": (8, 15), "c": (16, 23), "d": (24, 31)}
     wide = lg.clustered_se(values, labels, pos, 8)
-    far = lg.clustered_se(values, labels, {"a": 0, "b": 100, "c": 200, "d": 300}, 8)
+    far = lg.clustered_se(
+        values, labels, {"a": (0, 7), "b": (100, 107), "c": (200, 207), "d": (300, 307)}, 8
+    )
     assert plain is not None and wide is not None and far is not None
     assert wide > plain
     assert far == pytest.approx(plain)
+
+
+def test_se_overlap_term_is_full_weight_and_follows_chains() -> None:
+    """Hand check: cluster sums -3,-2,2,3 (mean 0): plain sum sq 26, adjacent products
+    6-4+6=8, so variance 26+16=42 at full weight."""
+    values = [-3.0, -2.0, 2.0, 3.0]
+    labels = ["a", "b", "c", "d"]
+    span = {"a": (0, 30), "b": (31, 60), "c": (61, 90), "d": (91, 120)}  # long chains
+    se = lg.clustered_se(values, labels, span, 8)
+    assert se is not None
+    assert se == pytest.approx(math.sqrt(4 / 3 * 42) / 4)
