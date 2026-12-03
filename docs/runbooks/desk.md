@@ -56,8 +56,8 @@ The headless flags in `scripts/desk_run.sh` come from `claude --help` but were v
 | Threshold | Value | Where |
 |---|---|---|
 | Names proposed | up to 30; screen about 50 | analyst |
-| Name cap, equal weight | 20, 0.05 (runner env `DESK_MAX_NAMES`, `DESK_WEIGHT`; the book profile is the real limit) | runner, `picks run` |
-| Sector or theme share | at most 30% | analyst, skeptic |
+| Name cap, equal weight | 20, 0.05 (runner env `DESK_MAX_NAMES`, `DESK_WEIGHT`; minimum draft `DESK_MIN_NAMES`, default 15 slow and 3 fast; the book profile is the real limit) | runner, `picks run` |
+| Sector or theme share | at most 30% of book weight, not of the list (orchestrator's reading, 2026-12-03) | analyst, skeptic |
 | Price age | at most 3 sessions before the list date | skeptic |
 | Fundamentals age | `known_at` at most 135 days old (slow) | skeptic |
 | Event age | at most 3 sessions (fast) | skeptic |

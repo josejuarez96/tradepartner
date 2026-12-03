@@ -76,3 +76,10 @@ def test_draft_write_uses_absolute_edit_rule() -> None:
     text = SCRIPT.read_text()
     assert "Edit(/$DRAFT_ABS)" in text
     assert "Write($DRAFT)" not in text
+
+
+def test_headless_claude_skips_mcp_servers_and_fast_min_is_lower() -> None:
+    text = SCRIPT.read_text()
+    assert "--restricted --strict-mcp-config" in text
+    assert 'MIN_NAMES="${DESK_MIN_NAMES:-3}"' in text
+    assert 'MIN_NAMES="${DESK_MIN_NAMES:-15}"' in text

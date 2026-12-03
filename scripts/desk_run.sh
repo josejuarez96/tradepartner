@@ -22,7 +22,9 @@ done
 [[ "$UNATTENDED" -eq 0 || "$SEND" -eq 1 ]] || { echo "--unattended only applies with --send" >&2; exit 2; }
 : "${DESK_MODEL:?set DESK_MODEL to the full model id (it goes in the pick file model line)}"
 MAX_NAMES="${DESK_MAX_NAMES:-20}"
-MIN_NAMES="${DESK_MIN_NAMES:-15}"   # runbook: a draft under 15 names is an incomplete analyst run
+# Minimum draft size: 15 for the slow book (a smaller draft is an incomplete analyst run); the fast
+# book's thin-data days honestly produce 1-3 names, so its default is 3.
+if [[ "$BOOK" == "fast" ]]; then MIN_NAMES="${DESK_MIN_NAMES:-3}"; else MIN_NAMES="${DESK_MIN_NAMES:-15}"; fi
 WEIGHT="${DESK_WEIGHT:-0.05}"
 BUDGET="${DESK_BUDGET_USD:-15}"
 
@@ -97,7 +99,7 @@ DENY='{"permissions":{"deny":["Read(./.env*)","Read(**/.env*)","Bash(*--out*)","
 AGENTS_JSON="$(mktemp "${TMPDIR:-/tmp}/desk-agents.XXXXXX")"
 uv run python scripts/desk_agents_json.py "$AGENTS_JSON" .claude/agents/desk-analyst.md .claude/agents/desk-skeptic.md
 CLAUDE=(claude -p --model "$DESK_MODEL" --permission-mode dontAsk --no-session-persistence
-  --restricted --tools Read Grep Glob Write Bash --settings "$DENY"
+  --restricted --strict-mcp-config --tools Read Grep Glob Write Bash --settings "$DENY"
   --agents "$AGENTS_JSON"
   --output-format json --max-budget-usd "$BUDGET")
 
