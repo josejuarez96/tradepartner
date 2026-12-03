@@ -1769,6 +1769,7 @@ def _adjusted_ctes(
     hide: str = "",
     spin_offs: bool = False,
     gated: bool = False,
+    all_revisions: bool = False,
 ) -> str:
     """The CTEs `adjusted_prices_as_of` shares between its validation query
     (checks `event_factor` before anything calls `LN()` on it) and its main
@@ -1811,8 +1812,12 @@ def _adjusted_ctes(
                 AND g.source_action_id = la.source_action_id
                 AND g.ex_date = la.ex_date
                 AND g.ratio_or_amount = la.ratio_or_amount"""
-        gate_where = f"\n            WHERE g.gate IS DISTINCT FROM '{_GATE_SKIP}'"
-        gate_case = f"WHEN gate = '{UNEXPLAINED_DUPLICATE}' THEN '{UNEXPLAINED_DUPLICATE}'"
+        gate_where = (
+            "" if all_revisions else f"\n            WHERE g.gate IS DISTINCT FROM '{_GATE_SKIP}'"
+        )
+        gate_case = (
+            f"WHEN gate = '{_GATE_SKIP}' THEN '{_GATE_SKIP}' " if all_revisions else ""
+        ) + f"WHEN gate = '{UNEXPLAINED_DUPLICATE}' THEN '{UNEXPLAINED_DUPLICATE}'"
     else:
         gate_column, gate_join, gate_where, gate_case = "", "", "", ""
     if chained:
@@ -1861,6 +1866,14 @@ def _adjusted_ctes(
             WHERE _rn = 1 AND NOT cancelled AND ex_date <= ?
               AND action_type IN ({action_types})
         ),"""
+        if all_revisions:
+            latest_actions = f"""
+        latest_actions AS (
+            SELECT * REPLACE ({_chain_id("a")} AS security_id),
+                a.source_action_id AS parent_key, {_chain_own("a")} AS _own
+            FROM corporate_actions a {_chain_join("a")}
+            WHERE a.known_at <= ? {actions_filter} AND ? IS NOT NULL
+        ),"""
     else:
         latest_bars = f"""
         latest_bars AS (
@@ -1888,6 +1901,13 @@ def _adjusted_ctes(
             )
             WHERE _rn = 1 AND NOT cancelled AND ex_date <= ?
               AND action_type IN ({action_types})
+        ),"""
+        if all_revisions:
+            latest_actions = f"""
+        latest_actions AS (
+            SELECT *, source_action_id AS parent_key, 0 AS _own
+            FROM corporate_actions
+            WHERE known_at <= ? {actions_filter} AND ? IS NOT NULL
         ),"""
 
     if spin_offs:
@@ -1935,6 +1955,9 @@ def _adjusted_ctes(
                     THEN la.parent_key ELSE la.security_id END AS security_id,
                 la.security_id AS child_id,
                 la.source_action_id,
+                la.cancelled,
+                la.known_at,
+                {"la._own," if all_revisions else "0 AS _own,"}
                 la.ex_date,
                 la.action_type,
                 CASE WHEN la.action_type = 'spinoff'
@@ -1971,7 +1994,11 @@ def _adjusted_ctes(
         event_prior AS (
             SELECT
                 la.security_id,
+                la.source_action_id,
+                la.cancelled,
+                la.known_at,
                 la.ex_date,
+                {"la._own," if all_revisions else "0 AS _own,"}
                 la.action_type,
                 la.ratio_or_amount,{extra_cols}{gate_column}
                 pb.session AS prior_session,
@@ -2037,7 +2064,10 @@ def _adjusted_ctes(
                 *,
                 CASE
                     WHEN action_type = 'split' THEN 1.0 / ratio_or_amount
-                    WHEN drop_reason IS NULL THEN 1.0 - ratio_or_amount / prior_close
+                    WHEN (action_type = 'dividend'
+                        OR (action_type = 'spinoff' AND {str(spin_offs).upper()}))
+                        AND drop_reason IS NULL
+                        THEN 1.0 - ratio_or_amount / prior_close
                 END AS factor
             FROM event_drop
         )
@@ -2053,6 +2083,7 @@ def _adjusted_params(
     include_spin_offs: bool = False,
     chains: LiveChains | None = None,
     gated: bool = False,
+    all_revisions: bool = False,
 ) -> tuple[str, list[Any]]:
     """`_adjusted_ctes`' SQL and its bind parameters, in placeholder order:
     `t` and the bars filter (`latest_bars`), `t`, the actions filter and
@@ -2102,6 +2133,7 @@ def _adjusted_params(
             hide=hide,
             spin_offs=include_spin_offs,
             gated=gated,
+            all_revisions=all_revisions,
         ),
         params,
     )
@@ -2206,6 +2238,43 @@ def _dividend_gate_registered(
         yield True
     finally:
         conn.unregister(_DIVIDEND_GATE_VIEW)
+
+
+def _adjustment_events_as_of(
+    conn: duckdb.DuckDBPyConnection,
+    t: datetime,
+    settings: Settings,
+    *,
+    dividend_reviews: Sequence[ReviewedGroup] | None = None,
+) -> pl.DataFrame:
+    """Effective split and dividend factors with their own knowledge dates.
+
+    This shares the adjusted reader's dividend exclusions and chain mapping. A
+    caller can apply a factor only after both its ex-date and known time.
+    """
+    t = _validate_t(t)
+    gate = _dividend_gate(conn, t, None, dividend_reviews) if dividend_reviews is not None else None
+    with (
+        _chains_registered(conn, t) as chains,
+        _dividend_gate_registered(conn, gate) as gated,
+    ):
+        ctes, params = _adjusted_params(
+            t,
+            None,
+            settings,
+            include_dividends=True,
+            chains=chains,
+            gated=gated,
+            all_revisions=True,
+        )
+        with _sessions_registered(conn, include_dividends=True):
+            return conn.execute(
+                f"WITH {ctes} SELECT security_id, action_type, source_action_id, "
+                "ex_date, known_at, cancelled, _own, factor "
+                "FROM event_factor "
+                "ORDER BY security_id, ex_date, known_at",
+                params,
+            ).pl()
 
 
 def adjusted_prices_as_of(

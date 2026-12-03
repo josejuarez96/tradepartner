@@ -1322,6 +1322,7 @@ class ExploreConfig(_ClosedConfig):
     max_looks_per_question: int = Field(default=12, ge=1)
     max_followups_per_question: int = Field(default=5, ge=0)
     running_grace_minutes: int = Field(default=60, ge=1)
+    late_bar_grace_sessions: int = Field(default=5, ge=0)
     delisting_failure_return: DelistingFailureReturn = "failure_v1"
 
     @model_validator(mode="after")

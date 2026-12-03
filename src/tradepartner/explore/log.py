@@ -12,7 +12,7 @@ from typing import IO
 from tradepartner.config import ExploreConfig
 from tradepartner.explore.engine import Result, Row
 from tradepartner.explore.passrule import PassRule, Verdict
-from tradepartner.explore.spec import Question, QuestionError
+from tradepartner.explore.spec import PRICE_VINTAGE_RULE, Question, QuestionError
 
 LOG_NAME = "exploration_log.jsonl"
 
@@ -136,6 +136,7 @@ def append_plan(
                     **q.params(),
                     "cost_bp": cost_bp,
                     "delisting_failure_return": cfg.delisting_failure_return,
+                    "price_vintage_rule": PRICE_VINTAGE_RULE,
                 },
             }
             fh.write(json.dumps(line, sort_keys=True, allow_nan=True) + "\n")
