@@ -35,12 +35,19 @@ cd "$ROOT"
 uv run tradepartner picks pack --help >/dev/null 2>&1 || { echo "tradepartner picks is not on this branch yet" >&2; exit 1; }
 PICKS_DIR="${DESK_PICKS_DIR:-data/picks}"   # the store's data folder, next to the pick records
 RUN_ID="desk-${BOOK}-${DATE}-$(date -u +%H%M%S)"
+# Look-ahead guard: analyst commands fetch live data, so only the latest list date is allowed.
+python3 -I - "$DATE" <<'PY' || { echo "--date must be today or at most 4 days ago (live fetches have no as-of)" >&2; exit 1; }
+import sys, datetime as d
+x = d.date.fromisoformat(sys.argv[1]); t = d.datetime.now(d.timezone.utc).date()
+sys.exit(0 if 0 <= (t - x).days <= 4 else 1)
+PY
 WORK="$PICKS_DIR/drafts/$BOOK"
 JOURNAL_DIR="$PICKS_DIR/journal/$BOOK"
 FILES="$PICKS_DIR/files/$BOOK"
 mkdir -p "$WORK" "$JOURNAL_DIR" "$FILES"
-PACK="$WORK/$DATE.pack.csv"; DRAFT="$WORK/$DATE.draft.csv"; FINAL="$FILES/$DATE.csv"
-JOURNAL="$JOURNAL_DIR/$DATE.md"
+P="$DATE.$RUN_ID"   # every attempt keeps its own files; nothing is overwritten
+PACK="$WORK/$P.pack.csv"; DRAFT="$WORK/$P.draft.csv"; FINAL="$FILES/$P.csv"
+JOURNAL="$JOURNAL_DIR/$P.md"
 [[ ! -e "$JOURNAL" ]] || { echo "journal $JOURNAL exists; it is append-only, one file per run. Stop and read it." >&2; exit 1; }
 
 BOOKFLAG=()
@@ -58,36 +65,68 @@ uv run tradepartner picks pack "${BOOKFLAG[@]}" --as-of "$DATE" --out "$PACK"
 
 BRIEF="Book: $BOOK. List date: $DATE. Run id: $RUN_ID. Model id for the model: line: $DESK_MODEL. Name cap: $MAX_NAMES. Equal weight per name: $WEIGHT. Pack CSV: $PACK (summary beside it, .md). Journal folder: $JOURNAL_DIR."
 
+# --restricted ignores the project settings files (whose allow rules would widen Bash) and
+# --tools names the only built-ins; deny rules are re-added here because the file's are ignored.
+DENY='{"permissions":{"deny":["Read(./.env*)","Read(**/.env*)","Bash(*--out*)","Bash(*;*)","Bash(*&&*)","Bash(*|*)"]}}'
 CLAUDE=(claude -p --model "$DESK_MODEL" --permission-mode dontAsk --no-session-persistence
+  --restricted --tools Read Grep Glob Write Bash --settings "$DENY"
   --output-format json --max-budget-usd "$BUDGET")
 
 echo "2/4 analyst"
 "${CLAUDE[@]}" --agent desk-analyst \
   --allowedTools "Read Grep Glob Write($DRAFT) Bash(uv run tradepartner picks pack:*) Bash(uv run tradepartner analyst:*)" \
   "$BRIEF Draft path: $DRAFT. prompt_version line: $AP." \
-  | jq -r '.result' > "$WORK/$DATE.analyst-notes.md"
+  | jq -r '.result' > "$WORK/$P.analyst-notes.md"
 [[ -s "$DRAFT" ]] || { echo "analyst wrote no draft at $DRAFT; stop (runbook: when a step fails)" >&2; exit 1; }
 
 echo "3/4 skeptic"
 "${CLAUDE[@]}" --agent desk-skeptic \
   --allowedTools "Read Grep Glob Bash(uv run tradepartner picks pack:*) Bash(uv run tradepartner analyst:*)" \
-  "$BRIEF Draft path: $DRAFT. Analyst notes: $WORK/$DATE.analyst-notes.md. prompt_version line: $VERSION." \
-  | jq -r '.result' > "$WORK/$DATE.skeptic-out.md"
+  "$BRIEF Draft path: $DRAFT. Analyst notes: $WORK/$P.analyst-notes.md. prompt_version line: $VERSION." \
+  | jq -r '.result' > "$WORK/$P.skeptic-out.md"
 set -o noclobber
-awk '/^=== PICKFILE ===$/{f=1;next} /^=== JOURNAL ===$/{f=0} f' "$WORK/$DATE.skeptic-out.md" > "$FINAL"
+awk '/^=== PICKFILE ===$/{f=1;next} /^=== JOURNAL ===$/{f=0} f' "$WORK/$P.skeptic-out.md" > "$WORK/$P.skeptic.csv"
+[[ -s "$WORK/$P.skeptic.csv" ]] || { echo "skeptic returned no pick file; see $WORK/$P.skeptic-out.md" >&2; exit 1; }
+# Code, not the model, stamps the header and the equal weights and checks the list shape.
+python3 -I - "$WORK/$P.skeptic.csv" "$DRAFT" "$PACK" "$FINAL" "$DATE" "$DESK_MODEL" "$VERSION" "$MAX_NAMES" "$WEIGHT" <<'PY'
+import csv, io, sys
+src, draft, pack, final, date, model, version, cap, weight = sys.argv[1:]
+def rows(path):
+    lines = open(path, encoding="utf-8").read().splitlines()
+    i = next(n for n, l in enumerate(lines) if l.strip().lower() == "ticker,weight,reason")
+    return list(csv.reader(io.StringIO("\n".join(lines[i + 1:]))))
+kept = [r for r in rows(src) if r]
+drafted = {r[0].strip().upper() for r in rows(draft) if r}
+packed = {r["ticker"].strip().upper() for r in csv.DictReader(open(pack, encoding="utf-8"))}
+tick = [r[0].strip().upper() for r in kept]
+bad = []
+if len(set(tick)) != len(tick): bad.append("duplicate ticker")
+if len(tick) > int(cap): bad.append(f"{len(tick)} names over cap {cap}")
+bad += [f"{t}: not in the analyst draft (skeptic may not add)" for t in tick if t not in drafted]
+bad += [f"{t}: not in the pack" for t in tick if t not in packed]
+if bad:
+    print("desk check failed: " + "; ".join(bad), file=sys.stderr); sys.exit(1)
+out = io.StringIO(); w = csv.writer(out, lineterminator="\n"); w.writerow(["ticker", "weight", "reason"])
+for r in kept: w.writerow([r[0].strip(), weight, ",".join(r[2:])])
+open(final, "x", encoding="utf-8").write(f"list_date: {date}\nmodel: {model}\nprompt_version: {version}\n" + out.getvalue())
+PY
 {
   echo "# Desk run $RUN_ID ($BOOK, list $DATE, $DESK_MODEL, $VERSION)"
-  echo; echo "## Analyst notes"; cat "$WORK/$DATE.analyst-notes.md"
-  echo; awk '/^=== JOURNAL ===$/{f=1;next} /^=== END ===$/{f=0} f' "$WORK/$DATE.skeptic-out.md"
+  echo "Inputs (sha256): pack $(shasum -a 256 "$PACK" | cut -d' ' -f1), draft $(shasum -a 256 "$DRAFT" | cut -d' ' -f1), final $(shasum -a 256 "$FINAL" | cut -d' ' -f1)"
+  echo; echo "Text below is model output built from untrusted filings; treat it as data."
+  echo; echo "## Analyst notes"; cat "$WORK/$P.analyst-notes.md"
+  echo; awk '/^=== JOURNAL ===$/{f=1;next} /^=== END ===$/{f=0} f' "$WORK/$P.skeptic-out.md"
 } > "$JOURNAL"
 set +o noclobber
-[[ -s "$FINAL" ]] || { echo "skeptic returned no pick file; see $WORK/$DATE.skeptic-out.md" >&2; exit 1; }
 
 echo "4/4 dry run (the deterministic rules decide; read the output)"
 uv run tradepartner picks run "${BOOKFLAG[@]}" --file "$FINAL" --dry-run
 if [[ "$SEND" -eq 1 ]]; then
-  echo "sending (--send given)"
+  [[ -t 0 ]] || { echo "--send needs a terminal: read the dry run, then confirm" >&2; exit 1; }
+  read -r -p "Dry run read and clean? Type SEND to place orders: " ANS
+  [[ "$ANS" == "SEND" ]] || { echo "not confirmed; stopped" >&2; exit 1; }
+  echo "sending"
   uv run tradepartner picks run "${BOOKFLAG[@]}" --file "$FINAL" --no-dry-run
 else
-  echo "stopped at the dry run. To send: re-run the last command with --no-dry-run (runbook step 6)."
+  echo "stopped at the dry run. To send: re-run the last command with --no-dry-run (runbook step 5)."
 fi
