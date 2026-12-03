@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- SAMPLE, NOT INSTALLED (#3809, plan #3784 section 3). Replace REPO with the production checkout's
-     absolute path and HOME_DIR with your home directory; launchd expands neither ~ nor $HOME.
+     absolute path, MODEL_ID with the full model id, add the directory of the claude CLI to PATH, and HOME_DIR with your home directory; launchd expands neither ~ nor $HOME.
      Times are the Mac's local time, which must be US Eastern. See docs/runbooks/scheduling.md,
      "The discovery jobs". No secret goes in a plist: keys stay in .env, read by the CLI. -->
 <plist version="1.0">
