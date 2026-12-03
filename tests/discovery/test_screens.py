@@ -598,3 +598,19 @@ def test_no_bars_on_the_night_is_refused_even_without_a_baseline(tmp_path: Path)
     res = CliRunner().invoke(app, ["discovery", "screen", str(f)])
     assert res.exit_code != 0 and "have not landed" in res.output
     assert not screens.screens_path(s.store.path).exists()
+
+
+def test_revised_and_zero_volume_rows_do_not_shorten_the_lookback(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    sp = spec()
+    day = S[119]
+    before = screens._lookback_start(store, sp, day, at(day))
+    # a re-fetch doubles the rows of every recent session, and one session has no volume
+    store.execute(
+        "INSERT INTO prices_daily SELECT security_id, session, open, high, low, close, volume, "
+        "known_at + INTERVAL 1 HOUR, ingested_at + INTERVAL 1 HOUR, source, provenance "
+        "FROM prices_daily WHERE session >= ?",
+        [S[60]],
+    )
+    assert screens._lookback_start(store, sp, day, at(day)) == before
