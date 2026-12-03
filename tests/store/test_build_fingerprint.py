@@ -66,7 +66,7 @@ def test_every_listed_setting_changes_hash(key: str) -> None:
 # then #3792's added statement names and the default EPS units (at 12 with the eight
 # names the hash is 12d62e30...bb4437; a store seeded then backfills additively).
 PRE_3792_DEFAULT_HASH = "12d62e301d2eb3b01b74e30e447c6fd3d85d381a47a0939a61865f0b82bb4437"
-MAIN_DEFAULT_HASH = "810b3a422dc92e928550fc6476ab87b22db2f6f0df18334eef4af3f3d0005900"
+MAIN_DEFAULT_HASH = "c7555f68a85d73b418a627ef288cf299757c140a1e0cd12ba58e735805edaa99"
 
 
 def test_hash_at_defaults_equals_the_hex_pinned_from_main() -> None:
@@ -325,11 +325,11 @@ def test_statement_version_cache_versions_rules_and_schema_are_not_additive(
 
 
 def test_the_default_names_are_additive_over_a_store_that_holds_the_eight() -> None:
-    """#3792: the shipped defaults add operating income, cash, capex and the
-    debt names to a store seeded with the eight, so the scoped backfill (not
-    `--rebuild-index`) is the path; the eight names stay as they were."""
+    """#3792: the shipped defaults add operating income, cash and capex to a store
+    seeded with the eight, so the scoped backfill (not `--rebuild-index`) is the
+    path; the eight names stay as they were."""
     result = module.additive_statement_change(Settings(_env_file=None), _row(_pre_2826()))
     assert result.ok, result.refusal
-    for name in ("operating_income", "cash", "capex", "long_term_debt", "debt_current"):
+    for name in ("operating_income", "cash", "capex"):
         assert name in result.added
     assert not set(PRE_2826_STATEMENT_FACTS) & set(result.added)

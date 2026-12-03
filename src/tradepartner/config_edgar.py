@@ -108,16 +108,6 @@ _STATEMENT_TAGS: dict[str, tuple[str, ...]] = {
         "us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
     ),
     "depreciation_nonproduction": ("us-gaap:DepreciationAndAmortization",),
-    # #3792: debt balances (instants). The frozen list held flows only, so debt
-    # load had no stored fact. Each is one `us-gaap` tag, labelled by what it is
-    # and never coalesced: no total is stored (a sum is a read-time computation,
-    # spec question 5), and `DebtCurrent` / `ShortTermBorrowings` /
-    # `LongTermDebt` overlap in some filings, so a reader must not add them
-    # blindly.
-    "long_term_debt": ("us-gaap:LongTermDebt",),
-    "long_term_debt_noncurrent": ("us-gaap:LongTermDebtNoncurrent",),
-    "debt_current": ("us-gaap:DebtCurrent",),
-    "short_term_borrowings": ("us-gaap:ShortTermBorrowings",),
 }
 
 #: Names read in a unit other than `edgar.statement_units` (#2826: EPS).

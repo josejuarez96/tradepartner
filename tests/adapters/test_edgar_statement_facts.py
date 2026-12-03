@@ -1437,10 +1437,6 @@ def test_operating_income_cash_capex_and_debt_are_stored_at_acceptance() -> None
                 "OperatingIncomeLoss": [entry(K2020, FY2020, 55)],
                 "CashAndCashEquivalentsAtCarryingValue": [entry(K2020, "2020-12-31", 70)],
                 "PaymentsToAcquirePropertyPlantAndEquipment": [entry(K2020, FY2020, 12)],
-                "LongTermDebt": [entry(K2020, "2020-12-31", 400)],
-                "LongTermDebtNoncurrent": [entry(K2020, "2020-12-31", 380)],
-                "DebtCurrent": [entry(K2020, "2020-12-31", 20)],
-                "ShortTermBorrowings": [entry(K2020, "2020-12-31", 5)],
             }
         )
     )
@@ -1449,10 +1445,6 @@ def test_operating_income_cash_capex_and_debt_are_stored_at_acceptance() -> None
         "operating_income": 55.0,
         "cash": 70.0,
         "capex": 12.0,
-        "long_term_debt": 400.0,
-        "long_term_debt_noncurrent": 380.0,
-        "debt_current": 20.0,
-        "short_term_borrowings": 5.0,
     }
     assert {r.accepted_at for r in rows.values()} == {ACCEPTANCE[K2020].accepted_at}
     assert rows["cash"].period_start is None  # an instant
@@ -1478,7 +1470,7 @@ def test_a_different_concept_alone_stores_no_row_in_the_name() -> None:
     assert {r.fact_name: r.value for r in result.records} == {"debt_issued_long_term": 4.0}
 
 
-def test_eps_reads_usd_per_share_and_a_missing_dividend_is_no_row() -> None:
+def test_eps_reads_usd_per_share_in_precedence_order() -> None:
     data = payload({"EarningsPerShareBasic": [entry(K2020, FY2020, 1.5)]}, unit="USD/shares")
     assert {r.fact_name: r.value for r in parse_defaults(data).records} == {"eps_basic": 1.5}
     # plain USD is not EPS's unit: skipped and counted, no row
