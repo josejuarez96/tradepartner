@@ -29,6 +29,7 @@ inputs follow (#578 part 3).
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import asdict, dataclass
@@ -69,6 +70,16 @@ class ValidationFailure:
     error: str
 
 
+_CIK_KEY = re.compile(r"^CIK(\d{10})(?:[.-].*)?$")
+
+
+def _key_cik(key: str) -> str | None:
+    """The CIK a failure `key` names (`CIK0000320193.json`, a submissions page
+    `CIK0000320193-submissions-001.json`), else `None`."""
+    found = _CIK_KEY.match(key)
+    return found.group(1) if found else None
+
+
 class ValidationFailures:
     """The fetch pass's parse failures, in the order they were recorded.
     `directory` is where `raise_if_any` writes the full list; `clock` names
@@ -78,6 +89,13 @@ class ValidationFailures:
         self._directory = directory
         self._clock = clock
         self._failures: list[ValidationFailure] = []
+        self._attempted = 0
+
+    @property
+    def ciks(self) -> frozenset[str]:
+        """The CIKs of the recorded failures whose key names one
+        (`CIK<10 digits>...`), which a fenced run can hold back (#3822)."""
+        return frozenset(c for f in self._failures if (c := _key_cik(f.key)) is not None)
 
     def __len__(self) -> int:
         return len(self._failures)
@@ -91,6 +109,7 @@ class ValidationFailures:
         never a parse failure: it is re-raised, never recorded (#275)."""
         if isinstance(error, InvalidFilingReferenceError):
             raise error
+        self._attempted += 1
         self._failures.append(ValidationFailure(input, key, f"{type(error).__name__}: {error}"))
 
     def collect(self, input: str, key: str, parse: Callable[[], _T]) -> _T | None:
@@ -98,10 +117,12 @@ class ValidationFailures:
         `PARSE_ERRORS` failure. A tripped path-safety guard is never a parse
         failure and propagates (#275), as does any other exception."""
         try:
-            return parse()
+            result = parse()
         except PARSE_ERRORS as error:  # `record` re-raises a path-safety trip
             self.record(input, key, error)
             return None
+        self._attempted += 1
+        return result
 
     def raise_if_any(
         self,
@@ -109,8 +130,16 @@ class ValidationFailures:
         counted: Mapping[str, int] | None = None,
         *,
         stopped_by: BaseException | None = None,
+        fenced: bool = False,
     ) -> None:
-        """Do nothing when no failure was recorded. Otherwise write the full
+        """Do nothing when no failure was recorded. With `fenced` (#3822: the
+        caller fences the failed CIKs, `ingest._prefetch`) it also does
+        nothing, after writing the list, when every failure names a CIK
+        (`CIK<10 digits>...`), the pass was not stopped by an error, and the
+        failures are under `edgar.min_failed_filings` or
+        `edgar.max_failed_filing_share` of the inputs read; a whole quarter,
+        an FSN period or any failure naming no CIK stays fatal, as does a
+        share over the limit. Otherwise write the full
         list (and `counted`, the source's not-failed counts such as empty
         `{}` payloads) to a new JSON file under the directory, and raise
         `InputValidationError` naming it. The message puts the file's path
@@ -142,6 +171,8 @@ class ValidationFailures:
             where = str(self._write(failures, counts))
         except OSError as error:  # the failures still fail the run, unlisted on disk
             where = clean_message(f"not written ({type(error).__name__}: {error})", settings)
+        if fenced and stopped_by is None and self._tolerable(settings):
+            return
         by_input = Counter(f.input for f in failures)
         limit = settings.edgar.max_validation_listed
         parts = [
@@ -165,6 +196,20 @@ class ValidationFailures:
         if stopped_by is not None:
             raise failed from stopped_by
         raise failed
+
+    def _tolerable(self, settings: Settings) -> bool:
+        """Whether the recorded failures may be fenced instead of failing the
+        run (#3822): each names a CIK, and they are not over the share
+        `edgar.min_failed_filings` / `edgar.max_failed_filing_share` set."""
+        if not settings.edgar.fence_failed_filings:
+            return False
+        if any(_key_cik(f.key) is None for f in self._failures):
+            return False
+        failed = len(self._failures)
+        over = failed >= settings.edgar.min_failed_filings and (
+            failed / max(self._attempted, 1) > settings.edgar.max_failed_filing_share
+        )
+        return not over
 
     def _write(self, failures: list[ValidationFailure], counted: Mapping[str, int]) -> Path:
         now = ensure_tz_aware_utc(self._clock(), field_name="clock()")

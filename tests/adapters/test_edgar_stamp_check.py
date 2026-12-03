@@ -258,10 +258,11 @@ def test_no_anchor_header_read_leaves_every_stamp_out_this_run(settings: Setting
     assert source.stamp_check_unread_ciks == 0
 
 
-@pytest.mark.parametrize("status", [400, 500])
+@pytest.mark.parametrize("status", [400])
 def test_a_header_error_other_than_gone_propagates(settings: Settings, status: int) -> None:
-    """A 400 or a 500 (and SEC's 403 block, once waited out) stops the run, as on every
-    EDGAR path, instead of being read as a missing header."""
+    """A 400 stops the run, as on every EDGAR
+    path, instead of being read as a missing header. A 5xx is one header's failure
+    A 403 block still stops too (#3822, tests/adapters/test_edgar_item_isolation.py)."""
     router = _router(SHIFTED, {FILINGS[0][0]: status})
     with pytest.raises(httpx.HTTPStatusError):
         _stamp(settings, router)
