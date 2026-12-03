@@ -12,8 +12,9 @@ from __future__ import annotations
 import os
 import tempfile
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from statistics import median
 
 import duckdb
 
@@ -21,8 +22,9 @@ from tradepartner.config import Settings
 from tradepartner.dashboard import desk_data
 from tradepartner.discovery import attribution as at
 from tradepartner.discovery import attribution_cmd, nightly, note, records
+from tradepartner.picks import journal, journal_risk
 from tradepartner.picks import ledger as lg
-from tradepartner.picks.commands import picks_dir
+from tradepartner.picks.commands import load_series, picks_dir
 from tradepartner.picks.record import RecordError
 from tradepartner.picks.rules import PicksConfig, Refused
 
@@ -112,6 +114,83 @@ def read_ledger(
             note.figure_of([*kept, *cut], [1.0] * len(kept) + [0.0] * len(cut)),
         ),
     )
+
+
+def _effective(shares: list[float]) -> float:
+    """Effective number of names: 1 over the sum of squared shares of the absolute shares."""
+    total = sum(abs(x) for x in shares)
+    return 1.0 / sum((abs(x) / total) ** 2 for x in shares) if total > 0 else 0.0
+
+
+def _risk_view(row: dict[str, object]) -> note.RiskView | None:
+    names = [n for n in row.get("names") or [] if isinstance(n, dict)]  # type: ignore[attr-defined]
+    if not names:
+        return None
+    sample = all(n.get("risk_sample_corr") is not None for n in names)
+    key = "risk_sample_corr" if sample else "risk_zero_corr"
+    if any(n.get(key) is None for n in names):
+        return None
+    top_w = max(names, key=lambda n: float(n["weight_share"] or 0.0))
+    top_r = max(names, key=lambda n: abs(float(n[key])))
+    return note.RiskView(
+        date.fromisoformat(str(row["list_date"])),
+        len(names),
+        (str(top_w["symbol"]), float(top_w["weight_share"] or 0.0)),
+        (str(top_r["symbol"]), abs(float(top_r[key]))),
+        _effective([float(n["weight_share"] or 0.0) for n in names]),
+        _effective([float(n[key]) for n in names]),
+        "sample correlations" if sample else "zero correlations",
+    )
+
+
+def read_journal(directory: Path, now: datetime) -> list[dict[str, object]]:
+    """The book's journal rows known by `now`, chain verified (RecordError when broken)."""
+    return [r for r in journal.rows(directory) if _known(r, now)]
+
+
+def read_management(
+    rows: list[dict[str, object]], book: str, now: datetime, cfg: note.NoteConfig
+) -> note.ManagementView:
+    """One book's management view from its journal rows known by `now` (pure)."""
+    since = now - timedelta(days=cfg.look_back_days)
+    risks = [r for r in rows if r["row"] == journal_risk.RISK]
+    paths = [r for r in rows if r["row"] == journal_risk.PATH]
+    counts: dict[str, list[int]] = {}
+    for r in rows:
+        if r["row"] != journal.INTERVENTION:
+            continue
+        c = counts.setdefault(str(r["code"]), [0, 0])
+        c[1] += 1
+        c[0] += datetime.fromisoformat(str(r["known_at"])) > since
+
+    def med(key: str) -> float | None:
+        xs = [float(str(r[key])) for r in paths if r.get(key) is not None]
+        return median(xs) if xs else None
+
+    return note.ManagementView(
+        book,
+        _risk_view(risks[-1]) if risks else None,
+        tuple((c, w, n) for c, (w, n) in sorted(counts.items())),
+        len(paths),
+        len({str(r["asof"]) for r in paths}),
+        med("mae"),
+        med("mfe"),
+        med("realized_daily_vol"),
+    )
+
+
+def read_invested(
+    rows: list[dict[str, object]], store_path: str, now: datetime
+) -> journal_risk.InvestedReturn | None:
+    """The book's return on invested capital beside SPY, from its snapshots and the stored
+    SPY closes known by `now`; None without snapshots or SPY bars."""
+    snaps = [r for r in rows if r["row"] == journal.SNAPSHOT]
+    if len(snaps) < 2 or not Path(store_path).exists():
+        return None
+    first = date.fromisoformat(str(min(str(r["session"]) for r in snaps)))
+    with duckdb.connect(store_path, read_only=True) as conn:
+        spy = load_series(conn, ["SPY"], first, now).closes.get("SPY", {})
+    return journal_risk.invested_return(snaps, spy)
 
 
 def attribution_view(
@@ -232,6 +311,23 @@ def gather(
         except _READ_ERRORS as err:
             failed(f"attribution {book}", err)
 
+    management: list[note.ManagementView] = []
+    invested: dict[str, str] = {}
+    for book in pcfg.books:
+        directory = picks_dir(s, pcfg.select(book))
+        if not journal.journal_path(directory).exists():
+            continue
+        try:
+            jrows = read_journal(directory, now)
+            management.append(read_management(jrows, book, now, cfg))
+            inv = read_invested(jrows, s.store.path, now)
+            if inv is not None:
+                invested[book] = note.invested_line(inv)
+        except RecordError as err:
+            failed(f"journal {book}", err, broken=True)
+        except _READ_ERRORS as err:
+            failed(f"journal {book}", err)
+
     books: list[note.BookLine] = []
     if Path(s.store.path).exists():
         try:
@@ -244,8 +340,17 @@ def gather(
                     if bench
                     else ""
                 )
+                name = next(
+                    (n for n, p in pcfg.books.items() if v.book_id in (p.account, p.subdir)), ""
+                )
                 books.append(
-                    note.BookLine(v.book_id, desk_data.sentence(v), dd, _switch(s, v.book_id))
+                    note.BookLine(
+                        v.book_id,
+                        desk_data.sentence(v),
+                        dd,
+                        _switch(s, v.book_id),
+                        invested.get(name, ""),
+                    )
                 )
         except _READ_ERRORS as err:
             failed("the picks scoreboard", err)
@@ -277,6 +382,7 @@ def gather(
         books=tuple(books),
         ledgers=tuple(ledgers),
         attributions=tuple(attributions),
+        management=tuple(management),
         findings=tuple(findings),
         data_gaps=tuple(gaps),
         needs=tuple(needs),

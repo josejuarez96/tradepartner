@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -36,6 +36,19 @@ def _data() -> note.NoteData:
                 "slow: +1.2% vs SPY +0.8% since 2026-11-02, 5 lists, beats 61 of 100 random lists",
                 "drawdown 3.1% against SPY 2.0%",
                 "switch open, reconcile ok 2026-12-04T21:00:00+00:00",
+                "Return on invested capital, 2026-11-02 to 2026-12-04 (22 snapshot intervals, "
+                "average gross $9,000): book +1.50% (P&L $+135), SPY on the same capital "
+                "+0.90% ($+81), difference +0.60%. Price return, from the journal's own "
+                "snapshots; a short window is a gauge, not evidence.",
+            ),
+        ),
+        management=(
+            note.ManagementView(
+                "slow",
+                note.RiskView(date(2026, 12, 4), 20, ("AAA", 0.05), ("BBB", 0.12), 20.0, 14.5,
+                              "sample correlations"),
+                (("aged_out", 2, 5), ("skeptic_cut", 4, 31)),
+                34, 9, -0.031, 0.042, 0.018,
             ),
         ),
         ledgers=(

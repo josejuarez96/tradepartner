@@ -4,9 +4,10 @@ as known at the snapshot time; writes one `snapshot` row. Rules and rows: `journ
 
 from __future__ import annotations
 
+import math
 from bisect import bisect_right
 from collections.abc import Callable
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import duckdb
@@ -14,10 +15,17 @@ import duckdb
 from tradepartner.calendar import all_sessions, last_completed_session, session_close
 from tradepartner.config import Settings
 from tradepartner.picks import guard, journal, reconcile
-from tradepartner.picks.commands import picks_dir, resolve_ids, store_facts, store_splits
+from tradepartner.picks.commands import (
+    load_series,
+    picks_dir,
+    resolve_ids,
+    store_facts,
+    store_splits,
+)
+from tradepartner.picks.journal_risk import RISK, JournalConfig, book_risk, daily_returns, risk_body
 from tradepartner.picks.ledger_cmd import sectors_of
 from tradepartner.picks.record import RecordError
-from tradepartner.picks.rules import PicksConfig
+from tradepartner.picks.rules import PickList, PicksConfig
 
 
 def _sessions_since(entry: date, session: date) -> int:
@@ -68,7 +76,10 @@ def write_snapshot(s: Settings, book: str, at: datetime) -> tuple[bool, str]:
     cutoff = min(at, session_close(session))  # a late rerun never counts the next session
     fills = [f for f in fills if f.filled_at <= cutoff]
     symbols = sorted({f.symbol for f in fills})
-    splits = store_splits(s, symbols, at)
+    splits = {
+        sym: [(ex, r) for ex, r in found if math.isfinite(r) and r > 0]
+        for sym, found in store_splits(s, symbols, at).items()
+    }  # a stored split with a zero, negative or non-finite ratio is no split
     held = journal.holdings(fills, splits, session)
     guard_rows = guard.rows(directory, book)
     if not fills and not any(r["type"] == "equity" for r in guard_rows):
@@ -128,3 +139,40 @@ def snapshot_step(s: Settings, clock: Callable[[], datetime], book: str) -> str:
         return write_snapshot(s, book, clock())[1]
     except RecordError as err:
         raise RuntimeError(f"{book}: journal: {err}") from None
+
+
+def note_list_risk(s: Settings, cfg: PicksConfig, picks: PickList, now: datetime) -> bool:
+    """Record the risk of a stored list at decision time (`risk_at_list`, keyed per book and
+    list date, so a rerun adds nothing): each name's forecast daily volatility and the book's
+    equal-weight versus risk split. Reads only bars known by `now` (the run's time) and
+    sessions up to the list date. Never raises: a missing store or a thin history is a
+    skipped name or no row, never a stopped run."""
+    try:
+        jcfg = JournalConfig()
+        weights = {p.ticker: p.weight for p in picks.picks if p.weight != 0}
+        if not weights or not Path(s.store.path).exists():
+            return False
+        since = picks.list_date - timedelta(days=jcfg.lookback_days)
+        with duckdb.connect(s.store.path, read_only=True) as conn:
+            market = load_series(
+                conn,
+                sorted(weights),
+                since,
+                now,
+                resolve_on=dict.fromkeys(weights, picks.list_date),
+            )
+        returns: dict[str, dict[date, float]] = {}
+        for sym in weights:
+            closes = {d: c for d, c in market.closes.get(sym, {}).items() if d <= picks.list_date}
+            returns[sym] = daily_returns(closes, market.splits.get(sym))
+        body = risk_body(book_risk(weights, returns, jcfg), jcfg)
+        return journal.note_record(
+            picks_dir(s, cfg),
+            RISK,
+            cfg.book,
+            now,
+            f"risk:{cfg.book}:{picks.list_date}",
+            {"list_date": picks.list_date.isoformat(), **body},
+        )
+    except Exception:  # records only
+        return False

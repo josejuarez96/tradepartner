@@ -619,6 +619,9 @@ def _run(
     if not dry_run:
         # written before any order goes, so no outcome can be observed first
         record_run(s, cfg, picks, text, now, placed, write=True, out=out, aged=frozenset(aged))
+        from tradepartner.picks.journal_cmd import note_list_risk
+
+        note_list_risk(s, cfg, picks, now)
         journal.note_plan(
             directory, cfg.book, now, list_date=picks.list_date, session=session,
             picks=[(p.ticker, p.weight) for p in picks.picks], cuts=picks.cuts,

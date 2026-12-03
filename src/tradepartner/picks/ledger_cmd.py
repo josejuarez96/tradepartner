@@ -16,6 +16,7 @@ import duckdb
 from tradepartner.calendar import is_session, next_session, session_close
 from tradepartner.config import Settings
 from tradepartner.execution.lock import LockHeld, run_lock
+from tradepartner.picks import journal, journal_risk
 from tradepartner.picks import ledger as lg
 from tradepartner.picks.commands import (
     eligible_rows,
@@ -419,6 +420,59 @@ def window_return(
     return run.equity[days[-1]] - 1.0, ""
 
 
+def _note_paths(
+    directory: Path,
+    book: str,
+    rows: Sequence[dict[str, object]],
+    due: Sequence[lg.Prediction],
+    markets: dict[date, Market],
+    now: datetime,
+) -> None:
+    """The management journal's trade path for each prediction just resolved (#3870): worst
+    and best close against the entry open, their sessions, and realized volatility, from the
+    bars `_resolve_book` already loaded (known by `now`). Never raises: records only."""
+    by_id = {p.id: p for p in due}
+    for row in rows:
+        try:
+            if row["status"] != "resolved":
+                continue
+            p = by_id[str(row["prediction_id"])]
+            market = markets[p.asof]
+            days = _sessions(
+                date.fromisoformat(str(row["entry_session"])),
+                date.fromisoformat(str(row["exit_session"])),
+            )
+            entry = market.opens.get(p.ticker, {}).get(days[0])
+            path = journal_risk.trade_path(
+                entry or 0.0,
+                days,
+                market.closes.get(p.ticker, {}),
+                market.splits.get(p.ticker),
+                p.direction,
+            )
+            if path is None:
+                continue
+            journal.note_record(
+                directory,
+                journal_risk.PATH,
+                book,
+                now,
+                f"path:{book}:{p.id}",
+                {
+                    "prediction_id": p.id,
+                    "ticker": p.ticker,
+                    "source": p.source,
+                    "direction": p.direction,
+                    "asof": p.asof.isoformat(),
+                    "entry_session": days[0].isoformat(),
+                    "exit_session": days[-1].isoformat(),
+                    **journal_risk.path_body(path),
+                },
+            )
+        except Exception:  # records only
+            continue
+
+
 def _resolve_book(
     *,
     settings: Callable[[], Settings],
@@ -528,6 +582,7 @@ def _resolve_book(
             rows.append(body)
     if rows:
         lg.append_chain(directory / lg.RESOLUTIONS, rows)
+        _note_paths(directory, book, rows, due, markets, now)
     done = sum(r["status"] == "resolved" for r in rows)
     out(
         f"{len(due)} due: {done} resolved, {len(rows) - done} unresolvable, "
