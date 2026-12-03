@@ -100,6 +100,7 @@ RESEARCH_ALLOWLIST = (
     "tradepartner.backtest.results",  # N reads family_run_count (T83b)
     "tradepartner.cli",  # experiment and dataset commands (T83)
     "tradepartner.dashboard",  # the research view (T83c)
+    "tradepartner.explore.engine",  # read-only: sealed periods cap what a question reads (#3768)
 )
 _RESEARCH_TABLE = re.compile(r"\bresearch_(registrations|datasets|runs|results|decisions)\b")
 #: The registered-file attributes of a `DatasetRecord` only `load_dataset` reads.
