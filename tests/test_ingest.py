@@ -10934,10 +10934,20 @@ class _NamedStatements(_StatementSource):
         return [r for r in super().statement_facts(cik) if r.fact_name in self._names]
 
 
+def _eight_names(settings: Settings) -> Settings:
+    """`settings` under the eight names held before #2826 (the defaults hold more
+    since #3792), so a backfill test adds names to a store that lacks them."""
+    from tradepartner.config_edgar import PRE_2826_STATEMENT_FACTS
+
+    tags = {n: settings.edgar.statement_tags[n] for n in PRE_2826_STATEMENT_FACTS}
+    edgar = settings.edgar.model_copy(update={"statement_tags": tags, "statement_fact_units": {}})
+    return settings.model_copy(update={"edgar": edgar})
+
+
 def _seeded_for_backfill(settings: Settings, **edgar: Any) -> tuple[Settings, Settings]:
     """A store built under the eight names with an ok index row, and the same
     settings with `net_income` added (and `edgar` applied to both)."""
-    base = _switched(settings)
+    base = _eight_names(_switched(settings))
     base = base.model_copy(update={"edgar": base.edgar.model_copy(update=edgar)})
     tags = {**base.edgar.statement_tags, "net_income": [_NET]}
     added = base.model_copy(

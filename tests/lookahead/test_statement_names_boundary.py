@@ -134,7 +134,10 @@ def unfiltered_readers(source: str) -> list[str]:
 
 def test_no_scanned_module_names_a_new_statement_name() -> None:
     for path in _scanned():
-        assert literal_new_names(path.read_text(), _new_names() | _EXAMPLE_NEW) == [], path
+        source = path.read_text()
+        if not _reads_statement_facts(ast.parse(source)):
+            continue  # a module that never reads the table cannot read a new name (#3792: "cash")
+        assert literal_new_names(source, _new_names() | _EXAMPLE_NEW) == [], path
 
 
 def test_every_scanned_statement_read_filters_fact_name_on_a_named_constant() -> None:
