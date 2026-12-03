@@ -984,7 +984,9 @@ def test_delisting_data_known_after_the_cut_changes_nothing(
         [filed, S[66], filed, filed],
     )
     again = _run(store, _q(BELOW)).rows[0]
+    # evidence that arrives only after the read limit: the last close stands, counted
     assert again.mean_event == pytest.approx(base.mean_event) and again.delisted == 0
+    assert again.stopped_no_record == 3
 
 
 def test_the_printed_caveat_no_longer_claims_either_flaw() -> None:
@@ -1015,7 +1017,7 @@ def test_a_comparison_only_delisted_name_is_valued_like_an_event_name(
     assert r.mean_comparison < base and r.comparison_delisted > 0
 
 
-def test_a_delisting_effective_after_the_exit_session_does_not_shock_earlier_exits(
+def test_a_delisting_filed_long_after_the_exit_but_before_the_limit_still_values_it(
     store: duckdb.DuckDBPyConnection,
 ) -> None:
     filed = session_close(S[110])
@@ -1031,8 +1033,8 @@ def test_a_delisting_effective_after_the_exit_session_does_not_shock_earlier_exi
         [filed, filed, filed, filed],
     )
     r = _run(store, _q(BELOW)).rows[0]
-    assert r.delisted == 0 and r.stopped_no_record == 3
-    assert r.mean_event == pytest.approx(1.5 / 8)
+    assert r.delisted == 3 and r.stopped_no_record == 0
+    assert r.mean_event == pytest.approx((1.5 - 0.3 * 3) / 8)
 
 
 # ---- #3826 review: filing time of day, evidence as of each exit, unused values, policy ----
@@ -1060,20 +1062,22 @@ def _delist_c_at(
         )
 
 
-def test_a_filing_after_an_exit_session_closes_does_not_shock_that_exit(
+def test_a_filing_after_an_exit_session_closes_still_values_that_exit(
     store: duckdb.DuckDBPyConnection,
 ) -> None:
-    # filed an hour after S[66]'s close: the exit at S[66] cannot know it, S[67] and S[68] can
+    # outcome measurement: a holder bears the delisting loss whenever the Form 25 is public
+    # (filed after S[66]'s close, still before the read limit)
     _delist_c_at(store, session_close(S[66]) + timedelta(hours=1), "performance_failure")
-    r = _run(store, _q(BELOW)).rows[0]
-    assert r.delisted == 2 and r.stopped_no_record == 1
-    assert r.mean_event == pytest.approx((1.5 + 0.0 + 0.0 - 0.3 - 0.3) / 8)
+    res = _run(store, _q(BELOW))
+    r = res.rows[0]
+    assert r.delisted == 3 and r.stopped_no_record == 0
+    assert r.mean_event == pytest.approx((1.5 + 0.0 - 0.3 * 3) / 8)
+    assert any("valued from everything known by the read limit" in n for n in res.notes)
 
 
-def test_a_reason_learned_after_an_exit_does_not_change_that_exit(
+def test_a_reason_learned_after_an_exit_still_values_that_exit(
     store: duckdb.DuckDBPyConnection,
 ) -> None:
-    # the Form 25 is known from S[65]; its failure reason only at the close of S[67]
     _delist_c_at(
         store,
         session_close(S[65]) + timedelta(hours=2),
@@ -1082,11 +1086,10 @@ def test_a_reason_learned_after_an_exit_does_not_change_that_exit(
     )
     r = _run(store, _q(BELOW)).rows[0]
     assert r.delisted == 3
-    # exits at S[66] (reason not known: unknown reason keeps the last close), S[67], S[68]
-    assert r.mean_event == pytest.approx((1.5 + 0.0 + 0.0 - 0.3 - 0.3) / 8)
+    assert r.mean_event == pytest.approx((1.5 + 0.0 - 0.3 * 3) / 8)
 
 
-def test_merger_terms_learned_after_an_exit_are_not_used_for_it(
+def test_merger_terms_known_by_the_limit_value_every_exit(
     store: duckdb.DuckDBPyConnection,
 ) -> None:
     filed = session_close(S[65]) + timedelta(hours=2)
@@ -1101,8 +1104,8 @@ def test_merger_terms_learned_after_an_exit_are_not_used_for_it(
         [S[66], S[66], late, late],
     )
     r = _run(store, _q(BELOW)).rows[0]
-    # exit S[66]: terms unknown, last close; exits S[67], S[68]: $16 cash against the raw 8
-    assert r.mean_event == pytest.approx((1.5 + 0.0 + 0.0 + 1.0 + 1.0) / 8)
+    # $16 cash against the raw last close of 8 on all three exits after the last bar
+    assert r.mean_event == pytest.approx((1.5 + 0.0 + 3 * 1.0) / 8)
 
 
 def test_a_value_no_outcome_reads_never_refuses_the_question(
