@@ -323,3 +323,12 @@ def test_read_rules_cover_data_docs_and_a_custom_records_folder(tmp_path: Path) 
         assert f"{tool}(/{rec.resolve()}/**)" in rules
     inside = ar.read_rules(root, root / "data" / "picks")
     assert inside.count("Read(") == 2  # a records folder under data/ adds nothing
+
+
+def test_read_rules_refuse_a_records_folder_that_covers_secrets(tmp_path: Path) -> None:
+    root = tmp_path / "home" / "repo"
+    root.mkdir(parents=True)
+    for bad in (Path("/"), Path.home(), root, root.parent, Path.home().parent):
+        with pytest.raises(ar.ArchiveError):
+            ar.read_rules(root, bad)
+    ar.read_rules(root, tmp_path / "other" / "picks")  # a dedicated folder is fine

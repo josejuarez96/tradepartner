@@ -108,6 +108,16 @@ def read_rules(root: Path, records: Path) -> str:
     the book's records folder (which `DESK_PICKS_DIR` can move outside `data/`)."""
     dirs = [root / d for d in SOURCE_DIRS]
     real = records.resolve()
+    home = Path.home().resolve()
+    if (
+        real == Path(real.anchor)
+        or home.is_relative_to(real)
+        or root.resolve().is_relative_to(real)
+    ):
+        raise ArchiveError(
+            f"records folder {real} is the filesystem root, the home folder, the checkout or a "
+            "parent of one: the agents would read keys and tokens; use a dedicated folder"
+        )
     if not any(real.is_relative_to(d.resolve()) for d in dirs):
         dirs.append(real)
     return " ".join(f"{t}(/{d}/**)" for d in dirs for t in ("Read", "Grep", "Glob"))
