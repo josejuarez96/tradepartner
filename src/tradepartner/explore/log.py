@@ -93,7 +93,7 @@ def append_plan(
     Raises `QuestionError`; nothing is written then.
     """
     q.require_registration()
-    fingerprint = q.fingerprint(cost_bp)
+    fingerprint = q.fingerprint(cost_bp, cfg.delisting_failure_return)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+", encoding="utf-8") as fh:  # append: earlier lines are never rewritten
         fcntl.flock(fh, fcntl.LOCK_EX)
@@ -132,7 +132,11 @@ def append_plan(
                 "spec_text": text,
                 "file_sha256": file_hash,
                 "fingerprint": fingerprint,
-                "parameters": {**q.params(), "cost_bp": cost_bp},
+                "parameters": {
+                    **q.params(),
+                    "cost_bp": cost_bp,
+                    "delisting_failure_return": cfg.delisting_failure_return,
+                },
             }
             fh.write(json.dumps(line, sort_keys=True, allow_nan=True) + "\n")
             fh.flush()
