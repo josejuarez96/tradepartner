@@ -1297,10 +1297,13 @@ class ExploreConfig(_ClosedConfig):
     earlier of it and `MIN(hypotheses.holdout_start)` and refuses when neither exists
     (`None` here turns the config fence off, leaving only a registered holdout).
     `eras` are the inclusive date ranges whose same-date effects must share one sign.
-    The pass rule for an event look is `pass_min_abs_t` (same-date |t|),
-    `pass_min_independent` (independent events per horizon) and a same sign in every
-    era. `max_looks_per_question` bounds the plan rows under one `question_id` and
-    `max_followups_per_question` those among them that carry `prompted_by`.
+    Two tiers (#3784 amendment B): exploration has no bar. A look reports a cluster-robust
+    interval at `interval_level` and a label; `label_min_independent` is the independent
+    events per horizon below which it reads "too few independent events" (a printing
+    floor, not evidence). Promotion to a paper screen needs same-date |t| of at least
+    `promote_min_abs_t`, `promote_min_independent` independent events per horizon and the
+    same sign in more than `promote_min_era_share` of the eras. Looks per question and
+    follow-ups are counted and printed, never capped.
     `explore log` calls a plan with no result `running` for `running_grace_minutes`
     after its plan row, then `abandoned (no result)`.
     `delisting_failure_return` is the frozen delisting policy version
@@ -1317,10 +1320,11 @@ class ExploreConfig(_ClosedConfig):
             (date(2022, 1, 1), date(2023, 12, 31)),
         ]
     )
-    pass_min_abs_t: float = Field(default=3.0, gt=0)
-    pass_min_independent: int = Field(default=100, ge=1)
-    max_looks_per_question: int = Field(default=12, ge=1)
-    max_followups_per_question: int = Field(default=5, ge=0)
+    interval_level: float = Field(default=0.90, gt=0, lt=1)
+    label_min_independent: int = Field(default=30, ge=1)
+    promote_min_abs_t: float = Field(default=2.0, gt=0)
+    promote_min_independent: int = Field(default=100, ge=1)
+    promote_min_era_share: float = Field(default=0.5, ge=0, lt=1)
     running_grace_minutes: int = Field(default=60, ge=1)
     delisting_failure_return: DelistingFailureReturn = "failure_v1"
 
@@ -1333,8 +1337,6 @@ class ExploreConfig(_ClosedConfig):
             prev = hi
         if not self.eras:
             raise ValueError("explore.eras needs at least one era")
-        if self.max_followups_per_question > self.max_looks_per_question:
-            raise ValueError("explore.max_followups_per_question exceeds the look budget")
         return self
 
 

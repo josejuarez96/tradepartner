@@ -22,8 +22,10 @@ from tradepartner.discovery.records import (
     target_kind,
     verified_rows,
 )
+from tradepartner.explore.passrule import PromotionRule
 
 T = datetime(2026, 12, 3, 15, tzinfo=UTC)
+PROMO = PromotionRule.from_config(Settings(_env_file=None).explore)
 
 
 def _row(kind: str = "null", look: str = "look-1") -> dict[str, object]:
@@ -32,7 +34,9 @@ def _row(kind: str = "null", look: str = "look-1") -> dict[str, object]:
         "target": "return", "statement": "s", "spec_sha256": "x", "frame_fingerprint": None,
         "engine": "explore", "window": ["2019-01-01", "2023-12-31"], "effect": 0.001,
         "same_date_effect": 0.001, "t": 1.0, "n_events": 10, "n_independent": 5,
-        "era_signs": [1, 1, 1], "incremental_oos": None, "residual_hotspots": [],
+        "era_signs": [1, 1, 1],
+        "by_horizon": [{"horizon": 5, "independent": 150, "same_date_t": 2.5}],
+        "incremental_oos": None, "residual_hotspots": [],
         "data_gaps": [], "looks_in_question": 1, "looks_total": 1, "reason": "",
         "supersedes": None,
     }  # fmt: skip
@@ -84,14 +88,63 @@ def test_status_is_derived_from_rows_and_retired_is_final(tmp_path: Path) -> Non
     assert derive_status(verified_rows(p), "f-1") == "null"
     assert derive_status(verified_rows(p), "f-2") == "lead"
     with pytest.raises(RecordError, match="it is null"):
-        append_status(p, "f-1", "promote", "no", T)
-    append_status(p, "f-2", "promote", "passed", T)
+        append_status(p, "f-1", "promote", "no", T, PROMO)
+    append_status(p, "f-2", "promote", "passed", T, PROMO)
     assert derive_status(verified_rows(p), "f-2") == "screen"
     append_status(p, "f-2", "retire", "loss budget", T)
     assert derive_status(verified_rows(p), "f-2") == "retired"
     with pytest.raises(RecordError):
-        append_status(p, "f-2", "promote", "again", T)
+        append_status(p, "f-2", "promote", "again", T, PROMO)
     assert not any("status" in r for r in verified_rows(p))  # no row holds a status flag
+
+
+def test_promotion_needs_its_rule_and_the_bar(tmp_path: Path) -> None:
+    p = tmp_path / "findings.jsonl"
+    weak = {**_row("effect", "look-1"), "same_date_effect": 0.001,
+            "by_horizon": [{"horizon": 5, "independent": 150, "same_date_t": 1.5}]}  # fmt: skip
+    append_finding(p, weak)
+    append_finding(p, _row("effect", "look-2"))
+    with pytest.raises(RecordError, match=r"promotion bar.*below 2"):
+        append_status(p, "f-1", "promote", "x", T, PROMO)
+    with pytest.raises(RecordError, match="needs its rule"):
+        append_status(p, "f-2", "promote", "x", T)
+    assert derive_status(verified_rows(p), "f-1") == "lead"
+    append_status(p, "f-2", "promote", "t 2.5", T, PROMO)
+    assert derive_status(verified_rows(p), "f-2") == "screen"
+
+
+def test_labels_map_to_finding_kinds_and_old_rows_read_as_before() -> None:
+    plan = {"look_id": "look-1", "question_id": "q", "name": "n", "fingerprint": "fp",
+            "parameters": {"outcome": "excess_spy"}, "prompted_by": "look-0"}  # fmt: skip
+    head = {"horizon": 5, "events": 50, "independent": 40, "diff": 0.1, "same_date_diff": 0.2,
+            "same_date_t": 2.0, "era_diffs": [0.1, 0.1, 0.1]}  # fmt: skip
+    base = {"at": T.isoformat(), "window": ["a", "b"], "headline": [head]}
+    plans = [{**plan, "kind": "plan"}]
+    kinds = {}
+    for label in ("interesting", "nothing seen", "too few independent events"):
+        row = finding_from_look(plan, {**base, "label": label, "intervals": []}, plans)
+        kinds[label] = row["kind"]
+        assert row["label"] == label and row["followups_in_question"] == 1
+        assert "pass" not in str(row["statement"])
+    assert kinds == {"interesting": "effect", "nothing seen": "null",
+                     "too few independent events": "null"}  # fmt: skip
+    old = finding_from_look(plan, {**base, "passed": True, "pass_reasons": []}, plans)
+    assert old["kind"] == "effect" and "label" not in old and "followups_in_question" not in old
+    old_null = finding_from_look(plan, {**base, "passed": False, "pass_reasons": ["x"]}, plans)
+    assert old_null["kind"] == "null" and "did not pass: x" in str(old_null["statement"])
+
+
+def test_old_and_new_rows_share_one_register(tmp_path: Path) -> None:
+    p = tmp_path / "findings.jsonl"
+    append_finding(p, _row("null", "look-1"))  # a row from before the tiers: no label
+    append_finding(p, {**_row("effect", "look-2"), "label": "interesting",
+                       "followups_in_question": 2})  # fmt: skip
+    rows = verified_rows(p)
+    assert "label" not in rows[0] and rows[1]["label"] == "interesting"
+    from tradepartner.discovery.records import format_findings
+
+    text = format_findings(rows)
+    assert "looks 1 of 1  s" in text and "(2 follow-ups)" in text
 
 
 def test_target_kinds() -> None:
@@ -171,4 +224,4 @@ def test_a_campaign_finding_cannot_be_promoted(tmp_path: Path) -> None:
         era_signs=[], looks_in_question=1, looks_total=1,
     )  # fmt: skip
     with pytest.raises(RecordError, match="campaign"):
-        append_status(p, "f-1", "promote", "x", T)
+        append_status(p, "f-1", "promote", "x", T, PROMO)

@@ -19,9 +19,10 @@ from tradepartner.explore.log import (
     append_result,
     format_result,
     log_path,
+    outcome_word,
     read_log,
 )
-from tradepartner.explore.passrule import PassRule, evaluate
+from tradepartner.explore.passrule import LookRule, read_look
 from tradepartner.explore.spec import parse_question
 from tradepartner.store.db import open_read_only
 
@@ -31,8 +32,8 @@ def run_file(path: Path, settings: Settings, now: datetime, cost_bp: float | Non
 
     The plan row (full spec text, hashes, expected sign, pass rule, proposer, prompted_by)
     is on disk before the store is opened, so a run that raises still leaves its plan.
-    A duplicate spec or a spent look budget is refused before any plan row is written.
-    The result row's `passed` is computed by code from the config pass rule.
+    A duplicate spec is refused before any plan row is written; nothing is refused for a
+    weak result or a count of looks. The result row's `label` is computed by code from config.
 
     Raises `QuestionError` for a file or setting that cannot be run.
     """
@@ -40,7 +41,7 @@ def run_file(path: Path, settings: Settings, now: datetime, cost_bp: float | Non
     q = parse_question(raw.decode("utf-8"))  # one read: the logged text is the parsed text
     file_hash = hashlib.sha256(raw).hexdigest()
     cfg = settings.explore
-    rule = PassRule.from_config(cfg)
+    rule = LookRule.from_config(cfg)
     log = log_path(settings.store.path)
     verified_rows(findings_path(settings.store.path))  # a broken register costs no look
     _backfill_findings(log, settings)
@@ -56,12 +57,16 @@ def run_file(path: Path, settings: Settings, now: datetime, cost_bp: float | Non
     )
     with open_read_only(settings) as conn:
         result = run_question(conn, settings, q, now, cost_bp, release=conn.close)
-    assert q.expected_sign is not None  # require_registration ran in append_plan
-    verdict = evaluate(result.rows, q.expected_sign, rule)
-    append_result(log, now=now, plan=plan, q=q, result=result, verdict=verdict)
+    reading = read_look(result.rows, rule)
+    append_result(log, now=now, plan=plan, q=q, result=result, reading=reading)
     _backfill_findings(log, settings)
     return format_result(
-        result, prior_runs=plan.prior_runs, cost_bp=cost_bp, look_id=plan.look_id, verdict=verdict
+        result,
+        prior_runs=plan.prior_runs,
+        cost_bp=cost_bp,
+        look_id=plan.look_id,
+        reading=reading,
+        plan=plan,
     )
 
 
@@ -98,7 +103,7 @@ def format_log(settings: Settings, now: datetime | None = None) -> str:
     for p in plans:
         r = results.get(str(p["look_id"]))
         if r is not None:
-            tail = f"passed={r['passed']}  {_heads(r)}"
+            tail = f"{outcome_word(r)}  {_heads(r)}"
         elif now - datetime.fromisoformat(str(p["at"])) <= grace:
             tail = "running (no result yet)"
         else:
