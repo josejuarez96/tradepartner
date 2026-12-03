@@ -235,6 +235,7 @@ from tradepartner.adapters.broker import (
     Order,
     OrderNotOpenError,
     OrderRequest,
+    Side,
     UnknownOrderError,
     canonical_symbol,
 )
@@ -288,6 +289,7 @@ from tradepartner.execution.risk import (
     check_phase,
     open_sold,
     order_shape_violation,
+    round_down,
     skip_cap,
     unfilled_sells,
 )
@@ -2731,3 +2733,66 @@ def last_ok_price_ingest(
 def _last_ok_ingest(conn: duckdb.DuckDBPyConnection) -> datetime | None:
     """The clock pre-check's floor: `last_ok_price_ingest` at any time."""
     return last_ok_price_ingest(conn)
+
+
+class SuppliedOrderError(ValueError):
+    """A supplied batch breaks a rule; nothing was sent."""
+
+
+def submit_supplied_orders(
+    broker: Broker,
+    requests: Sequence[OrderRequest],
+    *,
+    positions: Mapping[str, float],
+    max_orders: int,
+    quantity_decimals: int,
+    before_submit: Callable[[OrderRequest], None] | None = None,
+) -> list[tuple[OrderRequest, bool]]:
+    """Send a book's already-sized orders, for a book whose targets are supplied (the pick
+    book, spike #3767) and that keeps no journal window. Strategy books never use it.
+
+    Every rule is checked before the first submit, and a break raises `SuppliedOrderError`
+    with nothing sent: a paper broker only; at most `max_orders`; one order per name and
+    side; a sell by quantity, never above the held `positions` rounded down to
+    `quantity_decimals` (no short, ever); a buy by notional. Orders go sells first. A
+    client order id the broker already knows (`get_order`, or `DuplicateClientOrderIdError`)
+    is not sent again. `before_submit`, when given, runs just before each order that is
+    actually sent, never for a refused batch or an order already placed. A cap below one
+    refuses every order. Any other broker error propagates and stops the batch.
+
+    Returns each request with whether this call sent it."""
+    if broker.paper is not True:
+        raise SuppliedOrderError("the broker is not a paper broker")
+    if len(requests) > max_orders:
+        raise SuppliedOrderError(f"{len(requests)} orders exceed the cap of {max_orders}")
+    seen: set[tuple[str, Side]] = set()
+    for request in requests:
+        key = (request.symbol, request.side)
+        if key in seen:
+            raise SuppliedOrderError(f"more than one {request.side.value} of {request.symbol}")
+        seen.add(key)
+        if request.side is Side.SELL:
+            held = round_down(positions.get(request.symbol, 0.0), quantity_decimals)
+            if request.quantity is None or request.quantity > held:
+                raise SuppliedOrderError(f"sell of {request.symbol} is not within the holding")
+        elif request.notional is None:
+            raise SuppliedOrderError(f"buy of {request.symbol} must be by notional")
+    ordered = sorted(requests, key=lambda r: r.side is not Side.SELL)
+    result: list[tuple[OrderRequest, bool]] = []
+    for request in ordered:
+        try:
+            broker.get_order(request.client_order_id)
+        except UnknownOrderError:
+            pass
+        else:
+            result.append((request, False))
+            continue
+        if before_submit is not None:
+            before_submit(request)  # only for an order about to be sent
+        try:
+            broker.submit(request)
+        except DuplicateClientOrderIdError:
+            result.append((request, False))
+            continue
+        result.append((request, True))
+    return result
