@@ -1288,6 +1288,50 @@ def check_cache_relative_path(value: str, key: str) -> str:
     return value
 
 
+class ExploreConfig(_ClosedConfig):
+    """The discovery engine's event looks (#3784 PR 1; ADR-free, not frozen, part of no
+    hypothesis).
+
+    `fence_date` is the first day an explore read may NOT reach; the engine takes the
+    earlier of it and `MIN(hypotheses.holdout_start)` and refuses when neither exists
+    (`None` here turns the config fence off, leaving only a registered holdout).
+    `eras` are the inclusive date ranges whose same-date effects must share one sign.
+    The pass rule for an event look is `pass_min_abs_t` (same-date |t|),
+    `pass_min_independent` (independent events per horizon) and a same sign in every
+    era. `max_looks_per_question` bounds the plan rows under one `question_id` and
+    `max_followups_per_question` those among them that carry `prompted_by`.
+    `explore log` calls a plan with no result `running` for `running_grace_minutes`
+    after its plan row, then `abandoned (no result)`.
+    """
+
+    fence_date: date | None = date(2024, 1, 1)
+    eras: list[tuple[date, date]] = Field(
+        default_factory=lambda: [
+            (date(2016, 1, 1), date(2018, 12, 31)),
+            (date(2019, 1, 1), date(2021, 12, 31)),
+            (date(2022, 1, 1), date(2023, 12, 31)),
+        ]
+    )
+    pass_min_abs_t: float = Field(default=3.0, gt=0)
+    pass_min_independent: int = Field(default=100, ge=1)
+    max_looks_per_question: int = Field(default=12, ge=1)
+    max_followups_per_question: int = Field(default=5, ge=0)
+    running_grace_minutes: int = Field(default=60, ge=1)
+
+    @model_validator(mode="after")
+    def _eras_are_ordered(self) -> ExploreConfig:
+        prev: date | None = None
+        for lo, hi in self.eras:
+            if lo > hi or (prev is not None and lo <= prev):
+                raise ValueError("explore.eras must be ordered, non-overlapping date ranges")
+            prev = hi
+        if not self.eras:
+            raise ValueError("explore.eras needs at least one era")
+        if self.max_followups_per_question > self.max_looks_per_question:
+            raise ValueError("explore.max_followups_per_question exceeds the look budget")
+        return self
+
+
 class RawArchiveConfig(_ClosedConfig):
     """The local raw archive's disk floor (plan T345, #2744; ADR 0028, Upload and
     Disk; data-foundation spec amendment #2714 item 3).
@@ -1444,6 +1488,8 @@ class Settings(BaseSettings):
     events: EventsConfig = Field(default_factory=EventsConfig)
     # T345 (#2744): the raw archive's write floor; not frozen, last so no section shifts.
     raw_archive: RawArchiveConfig = Field(default_factory=RawArchiveConfig)
+    # #3784 (engine PR 1): the explore looks' fence, eras and pass rule; last of the sections.
+    explore: ExploreConfig = Field(default_factory=ExploreConfig)
 
     alpaca_api_key: SecretStr | None = Field(default=None)
     alpaca_api_secret: SecretStr | None = Field(default=None)
