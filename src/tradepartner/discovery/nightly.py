@@ -22,6 +22,7 @@ from functools import partial
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import duckdb
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -29,7 +30,7 @@ from tradepartner import heartbeat
 from tradepartner.calendar import is_session, last_completed_session
 from tradepartner.cli_record import _configured_secrets, scrub_text
 from tradepartner.config import Settings
-from tradepartner.discovery import records_backup
+from tradepartner.discovery import records_backup, screens
 from tradepartner.discovery.commands import run_screen
 from tradepartner.execution.alerts import Alerter
 from tradepartner.picks import guard, reconcile
@@ -137,22 +138,22 @@ def _screens_step(s: Settings, clock: Callable[[], datetime], files: Sequence[st
     and reports skipped, as the stub did before the first ingest fills the store."""
     if not Path(s.store.path).exists():
         return "skipped: no store yet"
-    day = last_completed_session(clock())
     if not files:
         return "no screen configured"
+    now = clock()
+    day = last_completed_session(now)
+    with duckdb.connect(s.store.path, read_only=True) as conn:
+        have, _before = screens.bar_coverage(conn, day, now)
+    if have == 0:
+        # nothing to screen: every screen would be refused, so none is tried
+        return f"skipped: no prices landed for {day}"
     problems: list[str] = []
-    missing_bars = False
     for name in files:
         try:
             run_screen(s, clock, Path(name), None, save=True)
         except Refused as exc:
             problems.append(f"{name}: {exc}")
-            # the whole night's prices missing is a failed night for every screen, not a bad
-            # screen: note it and try the rest, naming it once
-            missing_bars = missing_bars or "0 securities have a bar on" in str(exc)
     if problems:
-        if missing_bars:
-            return f"skipped: no prices landed for {day}"
         raise RuntimeError(
             f"{len(problems)} of {len(files)} screen(s) failed for {day}: " + "; ".join(problems)
         )

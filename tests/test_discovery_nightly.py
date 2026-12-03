@@ -253,8 +253,8 @@ CLOSES = {
     "SEC_B": [10.0] * 120,
 }
 SESSIONS = [d for d in all_sessions() if d >= date(2019, 1, 2)][:120]
-SNOW = session_close(date(2019, 6, 21))  # Friday 18:00 ET; the latest completed session is
-SNIGHT = last_completed_session(SNOW)  # Saturday 2019-06-22: the night's own session
+SNOW = session_close(date(2019, 6, 21))  # Friday 16:00 ET
+SNIGHT = last_completed_session(SNOW)  # so the latest completed session is Friday 2019-06-21
 SCREEN = """
 [screen]
 id = "below-5"
@@ -340,6 +340,22 @@ def test_a_night_with_no_prices_landed_is_skipped_not_failed(tmp_path: Path) -> 
     cfg = nt.DiscoveryConfig(screens=[str(f)])
     steps = dict(nt.default_steps(s, lambda: NOW, cfg))
     assert steps["screens"]() == f"skipped: no prices landed for {last_completed_session(NOW)}"
+
+
+def test_a_partial_price_landing_fails_the_step(tmp_path: Path) -> None:
+    f = _screen_file(tmp_path)
+    s = _screen_settings(tmp_path)
+    _priced_store(s)
+    with duckdb.connect(s.store.path) as conn:
+        # most names lack a bar on the night: under the coverage floor, but not zero
+        conn.execute(
+            "DELETE FROM prices_daily WHERE session = ? AND security_id IN (?, ?)",
+            [SNIGHT, "SEC_A", "SEC_B"],
+        )
+    cfg = nt.DiscoveryConfig(screens=[str(f)])
+    steps = dict(nt.default_steps(s, lambda: SNOW, cfg))
+    with pytest.raises(RuntimeError, match="1 of 1 screen"):
+        steps["screens"]()
 
 
 def test_a_failed_screen_fails_the_step(tmp_path: Path) -> None:
