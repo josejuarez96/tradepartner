@@ -19,7 +19,7 @@ from pydantic import SecretStr
 from pydantic_settings.sources.providers.dotenv import DotEnvSettingsSource
 
 from tradepartner.config import Settings
-from tradepartner.dashboard import book_actions
+from tradepartner.dashboard import book_actions, lab_child
 from tradepartner.dashboard.book_actions import KillRefused, KillStatus
 from tradepartner.store import schema
 from tradepartner.store.db import open_for_write, open_read_only
@@ -170,6 +170,16 @@ def test_a_relative_home_named_store_expands_before_resolving(
     monkeypatch.setenv("HOME", str(home))
     named = Settings(_env_file=None, store={"path": "~/data/live.duckdb"})
     assert book_actions.live_store_path(named) == store
+
+
+def test_the_lab_appends_its_files_to_the_expanded_store(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    named = Settings(_env_file=None, store={"path": "~/data/live.duckdb"})
+    assert lab_child.log_path(named) == home / "data" / "live.duckdb.lab-run.log"
+    assert lab_child._child_env(named)["STORE__PATH"] == str(home / "data" / "live.duckdb")
 
 
 def test_an_outside_or_missing_path_refuses(live: Settings, tmp_path: Path) -> None:

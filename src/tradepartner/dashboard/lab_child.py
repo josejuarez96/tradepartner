@@ -194,7 +194,7 @@ def store_refusal(settings: Settings, live: Settings) -> str | None:
 
 def log_path(settings: Settings) -> Path:
     """`<store.path>.lab-run.log`, absolute."""
-    store = Path(settings.store.path).resolve()
+    store = Path(settings.store.path).expanduser().resolve()
     return store.with_name(f"{store.name}{LOG_SUFFIX}")
 
 
@@ -283,7 +283,7 @@ def scrubbed_tail(path: Path, settings: Settings, *, max_bytes: int = TAIL_BYTES
 
 def _child_env(settings: Settings) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k.upper() not in _STORE_VARS}
-    env["STORE__PATH"] = str(Path(settings.store.path).resolve())
+    env["STORE__PATH"] = str(Path(settings.store.path).expanduser().resolve())
     return env
 
 
