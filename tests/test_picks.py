@@ -1170,16 +1170,31 @@ def test_etfs_are_in_the_eligible_universe(settings: Settings) -> None:
 def test_event_pieces_are_pure_and_need_a_fresh_series() -> None:
     from tradepartner.picks.pack import movers, session_return, volume_ratio
 
-    s = {date(2026, 12, 1) + timedelta(days=i): 100.0 + i for i in range(8)}
-    last = date(2026, 12, 8)
-    assert session_return(s, last, 1) == pytest.approx(107 / 106 - 1)
-    assert session_return(s, last, 5) == pytest.approx(107 / 102 - 1)
-    assert session_return(s, last, 8) is None and session_return(s, date(2026, 12, 9), 1) is None
-    vols = {date(2026, 12, 1) + timedelta(days=i): 10.0 for i in range(8)} | {last: 50.0}
+    days = [
+        d for d in (date(2026, 12, 1) + timedelta(days=i) for i in range(12)) if d.weekday() < 5
+    ]
+    s = {d: 100.0 + i for i, d in enumerate(days)}
+    last = days[-1]
+    assert session_return(s, last, 1) == pytest.approx(s[last] / s[days[-2]] - 1)
+    assert session_return(s, last, 5) == pytest.approx(s[last] / s[days[-6]] - 1)
+    assert session_return(s, last, 9) is None and session_return(s, date(2026, 12, 15), 1) is None
+    vols = dict.fromkeys(days, 10.0) | {last: 50.0}
     assert volume_ratio(vols, last, 5) == pytest.approx(5.0)
     assert volume_ratio(vols, last, 20) is None
     gains, losses = movers({"A": 0.1, "B": -0.2, "C": 0.3, "D": -0.05}, 1)
     assert gains == [("C", 0.3)] and losses == [("B", -0.2)]
+
+
+def test_a_missing_bar_never_stretches_a_one_day_move_or_the_volume_window() -> None:
+    from tradepartner.picks.pack import session_return, volume_ratio
+
+    days = [date(2026, 12, d) for d in (1, 2, 3, 4, 7, 8, 9)]
+    gap = {d: 100.0 + i for i, d in enumerate(days) if d != date(2026, 12, 8)}
+    assert session_return(gap, date(2026, 12, 9), 1) is None  # Dec 8 has no bar
+    assert session_return(gap, date(2026, 12, 9), 2) is not None  # Dec 7 -> Dec 9 is two sessions
+    vols = {d: 10.0 for d in days if d != date(2026, 12, 3)} | {date(2026, 12, 9): 50.0}
+    assert volume_ratio(vols, date(2026, 12, 9), 5) is None  # Dec 3 is inside the window
+    assert volume_ratio(vols, date(2026, 12, 9), 3) == pytest.approx(5.0)
 
 
 def _event_store(settings: Settings) -> None:
@@ -1628,3 +1643,57 @@ def test_a_kept_short_without_an_open_still_uses_up_gross_room() -> None:
     plan = [Rebalance(D[0], {"A": -0.5}), Rebalance(D[1], {"A": -0.5, "B": 1.0})]
     out = simulate(plan, m, D[:2], 1000.0, 0.0)
     assert out.gross[D[1]] <= 1.0 + 1e-9
+
+
+def test_folder_aliases_are_not_separate_books() -> None:
+    from pydantic import ValidationError
+
+    from tradepartner.picks.rules import BookProfile
+
+    def book(account: str, sub: str) -> BookProfile:
+        return BookProfile(account=account, cadence="daily", max_names=5, max_lists=5, subdir=sub)
+
+    for a, b in (("", "."), ("a", "a/"), ("a", "./a"), ("a/b", "a/../a/b")):
+        with pytest.raises(ValidationError, match="records folder"):
+            PicksConfig(books={"x": book("daily", a), "y": book("main", b)}, book="x")
+
+
+def test_an_aged_short_can_be_covered_though_it_is_no_longer_easy_to_borrow() -> None:
+    text = listing("AAA,0.05,up", "BBB,-0.05,down")
+    facts = {"AAA": good(), "BBB": short_facts(store=False)}
+    assert any("store" in p for p in check_fast(text, facts))
+    assert check_fast(text, facts, aged=frozenset({"BBB"})) == []
+
+
+def test_the_net_limit_is_checked_on_what_the_book_will_hold_after_aging() -> None:
+    longs = [f"L{i}" for i in range(7)]
+    shorts = [f"S{i}" for i in range(7)]
+    facts = {**{n: good() for n in longs}, **{n: short_facts() for n in shorts}}
+    text = listing(*(f"{n},0.05,x" for n in longs), *(f"{n},-0.05,x" for n in shorts))
+    assert check_fast(text, facts) == []  # net zero as listed
+    got = check_fast(text, facts, aged=frozenset(longs))  # the longs age out: net -0.35
+    assert any("net exposure" in p and "under" in p for p in got)
+
+
+def test_the_report_does_not_draw_control_shorts_without_a_borrow_snapshot(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    from tradepartner import cli
+
+    monkeypatch.setenv("PICKS_CONTROL_DRAWS", "3")
+    _store_with_bars(settings, ["AAA", "BBB", "SPY", "QQQ"], days=36)
+    # the borrow snapshot is first stored after the list's decision time
+    _borrow(settings, [("BBB", True, True), ("AAA", False, False)])
+    fast = tmp_path / "data" / "picks" / "fast"
+    early = datetime(2026, 11, 30, 12, tzinfo=UTC)
+    record.store_list(
+        fast, parse_pick_file(listing("AAA,0.05,x", "BBB,-0.05,y")), early, 130, weekly=False
+    )
+    app = cli.make_app(
+        settings=lambda: settings, clock=lambda: datetime(2026, 12, 14, 12, tzinfo=UTC)
+    )
+    out = CliRunner().invoke(app, ["picks", "report", "--book", "fast"])
+    assert out.exit_code == 0, out.output
+    assert "no borrow snapshot" in out.output and "random control (" not in out.output

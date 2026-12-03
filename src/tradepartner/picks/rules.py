@@ -145,7 +145,8 @@ class PicksConfig(BaseSettings):
         accounts = [b.account for b in self.books.values()]
         if len(set(accounts)) != len(accounts):
             raise ValueError("two pick books may never share an account")
-        dirs = [b.subdir for b in self.books.values()]
+        # compare the folders the names point at: "", "." and "a/../" are the same place
+        dirs = [os.path.normpath(b.subdir or ".") for b in self.books.values()]
         if len(set(dirs)) != len(dirs):
             raise ValueError("two pick books may never share a records folder")
         return self
@@ -259,14 +260,18 @@ def validate(
     *,
     order_session: date,
     sectors: Mapping[str, str | None] | None = None,
+    aged: Iterable[str] = (),
 ) -> list[str]:
     """Every refusal, by name; an empty list means the list is acceptable. `order_session`
     is the session the orders go at: a close older than the list's own session is stale.
     The selected book's profile sets the limits: a negative weight is a short, allowed only
     where the profile allows it and only for a name the store's assets snapshot and the
     broker both mark shortable and easy to borrow. `sectors` maps a ticker to its sector
-    (None or absent: no sector data, so no sector cap on it)."""
+    (None or absent: no sector data, so no sector cap on it). A name in `aged` is closed
+    whatever the list says: it needs no borrow, and it is left out of the gross, net and
+    sector sums, which are limits on what the book will hold after the orders."""
     prof = cfg.profile
+    closing = frozenset(aged)
     cap, gross_limit = weight_cap(cfg, risk), gross_cap(cfg, risk)
     tol = cfg.weight_tolerance
     out: list[str] = []
@@ -287,11 +292,12 @@ def validate(
         if short and not prof.allow_short:
             out.append(f"{p.ticker}: weight {p.weight} must be positive (long only)")
             continue
-        gross += abs(p.weight)
-        net += p.weight
         sector = (sectors or {}).get(p.ticker)
-        if sector is not None:
-            by_sector[sector] = by_sector.get(sector, 0.0) + abs(p.weight)
+        if p.ticker not in closing:
+            gross += abs(p.weight)
+            net += p.weight
+            if sector is not None:
+                by_sector[sector] = by_sector.get(sector, 0.0) + abs(p.weight)
         if abs(p.weight) > cap:
             out.append(f"{p.ticker}: weight {p.weight} over cap {cap}")
         if not p.reason:
@@ -301,6 +307,8 @@ def validate(
             out.append(f"{p.ticker}: unknown ticker")
         elif not f.asset.tradable or f.asset.status != "active":
             out.append(f"{p.ticker}: not tradable at the broker")
+        elif short and p.ticker in closing:
+            pass  # only ever covered: a borrow that has gone does not block the cover
         elif short:
             if f.shortable is not True:
                 out.append(f"{p.ticker}: not marked shortable and easy to borrow in the store")
