@@ -23,7 +23,7 @@ STORE_PATH=$(uv run python -c "from tradepartner.config import get_settings; pri
 lsof "$STORE_PATH" || echo "nothing has the store open"
 ```
 
-Do not `export STORE_PATH`: the settings loader refuses an environment name that misspells `STORE__PATH` (#3589).
+Do not `export STORE_PATH`: the settings loader refuses an environment name that misspells a `store` setting such as `STORE__PATH` (#3589); a misspelt name in any other section only warns on stderr and is ignored (#3790).
 
 If `git status` lists files or the branch is not `main`, stop and ask Claude. If `lsof` lists a process (a `sweep run`, a backfill, the dashboard, a job), wait for it to finish or close it, then run the last line again.
 
