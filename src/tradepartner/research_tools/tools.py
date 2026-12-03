@@ -30,6 +30,8 @@ FIELD_CHARS = 600
 SUMMARY_CHARS = 1_500
 SNIPPET_CHARS = 300
 DEFAULT_FORMS = ("10-K", "10-Q", "8-K")
+#: Older submissions pages fetched at most when a filing is not in the recent list.
+MAX_OLDER_PAGES = 50
 
 _TICKER = re.compile(r"[A-Za-z][A-Za-z0-9.\-]{0,9}")
 _SERIES = re.compile(r"[A-Za-z0-9_]{1,40}")
@@ -125,7 +127,15 @@ _ROW_KEYS = ("form", "filingDate", "acceptanceDateTime", "accessionNumber", "pri
 
 
 def _rows(block: dict[str, Any]) -> list[dict[str, str]]:
-    return [{k: str(block[k][i]) for k in _ROW_KEYS} for i in range(len(block["accessionNumber"]))]
+    """Rows of one submissions block; a malformed page is a clean refusal, not a traceback."""
+    try:
+        return [
+            {k: str(block[k][i]) for k in _ROW_KEYS} for i in range(len(block["accessionNumber"]))
+        ]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ResearchToolError(
+            f"EDGAR returned a malformed submissions page ({type(exc).__name__})"
+        ) from None
 
 
 def _submissions(cik: str, settings: Settings, client: httpx.Client | None) -> dict[str, Any]:
@@ -135,20 +145,29 @@ def _submissions(cik: str, settings: Settings, client: httpx.Client | None) -> d
     return dict(payload)
 
 
+def _filings_block(payload: dict[str, Any]) -> dict[str, Any]:
+    """The `filings` mapping of a submissions payload, or a clean refusal."""
+    block = payload.get("filings")
+    if not isinstance(block, dict):
+        raise ResearchToolError("EDGAR returned a malformed submissions page (filings)")
+    return block
+
+
 def _recent(cik: str, settings: Settings, client: httpx.Client | None) -> list[dict[str, str]]:
-    return _rows(_submissions(cik, settings, client)["filings"]["recent"])
+    return _rows(_filings_block(_submissions(cik, settings, client))["recent"])
 
 
 def _find_filing(
     cik: str, accession: str, settings: Settings, client: httpx.Client | None
 ) -> dict[str, str] | None:
     """The filing's row: from the recent list, else from the older pages the issuer's
-    submissions name (`search` can return filings that have left the recent list)."""
-    payload = _submissions(cik, settings, client)
-    for row in _rows(payload["filings"]["recent"]):
+    submissions name (`search` can return filings that have left the recent list), at most
+    `MAX_OLDER_PAGES` of them."""
+    filings = _filings_block(_submissions(cik, settings, client))
+    for row in _rows(filings["recent"]):
         if row["accessionNumber"] == accession:
             return row
-    for page in payload["filings"].get("files", []):
+    for page in filings.get("files", [])[:MAX_OLDER_PAGES]:
         older = edgar_raw.submissions_page(str(page["name"]), settings=settings, client=client)
         for row in _rows(older):
             if row["accessionNumber"] == accession:

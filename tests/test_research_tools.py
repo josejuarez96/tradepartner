@@ -15,6 +15,7 @@ from typer.testing import CliRunner
 from tradepartner import cli
 from tradepartner.adapters import alpaca_raw, edgar_raw, fred_raw
 from tradepartner.research_tools import text as t
+from tradepartner.research_tools import tools
 
 REPO = Path(__file__).resolve().parents[1]
 PACKAGE = REPO / "src" / "tradepartner" / "research_tools"
@@ -389,3 +390,43 @@ def test_filing_found_on_an_older_submissions_page(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(edgar_raw, "submissions_page", lambda name, **k: older)
     out = run("filing", "--accession", old)
     assert out.exit_code == 0 and "2015-11-01" in out.output
+
+
+def test_a_malformed_older_page_is_a_clean_error_and_the_call_is_logged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paged = {
+        "filings": {
+            "recent": SUBMISSIONS["filings"]["recent"],
+            "files": [{"name": "CIK0000320193-submissions-001.json"}],
+        }
+    }
+    malformed = {"filings": {"recent": {}}}
+    monkeypatch.setattr(edgar_raw, "submissions_status", lambda *a, **k: (200, paged))
+    monkeypatch.setattr(edgar_raw, "submissions_page", lambda name, **k: malformed)
+    out = run("filing", "--accession", "0000320193-15-000001")
+    assert out.exit_code == 1
+    assert not isinstance(out.exception, tools.ResearchToolError)
+    assert "Traceback" not in out.output
+    assert out.output.startswith("research filing failed:")
+    assert log_lines(tmp_path)[-1]["command"] == "filing"
+
+
+def test_older_page_walk_stops_at_the_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cap = tools.MAX_OLDER_PAGES
+    pages = [{"name": f"CIK0000320193-submissions-{i:03d}.json"} for i in range(1, cap + 6)]
+    paged = {"filings": {"recent": SUBMISSIONS["filings"]["recent"], "files": pages}}
+    fetched: list[str] = []
+
+    def page(name: str, **k: Any) -> Any:
+        fetched.append(name)
+        return SUBMISSIONS["filings"]["recent"]
+
+    monkeypatch.setattr(edgar_raw, "submissions_status", lambda *a, **k: (200, paged))
+    monkeypatch.setattr(edgar_raw, "submissions_page", page)
+    out = run("filing", "--accession", "0000320193-15-000001")
+    assert out.exit_code == 1
+    assert len(fetched) == cap
+    assert fetched == [p["name"] for p in pages[:cap]]
