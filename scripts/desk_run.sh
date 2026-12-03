@@ -4,20 +4,22 @@
 # `picks run`, never these agents. No secrets are read or passed here; the data keys stay in .env,
 # which only the tradepartner CLI loads.
 #
-# Usage: DESK_MODEL=<full model id> scripts/desk_run.sh --book slow|fast --date YYYY-MM-DD [--send]
+# Usage: DESK_MODEL=<full model id> scripts/desk_run.sh --book slow|fast --date YYYY-MM-DD [--send [--unattended]]
 set -euo pipefail
 
-BOOK="" DATE="" SEND=0
+BOOK="" DATE="" SEND=0 UNATTENDED=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --book) BOOK="${2:-}"; shift 2 ;;
     --date) DATE="${2:-}"; shift 2 ;;
     --send) SEND=1; shift ;;
+    --unattended) UNATTENDED=1; shift ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 [[ "$BOOK" == "slow" || "$BOOK" == "fast" ]] || { echo "--book must be slow or fast" >&2; exit 2; }
 [[ "$DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "--date must be YYYY-MM-DD (the list date)" >&2; exit 2; }
+[[ "$UNATTENDED" -eq 0 || "$SEND" -eq 1 ]] || { echo "--unattended only applies with --send" >&2; exit 2; }
 : "${DESK_MODEL:?set DESK_MODEL to the full model id (it goes in the pick file model line)}"
 MAX_NAMES="${DESK_MAX_NAMES:-20}"
 WEIGHT="${DESK_WEIGHT:-0.05}"
@@ -33,7 +35,8 @@ command -v jq >/dev/null || { echo "jq not found (needed to read claude's json o
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 uv run tradepartner picks pack --help >/dev/null 2>&1 || { echo "tradepartner picks is not on this branch yet" >&2; exit 1; }
-PICKS_DIR="${DESK_PICKS_DIR:-data/picks}"   # the store's data folder, next to the pick records
+# The book's records folder (PR #3775: slow data/picks, fast data/picks/fast), next to the pick records.
+if [[ "$BOOK" == "fast" ]]; then REC="${DESK_PICKS_DIR:-data/picks}/fast"; else REC="${DESK_PICKS_DIR:-data/picks}"; fi
 RUN_ID="desk-${BOOK}-${DATE}-$(date -u +%H%M%S)"
 # Look-ahead guard: analyst commands fetch live data, so only the latest list date is allowed.
 python3 -I - "$DATE" <<'PY' || { echo "--date must be today or at most 4 days ago (live fetches have no as-of)" >&2; exit 1; }
@@ -41,9 +44,9 @@ import sys, datetime as d
 x = d.date.fromisoformat(sys.argv[1]); t = d.datetime.now(d.timezone.utc).date()
 sys.exit(0 if 0 <= (t - x).days <= 4 else 1)
 PY
-WORK="$PICKS_DIR/drafts/$BOOK"
-JOURNAL_DIR="$PICKS_DIR/journal/$BOOK"
-FILES="$PICKS_DIR/files/$BOOK"
+WORK="$REC/drafts"
+JOURNAL_DIR="$REC/journal"
+FILES="$REC/files"
 mkdir -p "$WORK" "$JOURNAL_DIR" "$FILES"
 P="$DATE.$RUN_ID"   # every attempt keeps its own files; nothing is overwritten
 PACK="$WORK/$P.pack.csv"; DRAFT="$WORK/$P.draft.csv"; FINAL="$FILES/$P.csv"
@@ -53,7 +56,7 @@ JOURNAL="$JOURNAL_DIR/$P.md"
 BOOKFLAG=()
 if uv run tradepartner picks pack --help 2>&1 | grep -q -- '--book'; then BOOKFLAG=(--book "$BOOK"); fi
 if [[ "$BOOK" == "fast" && ${#BOOKFLAG[@]} -eq 0 ]]; then
-  echo "the fast book needs the multi-book picks commands (--book); not on this branch" >&2; exit 1
+  echo "the fast book needs the multi-book picks commands (--book, PR #3775); not on this branch" >&2; exit 1
 fi
 
 AP=$(grep -m1 '^prompt_version:' .claude/agents/desk-analyst.md | sed 's/^prompt_version: *\([^ ]*\).*/\1/')
@@ -87,10 +90,10 @@ echo "3/4 skeptic"
 set -o noclobber
 awk '/^=== PICKFILE ===$/{f=1;next} /^=== JOURNAL ===$/{f=0} f' "$WORK/$P.skeptic-out.md" > "$WORK/$P.skeptic.csv"
 [[ -s "$WORK/$P.skeptic.csv" ]] || { echo "skeptic returned no pick file; see $WORK/$P.skeptic-out.md" >&2; exit 1; }
-# Code, not the model, stamps the header and the equal weights and checks the list shape.
-python3 -I - "$WORK/$P.skeptic.csv" "$DRAFT" "$PACK" "$FINAL" "$DATE" "$DESK_MODEL" "$VERSION" "$MAX_NAMES" "$WEIGHT" <<'PY'
+# Code, not the model, stamps the header and the equal-size weights (sign = side, from the skeptic) and checks the list shape.
+python3 -I - "$WORK/$P.skeptic.csv" "$DRAFT" "$PACK" "$FINAL" "$DATE" "$DESK_MODEL" "$VERSION" "$MAX_NAMES" "$WEIGHT" "$BOOK" <<'PY'
 import csv, io, sys
-src, draft, pack, final, date, model, version, cap, weight = sys.argv[1:]
+src, draft, pack, final, date, model, version, cap, weight, book = sys.argv[1:]
 def rows(path):
     lines = open(path, encoding="utf-8").read().splitlines()
     i = next(n for n, l in enumerate(lines) if l.strip().lower() == "ticker,weight,reason")
@@ -101,13 +104,18 @@ packed = {r["ticker"].strip().upper() for r in csv.DictReader(open(pack, encodin
 tick = [r[0].strip().upper() for r in kept]
 bad = []
 if len(set(tick)) != len(tick): bad.append("duplicate ticker")
+def side(r):
+    try: return -1 if float(r[1]) < 0 else 1
+    except (ValueError, IndexError): return 0
+if any(side(r) == 0 for r in kept): bad.append("unreadable weight")
+if book == "slow" and any(side(r) < 0 for r in kept): bad.append("short in the long-only slow book")
 if len(tick) > int(cap): bad.append(f"{len(tick)} names over cap {cap}")
 bad += [f"{t}: not in the analyst draft (skeptic may not add)" for t in tick if t not in drafted]
 bad += [f"{t}: not in the pack" for t in tick if t not in packed]
 if bad:
     print("desk check failed: " + "; ".join(bad), file=sys.stderr); sys.exit(1)
 out = io.StringIO(); w = csv.writer(out, lineterminator="\n"); w.writerow(["ticker", "weight", "reason"])
-for r in kept: w.writerow([r[0].strip(), weight, ",".join(r[2:])])
+for r in kept: w.writerow([r[0].strip(), f"{side(r) * float(weight):g}", ",".join(r[2:])])
 open(final, "x", encoding="utf-8").write(f"list_date: {date}\nmodel: {model}\nprompt_version: {version}\n" + out.getvalue())
 PY
 {
@@ -121,7 +129,14 @@ set +o noclobber
 
 echo "4/4 dry run (the deterministic rules decide; read the output)"
 uv run tradepartner picks run "${BOOKFLAG[@]}" --file "$FINAL" --dry-run
-if [[ "$SEND" -eq 1 ]]; then
+if [[ "$SEND" -eq 1 && "$UNATTENDED" -eq 1 ]]; then
+  # Unattended sends are for paper accounts only, decided by code: the guarded `alpaca.paper`
+  # setting (a false value is refused at config load, ADR-guarded). Anything else refuses.
+  uv run python -I -c 'import sys; from tradepartner.config import get_settings; sys.exit(0 if get_settings().alpaca.paper is True else 1)' \
+    || { echo "unattended send refused: the account is not confirmed paper by code" >&2; exit 1; }
+  echo "sending unattended (paper confirmed by code)"
+  uv run tradepartner picks run "${BOOKFLAG[@]}" --file "$FINAL" --no-dry-run
+elif [[ "$SEND" -eq 1 ]]; then
   [[ -t 0 ]] || { echo "--send needs a terminal: read the dry run, then confirm" >&2; exit 1; }
   read -r -p "Dry run read and clean? Type SEND to place orders: " ANS
   [[ "$ANS" == "SEND" ]] || { echo "not confirmed; stopped" >&2; exit 1; }
