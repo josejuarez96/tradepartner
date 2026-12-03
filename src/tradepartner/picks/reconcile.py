@@ -303,8 +303,11 @@ def _fill_rows(path: Path, book: str) -> tuple[list[dict[str, object]], str]:
         try:
             r = json.loads(ln)
             if r.get("book") == book:
-                for key in ("client_order_id", "side", "quantity", "price", "filled_at"):
+                for key in ("client_order_id", "side"):
                     r[key]
+                float(str(r["quantity"]))
+                float(str(r["price"]))
+                datetime.fromisoformat(str(r["filled_at"]))
                 datetime.fromisoformat(str(r["known_at"]))
                 rows.append(r)
         except (ValueError, KeyError, TypeError, AttributeError):

@@ -449,3 +449,15 @@ def test_the_fills_lock_spans_the_read_through_the_append(
     fill_events = events[events.index("lock") :]
     assert fill_events.index("lock") < fill_events.index("read") < fill_events.index("append")
     assert fill_events.index("append") < fill_events.index("unlock")
+
+
+def test_a_row_with_an_unparseable_value_is_torn_and_reconcile_still_completes(
+    tmp_path: Path,
+) -> None:
+    directory, broker = _store_two_revisions(tmp_path)
+    path = directory / reconcile.FILLS
+    path.write_text(path.read_text().replace('"quantity": 20.0', '"quantity": "n/a"'))
+    assert "torn" in reconcile.fills_file_problem(directory, "slow")
+    reconcile.reconcile(broker, directory, "slow", NOW + timedelta(days=1), 0.01)  # no raise
+    last = reconcile.last_result(directory, "slow")
+    assert last is not None and "torn" in str(last["fills_store"])
