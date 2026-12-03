@@ -229,6 +229,8 @@ NO_REVIEW_PATHS = (
     "src/tradepartner/adapters/__init__.py",
     "src/tradepartner/dashboard/__init__.py",
     "src/tradepartner/dashboard/backtest_page.py",
+    "src/tradepartner/dashboard/desk_data.py",
+    "src/tradepartner/dashboard/desk_page.py",
     "src/tradepartner/dashboard/header.py",
     "src/tradepartner/dashboard/health_page.py",
     "src/tradepartner/dashboard/home_page.py",

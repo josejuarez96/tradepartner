@@ -80,7 +80,7 @@ def _run(monkeypatch: pytest.MonkeyPatch) -> object:
     monkeypatch.setattr("tradepartner.dashboard.header.now", lambda: NOW)
     monkeypatch.setenv("DASHBOARD_TEST_PAGE", "Desk")
     at = app_test(_APP_PATH)
-    at.run(timeout=60)
+    at.run()
     return at
 
 
