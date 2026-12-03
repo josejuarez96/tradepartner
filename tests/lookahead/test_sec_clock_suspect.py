@@ -26,9 +26,12 @@ def _store(accepted: datetime, filed: date, accession: str = "a1") -> duckdb.Duc
     )
     conn.execute(
         "INSERT INTO sec_form4_transactions VALUES (" + ", ".join(["?"] * 23) + ")",
-        [accession, "issuer", "owner", 0, False, True, False, False, filed, None, "P", "A",
-         10, 2, 10, "D", "Common", None, accepted, accepted, accepted, "edgar", "filing"],
-    )  # fmt: skip
+        [
+            *[accession, "issuer", "owner", 0, False, True, False, False],
+            *[accepted.date(), None, "P", "A", 10, 2, 10, "D", "Common", None],
+            *[accepted, accepted, accepted, "edgar", "filing"],
+        ],
+    )
     return conn
 
 
