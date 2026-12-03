@@ -938,3 +938,36 @@ def test_nineteen_failed_closes_still_retry(
     assert code == 0 and "ATTENTION" not in out, out
     assert [o.symbol for o in d.broker.open_orders()] == ["AAA"]
     assert guard.capped_symbols(d.rows()) == []
+
+
+def test_a_capped_name_stays_skipped_on_a_later_day_and_a_dry_run_records_nothing(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="150000")
+    hold(d, "AAA", 10.0)
+    _fail_closes(d, "AAA", 10.0, 20)
+    assert d.run(send=False)[0] == 0
+    assert guard.capped_symbols(d.rows()) == []  # a dry run writes nothing
+    assert d.run()[0] == 0
+    d.now = NOW + timedelta(days=1)  # a new day would reset the attempt count
+    d.broker.clock = lambda: d.now  # type: ignore[assignment]
+    code, out = d.run()
+    assert code == 0 and "ATTENTION AAA" in out and d.broker.open_orders() == []
+    assert len([r for r in d.rows() if r["type"] == "liq_capped"]) == 1
+
+
+def test_a_capped_name_and_a_reconcile_break_are_both_shown(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tradepartner.discovery import nightly
+
+    d = make_desk(settings, tmp_path, monkeypatch)
+    guard.append(d.dir, "slow", "liq_capped", NOW, symbol="AAA", attempts=20)
+    row: dict[str, object] = {
+        "book": "slow", "at": NOW.isoformat(), "ok": False, "orders_checked": 1,
+        "breaks": [["qty", "BBB", "off"]],
+    }  # fmt: skip
+    reconcile._append(d.dir / reconcile.RESULTS, row)
+    with pytest.raises(RuntimeError) as err:
+        nightly._guard_step(settings, "slow")
+    assert "AAA" in str(err.value) and "1 break" in str(err.value)

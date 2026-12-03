@@ -138,17 +138,21 @@ def _guard_step(s: Settings, book: str) -> str:
     last = reconcile.last_result(directory, book)
     switch = guard.explain(state) if state.engaged else "switch open"
     capped = guard.capped_symbols(guard.rows(directory, book))
-    if capped:
-        raise RuntimeError(
-            f"{book}: ATTENTION liquidation skipped for {', '.join(capped)} "
-            f"(attempt cap reached; check by hand); {switch}"
-        )
+    note = (
+        f"ATTENTION liquidation skipped for {', '.join(capped)} (attempt cap; check by hand); "
+        if capped
+        else ""
+    )
     if last is None:
+        if capped:
+            raise RuntimeError(f"{book}: {note}{switch}, reconcile never")
         return f"{book}: {switch}, reconcile never"
     if not last["ok"]:
         raw = last["breaks"]
         n = len(raw) if isinstance(raw, list) else 0
-        raise RuntimeError(f"{book}: last reconcile {last['at']} has {n} break(s); {switch}")
+        raise RuntimeError(f"{book}: {note}last reconcile {last['at']} has {n} break(s); {switch}")
+    if capped:
+        raise RuntimeError(f"{book}: {note}{switch}, reconcile ok {last['at']}")
     return f"{book}: {switch}, reconcile ok {last['at']}"
 
 

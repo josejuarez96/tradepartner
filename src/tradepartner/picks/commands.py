@@ -371,6 +371,13 @@ def _liquidate(
         out(f"  not liquidating {sym}: an order for it is still open")
         del held[sym]
     decimals = s.alpaca.quantity_decimals or 0
+    earlier = set(guard.capped_symbols(guard.rows(directory, book)))
+    for sym in sorted(earlier & set(held)):
+        out(
+            f"  ATTENTION {sym}: skipped at the attempt cap earlier; "
+            "check by hand, then `picks resume`"
+        )
+        del held[sym]
     attempts = {sym: _closed_attempts(b, now, book, sym, held[sym], decimals) for sym in held}
     for sym in sorted(s_ for s_, n in attempts.items() if n >= ATTEMPT_CAP):
         # one stuck name never stops the rest (#3785): skip it, say so, record it for `status`
@@ -378,7 +385,7 @@ def _liquidate(
             f"  ATTENTION {sym}: {ATTEMPT_CAP} liquidation orders ended without closing it; "
             "not retried, check by hand"
         )
-        if not dry_run and sym not in guard.capped_symbols(guard.rows(directory, book)):
+        if not dry_run:
             guard.append(directory, book, "liq_capped", now, symbol=sym, attempts=attempts[sym])
         del held[sym], attempts[sym]
     requests = guard.liquidation_orders(held, now.date(), book, decimals, attempts)
