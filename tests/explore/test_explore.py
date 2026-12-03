@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from datetime import UTC, date, datetime, timedelta
@@ -17,8 +18,10 @@ from tradepartner.cli import make_app
 from tradepartner.config import Settings
 from tradepartner.explore import stats
 from tradepartner.explore.conditions import CONDITIONS, Ctx
-from tradepartner.explore.engine import run_question
-from tradepartner.explore.log import log_path, read_log
+from tradepartner.explore.engine import Row, run_question
+from tradepartner.explore.log import Plan, append_plan, append_result, log_path, read_log
+from tradepartner.explore.passrule import PassRule, evaluate
+from tradepartner.explore.runner import run_file
 from tradepartner.explore.spec import QuestionError, parse_question
 from tradepartner.store import schema
 from tradepartner.store.db import configure_connection
@@ -327,7 +330,10 @@ def test_bad_question_files_are_refused() -> None:
         parse_question('name="t"\n' + BELOW + '[outcome]\nkind="excess_comparison"\n')
 
 
-def test_log_is_append_only_and_cli_runs_end_to_end(tmp_path: Path) -> None:
+REG = 'question_id = "q1"\nexpected_sign = "+"\nproposer = "human"\n'
+
+
+def _file_store(tmp_path: Path) -> Path:
     db = tmp_path / "data" / "s.duckdb"
     db.parent.mkdir()
     conn = duckdb.connect(str(db))
@@ -335,30 +341,36 @@ def test_log_is_append_only_and_cli_runs_end_to_end(tmp_path: Path) -> None:
     schema.init_schema(conn)
     _populate(conn)
     conn.close()
+    return db
+
+
+def test_log_is_append_only_and_cli_runs_end_to_end(tmp_path: Path) -> None:
+    db = _file_store(tmp_path)
     q = tmp_path / "q.toml"
-    q.write_text(_q(BELOW, ALL_OTHER))
+    q.write_text(REG + _q(BELOW, ALL_OTHER))
     s = _settings(path=str(db))
     app = make_app(settings=lambda: s, clock=lambda: NOW)
     r1 = CliRunner().invoke(app, ["explore", "run", str(q), "--cost-bp", "10"])
     assert r1.exit_code == 0, r1.output
     assert "CAVEATS" in r1.output and "this is run 1" in r1.output and "10bp" in r1.output
-    r2 = CliRunner().invoke(app, ["explore", "run", str(q)])
-    assert "this is run 2" in r2.output and "no trading costs" in r2.output
+    assert "did not pass (computed by code)" in r1.output
+    r2 = CliRunner().invoke(app, ["explore", "run", str(q), "--cost-bp", "20"])
+    assert "this is run 2" in r2.output and "20bp" in r2.output
     log = log_path(db)
     assert log.parent == db.parent
     lines = read_log(log)
-    assert [e["name"] for e in lines] == ["t", "t"]
-    assert lines[0]["file_sha256"] == lines[1]["file_sha256"] and lines[0]["at"].endswith("+00:00")
+    assert [e["kind"] for e in lines] == ["plan", "result", "plan", "result"]
+    assert lines[0]["file_sha256"] == lines[2]["file_sha256"] and lines[0]["at"].endswith("+00:00")
     out = CliRunner().invoke(app, ["explore", "log"]).output
-    assert out.startswith("2 explore run(s) on record")
+    assert out.startswith("2 explore run(s) on record (2 planned)")
     store_after = duckdb.connect(str(db), read_only=True)
     assert store_after.execute("SELECT count(*) FROM hypotheses").fetchone() == (0,)
     store_after.close()
     first = log.read_text().splitlines()[0]
-    CliRunner().invoke(app, ["explore", "run", str(q)])
+    CliRunner().invoke(app, ["explore", "run", str(q), "--cost-bp", "30"])
     assert log.read_text().splitlines()[0] == first  # earlier lines are never rewritten
     json.loads(first)
-    assert not math.isnan(lines[0]["headline"][0]["mean_event"])  # type: ignore[index]
+    assert not math.isnan(lines[1]["headline"][0]["mean_event"])  # type: ignore[index]
 
 
 def test_the_example_question_file_parses() -> None:
@@ -544,27 +556,304 @@ def test_question_mistakes_are_refused_not_crashed(text: str) -> None:
 def test_log_numbers_parallel_runs_apart_and_records_the_dates(tmp_path: Path) -> None:
     import threading
 
-    from tradepartner.explore.log import append_log
-
     conn = duckdb.connect(":memory:")
     configure_connection(conn)
     schema.init_schema(conn)
     _populate(conn)
-    q = parse_question(_q(BELOW))
-    res = run_question(conn, _settings(), q, NOW)
+    cfg = _settings().explore
+    rule = PassRule.from_config(cfg)
+    res = run_question(conn, _settings(), parse_question(REG + _q(BELOW)), NOW)
     path = tmp_path / "log.jsonl"
-    priors: list[int] = []
+    plans: list[Plan] = []
 
-    def go() -> None:
-        priors.append(append_log(path, now=NOW, file_hash="h", q=q, result=res, cost_bp=None))
+    def go(i: int) -> None:
+        # a different cost makes each spec distinct, so none is refused as a duplicate
+        q = parse_question(REG + _q(BELOW))
+        plans.append(
+            append_plan(
+                path, now=NOW, text="t", file_hash="h", q=q, cost_bp=float(i), rule=rule, cfg=cfg
+            )
+        )
 
-    threads = [threading.Thread(target=go) for _ in range(8)]
+    threads = [threading.Thread(target=go, args=(i,)) for i in range(8)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
-    assert sorted(priors) == list(range(8))
-    entry = read_log(path)[0]
+    assert sorted(p.look_id for p in plans) == sorted(f"look-{i}" for i in range(1, 9))
+    q = parse_question(REG + _q(BELOW))
+    append_result(
+        path, now=NOW, plan=plans[0], q=q, result=res, verdict=evaluate(res.rows, 1, rule)
+    )
+    entry = read_log(path)[-1]
     assert entry["window"] == [res.window[0].isoformat(), res.window[1].isoformat()]  # type: ignore[union-attr]
     assert entry["last_session"] == res.last_session.isoformat()
     assert "limit_notes" in entry and "holdout_start" in entry
+
+
+# ---- pre-registered looks (#3784 PR 1) ----
+
+
+def test_plan_row_is_on_disk_when_the_engine_raises(tmp_path: Path) -> None:
+    db = _file_store(tmp_path)
+    ins = '[[event]]\ncondition = "insider_net"\nn = 5\nside = "buy"\n'
+    q = tmp_path / "q.toml"
+    text = REG + _q(ins)
+    q.write_text(text)
+    with pytest.raises(QuestionError, match="sec_forms_read_enabled"):
+        run_file(q, _settings(path=str(db)), NOW, None)
+    rows = read_log(log_path(db))
+    assert [r["kind"] for r in rows] == ["plan"]  # a plan, and no result
+    plan = rows[0]
+    assert plan["spec_text"] == text
+    assert plan["file_sha256"] == hashlib.sha256(text.encode()).hexdigest()
+    assert plan["expected_sign"] == "+" and plan["proposer"] == "human"
+    assert plan["prompted_by"] is None and plan["pass_rule"]["min_abs_t"] == 3.0  # type: ignore[index]
+    assert len(plan["fingerprint"]) == 64  # type: ignore[arg-type]
+
+
+def test_plan_row_is_written_before_any_store_read(tmp_path: Path) -> None:
+    q = tmp_path / "q.toml"
+    q.write_text(REG + _q(BELOW))
+    s = _settings(path=str(tmp_path / "data" / "missing.duckdb"))
+    with pytest.raises(Exception):  # noqa: B017  (the store cannot be opened)
+        run_file(q, s, NOW, None)
+    assert [r["kind"] for r in read_log(log_path(s.store.path))] == ["plan"]
+
+
+def test_no_fence_configured_means_refusal(tmp_path: Path) -> None:
+    conn = duckdb.connect(":memory:")
+    configure_connection(conn)
+    schema.init_schema(conn)
+    _populate(conn)
+    s = Settings(_env_file=None, explore={"fence_date": None})
+    with pytest.raises(QuestionError, match="no holdout fence"):
+        run_question(conn, s, parse_question(_q(BELOW)), NOW)
+    # a registered holdout stands in for the config fence
+    _populate_holdout(conn, S[56])
+    assert run_question(conn, s, parse_question(_q(BELOW)), NOW).last_session == S[55]
+
+
+def _populate_holdout(conn: duckdb.DuckDBPyConnection, holdout: date) -> None:
+    conn.execute(
+        "INSERT INTO hypotheses VALUES (1,'h','momentum','t','d','x','{}','y',?,?,?,?,'t')",
+        [S[0], holdout, date(2030, 1, 1), KNOWN],
+    )
+
+
+def test_config_fence_clips_reads_and_the_earlier_edge_wins() -> None:
+    conn = duckdb.connect(":memory:")
+    configure_connection(conn)
+    schema.init_schema(conn)
+    _populate(conn)
+    s = Settings(_env_file=None, explore={"fence_date": S[70]})
+    q = parse_question(_q(BELOW))
+    res = run_question(conn, s, q, NOW)
+    assert res.last_session == S[69] and "config fence" in res.notes[0]
+    assert res.holdout_start == S[70]
+    _populate_holdout(conn, S[56])  # registered holdout is earlier than the fence
+    res2 = run_question(conn, s, q, NOW)
+    assert res2.last_session == S[55] and "holdout start" in res2.notes[0]
+    conn.execute("UPDATE hypotheses SET holdout_start = ?", [S[100]])  # fence is earlier now
+    assert run_question(conn, s, q, NOW).last_session == S[69]
+
+
+def test_default_fence_is_2024_and_fence_is_not_hardcoded_in_the_engine() -> None:
+    assert Settings(_env_file=None).explore.fence_date == date(2024, 1, 1)
+
+
+def test_same_spec_is_refused_with_the_prior_result_shown(tmp_path: Path) -> None:
+    db = _file_store(tmp_path)
+    s = _settings(path=str(db))
+    q = tmp_path / "q.toml"
+    q.write_text(REG + _q(BELOW, ALL_OTHER))
+    run_file(q, s, NOW, None)
+    # same file again, then the same spec renamed under another question with a flipped sign
+    with pytest.raises(QuestionError, match=r"duplicate look.*look-1.*passed=False"):
+        run_file(q, s, NOW, None)
+    q2 = tmp_path / "q2.toml"
+    q2.write_text(
+        'question_id = "q9"\nexpected_sign = "-"\nproposer = "claude"\n'
+        + _q(BELOW, ALL_OTHER).replace('name = "t"', 'name = "renamed"')
+    )
+    with pytest.raises(QuestionError, match="duplicate look"):
+        run_file(q2, s, NOW, None)
+    assert [r["kind"] for r in read_log(log_path(db))] == ["plan", "result"]  # refusals log nothing
+    run_file(q, s, NOW, 5.0)  # a different spec (cost) is a new look
+
+
+def test_a_look_that_raised_does_not_block_a_rerun_but_counts(tmp_path: Path) -> None:
+    db = _file_store(tmp_path)
+    ins = '[[event]]\ncondition = "insider_net"\nn = 5\nside = "buy"\n'
+    q = tmp_path / "q.toml"
+    q.write_text(REG + _q(ins))
+    for _ in range(2):
+        with pytest.raises(QuestionError, match="sec_forms_read_enabled"):
+            run_file(q, _settings(path=str(db)), NOW, None)
+    assert len(read_log(log_path(db))) == 2
+
+
+def test_look_budget_and_follow_up_budget(tmp_path: Path) -> None:
+    db = _file_store(tmp_path)
+    s = Settings(
+        _env_file=None,
+        store={"path": str(db)},
+        explore={"max_looks_per_question": 3, "max_followups_per_question": 1},
+    )
+
+    def write(cost: int, extra: str = "") -> Path:
+        f = tmp_path / f"q{cost}.toml"
+        f.write_text(REG + extra + _q(BELOW, ALL_OTHER))
+        return f
+
+    run_file(write(1), s, NOW, 1.0)
+    run_file(write(2, 'prompted_by = "look-1"\n'), s, NOW, 2.0)
+    with pytest.raises(QuestionError, match="follow-up budget spent"):
+        run_file(write(3, 'prompted_by = "look-2"\n'), s, NOW, 3.0)
+    run_file(write(4), s, NOW, 4.0)  # an unprompted look still has budget
+    with pytest.raises(QuestionError, match="look budget spent"):
+        run_file(write(5), s, NOW, 5.0)
+    other = tmp_path / "other.toml"
+    other.write_text(REG.replace("q1", "q2") + _q(BELOW, ALL_OTHER))
+    run_file(other, s, NOW, 6.0)  # budgets are per question
+
+
+def test_unregistered_files_are_refused_before_any_row(tmp_path: Path) -> None:
+    db = _file_store(tmp_path)
+    q = tmp_path / "q.toml"
+    q.write_text(_q(BELOW, ALL_OTHER))
+    with pytest.raises(QuestionError, match=r"pre-registered.*question_id"):
+        run_file(q, _settings(path=str(db)), NOW, None)
+    assert not log_path(db).exists() or read_log(log_path(db)) == []
+    with pytest.raises(QuestionError, match="expected_sign"):
+        parse_question('expected_sign = "up"\n' + _q(BELOW))
+
+
+def _row(**kw: object) -> Row:
+    base: dict[str, object] = {
+        "horizon": 5,
+        "events": 500,
+        "dates": 200,
+        "independent": 150,
+        "blocks": 30,
+        "mean_event": 0.01,
+        "median_event": 0.01,
+        "mean_comparison": 0.0,
+        "median_comparison": 0.0,
+        "comparison_n": 900,
+        "diff": 0.01,
+        "se": 0.002,
+        "t": 5.0,
+        "same_date_diff": 0.01,
+        "same_date_t": 3.5,
+        "same_date_dates": 200,
+        "clusters": 30,
+        "era_diffs": (0.01, 0.02, 0.005),
+    }
+    return Row(**{**base, **kw})  # type: ignore[arg-type]
+
+
+RULE = PassRule.from_config(Settings(_env_file=None).explore)
+
+
+def test_pass_rule_is_computed_by_code_from_config() -> None:
+    assert evaluate([_row()], 1, RULE).passed
+    assert evaluate(
+        [_row(same_date_t=-3.5, same_date_diff=-0.01, era_diffs=(-1, -1, -1))], -1, RULE
+    ).passed
+    for bad, why in (
+        (_row(same_date_t=2.99), "|t|"),
+        (_row(independent=99), "independent"),
+        (_row(era_diffs=(0.01, -0.02, 0.005)), "2019-01-01..2021-12-31"),
+        (_row(era_diffs=(0.01, None, 0.005)), "2019-01-01..2021-12-31"),
+        (_row(same_date_diff=-0.01), "registered sign"),
+        (_row(same_date_diff=None, same_date_t=None), "no same-date"),
+    ):
+        v = evaluate([bad], 1, RULE)
+        assert not v.passed and why in " ".join(v.reasons), (why, v)
+    # every horizon must pass: one weak horizon fails the look
+    assert not evaluate([_row(), _row(horizon=20, same_date_t=1.0)], 1, RULE).passed
+
+
+def test_pass_thresholds_come_from_config() -> None:
+    loose = PassRule.from_config(
+        Settings(
+            _env_file=None, explore={"pass_min_abs_t": 2.0, "pass_min_independent": 50}
+        ).explore
+    )
+    assert evaluate([_row(same_date_t=2.5, independent=60)], 1, loose).passed
+    assert not evaluate([_row(same_date_t=2.5, independent=60)], 1, RULE).passed
+
+
+def test_engine_reports_same_date_effect_per_era(store: duckdb.DuckDBPyConnection) -> None:
+    eras = [(S[0], S[59]), (S[60], S[119])]
+    s = Settings(_env_file=None, explore={"eras": eras})
+    rows = run_question(store, s, parse_question(_q(BELOW, ALL_OTHER)), NOW).rows
+    assert len(rows[0].era_diffs) == 2
+    first, second = rows[0].era_diffs
+    assert (
+        first is not None and second is not None
+    )  # A's events in the first era, C's in the second
+    # an era with no dates has no effect
+    s2 = Settings(_env_file=None, explore={"eras": [(S[0], S[10])]})
+    assert run_question(store, s2, parse_question(_q(BELOW, ALL_OTHER)), NOW).rows[0].era_diffs == (
+        None,
+    )
+
+
+def test_a_look_without_a_comparison_cannot_pass() -> None:
+    assert not evaluate([_row(same_date_diff=None, same_date_t=None, era_diffs=())], 1, RULE).passed
+
+
+def test_bad_era_config_is_refused() -> None:
+    with pytest.raises(ValueError, match="ordered"):
+        Settings(_env_file=None, explore={"eras": [(date(2020, 1, 1), date(2019, 1, 1))]})
+    with pytest.raises(ValueError, match="follow"):
+        Settings(
+            _env_file=None, explore={"max_looks_per_question": 2, "max_followups_per_question": 3}
+        )
+
+
+def test_fingerprint_ignores_order_of_conditions_horizons_and_zero_cost() -> None:
+    a = parse_question(_q(BELOW + BIG_DROP, ALL_OTHER, horizons="5, 20"))
+    b = parse_question(_q(BIG_DROP + BELOW, ALL_OTHER, horizons="20, 5"))
+    assert a.fingerprint(None) == b.fingerprint(0.0)
+    assert a.fingerprint(None) != a.fingerprint(5.0)
+
+
+def test_fingerprint_ignores_int_float_spelling_and_repeated_horizons() -> None:
+    ret = '[[event]]\ncondition = "return"\nn = 1\nthreshold = {}\nside = "below"\n'
+    a = parse_question(_q(ret.format("0"), ALL_OTHER, horizons="5, 20, 20"))
+    b = parse_question(_q(ret.format("0.0"), ALL_OTHER, horizons="20, 5"))
+    assert a.fingerprint(None) == b.fingerprint(None)
+    c = parse_question(_q(ret.format("-0.1"), ALL_OTHER, horizons="20, 5"))
+    assert a.fingerprint(None) != c.fingerprint(None)
+
+
+def test_log_tells_a_running_look_from_an_abandoned_one(tmp_path: Path) -> None:
+    from datetime import timedelta
+
+    from tradepartner.explore.runner import format_log
+
+    s = _settings(path=str(tmp_path / "data" / "s.duckdb"))
+    q = parse_question(REG + _q(BELOW, ALL_OTHER))
+    append_plan(
+        log_path(s.store.path),
+        now=NOW,
+        text="t",
+        file_hash="h",
+        q=q,
+        cost_bp=None,
+        rule=PassRule.from_config(s.explore),
+        cfg=s.explore,
+    )
+    assert "running (no result yet)" in format_log(s, NOW + timedelta(minutes=59))
+    assert "abandoned (no result" in format_log(s, NOW + timedelta(minutes=61))
+
+
+def test_fingerprint_canonicalises_before_ordering_and_drops_repeated_conditions() -> None:
+    ret = '[[event]]\ncondition = "return"\nn = 1\nthreshold = {}\nside = "below"\n'
+    a = parse_question(_q(ret.format("-1") + ret.format("-1.5"), ALL_OTHER))
+    b = parse_question(_q(ret.format("-1.5") + ret.format("-1.0"), ALL_OTHER))
+    c = parse_question(_q(ret.format("-1") + ret.format("-1.0") + ret.format("-1.5"), ALL_OTHER))
+    assert a.fingerprint(None) == b.fingerprint(None) == c.fingerprint(None)

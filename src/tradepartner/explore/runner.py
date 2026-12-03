@@ -2,38 +2,89 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+import hashlib
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from tradepartner.config import Settings
 from tradepartner.explore.engine import run_question
-from tradepartner.explore.log import append_log, format_result, log_path, read_log
-from tradepartner.explore.spec import load_question
+from tradepartner.explore.log import (
+    append_plan,
+    append_result,
+    format_result,
+    log_path,
+    read_log,
+)
+from tradepartner.explore.passrule import PassRule, evaluate
+from tradepartner.explore.spec import parse_question
 from tradepartner.store.db import open_read_only
 
 
 def run_file(path: Path, settings: Settings, now: datetime, cost_bp: float | None) -> str:
-    """Run the question file on one read-only connection, log the run, return the report.
+    """Plan, run and log one look; return the report.
 
-    Raises `QuestionError` for a file or setting that cannot be run (nothing is logged
-    then: only answered questions count as looking).
+    The plan row (full spec text, hashes, expected sign, pass rule, proposer, prompted_by)
+    is on disk before the store is opened, so a run that raises still leaves its plan.
+    A duplicate spec or a spent look budget is refused before any plan row is written.
+    The result row's `passed` is computed by code from the config pass rule.
+
+    Raises `QuestionError` for a file or setting that cannot be run.
     """
-    q, file_hash = load_question(path)
+    raw = path.read_bytes()
+    q = parse_question(raw.decode("utf-8"))  # one read: the logged text is the parsed text
+    file_hash = hashlib.sha256(raw).hexdigest()
+    cfg = settings.explore
+    rule = PassRule.from_config(cfg)
+    log = log_path(settings.store.path)
+    plan = append_plan(
+        log,
+        now=now,
+        text=raw.decode("utf-8"),
+        file_hash=file_hash,
+        q=q,
+        cost_bp=cost_bp,
+        rule=rule,
+        cfg=cfg,
+    )
     with open_read_only(settings) as conn:
         result = run_question(conn, settings, q, now, cost_bp, release=conn.close)
-    log = log_path(settings.store.path)
-    prior = append_log(log, now=now, file_hash=file_hash, q=q, result=result, cost_bp=cost_bp)
-    return format_result(result, prior_runs=prior, cost_bp=cost_bp)
+    assert q.expected_sign is not None  # require_registration ran in append_plan
+    verdict = evaluate(result.rows, q.expected_sign, rule)
+    append_result(log, now=now, plan=plan, q=q, result=result, verdict=verdict)
+    return format_result(
+        result, prior_runs=plan.prior_runs, cost_bp=cost_bp, look_id=plan.look_id, verdict=verdict
+    )
 
 
-def format_log(settings: Settings) -> str:
-    """Every logged run, one line each, with a count."""
+def format_log(settings: Settings, now: datetime | None = None) -> str:
+    """Every logged look, one line each, with a count.
+
+    A plan with no result is `running` within `explore.running_grace_minutes` of its plan
+    row and `abandoned (no result)` after that.
+    """
+    now = now or datetime.now(UTC)
+    grace = timedelta(minutes=settings.explore.running_grace_minutes)
     entries = read_log(log_path(settings.store.path))
-    out = [f"{len(entries)} explore run(s) on record"]
-    for e in entries:
-        heads = "; ".join(
-            f"h{h['horizon']} n={h['events']} diff={h['diff']}"
-            for h in e["headline"]  # type: ignore[attr-defined]
-        )
-        out.append(f"{e['at']}  {str(e['file_sha256'])[:10]}  {e['name']}  {heads}")
+    results = {str(e["look_id"]): e for e in entries if e.get("kind") == "result"}
+    plans = [e for e in entries if e.get("kind") == "plan"]
+    legacy = [e for e in entries if "kind" not in e]
+    out = [f"{len(results) + len(legacy)} explore run(s) on record ({len(plans)} planned)"]
+    for e in legacy:  # runs logged before plan rows existed
+        out.append(f"{e['at']}  {str(e['file_sha256'])[:10]}  {e['name']}  {_heads(e)}")
+    for p in plans:
+        r = results.get(str(p["look_id"]))
+        if r is not None:
+            tail = f"passed={r['passed']}  {_heads(r)}"
+        elif now - datetime.fromisoformat(str(p["at"])) <= grace:
+            tail = "running (no result yet)"
+        else:
+            tail = "abandoned (no result: the run raised or was stopped)"
+        out.append(f"{p['at']}  {p['look_id']}  {p['question_id']}  {p['name']}  {tail}")
     return "\n".join(out)
+
+
+def _heads(e: dict[str, object]) -> str:
+    return "; ".join(
+        f"h{h['horizon']} n={h['events']} diff={h['diff']}"
+        for h in e["headline"]  # type: ignore[attr-defined]
+    )

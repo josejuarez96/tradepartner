@@ -85,6 +85,21 @@ def test_open_store_connection_no_store(settings: Settings) -> None:
         assert store == StoreUnavailable(StoreState.NO_STORE)
 
 
+def test_open_store_connection_finds_a_home_named_store(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    home = tmp_path / "home"
+    (home / "data").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    named = Settings(_env_file=None, store={"path": "~/data/live.duckdb"})
+    with open_for_write(
+        Settings(_env_file=None, store={"path": str(home / "data/live.duckdb")})
+    ) as conn:
+        schema.init_schema(conn)
+    with open_store_connection(named) as store:
+        assert isinstance(store, duckdb.DuckDBPyConnection)
+
+
 def test_open_store_connection_does_not_create_the_file(settings: Settings) -> None:
     with open_store_connection(settings):
         pass
