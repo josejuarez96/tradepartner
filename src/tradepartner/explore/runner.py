@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from tradepartner.explore.log import (
     read_log,
 )
 from tradepartner.explore.passrule import PassRule, evaluate
-from tradepartner.explore.spec import load_question
+from tradepartner.explore.spec import parse_question
 from tradepartner.store.db import open_read_only
 
 
@@ -30,7 +31,8 @@ def run_file(path: Path, settings: Settings, now: datetime, cost_bp: float | Non
     Raises `QuestionError` for a file or setting that cannot be run.
     """
     raw = path.read_bytes()
-    q, file_hash = load_question(path)
+    q = parse_question(raw.decode("utf-8"))  # one read: the logged text is the parsed text
+    file_hash = hashlib.sha256(raw).hexdigest()
     cfg = settings.explore
     rule = PassRule.from_config(cfg)
     log = log_path(settings.store.path)
