@@ -230,3 +230,16 @@ def test_store_stamp_uses_cutoff(tmp_path: Path) -> None:
     assert st["last_ingest"].startswith("2026-12-02T22:00") and st["cutoff"].startswith(
         "2026-12-03T10:00"
     )
+
+
+def test_store_stamp_back_dated_cutoff(tmp_path: Path) -> None:
+    import duckdb
+
+    db = tmp_path / "s.duckdb"
+    with duckdb.connect(str(db)) as c:
+        c.execute("CREATE TABLE prices_daily (known_at TIMESTAMPTZ)")
+        c.execute(
+            "INSERT INTO prices_daily VALUES ('2026-11-30 22:00:00+00'), ('2026-12-02 22:00:00+00')"
+        )
+    st = ar.store_stamp(str(db), datetime(2026, 12, 1, 23, 59, 59, tzinfo=UTC))
+    assert st["last_ingest"].startswith("2026-11-30T22:00")

@@ -68,3 +68,5 @@ The headless flags in `scripts/desk_run.sh` come from `claude --help` but were v
 ## Decision archive
 
 Each run keeps `data/picks/<book>/archive/<run_id>/` (#3832): pack CSV and summary, both agents' stream-json transcripts, draft, skeptic file, final, journal, the two prompt files, every file the agents `Read` (under `sources/`, named by sha256; `.env*` is never copied) and `manifest.json` (run id, book, list date, model, prompt versions, store path and latest price `known_at`, as-of, sha256 of every file). The folder is created once and read-only after; a failed run is sealed too, with its exit status. Candidates cut by the analyst or skeptic stay visible by comparing pack, draft, skeptic file and final.
+
+The agents' Read, Grep and Glob are scoped to `data/` and `docs/` of the checkout (`Read(/<abs>/data/**)` form, like the Edit rule). That scoping was not run headless yet: on the first watched run check the agents can still read the pack, draft and filings, and that a read outside those folders is denied.
