@@ -11,8 +11,8 @@ import pytest
 from tradepartner.adapters.broker import Asset, OrderRequest, Side
 from tradepartner.adapters.fake_broker import FakeBroker
 from tradepartner.config import RiskConfig, Settings
-from tradepartner.picks import reconcile, record
-from tradepartner.picks.commands import send_orders
+from tradepartner.picks import guard, reconcile, record
+from tradepartner.picks.commands import send_orders as _send_orders
 from tradepartner.picks.rules import (
     Facts,
     PickList,
@@ -31,6 +31,14 @@ from tradepartner.picks.score import (
     percentile,
     simulate,
 )
+
+
+def send_orders(b, orders, directory, now, book_id, **kw):  # type: ignore[no-untyped-def]
+    """`commands.send_orders` as `run_picks` calls it: inside a started, unended run."""
+    if not kw.get("dry_run"):
+        guard.append(directory, kw.get("book") or book_id, "run_start", now, run_id="t")
+    return _send_orders(b, orders, directory, now, book_id, **kw)
+
 
 FRI, MON = date(2026, 12, 4), date(2026, 12, 7)
 NOW = datetime(2026, 12, 4, 22, 0, tzinfo=UTC)
@@ -141,10 +149,26 @@ def test_running_twice_sends_nothing_new(tmp_path: Path) -> None:
     picks = parse_pick_file(listing("AAA,0.05,x"))
     orders = plan_orders(picks, {}, {"AAA": 50.0}, 100_000.0, 100_000.0, RISK, CFG, 9, MON)
     first = send_orders(
-        broker, orders, tmp_path, NOW, "daily", dry_run=False, positions={}, max_orders=5
+        broker,
+        orders,
+        tmp_path,
+        NOW,
+        "daily",
+        dry_run=False,
+        run_id="t",
+        positions={},
+        max_orders=5,
     )
     second = send_orders(
-        broker, orders, tmp_path, NOW, "daily", dry_run=False, positions={}, max_orders=5
+        broker,
+        orders,
+        tmp_path,
+        NOW,
+        "daily",
+        dry_run=False,
+        run_id="t",
+        positions={},
+        max_orders=5,
     )
     assert first[0].startswith("  sent") and second[0].startswith("  already sent")
     assert len(broker.open_orders()) == 1
@@ -624,7 +648,15 @@ def test_a_zero_cap_refuses_every_order(tmp_path: Path) -> None:
     broker, orders = _one_buy(tmp_path)
     with pytest.raises(Refused, match="cap"):
         send_orders(
-            broker, orders, tmp_path, NOW, "daily", dry_run=False, positions={}, max_orders=0
+            broker,
+            orders,
+            tmp_path,
+            NOW,
+            "daily",
+            dry_run=False,
+            run_id="t",
+            positions={},
+            max_orders=0,
         )
     assert broker.open_orders() == []
 
@@ -635,10 +667,28 @@ def test_a_refused_batch_marks_nothing_opened(tmp_path: Path) -> None:
     broker, orders = _one_buy(tmp_path)
     with pytest.raises(Refused):
         send_orders(
-            broker, orders, tmp_path, NOW, "daily", dry_run=False, positions={}, max_orders=0
+            broker,
+            orders,
+            tmp_path,
+            NOW,
+            "daily",
+            dry_run=False,
+            run_id="t",
+            positions={},
+            max_orders=0,
         )
     assert record.opened_tickers(tmp_path, "daily") == set()
-    send_orders(broker, orders, tmp_path, NOW, "daily", dry_run=False, positions={}, max_orders=5)
+    send_orders(
+        broker,
+        orders,
+        tmp_path,
+        NOW,
+        "daily",
+        dry_run=False,
+        run_id="t",
+        positions={},
+        max_orders=5,
+    )
     assert record.opened_tickers(tmp_path, "daily") == {"AAA"}
 
 
@@ -897,7 +947,8 @@ def test_a_short_is_sent_filled_and_covered_through_the_wrapper(tmp_path: Path) 
         fast_cfg(), 9, MON,
     )  # fmt: skip
     sent = send_orders(
-        b, opening, tmp_path, NOW, "main", dry_run=False, positions={}, max_orders=5,
+        b, opening, tmp_path, NOW, "main", dry_run=False, run_id="t",
+            positions={}, max_orders=5,
         allow_short=True,
     )  # fmt: skip
     assert sent == ["  sent short AAA 100.0 sh"]
@@ -909,7 +960,7 @@ def test_a_short_is_sent_filled_and_covered_through_the_wrapper(tmp_path: Path) 
         fast_cfg(), 9, date(2026, 12, 8),
     )  # fmt: skip
     out = send_orders(
-        b, closing, tmp_path, NOW, "main", dry_run=False, positions=held, max_orders=5,
+        b, closing, tmp_path, NOW, "main", dry_run=False, run_id="t", positions=held, max_orders=5,
         allow_short=True,
     )  # fmt: skip
     assert out[0] == "  sent cover AAA 100.0 sh" and out[1].startswith("  sent buy BBB")
@@ -925,7 +976,9 @@ def test_a_book_that_may_not_short_cannot_send_one(tmp_path: Path) -> None:
         fast_cfg(), 9, MON,
     )  # fmt: skip
     with pytest.raises(Refused, match="short sale"):
-        send_orders(b, orders, tmp_path, NOW, "daily", dry_run=False, positions={}, max_orders=5)
+        send_orders(
+            b, orders, tmp_path, NOW, "daily", dry_run=False, run_id="t", positions={}, max_orders=5
+        )
     assert b.open_orders() == [] and record.opened_tickers(tmp_path, "daily") == set()
 
 
@@ -1512,7 +1565,8 @@ def test_orders_stop_when_the_session_opens_mid_batch(tmp_path: Path) -> None:
     reads = iter([NOW, opened, opened])
     with pytest.raises(Refused, match="opened"):
         send_orders(
-            broker, orders, tmp_path, NOW, "daily", dry_run=False, positions={}, max_orders=5,
+            broker, orders, tmp_path, NOW, "daily", dry_run=False, run_id="t",
+            positions={}, max_orders=5,
             clock=lambda: next(reads), stop_at=opened,
         )  # fmt: skip
     assert len(broker.open_orders()) == 1  # the first went before the open; the rest did not
@@ -1649,7 +1703,8 @@ def test_fast_orders_stop_when_the_session_opens_mid_batch(tmp_path: Path) -> No
     reads = iter([NOW, opened, opened])
     with pytest.raises(Refused, match="opened"):
         send_orders(
-            broker, orders, tmp_path, NOW, "main", dry_run=False, positions={}, max_orders=5,
+            broker, orders, tmp_path, NOW, "main", dry_run=False, run_id="t",
+            positions={}, max_orders=5,
             allow_short=True, clock=lambda: next(reads), stop_at=opened,
         )  # fmt: skip
     assert len(broker.open_orders()) == 1
