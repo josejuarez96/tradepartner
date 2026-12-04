@@ -297,7 +297,7 @@ def _predict_file(
         raise Refused(f"bad pick file: {err}") from None
     if not Path(s.store.path).exists():
         raise Refused(f"no store at {s.store.path}")
-    with duckdb.connect(s.store.path, read_only=True) as conn:
+    with read_store(s) as conn:
         rows, problems = build_rows(
             conn, picks, book=book, cfg=cfg, lcfg=lcfg, known_at=now,
             run_id=picks.run_id or run_id_of(text), orders=None,
@@ -395,7 +395,7 @@ def predict_backfill(
         for o in sent:
             if at <= o.at < opens:
                 orders.setdefault(o.symbol, []).append(o.client_order_id)
-        with duckdb.connect(s.store.path, read_only=True) as conn:
+        with read_store(s) as conn:
             # what that run closed on the picks' own terms, as known then (#3941)
             known = [x for x in lists[: i + 1] if x.known_at is None or x.known_at <= at]
             aged |= frozenset(stated_exits(conn, known, lst.list_date, at))
@@ -581,7 +581,7 @@ def _resolve_book(
         return
     cost_bp = cfg.book_cost_bp
     peers_cache: dict[tuple[date, datetime], dict[str, list[tuple[str, str]]]] = {}
-    with duckdb.connect(s.store.path, read_only=True) as conn:
+    with read_store(s) as conn:
         members: dict[str, list[str]] = {}
         for p in due:
             if p.comparison == "SPY":
@@ -790,7 +790,7 @@ def _correct(
         raise Refused("refused: a correction file holds exactly one pick row and no candidates")
     if picks.list_date != old.asof or picks.picks[0].ticker != old.ticker:
         raise Refused("refused: a correction keeps the old row's date and ticker")
-    with duckdb.connect(s.store.path, read_only=True) as conn:
+    with read_store(s) as conn:
         rows, problems = build_rows(
             conn, picks, book=book, cfg=cfg, lcfg=lcfg, known_at=now,
             run_id=run_id_of(text), orders=None,
