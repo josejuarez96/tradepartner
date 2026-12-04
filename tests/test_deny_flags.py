@@ -116,6 +116,14 @@ DENIED = [
     "cat <<EOF\n$(git push --force origin b)\nEOF",
     'echo "x <<EOF"\ngit push --force origin b',
     "cat <<<word\ngit push --force origin b",
+    # the safety re-review at 36c6561e: lines before a parse error, and piped shell code
+    "git push -f origin b\necho 'x",
+    'cd /x\ngit commit -n -m y\necho "unterminated',
+    "cat <<'EOF' | bash\ngit push --force origin b\nEOF",
+    "echo 'git commit -n -m x' | sh",
+    "printf 'git push origin main' | bash -s",
+    "bash <<< 'git push --force origin b'",
+    "cat <<EOF | tee /tmp/x | bash\ngit push origin main\nEOF",
 ]
 
 ALLOWED = [
@@ -153,6 +161,10 @@ ALLOWED = [
     "bash scripts/x.sh <<EOF\ngit push origin main\nEOF",
     "echo GIT_CONFIG_COUNT is a variable",
     "git config --list",
+    "echo hi | sh",
+    "echo 'git push origin main' | grep push",
+    "git log --oneline | head -3 || true",
+    "true && echo ok",
 ]
 
 

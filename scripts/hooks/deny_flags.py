@@ -76,7 +76,10 @@ class Command:
     """One simple command: its words (redirects dropped) and the bodies of its heredocs."""
 
     words: list[str] = field(default_factory=list)
+    #: what the command reads on stdin from heredocs and here-strings (`<<<`)
     heredocs: list[str] = field(default_factory=list)
+    #: the command whose output this one reads, when they are joined by `|`
+    piped_from: Command | None = None
 
 
 @dataclass
@@ -103,7 +106,9 @@ class _Splitter:
         self.nested: list[str] = []
         self.word: list[str] = []
         self.in_word = False
-        self.skip_word = False  # the next word is a redirect target, not an argument
+        #: the next word is a redirect target ("target"), dropped, or a here-string
+        #: ("here"), which is the command's stdin
+        self.skip_word: str | None = None
         self.pending: list[_Heredoc] = []
 
     def peek(self, k: int = 0) -> str:
@@ -116,8 +121,11 @@ class _Splitter:
 
     def end_word(self) -> None:
         if self.in_word:
-            if self.skip_word:
-                self.skip_word = False
+            if self.skip_word == "here":
+                self.commands[-1].heredocs.append("".join(self.word))
+                self.skip_word = None
+            elif self.skip_word:
+                self.skip_word = None
             else:
                 self.commands[-1].words.append("".join(self.word))
         self.word = []
@@ -222,7 +230,7 @@ class _Splitter:
             self.end_word()
         if self.s.startswith("<<<", self.i):
             self.i += 3
-            self.skip_word = True
+            self.skip_word = "here"
             return
         if self.s.startswith("<<", self.i):
             self.i += 2
@@ -243,7 +251,7 @@ class _Splitter:
                 self.i += 1
             if self.peek() in _WORD_END:
                 return
-        self.skip_word = True
+        self.skip_word = "target"
 
     def heredoc_delimiter(self) -> tuple[str, bool]:
         out: list[str] = []
@@ -318,9 +326,14 @@ class _Splitter:
                 self.redirect()
             elif c in "<>":
                 self.redirect()
-            elif c in ";&|()":
+            elif c == "|" and self.peek(1) not in ("|", "&"):
                 self.end_command()
                 self.i += 1
+                if len(self.commands) > 1:
+                    self.commands[-1].piped_from = self.commands[-2]
+            elif c in ";&|()":
+                self.end_command()
+                self.i += 2 if c in "&|" and self.peek(1) == c else 1
             else:
                 self.add(c)
                 self.i += 1
@@ -499,8 +512,29 @@ def _gh_admin_merge(args: Sequence[str]) -> bool:
     return rest[:2] == ["pr", "merge"] and admin
 
 
-def _shell_problems(prog: Sequence[str], heredocs: Sequence[str], depth: int) -> list[str]:
-    """`bash -c '...'` runs its string; `bash <<EOF` (no -c, no script) runs its stdin."""
+#: Programs whose output is their arguments or their stdin, so a shell after `|` runs it.
+_ECHOERS = frozenset({"echo", "printf"})
+_CATS = frozenset({"cat", "tee"})
+
+
+def _stdin_of(command: Command) -> list[str]:
+    """The text a shell reading this command's stdin would run: its own heredocs and
+    here-strings, and what `echo`, `printf` or `cat <<EOF` before a `|` prints."""
+    texts = list(command.heredocs)
+    source = command.piped_from
+    if source is not None:
+        _, prog = _split_program(source.words)
+        name = prog[0].rsplit("/", 1)[-1] if prog else ""
+        if name in _ECHOERS:
+            texts.append(" ".join(a for a in prog[1:] if not a.startswith("-")))
+        elif name in _CATS or not prog:
+            texts += _stdin_of(source)  # `cat` and `tee` pass their stdin on
+    return texts
+
+
+def _shell_problems(prog: Sequence[str], command: Command, depth: int) -> list[str]:
+    """`bash -c '...'` runs its string; a shell with no script named runs its stdin: a
+    heredoc, a here-string, or what `echo` / `cat <<EOF` pipes into it."""
     args = list(prog[1:])
     for i, tok in enumerate(args):
         if tok == "--":
@@ -509,7 +543,7 @@ def _shell_problems(prog: Sequence[str], heredocs: Sequence[str], depth: int) ->
             rest = [a for a in args[i + 1 :] if a != "--"]
             return check(rest[0], depth + 1) if rest else []
     if all(a.startswith("-") for a in args):  # no script named: it reads stdin
-        return [p for body in heredocs for p in check(body, depth + 1)]
+        return [p for body in _stdin_of(command) for p in check(body, depth + 1)]
     return []
 
 
@@ -522,7 +556,7 @@ def problems(command: Command, depth: int = 0) -> list[str]:
         return []
     name = prog[0].rsplit("/", 1)[-1]
     if name in SHELLS:
-        return _shell_problems(prog, command.heredocs, depth)
+        return _shell_problems(prog, command, depth)
     if name in EVALS:
         return check(" ".join(prog[1:]), depth + 1)
     if name == "git":
@@ -554,11 +588,22 @@ def check(command: str, depth: int = 0) -> list[str]:
     try:
         parsed = parse(command)
     except ValueError:
-        # an unbalanced quote: no shell runs this line as written, but check it by its
+        # an unbalanced quote: bash still runs every line before the one it cannot read,
+        # so check the longest leading run of lines that parses, and the rest by its
         # risky words so a parsing gap never lets a guarded flag through
+        lines = command.split("\n")
+        found: list[str] = []
+        for k in range(len(lines) - 1, 0, -1):
+            head = "\n".join(lines[:k])
+            try:
+                parse(head)
+            except ValueError:
+                continue
+            found = check(head, depth + 1)
+            break
         if _RISKY_LINE.search(command):
-            return ["cannot split the command safely and it names a guarded git/gh flag"]
-        return []
+            found.append("cannot split the command safely and it names a guarded git/gh flag")
+        return found
     found = [p for c in parsed.commands for p in problems(c, depth)]
     return found + [p for body in parsed.nested for p in check(body, depth + 1)]
 
