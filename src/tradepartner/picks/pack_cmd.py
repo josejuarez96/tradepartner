@@ -7,7 +7,6 @@ filter on `filing_index`, with `t` the end of the as-of day, never later than no
 from __future__ import annotations
 
 import csv
-import json
 from collections.abc import Callable
 from datetime import UTC, date, datetime, time
 from pathlib import Path
@@ -373,18 +372,13 @@ def _fill_costs(
     entry price when the entry session's bars are not stored yet). A missing record gives
     no fills: the pack then says the price is not yet available. A record that exists but
     cannot be read gives `None` for the second value (holdings unknown), so the pack never
-    reads every name as listed and not yet filled when the truth is it cannot tell (#3956)."""
+    reads every name as listed and not yet filled when the truth is it cannot tell (#3956).
+    A record the reader would skip lines of (not UTF-8, torn, or a row missing a field) is
+    unreadable too: `fills_file_problem` is the reader's own check, so the two agree."""
     path = directory / reconcile.FILLS
     if not path.exists():
         return {}, {}
-    try:
-        with path.open("rb") as fh:
-            data = fh.read()
-        text = data.decode("utf-8")
-        for line in text.splitlines():
-            if line:
-                json.loads(line)
-    except (OSError, ValueError):
+    if reconcile.fills_file_problem(directory, book):
         return {}, None
     try:
         sent = {x.client_order_id: x.symbol for x in reconcile.sent_orders(directory, book)}

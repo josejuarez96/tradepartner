@@ -2164,13 +2164,24 @@ def test_a_listed_name_without_a_recorded_fill_is_not_shown_as_held() -> None:
     assert "\nnone\n" in md and "- AAA (long)" in md
 
 
+@pytest.mark.parametrize(
+    "damage",
+    [
+        # not UTF-8
+        b"\xff\xfe\x00garbage",
+        # valid JSON but no price: the reader drops the row, so the pack must not read flat
+        b'{"book": "slow", "client_order_id": "c1", "side": "buy", "quantity": 5, '
+        b'"filled_at": "2026-12-04T21:00:00+00:00", '
+        b'"known_at": "2026-12-04T21:00:00+00:00"}\n',
+    ],
+)
 def test_a_damaged_fills_record_says_holdings_are_unknown(
-    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: bytes
 ) -> None:
     _store_with_bars(settings, ["AAA"], days=36)
     directory = tmp_path / "data" / "picks"
     record.store_list(directory, parse_pick_file(listing("AAA,0.05,why")), NOW, 26)
-    (directory / reconcile.FILLS).write_bytes(b"\xff\xfe\x00garbage")
+    (directory / reconcile.FILLS).write_bytes(damage)
     monkeypatch.setenv("PICKS_DATA_DIR", "data/picks")
     md = _pack(settings, "slow")
     assert "fills record unreadable: holdings unknown" in md
