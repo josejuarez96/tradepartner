@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -124,10 +125,20 @@ def sent_orders(directory: Path, book: str) -> list[Sent]:
                 str(r["symbol"]),
                 Side(str(r["side"])),
                 datetime.fromisoformat(str(r["at"])),
-                None if r.get("quantity") is None else float(str(r["quantity"])),
-                None if r.get("notional") is None else float(str(r["notional"])),
+                _size(r.get("quantity")),
+                _size(r.get("notional")),
             )
     return list(out.values())
+
+
+def _size(x: object) -> float | None:
+    """A recorded size (records only, #3887): a finite positive number, else None, so a
+    damaged size can never refuse a run."""
+    try:
+        v = float(str(x)) if x is not None else None
+    except ValueError:
+        return None
+    return v if v is not None and math.isfinite(v) and v > 0 else None
 
 
 def book_holdings(

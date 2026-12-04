@@ -290,7 +290,8 @@ class ManagementView:
     median_mae: float | None
     median_mfe: float | None
     median_vol: float | None
-    #: implementation shortfall (#3887): measured orders, unmeasured orders, and the median
+    #: implementation shortfall (#3887): clean measured orders, the rest (unmeasured, or left
+    #: out of the medians: an older list, a dividend in the window), and the median
     #: overnight, execution and missed-exposure parts in basis points; the account measured
     shortfalls: int = 0
     unmeasured: int = 0
@@ -534,17 +535,17 @@ def _execution_lines(m: ManagementView, cfg: NoteConfig) -> list[str]:
         if (m.account == "paper")
         else ""
     )
-    unmeasured = f", {m.unmeasured} unmeasured" if m.unmeasured else ""
+    unmeasured = f", {m.unmeasured} unmeasured or left out" if m.unmeasured else ""
     if m.shortfalls < cfg.min_group_n:
         if m.shortfalls or m.unmeasured:
             out.append(
-                f"- Implementation shortfall: held back (n={m.shortfalls}{unmeasured}; under "
-                f"the display floor of {cfg.min_group_n})."
+                f"- Implementation shortfall to date: held back (n={m.shortfalls}{unmeasured}; "
+                f"under the display floor of {cfg.min_group_n})."
             )
     else:
         o, e, x = m.shortfall_bps
         out.append(
-            f"- Implementation shortfall, median per order (n={m.shortfalls}{unmeasured}), "
+            f"- Implementation shortfall to date, median per order (n={m.shortfalls}{unmeasured}), "
             f"positive is a cost: overnight delay {_bps(o)}, execution {_bps(e)}, missed "
             f"exposure {_bps(x)} of the intended size at the decision close.{paper}"
         )

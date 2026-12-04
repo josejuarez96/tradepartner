@@ -87,10 +87,12 @@ class _Ctx:
 
 
 def _written(ctx: _Ctx, symbol: str, cutoff: datetime, on: date) -> tuple[str, date | None]:
-    """The sell condition written for `symbol` on the latest list known by `cutoff` and
-    dated on or before `on` that names it (the condition the desk would act on then)."""
+    """The sell condition in force at `on`'s close for `symbol`: from the latest list known
+    by `cutoff` and dated before `on` that names it. A list dated `on` is drawn from that
+    close, so its condition applies from the next session (judging `on` by it would let a
+    condition moved after the close hide a hit)."""
     for listing in reversed(ctx.lists):
-        if listing.known_at is None or listing.known_at > cutoff or listing.list_date > on:
+        if listing.known_at is None or listing.known_at > cutoff or listing.list_date >= on:
             continue
         for pick in listing.picks:
             if pick.ticker == symbol and pick.weight != 0:
@@ -99,14 +101,14 @@ def _written(ctx: _Ctx, symbol: str, cutoff: datetime, on: date) -> tuple[str, d
 
 
 def _close_on(
-    conn: duckdb.DuckDBPyConnection, symbol: str, entry: date, day: date, cutoff: datetime
+    conn: duckdb.DuckDBPyConnection, symbol: str, basis: date, day: date, cutoff: datetime
 ) -> tuple[float | None, str]:
     """`symbol`'s raw close on `day` as known by `cutoff`, and a note when it cannot be
-    used: missing or bad, or a split went ex after the entry (the written prices are on the
-    old share basis)."""
-    market = load_series(conn, [symbol], entry, cutoff)
-    if any(entry < ex <= day for ex in market.splits.get(symbol, {})):
-        return None, "split since entry; price clause not checked"
+    used: missing or bad, or a split went ex after `basis` (the date of the list the
+    condition was written on: its prices are on that day's share basis)."""
+    market = load_series(conn, [symbol], basis, cutoff)
+    if any(basis < ex <= day for ex in market.splits.get(symbol, {})):
+        return None, "split since the condition was written; price clause not checked"
     close = _ok(market.closes.get(symbol, {}).get(day))
     return close, "" if close is not None else f"no usable close for {day} known by then"
 
@@ -129,7 +131,7 @@ def _state(
         return condition, list_date, journal_exec.UNCHECKED, None, why
     close, note = (None, "")
     if condition.below is not None or condition.above is not None:
-        close, note = _close_on(conn, symbol, entry, day, cutoff)
+        close, note = _close_on(conn, symbol, list_date or entry, day, cutoff)
     return (
         condition,
         list_date,
@@ -171,6 +173,11 @@ def _shortfall_body(
     splits = market.splits.get(sym, {})
     if any(listing.list_date < ex <= osess for ex in splits):
         return None, "a split went ex between the decision close and the open", True
+    dividend = math.fsum(
+        v
+        for ex, v in market.dividends.get(sym, {}).items()
+        if listing.list_date < ex <= deadline and math.isfinite(v)
+    )
     opening = _ok(market.opens.get(sym, {}).get(osess))
     if opening is None:
         return None, f"no usable {osess} open", False
@@ -209,6 +216,8 @@ def _shortfall_body(
     notes = []
     if close is None:
         notes.append("no deadline close; missed exposure unknown")
+    if dividend:
+        notes.append("a dividend went ex in the window: unadjusted, left out of the medians")
     if after_open:
         notes.append("sent after the open: the execution part runs from the open")
     body: dict[str, object] = {
@@ -223,6 +232,7 @@ def _shortfall_body(
             else "the latest earlier list"
         ),
         "deadline_session": deadline.isoformat(),
+        "dividend_in_window": round(dividend, 6),
         **part,
         "note": "; ".join(notes),
     }

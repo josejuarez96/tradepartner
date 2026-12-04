@@ -267,10 +267,13 @@ def test_sent_record_keeps_size_and_old_rows_still_read(tmp_path: Path) -> None:
         path.read_text()
         + '{"book": "slow", "client_order_id": "old", "symbol": "BBB", "side": "sell", '
         '"at": "2026-12-01T14:00:00+00:00"}\n'
+        '{"book": "slow", "client_order_id": "bad", "symbol": "CCC", "side": "buy", '
+        '"at": "2026-12-01T14:00:00+00:00", "quantity": "junk", "notional": "NaN"}\n'
     )
     got = {x.client_order_id: x for x in reconcile.sent_orders(tmp_path, BOOK)}
     assert (got["b"].quantity, got["b"].notional) == (None, 250.0)
     assert (got["old"].quantity, got["old"].notional) == (None, None)
+    assert (got["bad"].quantity, got["bad"].notional) == (None, None)  # never refuses a run
 
 
 def test_decision_close_and_check_use_only_bars_known_then(settings: Settings) -> None:
@@ -373,7 +376,8 @@ def test_note_reports_median_bps_and_exit_classes_behind_the_floor() -> None:
     now = datetime(2026, 12, 11, 22, tzinfo=UTC)
     rows: list[dict[str, object]] = [
         {"row": journal_exec.SHORTFALL, "status": "measured", "account": "paper",
-         "overnight_delay_bps": float(i), "execution_bps": 2.0, "missed_exposure_bps": None,
+         "decision_relation": "the list for this session", "overnight_delay_bps": float(i),
+         "execution_bps": 2.0, "missed_exposure_bps": None,
          "known_at": now.isoformat()}
         for i in range(5)
     ]  # fmt: skip
@@ -388,10 +392,53 @@ def test_note_reports_median_bps_and_exit_classes_behind_the_floor() -> None:
     assert view.shortfall_bps == (2.0, 2.0, None)
     assert view.exits == (("aged_out", 1), ("stated_condition", 1))
     low = note.render(note.NoteData(now, now.date(), management=(view,)), cfg)
-    assert "Implementation shortfall: held back (n=5, 1 unmeasured" in low
+    assert "Implementation shortfall to date: held back (n=5, 1 unmeasured or left out" in low
     assert "Exits to date by class: aged_out 1, stated_condition 1." in low
     shown = note.render(
         note.NoteData(now, now.date(), management=(view,)), note.NoteConfig(min_group_n=5)
     )
     assert "overnight delay +2.0 bp, execution +2.0 bp, missed exposure n/a" in shown
     assert "Paper fills: no impact, queue or price improvement modelled." in shown
+
+
+def test_a_session_is_judged_by_the_condition_written_before_its_close(
+    settings: Settings,
+) -> None:
+    """The list dated Tuesday is drawn from Tuesday's close: its moved stop applies from
+    Wednesday, so Tuesday's close of 48 is a hit of the Friday stop at 49."""
+    d = _book(settings)
+    _bar(settings, "2026-12-08", datetime(2026, 12, 8, 21, 31, tzinfo=UTC), close=48.0)
+    text = (
+        "list_date: 2026-12-08\nmodel: m1\nprompt_version: p1\nticker,weight,reason\n"
+        'AAA,0.05,"facts: x | sell: close below 40"\n'
+    )
+    record.store_list(
+        d, parse_pick_file(text), datetime(2026, 12, 8, 22, 30, tzinfo=UTC), 99, weekly=False
+    )
+    journal_cmd.snapshot_step(settings, lambda: datetime(2026, 12, 8, 23, tzinfo=UTC), BOOK)
+    (check,) = _rows(d, journal_exec.CONDITION)
+    assert (check["condition"], check["condition_list_date"]) == ("close below 49", "2026-12-04")
+    assert check["state"] == "met"
+    journal_cmd.snapshot_step(settings, lambda: datetime(2026, 12, 9, 22, tzinfo=UTC), BOOK)
+    later = _rows(d, journal_exec.CONDITION)[-1]
+    assert (later["condition"], later["state"]) == ("close below 40", "not_met")
+
+
+def test_a_dividend_in_the_window_is_flagged_and_left_out_of_the_medians(
+    settings: Settings,
+) -> None:
+    d = _book(settings)
+    known = datetime(2026, 12, 4, 13, tzinfo=UTC)
+    with duckdb.connect(settings.store.path) as conn:
+        conn.execute(
+            "INSERT INTO corporate_actions (security_id, action_type, ex_date, ratio_or_amount, "
+            "known_at, ingested_at, source, provenance) "
+            "VALUES ('AAA', 'dividend', '2026-12-07', 0.5, ?, ?, 'x', 'action')",
+            [known, known],
+        )
+    journal_cmd.snapshot_step(settings, lambda: datetime(2026, 12, 9, 22, tzinfo=UTC), BOOK)
+    (row,) = _rows(d, journal_exec.SHORTFALL)
+    assert row["dividend_in_window"] == 0.5 and "dividend" in str(row["note"])
+    view = note_cmd.read_management(journal.rows(d), BOOK, datetime(2026, 12, 9, 22, tzinfo=UTC),
+                                    note.NoteConfig())  # fmt: skip
+    assert (view.shortfalls, view.unmeasured) == (0, 1)

@@ -169,7 +169,15 @@ def read_management(
         return median(xs) if xs else None
 
     falls = [r for r in rows if r["row"] == journal_exec.SHORTFALL]
+    # medians over clean rows only: measured against the list for that session, with no
+    # dividend ex in the window (prices are not dividend-adjusted)
     measured = [r for r in falls if r.get("status") == "measured"]
+    clean = [
+        r
+        for r in measured
+        if r.get("decision_relation") == "the list for this session"
+        and not r.get("dividend_in_window")
+    ]
     exits: dict[str, int] = {}
     for r in rows:
         if r["row"] == journal_exec.EXIT:
@@ -184,12 +192,12 @@ def read_management(
         med("mae"),
         med("mfe"),
         med("realized_daily_vol"),
-        shortfalls=len(measured),
-        unmeasured=len(falls) - len(measured),
+        shortfalls=len(clean),
+        unmeasured=len(falls) - len(clean),
         shortfall_bps=(
-            med("overnight_delay_bps", measured),
-            med("execution_bps", measured),
-            med("missed_exposure_bps", measured),
+            med("overnight_delay_bps", clean),
+            med("execution_bps", clean),
+            med("missed_exposure_bps", clean),
         ),
         account=str(measured[-1].get("account", "")) if measured else "",
         exits=tuple(sorted(exits.items())),
