@@ -448,6 +448,7 @@ import json
 import re
 import subprocess
 import sys
+import traceback
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
@@ -512,7 +513,7 @@ from tradepartner.backtest.metrics import METRIC_KEYS
 from tradepartner.backtest.run import RunOutcome, run_hypothesis
 from tradepartner.calendar import is_session as _is_session
 from tradepartner.calendar import session_close as _session_close
-from tradepartner.cli_record import _configured_secrets, scrub_text
+from tradepartner.cli_record import SCRUBBED, _configured_secrets, scrub_text
 from tradepartner.close_gap import close_gaps
 from tradepartner.config import Cadence, Settings, clean_message, get_settings
 from tradepartner.corpus import departure_fetch
@@ -1505,6 +1506,58 @@ def _describe_failure(exc: BaseException, *, scheduled: bool = False) -> str:
     return f"{_describe(exc)}\n{plain.failure_hint(exc, scheduled=scheduled)}"
 
 
+def _crash_scrubbed(text: str, secrets: Sequence[str]) -> str:
+    """`text`, a crash's failure line or traceback, through the `cli_record` scrub and
+    the wider masking a crash needs.
+
+    A traceback prints `repr()` text and every chained cause, so on top of the
+    `cli_record` scrub each of `secrets` is also masked in any case and in its
+    repr-escaped form, as the Alerter does for a delivery error, and in its
+    JSON-escaped and bytes-repr forms (#3697): a request body or a raw payload in an
+    error prints the secret that way. With no `secrets` only the scrub's patterns
+    apply (emails, key-shaped tokens, credential header lines)."""
+    text = scrub_text(text, secrets=secrets)[0]
+    forms = {
+        form
+        for secret in secrets
+        for form in (
+            secret,
+            repr(secret)[1:-1],
+            json.dumps(secret)[1:-1],
+            repr(secret.encode())[2:-1],
+        )
+        if form
+    }
+    for form in sorted(forms, key=len, reverse=True):
+        text = re.sub(re.escape(form), SCRUBBED, text, flags=re.IGNORECASE)
+    return text
+
+
+def _echo_traceback(exc: BaseException, settings: Settings) -> None:
+    """Print the scrubbed traceback of a crash to stderr, after its failure line
+    (#3621): the frames, the chain of causes and contexts, and any notes; source
+    lines of code, never locals. Crash sites only; a refusal prints no traceback.
+    Masked as `_crash_scrubbed` describes."""
+    text = "".join(traceback.format_exception(exc))
+    typer.echo(_crash_scrubbed(text, _configured_secrets(settings)), err=True)
+
+
+def _echo_escaped(exc: Exception) -> None:
+    """Print the failure line and the scrubbed traceback of an exception no command
+    caught (#3697) to stderr, in place of Python's default handler, which scrubs
+    nothing; a scheduled job's stderr is a log file.
+
+    Settings are loaded here for their secrets. They may be what failed to load, so
+    when they cannot be built the pattern-only scrub is used: no configured secret is
+    known then, and the config models keep input values out of their own errors."""
+    try:
+        secrets = _configured_secrets(get_settings())
+    except Exception:
+        secrets = []
+    typer.echo(_crash_scrubbed(f"failed: {_describe(exc)}", secrets), err=True)
+    typer.echo(_crash_scrubbed("".join(traceback.format_exception(exc)), secrets), err=True)
+
+
 def _echo_scrubbed(text: str, settings: Settings) -> None:
     """Print `text` through the `cli_record` fixture scrub (every lab command's output)."""
     typer.echo(_scrubbed(text, settings))
@@ -2204,7 +2257,9 @@ def _paper_call[T](settings: Settings, call: Callable[[], T]) -> T:
     except window.KillWriteFailed as exc:
         message, code = f"failed: {exc}", WRITE_FAILED_EXIT_CODE
     except Exception as exc:
-        message, code = f"failed: {_describe_failure(exc)}", CRASH_EXIT_CODE
+        failure = _fail(_scrubbed(f"failed: {_describe_failure(exc)}", settings), CRASH_EXIT_CODE)
+        _echo_traceback(exc, settings)
+        raise failure from exc
     raise _fail(_scrubbed(message, settings), code)
 
 
@@ -6278,17 +6333,26 @@ def make_app(
         section: Annotated[
             str, typer.Option(help="mdna, risk, 8k (an 8-K's items) or all")
         ] = "all",
+        exhibit: Annotated[
+            str | None, typer.Option(help="99.x exhibit number, or list for filing documents")
+        ] = None,
         max_chars: Annotated[int, typer.Option(help="most characters to print")] = 20_000,
         run_id: _ResearchRunOpt = None,
         json_out: _ResearchJsonOpt = False,
     ) -> None:
-        """Print one filing's main document as plain text (read-only; third-party text)."""
+        """Print a filing's main document or indexed exhibit as plain text."""
         _research_tool(
             "filing",
-            {"accession": accession, "ticker": ticker, "section": section, "max_chars": max_chars},
+            {
+                "accession": accession,
+                "ticker": ticker,
+                "section": section,
+                "exhibit": exhibit,
+                "max_chars": max_chars,
+            },
             run_id,
             json_out,
-            lambda s: research_tools.filing(s, accession, ticker, section, max_chars),
+            lambda s: research_tools.filing(s, accession, ticker, section, max_chars, exhibit),
         )
 
     @analyst_app.command("search")
@@ -6883,10 +6947,12 @@ def make_app(
                 )
             except Exception as exc:
                 heartbeat.ping(s, "paper", ok=False)
-                raise _fail(
+                failure = _fail(
                     _scrubbed(f"paper run: failed: {_describe_failure(exc, scheduled=True)}", s),
                     CRASH_EXIT_CODE,
-                ) from exc
+                )
+                _echo_traceback(exc, s)
+                raise failure from exc
             for entry in runs:
                 # The line before books for `paper.book_id` alone; any other book is named.
                 alone = len(runs) == 1 and entry.book_id == s.paper.book_id
@@ -6901,6 +6967,8 @@ def make_app(
                     else:
                         detail = f"failed: {_describe_failure(entry.error, scheduled=True)}"
                     typer.echo(_scrubbed(f"{prefix}: {detail}", s), err=True)
+                    if not isinstance(entry.error, SystemExit):
+                        _echo_traceback(entry.error, s)
                     continue
                 _run_lines(prefix, entry.outcome, s)
             codes = [entry.exit_code for entry in runs]
@@ -6921,10 +6989,12 @@ def make_app(
             raise
         except Exception as exc:
             heartbeat.ping(s, "paper", ok=False)
-            raise _fail(
+            failure = _fail(
                 _scrubbed(f"paper run: failed: {_describe_failure(exc, scheduled=True)}", s),
                 CRASH_EXIT_CODE,
-            ) from exc
+            )
+            _echo_traceback(exc, s)
+            raise failure from exc
         _run_lines("paper run", outcome, s)
         if not outcome.healthy:
             # A `--book` run only ever turns the check red: it cannot see the other
@@ -8083,8 +8153,19 @@ def make_app(
 
 
 def main() -> None:
-    """Console-script entry point (`[project.scripts] tradepartner`)."""
-    make_app()()
+    """Console-script entry point (`[project.scripts] tradepartner`).
+
+    An exception no command caught prints one failure line and its scrubbed traceback
+    to stderr and exits 1 (#3697). Click turns its own usage errors, aborts and a
+    command's `typer.Exit` into `SystemExit` before they reach here, so their output
+    and exit codes are untouched."""
+    try:
+        make_app()()
+    except (typer.Exit, typer.Abort):
+        raise
+    except Exception as exc:
+        _echo_escaped(exc)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
