@@ -215,6 +215,9 @@ SAFETY_PREFIXES = (
     "tests/test_ready_pr.py",
     "scripts/fragments.py",
     "scripts/no_push_to_main.sh",
+    # the PreToolUse hook that refuses --no-verify, force pushes and --admin merges (#3321)
+    "scripts/hooks/",
+    "tests/test_deny_flags.py",
     "scripts/merge_train.py",
     "tests/test_merge_train.py",
     "scripts/ci_tested_tree.py",
