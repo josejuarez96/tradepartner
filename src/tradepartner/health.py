@@ -558,6 +558,7 @@ from tradepartner.store.delisting_reasons import (
     UNKNOWN,
     ReasonWindows,
     delisting_reasons_as_of,
+    reason_rows_known_at,
 )
 from tradepartner.store.delistings import (
     DELISTED,
@@ -1620,11 +1621,7 @@ def delisting_reasons_report(
             episode_count=episodes.height,
         )
     reasons = delisting_reasons_as_of(conn, t)
-    reason_row_count = int(
-        conn.execute("SELECT count(*) FROM delisting_reasons WHERE known_at <= ?", [t]).fetchall()[
-            0
-        ][0]
-    )
+    reason_row_count = reason_rows_known_at(conn, t)
     by_reason_source = dict(
         Counter(zip(reasons["reason"].to_list(), reasons["reason_source"].to_list(), strict=True))
     )

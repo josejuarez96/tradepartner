@@ -143,6 +143,8 @@ from tradepartner.cli_record import _configured_secrets, scrub_text
 from tradepartner.config import ENGINE_FAMILIES, Cadence, Settings, get_settings
 from tradepartner.store import lab_registry, lab_schema, registry, schema
 from tradepartner.store.db import open_for_write, open_read_only
+from tradepartner.store.delisting_reasons import reason_rows_known_at
+from tradepartner.store.delistings import form25_episode_rows_known_at
 
 Results = dict[float, BacktestResult]
 Status = Literal[
@@ -506,19 +508,9 @@ def run_hypothesis(
         sessions = gap_sessions(window, cadence)
         cutoff = read_time(sessions[-1], cadence) if sessions else None
         if params.backtest.delisting_failure_return != "none" and cutoff is not None:
-            episodes = int(
-                conn.execute(
-                    "SELECT count(*) FROM delistings "
-                    "WHERE form IN ('25', '25-NSE') AND known_at <= ?",
-                    [cutoff],
-                ).fetchall()[0][0]
-            )
+            episodes = form25_episode_rows_known_at(conn, cutoff)
             if episodes:
-                reason_rows = int(
-                    conn.execute(
-                        "SELECT count(*) FROM delisting_reasons WHERE known_at <= ?", [cutoff]
-                    ).fetchall()[0][0]
-                )
+                reason_rows = reason_rows_known_at(conn, cutoff)
                 if reason_rows == 0:
                     raise ValueError(
                         f"{slug}: refused_delisting_reasons: at data cutoff {cutoff.isoformat()}, "
