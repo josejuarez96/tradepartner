@@ -309,6 +309,11 @@ def summary(
         "",
         "Built only from rows the store knew at the end of that day (no look-ahead).",
         "",
+        "Statement figures are as reported. `_period_days` is the period length (about 91 = one"
+        " quarter, 182 = six months, 273 = nine months, about 365 = a year). Year-to-date figures"
+        " are not quarterly; compare like with like. For balance-sheet items (instants such as"
+        " total_assets) it is printed as the store has it; 0 or blank means no span, not a length.",
+        "",
         "## Data age",
         f"- latest price session: {price_session}",
         f"- latest EDGAR filing-index `known_at`: {edgar}",
