@@ -150,6 +150,12 @@ FROZEN_KEY_DEFAULTS: Final[tuple[tuple[str, Any, int], ...]] = (
     ("external.row_count", 0, 49),
     ("external.top_fraction", 1.0, 49),
     ("external.weighting", "equal", 49),
+    # #3961: opt-in portfolio construction. 0.0 / equal are today's book, so each key is
+    # left out of the canonical set and the fingerprint at its default (post-registration
+    # `portfolio.*` keys below).
+    ("portfolio.max_weight", 0.0, 49),
+    ("portfolio.sizing", "equal", 49),
+    ("portfolio.vol_lookback_sessions", 63, 49),
 )
 
 #: Keys added to a family's own listed section **after** that family's first
@@ -213,6 +219,9 @@ POST_REGISTRATION_PORTFOLIO_KEYS: Final[frozenset[str]] = frozenset(
         "portfolio.net_exposure",
         "portfolio.short_min_price",
         "portfolio.short_cover_weight",
+        "portfolio.max_weight",
+        "portfolio.sizing",
+        "portfolio.vol_lookback_sessions",
     }
 )
 
@@ -326,6 +335,9 @@ _FINGERPRINT_KEYS: Final = (
     "portfolio.net_exposure",
     "portfolio.short_min_price",
     "portfolio.short_cover_weight",
+    "portfolio.max_weight",
+    "portfolio.sizing",
+    "portfolio.vol_lookback_sessions",
 )
 _FINGERPRINT_SECTIONS: Final = ("schedule", "universe")
 

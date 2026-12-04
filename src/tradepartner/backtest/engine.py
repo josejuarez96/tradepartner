@@ -156,8 +156,11 @@ from tradepartner.backtest.portfolio import (
     _selected_count,
     apply_rebalance_band,
     buffered_targets,
+    cap_weights,
+    daily_volatility,
     drifted_weights,
     hold_membership,
+    inverse_vol_weights,
     signed_target_weights,
     target_weights,
 )
@@ -449,6 +452,15 @@ def _plan(
         scores = (placebo.shuffle if mode == "shuffle" else placebo.random_entry)(scores, seed)
     construction = getattr(params, strategy.section)
     counts = dict(signal.counts)
+    if (params.portfolio.sizing != "equal" or params.portfolio.max_weight != 0.0) and (
+        params.portfolio.side == "long_short"
+        or construction.weighting == "hold"
+        or signal.targets is not None
+    ):
+        raise ValueError(
+            "portfolio.sizing / portfolio.max_weight apply to a long-only 'equal' book, "
+            "not to portfolio.side = 'long_short', weighting = 'hold' or explicit weights"
+        )
     if signal.targets is not None:
         # Explicit weights (the `external` family) pass through: placebo scores would
         # not move them, so a placebo run over them is refused rather than run as a no-op.
@@ -503,6 +515,7 @@ def _plan(
         targets = _hold_candidates(scores, _construction(params, family))
     else:
         targets = target_weights(scores, construction.top_fraction, construction.weighting)
+        targets = _size_targets(provider, params, read, t, targets, counts)
     return Plan(
         session=session,
         fill_session=fill_session(session, cadence),
@@ -519,6 +532,72 @@ def _plan(
         n_assets_intersected=universe.n_assets_intersected,
         assets_intersection_skipped=universe.assets_intersection_skipped,
     )
+
+
+def _trailing_sigmas(
+    provider: DataProvider, t: datetime, read: date, ids: Sequence[str], lookback: int
+) -> dict[str, float | None]:
+    """Each name's trailing daily-return sigma over the `lookback` sessions ending at the
+    read session `read`, from adjusted closes (dividends included) known at `t`. A name
+    must have a bar on every one of those `lookback + 1` sessions (the trading calendar's
+    sessions, never weekdays) and none after `read`; otherwise it maps to `None` (too
+    little history). No bar after `read` is ever used."""
+    sessions = all_sessions()
+    end = bisect.bisect_right(sessions, read)
+    if end <= lookback:
+        return dict.fromkeys(ids)
+    window = sessions[end - lookback - 1 : end]
+    frame = provider.adjusted_prices(t, list(ids), True, sessions_from=window[0])
+    by_id: dict[str, dict[date, float]] = {}
+    for sid, day, close in frame.select("security_id", "session", "close").iter_rows():
+        if window[0] <= day <= read:
+            by_id.setdefault(sid, {})[day] = close
+    sigmas: dict[str, float | None] = {}
+    for sid in ids:
+        bars = by_id.get(sid, {})
+        sigmas[sid] = (
+            daily_volatility([bars[day] for day in window])
+            if all(day in bars for day in window)
+            else None
+        )
+    return sigmas
+
+
+def _size_targets(
+    provider: DataProvider,
+    params: Settings,
+    read: date,
+    t: datetime,
+    targets: dict[str, float],
+    counts: dict[str, int],
+) -> dict[str, float]:
+    """`targets` after the opt-in construction (#3961): inverse-volatility sizing, then
+    the per-name cap. At the defaults (`portfolio.sizing = "equal"`, `max_weight = 0`)
+    `targets` is returned as it came and `counts` is untouched, so every existing result
+    is unchanged. Refuses (`ValueError`) a book it cannot size: a signed book, `hold`
+    weighting or the buy/hold buffer; and a cap the names cannot meet. Under
+    `inverse_vol` a name without a full window of bars or with sigma 0 leaves the book
+    (counted `n_excluded_vol_history`, `n_excluded_vol_zero`); the rest keep the total
+    the equal book held."""
+    portfolio = params.portfolio
+    if portfolio.sizing == "equal" and portfolio.max_weight == 0.0:
+        return targets
+    if params.strategy.hold_top_fraction != 0.0:
+        raise ValueError(
+            "portfolio.sizing / portfolio.max_weight cannot be combined with "
+            "strategy.hold_top_fraction (the buy/hold buffer rebuilds the targets)"
+        )
+    if portfolio.sizing == "inverse_vol":
+        sigmas = _trailing_sigmas(
+            provider, t, read, sorted(targets), portfolio.vol_lookback_sessions
+        )
+        book = inverse_vol_weights(targets, sigmas, math.fsum(targets.values()))
+        counts["n_excluded_vol_history"] = len(book.no_history)
+        counts["n_excluded_vol_zero"] = len(book.zero_sigma)
+        targets = book.weights
+    if portfolio.max_weight > 0.0 and targets:
+        targets = cap_weights(targets, portfolio.max_weight)
+    return targets
 
 
 #: The `Plan.exclusions` key for a universe candidate with no bar at the read session
