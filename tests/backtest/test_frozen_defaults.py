@@ -25,7 +25,9 @@ SCHEDULE_KEYS = ("schedule.rebalance_cadence", "schedule.signal_anchor")
 IN_SAMPLE_START = date(2019, 11, 29)
 #: The table without T414's fifteen trailing `irrx.*` rows, so the negative-slice pins of
 #: the entries before them keep reading the same rows.
-_BEFORE_IRRX = frozen.FROZEN_KEY_DEFAULTS[:-15]
+#: Every entry before the `external` section's five (#3912 item 1), the last block.
+_BEFORE_EXTERNAL = frozen.FROZEN_KEY_DEFAULTS[:-5]
+_BEFORE_IRRX = _BEFORE_EXTERNAL[:-15]
 
 
 @dataclass(frozen=True)
@@ -265,7 +267,7 @@ def test_three_section_family_hashes_all_and_has_no_inert_section(
         sweepable_keys=(),
     )
     monkeypatch.setitem(config_module.FAMILIES, "momentum", composed)
-    assert frozen.inert_sections("momentum") == {"irrx"}  # only the later family's section
+    assert frozen.inert_sections("momentum") == {"irrx", "external"}  # the later families' sections
     params = {
         "strategy.top_fraction": 0.3,
         "profitability.top_fraction": 0.4,
@@ -611,8 +613,17 @@ def test_momentum_and_combined_fingerprints_still_ignore_each_other_s_sections(
 # Today's readers of a `HypothesisRecord`'s `.params` outside `frozen.frozen_values` and
 # `load_frozen`. T97, T98, T100 and T111 each remove their files from this list.
 PARAMS_READERS_ALLOWLIST: set[str] = set()
-#: `.params` attributes that are not a `HypothesisRecord` (a plan-read bundle's `Settings`).
-NOT_A_RECORD = {"execution/planning.py"}
+#: `.params` attributes that are not a `HypothesisRecord` (a plan-read bundle's `Settings`;
+#: the explore command's own question and condition objects, which register nothing).
+NOT_A_RECORD = {
+    "execution/planning.py",
+    "explore/conditions.py",
+    "explore/engine.py",
+    "explore/frame.py",  # the frame manifest prints the question's `.params()`
+    "explore/log.py",
+    "explore/spec.py",
+    "discovery/screens.py",  # its `.params` are a screen spec's, not a record's
+}
 
 
 def test_no_module_reads_record_params_outside_the_accessor() -> None:
@@ -1565,7 +1576,7 @@ IRRX_FIXTURE = FIXTURE.with_name("fixture-irrx.md")
 
 
 def test_the_fifteen_irrx_entries_are_last_and_pinned_by_value() -> None:
-    assert frozen.is_default(frozen.FROZEN_KEY_DEFAULTS[-15:], IRRX_DEFAULTS)
+    assert frozen.is_default(_BEFORE_EXTERNAL[-15:], IRRX_DEFAULTS)
     assert frozen.FAMILY_SIGNAL_SECTIONS["irrx"] == "irrx"
     assert not any(k.startswith("irrx.") for k, _d, _v in _BEFORE_IRRX)
 
@@ -1599,3 +1610,25 @@ def test_irrx_canonical_set_keeps_its_fifteen_keys_and_no_other_signal_section(
     assert frozen.fingerprint("irrx", moved, IN_SAMPLE_START) != frozen.fingerprint(
         "irrx", params, IN_SAMPLE_START
     )
+
+
+EXTERNAL_DEFAULTS = (
+    ("external.path", "", 49),
+    ("external.sha256", "", 49),
+    ("external.row_count", 0, 49),
+    ("external.top_fraction", 1.0, 49),
+    ("external.weighting", "equal", 49),
+)
+
+
+def test_the_five_external_entries_are_last_and_pinned_by_value() -> None:
+    """#3912 item 1: the `external` section's keys, pinned so a default edit cannot move
+    a stored external fingerprint unnoticed."""
+    assert frozen.is_default(frozen.FROZEN_KEY_DEFAULTS[-5:], EXTERNAL_DEFAULTS)
+    assert frozen.FAMILY_SIGNAL_SECTIONS["external"] == "external"
+    assert not any(k.startswith("external.") for k, _d, _v in _BEFORE_EXTERNAL)
+
+
+def test_external_keys_are_inert_for_every_other_family() -> None:
+    for family in ("momentum", "profitability", "combined", "irrx"):
+        assert "external" in frozen.inert_sections(family)

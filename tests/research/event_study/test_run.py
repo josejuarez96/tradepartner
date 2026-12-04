@@ -10,7 +10,14 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from tradepartner.research import NoRunHandle, _issue_run_handle
-from tradepartner.research.event_study.run import count_study_events, entry_session, run_study
+from tradepartner.research.event_study.run import (
+    MATCH_DROP_REASONS,
+    PRE_MATCH_DROP_REASONS,
+    count_study_events,
+    entry_session,
+    match_events,
+    run_study,
+)
 
 ET = ZoneInfo("America/New_York")
 
@@ -51,6 +58,65 @@ def test_shared_counts_use_exact_groups_and_one_exit_per_event() -> None:
         "n_traded_pre_normal": 0,
         "n_delisted_exits": 1,
     }
+
+
+def test_causal_pool_skips_and_counts_event_known_after_own_entry_open() -> None:
+    """#3876: a treated event known after its own entry open is skipped and counted."""
+    # The skipped event's row is out of `processed`, so its count must live in the
+    # matching reasons that run_study adds, never in an early reason counted off rows
+    # (that double-counted it against n_events_<group>).
+    assert "entry_after_open" in MATCH_DROP_REASONS
+    assert "entry_after_open" not in PRE_MATCH_DROP_REASONS
+    # Same quarter and stratum; the treated one is known after its own entry open
+    # and its mcap is no longer visible in its causal pool.
+    treated_known_at = instant(7, 10)
+    peer_known_at = instant(6, 16, 1)
+    event_rows = [
+        {
+            "event_id": "e",
+            "security_id": "ISSUER",
+            "group": "early",
+            "stratum": "A",
+            "quarter": 8061,
+            "entry": "2018-06-07",
+            "entry_index": 3,
+            "known_at": treated_known_at,
+            "mcap": 2.0e7,
+            "beta": 1.0,
+            "r_2": 0.0,
+            "rb_2": 0.0,
+        },
+        {
+            "event_id": "n",
+            "security_id": "PEER",
+            "group": "normal",
+            "stratum": "A",
+            "quarter": 8061,
+            "entry": "2018-06-07",
+            "entry_index": 3,
+            "known_at": peer_known_at,
+            "mcap": 1.0e7,
+            "beta": 1.0,
+            "r_2": 0.0,
+            "rb_2": 0.0,
+        },
+    ]
+    design = {
+        "matching": "entry_known",
+        "bucket_by": ["quarter"],
+        "peer_by": ["stratum"],
+        "peer_group": "normal",
+        "groups": ["early", "normal"],
+        "n_buckets": 1,
+        "min_bucket_events": 1,
+        "peer_window": 2,
+        "min_peers": 1,
+        "near_k": 1,
+        "horizons": [2],
+    }
+    processed, derived = match_events(event_rows, design)
+    assert [row["event_id"] for row in processed] == ["n"]
+    assert derived == {"n_traded_normal": 1, "n_dropped_entry_after_open_early": 1}
 
 
 def test_no_handle_precedes_every_read(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -10,6 +10,7 @@ import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
 from tradepartner.adapters import edgar_source
@@ -63,6 +64,7 @@ HASHED_SETTINGS_KEYS = (
     "edgar.filename_listing_forms",
     "edgar.filename_document_max_bytes",
     "edgar.form25_html_max_bytes",
+    "edgar.delisting_documents_since",  # #3814: hashed only off its default
     "events.sec_forms",
     "events.sec_forms_enabled",
     "events.sec_forms_backfill_start",
@@ -89,6 +91,7 @@ STORED_STATEMENT_KEYS = ("edgar.statement_tags", "edgar.statement_fact_units")
 # Explicit decisions for the pin test. Transport, fetch policy, failure
 # reporting, and health thresholds do not change a builder's derived rows.
 EXCLUDED_SETTINGS_KEYS = (
+    "edgar.fence_failed_filings",  # #3550: failure policy; a fenced CIK keeps its stored rows
     "master.chain_max_price_ratio",
     "edgar.cache_dir",
     "edgar.requests_per_second",
@@ -114,6 +117,7 @@ EXCLUDED_SETTINGS_KEYS = (
     "edgar.verify_rotation_days",  # Health sampling window, not a derivation rule.
     "edgar.statement_backfill_chunk_ciks",  # T365: chunk size, not a derivation rule.
     "edgar.filename_fetch_workers",  # #2932: fetch concurrency, not a derivation rule.
+    "edgar.stamp_fetch_workers",  # #3931: fetch concurrency, not a derivation rule.
     "edgar.filename_fetch_max_failed_share",  # #2932: a failure threshold.
     "edgar.filename_fetch_outage_ciks",  # #2934: a failure threshold.
     # #2994, #3012: the Form 4 writer is not a builder this fingerprint guards (only
@@ -163,6 +167,9 @@ def _setting(settings: Settings, key: str) -> Any:
 # Keys that enter the hashed payload only when non-empty, so adding the key
 # leaves the hash at defaults byte-identical (#2826, as the statement cache key).
 _HASHED_WHEN_NON_EMPTY = frozenset({"edgar.statement_fact_units"})
+# #3814: hashed only when it differs from the default floor, so the stored
+# hash is unchanged at 2015-01-01 and a later change is still caught.
+_HASHED_WHEN_NON_DEFAULT = {"edgar.delisting_documents_since": date(2015, 1, 1)}
 
 
 def build_fingerprint(settings: Settings) -> BuildFingerprint:
@@ -170,7 +177,11 @@ def build_fingerprint(settings: Settings) -> BuildFingerprint:
     hashed = {
         key: _setting(settings, key)
         for key in HASHED_SETTINGS_KEYS
-        if key not in _HASHED_WHEN_NON_EMPTY or _setting(settings, key)
+        if (key not in _HASHED_WHEN_NON_EMPTY or _setting(settings, key))
+        and (
+            key not in _HASHED_WHEN_NON_DEFAULT
+            or _setting(settings, key) != _HASHED_WHEN_NON_DEFAULT[key]
+        )
     }
     payload = {
         "build_rules": BUILD_RULES_VERSION,

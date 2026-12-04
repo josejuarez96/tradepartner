@@ -27,13 +27,14 @@ Steps, in order (each one stops the run with a reason on failure):
 4. Local checks: ruff check, ruff format --check, mypy, the fragment check and
    ``tests/test_docs_budget.py`` always, plus the whole-tree static invariant tests
    (``STATIC_INVARIANT_TESTS``, ``-n 2``, ~25 s, #2367). No other local pytest by default:
-   CI runs the full suite
-   on every diff that touches code, tests, scripts, dependencies or CI (``src/``,
+   CI runs the tests the diff maps to (``ci_scope``: ``targeted_tests`` plus the static
+   checks) on a diff that touches code, tests, scripts, dependencies or CI (``src/``,
    ``tests/``, ``scripts/``, ``.github/``, ``pyproject.toml``, ``uv.lock``,
-   ``.python-version``; ``--tests-needed``) and on every push to main, sharded (#1113,
-   #1130). ``--tests`` runs the test files the diff maps to (``targeted_tests``), or the
-   full suite when the mapping is unclear (#456); ``--full-tests`` runs the full suite
-   locally; ``--no-tests`` skips it.
+   ``.python-version``; ``--tests-needed``), the full suite when it touches a core path
+   (``CORE_PATHS``) or the mapping is unclear, and the full suite on every push to main
+   (#3795). ``--tests`` runs the same mapped files locally, or the full suite when the
+   mapping is unclear (#456); ``--full-tests`` runs the full suite locally; ``--no-tests``
+   skips it. ``--ci-scope`` prints CI's choice for paths on stdin.
 5. The PR body has no unticked template boxes and says ``Closes #<issue>`` for the branch's
    issue. Every specialist review the touched paths require (``quant-auditor``,
    ``safety-reviewer``) has a verdict line in a PR **comment** (not the body, which carries
@@ -41,10 +42,12 @@ Steps, in order (each one stops the run with a reason on failure):
    ``PASS WITH FIXES`` needs a re-review after the fixes that posts ``PASS``.
 6. Push, wait for CI on **that exact commit**, then ``gh pr ready``. A draft PR's own CI
    runs ``checks-fast`` only (#1192) and never reports the required ``checks``, so for a
-   draft this step, once the PR's head is the pushed commit, adds the ``ci:full`` label:
-   the label's run shards the suite on that head like a ready PR's (superseding the
-   push's draft run), and the PR is marked ready only once a ``checks`` on this commit is
-   green. Marking ready does not start another run.
+   draft this step, once the PR's head is the pushed commit, adds the ``ci:run`` label:
+   the label's run tests that head like a ready PR's (superseding the push's draft run),
+   and the PR is marked ready only once a ``checks`` on this commit is green. Marking
+   ready does not start another run. A PR's CI runs only the tests its diff maps to
+   (``ci_scope``), the full suite on a core path (``CORE_PATHS``) or with the ``ci:full``
+   label (#3795).
 
 Usage::
 
@@ -54,7 +57,9 @@ Usage::
     uv run python scripts/ready_pr.py 69 --tests              # force local pytest
     uv run python scripts/ready_pr.py 69 --full-tests         # full suite, not targeted
     git diff --name-only origin/main...HEAD | python3 scripts/ready_pr.py --tests-needed
-                                                   # prints yes/no; CI gates its Tests step on it
+                                                   # prints yes/no
+    git diff --name-only origin/main...HEAD | python3 scripts/ready_pr.py --ci-scope
+                                                   # CI's choice: none | full | files + paths
 """
 
 from __future__ import annotations
@@ -93,7 +98,7 @@ CREDENTIAL_IN_URL_RE = re.compile(r"://[^/@\s]+@")
 #: The jobs that fan out over a matrix (`.github/workflows/ci.yml`'s `pytest-shard`).
 #: Only these carry a ` (<index>)` suffix GitHub may strip; a non-matrix job named
 #: `foo (2)` is a job of its own, never a child of `foo`.
-MATRIX_JOBS: Final = frozenset({"pytest-shard"})
+MATRIX_JOBS: Final = frozenset({"pytest-shard", "pytest-targeted"})
 #: A matrix child's index as GitHub renders it (`pytest-shard (3)`). Wider than a single
 #: integer so a second matrix key or a string shard name still strips.
 MATRIX_SUFFIX_RE = re.compile(r" \([^)]*\)$")
@@ -120,6 +125,8 @@ TASK_LABEL_PREFIX = "task:"
 QUANT_AUDITOR = "quant-auditor"
 SAFETY_REVIEWER = "safety-reviewer"
 QUANT_PREFIXES = (
+    "src/tradepartner/picks/",
+    "src/tradepartner/discovery/",
     "src/tradepartner/store/",
     "src/tradepartner/adapters/prices",
     "src/tradepartner/adapters/filings",
@@ -135,6 +142,7 @@ QUANT_PREFIXES = (
     "src/tradepartner/backfill.py",
     "src/tradepartner/health",
     "src/tradepartner/diskfloor.py",
+    "src/tradepartner/netwait.py",
     # the data adapters the first lists missed (#3319)
     "src/tradepartner/adapters/accession_rows.py",
     "src/tradepartner/adapters/borrow.py",
@@ -148,6 +156,10 @@ QUANT_PREFIXES = (
     "src/tradepartner/corpus/",
     # the research package: event studies, gates and the labeling job (#3319)
     "src/tradepartner/research/",
+    # the exploratory event command reads the as-of readers and the holdout line (#3768)
+    "src/tradepartner/explore/",
+    # screens and the control book's list read the same readers and feed a pick book (#3801)
+    "src/tradepartner/discovery/",
     # store repairs and retractions rewrite stored facts (#3319)
     "src/tradepartner/repair",
     "src/tradepartner/retract.py",
@@ -162,6 +174,8 @@ QUANT_PREFIXES = (
     "tests/fixtures/universe/",
 )
 SAFETY_PREFIXES = (
+    "src/tradepartner/picks/",
+    "src/tradepartner/discovery/",
     "src/tradepartner/adapters/broker",
     "src/tradepartner/adapters/fake_broker",
     "src/tradepartner/adapters/alpaca_raw",
@@ -177,6 +191,8 @@ SAFETY_PREFIXES = (
     "src/tradepartner/execution/",
     "src/tradepartner/errors.py",
     "src/tradepartner/llm/",
+    # read-only research commands whose fetched text reaches an LLM analyst
+    "src/tradepartner/research_tools/",
     # the real LLM input path: Claude calls and the spend ceiling (#3319)
     "src/tradepartner/research/labeling/",
     # the off-Mac ping sends to a URL kept in config
@@ -190,6 +206,8 @@ SAFETY_PREFIXES = (
     "src/tradepartner/dashboard/app.py",
     # the dashboard kill-switch pages and override test (#773, #2337)
     "src/tradepartner/dashboard/book_page.py",
+    # moved from execution/, where it was safety-reviewed; the move keeps that (#3659)
+    "src/tradepartner/dashboard/home_view.py",
     "src/tradepartner/dashboard/override_page.py",
     "tests/dashboard/test_override_page.py",
     # the dashboard's child-process modules: book actions and the Lab (#2304)
@@ -199,6 +217,9 @@ SAFETY_PREFIXES = (
     "tests/test_ready_pr.py",
     "scripts/fragments.py",
     "scripts/no_push_to_main.sh",
+    # the PreToolUse hook that refuses --no-verify, force pushes and --admin merges (#3321)
+    "scripts/hooks/",
+    "tests/test_deny_flags.py",
     "scripts/merge_train.py",
     "tests/test_merge_train.py",
     "scripts/ci_tested_tree.py",
@@ -226,6 +247,8 @@ NO_REVIEW_PATHS = (
     "src/tradepartner/adapters/__init__.py",
     "src/tradepartner/dashboard/__init__.py",
     "src/tradepartner/dashboard/backtest_page.py",
+    "src/tradepartner/dashboard/desk_data.py",
+    "src/tradepartner/dashboard/desk_page.py",
     "src/tradepartner/dashboard/header.py",
     "src/tradepartner/dashboard/health_page.py",
     "src/tradepartner/dashboard/home_page.py",
@@ -266,6 +289,40 @@ XDIST_ARGS: tuple[str, ...] = ("-n", "auto")
 # Targeted local pytest (#456): the tests a diff maps to, or the full suite when the mapping
 # is unclear. CI always runs the full suite, so a miss here is caught there, later.
 FULL_SUITE_FILES = ("pyproject.toml", "uv.lock", ".python-version")
+# Core paths (#3795): a PR touching any of these runs the full suite in CI, whatever imports
+# them, because an error there can break tests that never name the module (config, the store
+# schema and readers, order and broker code, time and calendar). Matched by prefix, so
+# ``config`` covers config.py and config_*.py. ONE list: CI's `scope` job and ready_pr's
+# local choice both read it (``targeted_tests``).
+# A targeted CI run spreads its files over ceil(files / TARGET_FILES_PER_SHARD) shards, at most
+# CI_SHARDS (measured 2026-12-03: a full run is ~455 files in 10 shards of 17-28 min, so ~8
+# files is a few minutes of tests). Past MAX_TARGETED_FILES the mapping is so wide (a module
+# most of the suite imports) that the full suite is the honest run.
+TARGET_FILES_PER_SHARD = 8
+MAX_TARGETED_FILES = 250
+CI_SHARDS = 10
+CORE_PATHS: tuple[str, ...] = (
+    "src/tradepartner/config",
+    "src/tradepartner/store/",
+    "src/tradepartner/execution/",
+    "src/tradepartner/adapters/broker",
+    "src/tradepartner/adapters/alpaca_",
+    "src/tradepartner/adapters/fake_broker.py",
+    # the pick book's order path, kill switch and reconcile (safety review of #3795)
+    "src/tradepartner/picks/commands.py",
+    "src/tradepartner/picks/guard",
+    "src/tradepartner/picks/reconcile.py",
+    "src/tradepartner/picks/rules.py",
+    "src/tradepartner/dashboard/book_actions.py",
+    "src/tradepartner/dashboard/book_page.py",
+    "src/tradepartner/dashboard/override_page.py",
+    "src/tradepartner/timeutil.py",
+    "src/tradepartner/calendar.py",
+    "src/tradepartner/errors.py",
+    "tests/fixtures/",
+    ".github/workflows/",
+    ".streamlit/",
+)
 DOCS_BUDGET_TEST = "tests/test_docs_budget.py"
 # Static checks that scan a whole subtree: any change under the prefix can fail them.
 TREE_SCAN_TESTS: dict[str, tuple[str, ...]] = {
@@ -288,6 +345,9 @@ CI_TIMEOUT_S = 45 * 60
 # Per-checkout fixed pytest basetemp (gitignored): default pytest dirs collide across
 # checkouts and fill the disk, so ready_pr sets one itself when the caller did not.
 BASETEMP_DIR = ".pytest-tmp"
+# `ci:run` makes CI run the pytest shards on a draft (ready_pr adds it); `ci:full` also forces
+# the whole suite on a PR (#3795: a PR otherwise runs only the tests its diff maps to).
+RUN_CI_LABEL = "ci:run"
 FULL_CI_LABEL = "ci:full"
 # After re-triggering a cancelled full run, the rollup still shows the old cancelled run
 # until the new one reports; tolerate that this long before calling it cancelled again.
@@ -414,9 +474,14 @@ def issue_of_branch(branch: str) -> int | None:
 
 
 def required_reviews(paths: Sequence[str]) -> set[str]:
-    """Specialist reviews the touched paths require, per agents.md."""
+    """Specialist reviews the touched paths require, per agents.md.
+
+    A C-quoted path (``pr_data``, ``review_covers_head``) is unquoted first, so a quoted
+    ``src/tradepartner/picks/...`` still gates its reviewers (#3885).
+    """
     out: set[str] = set()
     for p in paths:
+        p = _c_unquote(p)
         if p.startswith(QUANT_PREFIXES):
             out.add(QUANT_AUDITOR)
         if p.startswith(SAFETY_PREFIXES):
@@ -564,7 +629,7 @@ def checks_state(checks: HeadChecks, sha: str) -> str:
     (e.g. ``checks-fast``, ``claims``) green while the run that actually gates pytest
     hasn't started.
 
-    Since #1192 a draft's run (no ``ci:full`` label) never reports ``checks``: its
+    Since #1192 a draft's run (no ``ci:run`` label) never reports ``checks``: its
     aggregator is ``checks (draft, no shards)``, which gates nothing and is ignored here,
     so a draft's head stays pending until a full run reports ``checks``. That full run
     (``ready_pr`` labels the draft) can cancel a draft run still going on the same head; a
@@ -817,26 +882,56 @@ def _module_tests(path: str, test_sources: Mapping[str, str]) -> set[str]:
     }
 
 
+def is_core_path(path: str) -> bool:
+    """Whether ``path`` is on ``CORE_PATHS``, a dependency file or a conftest: full suite."""
+    return (
+        path in FULL_SUITE_FILES
+        or path.rpartition("/")[2] == "conftest.py"
+        or path.startswith(CORE_PATHS)
+    )
+
+
+def _tests_reaching(
+    path: str, src_sources: Mapping[str, str], test_sources: Mapping[str, str]
+) -> set[str]:
+    """Tests that import ``src/`` module ``path``, or a ``src/`` module that imports it, etc."""
+    seen = {path}
+    queue = [path]
+    found: set[str] = set()
+    while queue:
+        current = queue.pop()
+        found |= _module_tests(current, test_sources)
+        for importer in _module_tests(current, src_sources) - seen:
+            seen.add(importer)
+            queue.append(importer)
+    return found
+
+
 def targeted_tests(
-    paths: Sequence[str], test_sources: Mapping[str, str], deleted: Collection[str] = ()
+    paths: Sequence[str],
+    test_sources: Mapping[str, str],
+    deleted: Collection[str] = (),
+    src_sources: Mapping[str, str] | None = None,
 ) -> tuple[str, ...] | None:
-    """The test files a diff maps to, or ``None`` for the full suite (#456).
+    """The test files a diff maps to, or ``None`` for the full suite (#456, #3795).
 
     ``test_sources`` maps every tracked ``tests/**/test_*.py`` path to its text. A changed
-    test file runs itself; a ``src/`` module runs every test file that imports it by name plus
-    the static checks over its subtree (``TREE_SCAN_TESTS``); a file under ``scripts/`` or
-    ``.github/`` runs the tests that name it. Anything whose effect cannot be told falls back
-    to the full suite: a ``conftest.py``, a dependency or Python-version file, a non-test file
-    under ``tests/`` (fixtures, helpers), a package ``__init__``, a non-Python file under
-    ``src/``, a deleted module, and a module or script no test names. A ``.github/`` file no
-    test names, and docs, map to nothing. A test file not in ``test_sources`` (deleted or
-    renamed away) is not run. ``tests/test_docs_budget.py`` is left out: it always runs on
-    its own. Pass ``deleted`` from a ``--no-renames`` diff, so a moved module counts as gone.
+    test file runs itself; a ``src/`` module runs every test file that imports it by name,
+    or imports a ``src/`` module that imports it (when ``src_sources`` maps the tracked
+    ``src/**.py`` files to their text), plus the static checks over its subtree
+    (``TREE_SCAN_TESTS``); a file under ``scripts/`` runs the tests that name it. Anything
+    whose effect cannot be told falls back to the full suite: a core path (``is_core_path``:
+    config, store, execution, broker adapters, ``.github/workflows/``, fixtures, a ``conftest.py``,
+    dependency files), a non-test file under ``tests/``, a package ``__init__``, a non-Python
+    file under ``src/``, a deleted module, and a module or script no test names. Docs map to
+    nothing. A test file not in ``test_sources`` (deleted or renamed away) is not run.
+    ``tests/test_docs_budget.py`` is left out: it always runs on its own. Pass ``deleted``
+    from a ``--no-renames`` diff, so a moved module counts as gone.
     """
     selected: set[str] = set()
     for p in paths:
         name = p.rpartition("/")[2]
-        if p in FULL_SUITE_FILES or name == "conftest.py":
+        if is_core_path(p):
             return None
         if p.startswith("tests/"):
             if not (name.startswith("test_") and name.endswith(".py")):
@@ -845,7 +940,7 @@ def targeted_tests(
         elif p.startswith("src/"):
             if p in deleted or not p.endswith(".py") or name == "__init__.py":
                 return None
-            found = _module_tests(p, test_sources)
+            found = _tests_reaching(p, src_sources or {}, test_sources)
             if not found:
                 return None
             selected |= found
@@ -861,6 +956,41 @@ def targeted_tests(
     selected &= set(test_sources)
     selected.discard(DOCS_BUDGET_TEST)
     return tuple(sorted(selected))
+
+
+def ci_scope(
+    paths: Sequence[str],
+    test_sources: Mapping[str, str],
+    deleted: Collection[str] = (),
+    src_sources: Mapping[str, str] | None = None,
+) -> tuple[str, tuple[str, ...]]:
+    """What CI runs on a PR (#3795): ``("none", ())``, ``("full", ())`` or ``("files", args)``.
+
+    ``none`` when the diff cannot fail pytest (``tests_needed``); ``full`` when
+    ``targeted_tests`` cannot tell (a core path, an unmapped file); otherwise the mapped test
+    files plus the whole-tree static checks (``STATIC_INVARIANT_TESTS``) and the docs budget,
+    which any diff can break; ``full`` too when more than ``MAX_TARGETED_FILES`` files map.
+    CI's ``scope`` job prints this (``--ci-scope``).
+    """
+    if not tests_needed(paths):
+        return "none", ()
+    selected = targeted_tests(paths, test_sources, deleted, src_sources)
+    if selected is None:
+        return "full", ()
+    if len(selected) > MAX_TARGETED_FILES:
+        return "full", ()
+    return "files", tuple(sorted({*selected, *STATIC_INVARIANT_TESTS, DOCS_BUDGET_TEST}))
+
+
+def targeted_shards(files: Sequence[str]) -> int:
+    """CI shards for a targeted run: ``TARGET_FILES_PER_SHARD`` mapped files each.
+
+    The always-run checks (``STATIC_INVARIANT_TESTS``, the docs budget) are a fixed ~30 s and
+    do not count.
+    """
+    always = {*STATIC_INVARIANT_TESTS, DOCS_BUDGET_TEST}
+    count = len({f.partition("::")[0] for f in files if f not in always})
+    return max(1, min(CI_SHARDS, -(-count // TARGET_FILES_PER_SHARD)))
 
 
 # ── the flow ────────────────────────────────────────────────────────────────────
@@ -1030,9 +1160,9 @@ def ready(
     elif run_tests is False:
         say("skipping local pytest (--no-tests); CI still runs it if the diff touches code")
     elif run_tests is None and tests_needed(touched):
-        # CI runs the full suite on this diff in ~11 min (sharded, #1113); a local run of
-        # the mapped tests took 40+ min for a config.py diff on the owner's Mac (#1130)
-        say("skipping local pytest: CI runs the full suite on this diff (--tests forces it)")
+        # CI runs this diff's tests (sharded when it runs the full suite, #1113); a local run
+        # of the mapped tests took 40+ min for a config.py diff on the owner's Mac (#1130)
+        say("skipping local pytest: CI runs this diff's tests (--tests forces it)")
     elif run_tests:
         sources = {
             p: r.read(p)
@@ -1043,15 +1173,18 @@ def ready(
         gone = r.git(
             "diff", "--no-renames", "--name-only", "--diff-filter=D", f"{main_ref}...HEAD"
         ).splitlines()
-        selected = targeted_tests(touched, sources, gone)
+        src_sources = {
+            p: r.read(p) for p in r.git("ls-files", "src").splitlines() if p.endswith(".py")
+        }
+        selected = targeted_tests(touched, sources, gone, src_sources)
         if selected is None or (run_tests and not selected):
             say("local pytest: the full suite (the diff's tests cannot be told from its paths)")
             checks.append(PYTEST_CHECK)
         elif selected:
-            say(f"local pytest: {len(selected)} targeted file(s); CI runs the full suite")
+            say(f"local pytest: {len(selected)} targeted file(s), as CI selects them")
             checks.append((*PYTEST_CHECK, *selected))
         else:
-            say("skipping local pytest: no test maps to the diff; CI runs the full suite")
+            say("skipping local pytest: no test maps to the diff")
     else:
         say("skipping local pytest: no code, test, script, dependency or CI changes")
     for cmd in checks:
@@ -1113,7 +1246,7 @@ def ready(
     sha = r.git("rev-parse", "HEAD")
     r.git("push", "origin", f"HEAD:{pr.branch}")
     say(f"pushed {sha[:7]}")
-    if pr.draft and FULL_CI_LABEL not in pr.labels:
+    if pr.draft and RUN_CI_LABEL not in pr.labels and FULL_CI_LABEL not in pr.labels:
         # A draft's run skips the shards and never reports `checks` (#1192). Labelled only
         # once GitHub shows the pushed head on the PR, the label's run is on this head and
         # comes after the push's draft run (which it cancels; `checks_state` reads that as
@@ -1121,8 +1254,8 @@ def ready(
         # start last and cancel the full run on this one (code review on #1196).
         if not _wait_for_head(r, number, sha, timeout_s, poll_s):
             raise ReadyError(f"PR #{number} head is not {sha[:7]} on GitHub yet; run again")
-        r.add_label(number, FULL_CI_LABEL)
-        say(f"draft PR: added {FULL_CI_LABEL} so CI runs every shard on {sha[:7]}")
+        r.add_label(number, RUN_CI_LABEL)
+        say(f"draft PR: added {RUN_CI_LABEL} so CI runs this diff's tests on {sha[:7]}")
     if not wait:
         say("not waiting for CI (--no-wait); PR left as is")
         return 0
@@ -1149,7 +1282,7 @@ def _own_patch(r: Runner, main_ref: str, ref: str, path: str) -> list[str]:
     return [HUNK_RE.sub("@@ @@", ln) for ln in out.splitlines() if not ln.startswith("index ")]
 
 
-def _own_changes_since(
+def own_changes_since(
     r: Runner, main_ref: str, sha: str, touched: Sequence[str], head: str = "HEAD"
 ) -> list[str]:
     """PR-owned paths whose own change differs between the reviewed ``sha`` and ``HEAD``.
@@ -1159,18 +1292,68 @@ def _own_changes_since(
     file counts when its own patch against main differs at the two commits. So a main
     merge, even one touching a file the PR also edits, does not stale a review (#1851).
     Paths no reviewer gates (docs/plans, changelog.d) are dropped by ``required_reviews``.
+    A ``touched`` path may be C-quoted as in ``--name-only`` output (a ``"``, ``\\``, tab,
+    newline or non-ASCII byte in the name; merge_train's ``pr_data`` reads them so, and
+    so does ``review_covers_head``) while the raw ``-z`` diff lists it unquoted, so it is
+    unquoted here first; a quoted name that cannot be decoded counts as changed, to
+    fail closed (#3885). The result keeps each path as ``touched`` spells it, which is
+    what callers match it by (``required_reviews``, ``path in changed``).
     """
     out: list[str] = []
-    for path in r.git("diff", "--no-renames", "--name-only", "-z", f"{sha}..{head}").split("\0"):
-        if not path or path not in touched:
+    changed = r.git("diff", "--no-renames", "--name-only", "-z", f"{sha}..{head}").split("\0")
+    for path in dict.fromkeys(touched):
+        raw = _c_unquote(path)
+        if raw not in changed:
+            if raw == path and path.startswith('"'):
+                out.append(path)  # a quoted name that could not be decoded: fail closed
             continue
-        if r.git("ls-tree", sha, "--", path) == r.git("ls-tree", head, "--", path):
+        if r.git("ls-tree", sha, "--", raw) == r.git("ls-tree", head, "--", raw):
             continue
-        if r.git("diff", "--numstat", sha, head, "--", path).startswith("-\t-"):
+        if r.git("diff", "--numstat", sha, head, "--", raw).startswith("-\t-"):
             out.append(path)  # binary: no line patch to compare
-        elif _own_patch(r, main_ref, sha, path) != _own_patch(r, main_ref, head, path):
+        elif _own_patch(r, main_ref, sha, raw) != _own_patch(r, main_ref, head, raw):
             out.append(path)
     return out
+
+
+_C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+def _is_octal_escape(src: str, i: int) -> bool:
+    """Whether ``src[i]`` starts a git ``\\ooo`` escape: three octal digits, value <= 255.
+
+    git writes every non-printable byte that way, so a non-octal digit or a value past
+    255 is a malformed name, left to the caller to fail closed on (#3885).
+    """
+    digits = src[i + 1 : i + 4]
+    return len(digits) == 3 and all(d in "01234567" for d in digits) and int(digits, 8) <= 255
+
+
+def _c_unquote(path: str) -> str:
+    """The raw name of a path git C-quotes in ``--name-only`` output, else ``path`` (#3885).
+
+    git wraps a name holding a ``"``, ``\\``, tab, newline or a byte >= 0x80 in ``"`` and
+    escapes ``"``, ``\\``, ``\\a\\b\\t\\n\\v\\f\\r`` and every other non-printable byte as
+    ``\\ooo`` octal, leaving valid UTF-8 bytes as they are; so only escapes are decoded,
+    never the bytes themselves.
+    """
+    if not path.startswith('"') or not path.endswith('"'):
+        return path
+    src, out, i = path[1:-1], bytearray(), 0
+    while i < len(src):
+        ch = src[i]
+        if ch != "\\" or i + 1 == len(src):
+            out += ch.encode()
+            i += 1
+        elif src[i + 1] in _C_ESCAPES:
+            out.append(_C_ESCAPES[src[i + 1]])
+            i += 2
+        elif _is_octal_escape(src, i):
+            out.append(int(src[i + 1 : i + 4], 8))
+            i += 4
+        else:
+            return path
+    return out.decode("utf-8", "surrogateescape")
 
 
 def review_covers_head(
@@ -1194,7 +1377,7 @@ def review_covers_head(
         if (
             not sha
             or not r.git_ok("merge-base", "--is-ancestor", sha, head)
-            or agent in required_reviews(_own_changes_since(r, main_ref, sha, touched, head))
+            or agent in required_reviews(own_changes_since(r, main_ref, sha, touched, head))
         ):
             stale.append(agent)
     return stale
@@ -1258,7 +1441,7 @@ def _wait_for_ci(
 ) -> str:
     """Poll until the head's CI is decided; returns the ``checks_state`` or ``timeout``.
 
-    A ``cancelled`` full run (a draft run created after the ``ci:full`` run cancelled it,
+    A ``cancelled`` run (a draft run created after the ``ci:run`` run cancelled it,
     #1201) is re-triggered once by removing and re-adding the label; the old cancelled run
     stays in the rollup for ``retrigger_grace_s`` while the new one starts. Only a
     completed, successful ``checks`` on this exact head ever returns ``success``.
@@ -1270,9 +1453,9 @@ def _wait_for_ci(
         state = checks_state(r.head_checks(number), sha)
         if state == "cancelled":
             if retriggered_at is None:
-                say(f"the full CI run on {sha[:7]} was cancelled; re-triggering {FULL_CI_LABEL}")
-                r.remove_label(number, FULL_CI_LABEL)
-                r.add_label(number, FULL_CI_LABEL)
+                say(f"the CI run on {sha[:7]} was cancelled; re-triggering {RUN_CI_LABEL}")
+                r.remove_label(number, RUN_CI_LABEL)
+                r.add_label(number, RUN_CI_LABEL)
                 retriggered_at = time.monotonic()
                 state = "pending"
             elif time.monotonic() - retriggered_at < retrigger_grace_s:
@@ -1404,7 +1587,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tests-needed",
         action="store_true",
-        help="read changed paths from stdin, print yes if pytest must run, else no (for CI)",
+        help="read changed paths from stdin, print yes if pytest must run, else no",
+    )
+    parser.add_argument(
+        "--ci-scope",
+        action="store_true",
+        help="read changed paths from stdin, print what CI's PR run tests: none, full, or "
+        "'files <shards>' followed by one pytest argument per line (#3795)",
     )
     parser.add_argument("--dry-run", action="store_true", help="stop before pushing")
     parser.add_argument(
@@ -1438,12 +1627,45 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _ci_scope_report(paths: Sequence[str]) -> str:
+    """``ci_scope`` for ``paths`` against the checkout in the working directory, as text."""
+    root = Path(
+        subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+    )
+
+    def tracked(prefix: str, test_only: bool) -> dict[str, str]:
+        listed = subprocess.run(
+            ["git", "-C", str(root), "ls-files", prefix],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        return {
+            p: (root / p).read_text(encoding="utf-8", errors="replace")
+            for p in listed
+            if p.endswith(".py")
+            and (not test_only or p.rpartition("/")[2].startswith("test_"))
+            and (root / p).is_file()
+        }
+
+    # A moved or removed file is "deleted" for the mapping: it no longer exists in the tree.
+    gone = [p for p in paths if not (root / p).is_file()]
+    kind, files = ci_scope(paths, tracked("tests", True), gone, tracked("src", False))
+    head = f"files {targeted_shards(files)}" if kind == "files" else kind
+    return "\n".join([head, *files])
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.tests_needed:
         paths = [line.strip() for line in sys.stdin if line.strip()]
         print("yes" if tests_needed(paths) else "no")
+        return 0
+    if args.ci_scope:
+        print(_ci_scope_report([line.strip() for line in sys.stdin if line.strip()]))
         return 0
     if args.pr is None:
         parser.error("the following arguments are required: pr")

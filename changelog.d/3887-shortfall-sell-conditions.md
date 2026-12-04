@@ -1,0 +1,3 @@
+- Picks journal shortfall and sell conditions (#3887): per-order implementation shortfall (overnight, execution, missed exposure, paper-labelled), per-session sell-condition checks, exit classes; records only.
+### Added
+- The nightly journal step records each pick-book order's implementation shortfall split into overnight delay, execution and missed exposure (paper fills labelled), whether each held name's written sell condition was met at each session's close (checkable forms only, the rest unchecked), and whether each exit was the stated condition or a mechanical one; the weekly note's Management section reports the medians and exit classes (#3887).
