@@ -43,6 +43,7 @@ NEW_YORK = ZoneInfo("America/New_York")  # a split goes ex on a New York date
 SENT = "sent.jsonl"
 RESULTS = "reconcile.jsonl"
 FILLS = "fills.jsonl"
+SIZES = "sent_sizes.jsonl"
 
 UNKNOWN_POSITION = "unknown_position"
 QUANTITY_MISMATCH = "quantity_mismatch"
@@ -112,23 +113,98 @@ def note_sent(directory: Path, book: str, request: OrderRequest, at: datetime) -
     )
 
 
-def sent_orders(directory: Path, book: str) -> list[Sent]:
-    """The book's logged orders in write order."""
+def sent_orders(directory: Path, book: str, now: datetime | None = None) -> list[Sent]:
+    """The book's logged orders in write order. A size the broker's record supplied later
+    (`note_sizes`) counts only when the book knew it by `now` (every size, when `now` is
+    None)."""
     out: dict[str, Sent] = {}
+    recorded = _recorded_sizes(directory, book, now)
     for r in _read(directory / SENT, book):  # write order: a void retires only earlier rows
         cid = str(r["client_order_id"])
         if r.get("void"):
             out.pop(cid, None)
         elif cid not in out:
+            quantity, notional = _size(r.get("quantity")), _size(r.get("notional"))
+            if quantity is None and notional is None:  # a row from before sizes were logged
+                quantity, notional = recorded.get(cid, (None, None))
             out[cid] = Sent(
                 cid,
                 str(r["symbol"]),
                 Side(str(r["side"])),
                 datetime.fromisoformat(str(r["at"])),
-                _size(r.get("quantity")),
-                _size(r.get("notional")),
+                quantity,
+                notional,
             )
     return list(out.values())
+
+
+def _recorded_sizes(
+    directory: Path, book: str, now: datetime | None = None
+) -> dict[str, tuple[float | None, float | None]]:
+    """The sizes `note_sizes` stored from the broker's order records, by client order id,
+    those known by `now` when given (the first row for an order wins; an unreadable file, a
+    damaged line or a bad size is skipped, never raised)."""
+    out: dict[str, tuple[float | None, float | None]] = {}
+    try:
+        lines = (directory / SIZES).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return out
+    for line in lines:
+        try:
+            r = json.loads(line)
+            known = datetime.fromisoformat(str(r["known_at"]))
+            cid = r["client_order_id"]
+            if r.get("book") != book or not isinstance(cid, str) or known.tzinfo is None:
+                continue
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            continue
+        if now is not None and known > now:
+            continue
+        quantity, notional = _size(r.get("quantity")), _size(r.get("notional"))
+        if (quantity is not None or notional is not None) and cid not in out:
+            out[cid] = (quantity, notional)
+    return out
+
+
+def note_sizes(
+    directory: Path,
+    book: str,
+    sent: Sequence[Sent],
+    orders: Mapping[str, Order | None],
+    at: datetime,
+) -> int:
+    """For each logged order whose `sent.jsonl` row has no size (sent before sizes were
+    logged), store the size the broker's own order record carries (the quantity or notional
+    that was submitted: a recorded fact, never an estimate), stamped `known_at = at`. An
+    order the broker does not know, or whose record has no usable size, stays unsized.
+    Append-only, under one lock held across the read and the write. Returns the rows added;
+    never raises (a file error leaves the order unsized)."""
+    try:
+        with _lock(directory, SIZES):
+            have = _recorded_sizes(directory, book)
+            added = 0
+            for s in sent:
+                o = orders.get(s.client_order_id)
+                if o is None or s.client_order_id in have or s.quantity or s.notional:
+                    continue
+                quantity, notional = _size(o.quantity), _size(o.notional)
+                if quantity is None and notional is None:
+                    continue
+                _append(
+                    directory / SIZES,
+                    {
+                        "book": book,
+                        "client_order_id": s.client_order_id,
+                        "quantity": quantity,
+                        "notional": notional,
+                        "source": "broker_order",
+                        "known_at": at.astimezone(UTC).isoformat(),
+                    },
+                )
+                added += 1
+            return added
+    except (OSError, ValueError):
+        return 0
 
 
 def _size(x: object) -> float | None:
@@ -285,6 +361,7 @@ def reconcile(
     since = min((s.at for s in sent), default=None)
     fills = broker.fills(since) if since is not None else []
     _, fills_problem = note_fills(directory, book, sent, fills, at)
+    note_sizes(directory, book, sent, orders, at)
     breaks = check(
         sent,
         orders,
@@ -357,8 +434,15 @@ def fills_file_problem(directory: Path, book: str) -> str:
 def _fills_lock(directory: Path) -> Iterator[None]:
     """An exclusive lock on the fills file's own lock file, held across the read of what is
     stored and the append (two overlapping runs never both store the same fill)."""
+    with _lock(directory, FILLS):
+        yield
+
+
+@contextmanager
+def _lock(directory: Path, name: str) -> Iterator[None]:
+    """An exclusive lock on `name`'s own lock file in `directory`."""
     directory.mkdir(parents=True, exist_ok=True)
-    with (directory / f"{FILLS}.lock").open("a") as fh:
+    with (directory / f"{name}.lock").open("a") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         try:
             yield
