@@ -1,0 +1,273 @@
+"""Each pick's stated hold and checkable sell condition, enforced (#3941), and `picks manage`.
+
+The NTSK case from the 12-04 sandbox: a fast-book pick stating `sell: close below 33.00, or at
+hold_days | hold_days: 3`, still on the list after its close fell below 33. Only FakeBroker
+orders, never a real one."""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime
+from pathlib import Path
+
+import duckdb
+import pytest
+from test_picks import NOW, _store_with_bars, listing
+from typer.testing import CliRunner
+
+from tradepartner import cli
+from tradepartner.adapters.broker import OrderRequest, PositionIntent, Side
+from tradepartner.adapters.fake_broker import FakeBroker
+from tradepartner.config import Settings
+from tradepartner.picks import journal, reconcile, record, stated_exit
+from tradepartner.picks.commands import stated_exits
+from tradepartner.picks.rules import Pick, PickList
+
+NTSK = "8-K results | sell: close below 33.00, or at hold_days | hold_days: 3 | event: Q3"
+JUNK = "8-K results | sell: close below 33.00 or on bad news | event: Q3"
+FRI = date(2026, 12, 4)
+
+
+def plist(day: date, *rows: tuple[str, float, str]) -> PickList:
+    at = datetime(day.year, day.month, day.day, 22, 0, tzinfo=UTC)
+    return PickList(day, tuple(Pick(t, w, r) for t, w, r in rows), "m", "p", known_at=at)
+
+
+# --- pure -------------------------------------------------------------------------------
+
+
+def test_a_close_below_the_stated_price_is_a_sell_condition() -> None:
+    lists = [plist(date(2026, 12, 3), ("NTSK", 0.05, NTSK)), plist(FRI, ("NTSK", 0.05, NTSK))]
+    due = stated_exit.due_exits(lists, FRI, {"NTSK": {FRI: 32.5}}, {})
+    assert due["NTSK"].code == stated_exit.SELL_CONDITION and due["NTSK"].on == FRI
+    assert stated_exit.due_exits(lists, FRI, {"NTSK": {FRI: 36.0}}, {}) == {}
+
+
+def test_the_stated_hold_counts_completed_sessions_after_entry() -> None:
+    # listed 12-02, entered 12-03: 12-04 (1), 12-07 (2), 12-08 (3) -> due at the 12-08 close
+    days = [date(2026, 12, 2), date(2026, 12, 3), FRI, date(2026, 12, 7), date(2026, 12, 8)]
+    lists = [plist(d, ("NTSK", 0.05, NTSK)) for d in days]
+    high = {"NTSK": dict.fromkeys(days, 40.0)}
+    assert stated_exit.due_exits(lists[:4], date(2026, 12, 7), high, {}) == {}
+    due = stated_exit.due_exits(lists, date(2026, 12, 8), high, {})
+    assert due["NTSK"].code == stated_exit.STATED_HOLD and due["NTSK"].on == date(2026, 12, 8)
+
+
+def test_a_hold_days_without_the_clause_is_still_the_stated_hold() -> None:
+    reason = "x | sell: close below 33 or on bad news | hold_days: 1"
+    lists = [plist(date(2026, 12, 2), ("A", 0.05, reason)), plist(FRI, ("A", 0.05, reason))]
+    due = stated_exit.due_exits(lists, FRI, {"A": {FRI: 40.0}}, {})
+    assert due["A"].code == stated_exit.STATED_HOLD
+
+
+def test_an_unparseable_condition_does_nothing() -> None:
+    lists = [plist(date(2026, 12, 3), ("A", 0.05, JUNK)), plist(FRI, ("A", 0.05, JUNK))]
+    assert stated_exit.due_exits(lists, FRI, {"A": {FRI: 1.0}}, {}) == {}
+
+
+def test_a_split_since_the_condition_was_written_leaves_the_price_clause_unchecked() -> None:
+    lists = [plist(date(2026, 12, 3), ("A", 0.05, NTSK)), plist(FRI, ("A", 0.05, NTSK))]
+    assert stated_exit.due_exits(lists, FRI, {"A": {FRI: 16.0}}, {"A": {FRI: 2.0}}) == {}
+
+
+def test_a_list_dated_that_day_does_not_set_that_days_terms() -> None:
+    # the condition is first written on the 12-04 list: it applies from 12-07, not to 12-04
+    lists = [plist(date(2026, 12, 3), ("A", 0.05, "x")), plist(FRI, ("A", 0.05, NTSK))]
+    assert stated_exit.due_exits(lists, FRI, {"A": {FRI: 1.0}}, {}) == {}
+
+
+def test_a_name_off_the_newest_list_or_on_the_other_side_starts_again() -> None:
+    old = plist(date(2026, 12, 2), ("A", 0.05, NTSK))
+    gap = plist(date(2026, 12, 3), ("B", 0.05, "x"))
+    assert stated_exit.entry_session([old, gap, plist(FRI, ("A", 0.05, NTSK))], "A") == (
+        date(2026, 12, 7),
+        False,
+    )
+    flip = [old, plist(date(2026, 12, 3), ("A", -0.05, NTSK))]
+    assert stated_exit.entry_session(flip, "A") == (FRI, True)
+
+
+def test_a_condition_once_met_keeps_the_name_out_while_the_list_names_it() -> None:
+    days = [date(2026, 12, 2), date(2026, 12, 3), FRI]
+    lists = [plist(d, ("A", 0.05, "x | sell: close below 33")) for d in days]
+    closes = {"A": {date(2026, 12, 3): 32.0, FRI: 40.0}}  # met 12-03, recovered 12-04
+    assert stated_exit.due_exits(lists, FRI, closes, {})["A"].on == date(2026, 12, 3)
+
+
+# --- store edge: closes as known by the run (no look-ahead) ------------------------------
+
+
+def _set_close(settings: Settings, day: date, close: float, known: datetime) -> None:
+    with duckdb.connect(settings.store.path) as conn:
+        conn.execute(
+            "INSERT INTO prices_daily (security_id, session, open, high, low, close, volume, "
+            "known_at, ingested_at, source, provenance) "
+            "VALUES ('AAA', ?, 50, 51, 30, ?, 1000000, ?, ?, 'x', 'bar')",
+            [day, close, known, known],
+        )
+
+
+def test_a_close_known_only_after_the_run_never_fires(settings: Settings) -> None:
+    _store_with_bars(settings, ["AAA"])
+    lists = [plist(date(2026, 12, 3), ("AAA", 0.05, NTSK)), plist(FRI, ("AAA", 0.05, NTSK))]
+    _set_close(settings, FRI, 32.5, datetime(2026, 12, 5, 12, 0, tzinfo=UTC))  # a later fix
+    with duckdb.connect(settings.store.path, read_only=True) as conn:
+        assert stated_exits(conn, lists, FRI, NOW) == {}
+        later = stated_exits(conn, lists, FRI, datetime(2026, 12, 5, 13, 0, tzinfo=UTC))
+    assert later["AAA"].code == stated_exit.SELL_CONDITION
+
+
+# --- commands, with FakeBroker ----------------------------------------------------------
+
+
+class Fast:
+    """The fast book on one FakeBroker and a tmp store."""
+
+    def __init__(self, settings: Settings, tmp_path: Path) -> None:
+        _store_with_bars(settings, ["AAA", "BBB"])
+        self.settings = settings
+        self.broker = FakeBroker(
+            clock=lambda: NOW,
+            price_of=lambda s: 50.0,
+            auto_fill=False,
+            assets=FakeBroker.active_assets("AAA", "BBB"),
+            paper=True,
+        )
+        self.dir = tmp_path / "data" / "picks" / "fast"
+        self.now = NOW
+        self.app = cli.make_app(
+            settings=lambda: settings, clock=lambda: self.now, broker=lambda s, c, b: self.broker
+        )
+        self.file = tmp_path / "list.txt"
+
+    def hold(self, sym: str, qty: float) -> None:
+        req = OrderRequest(f"seed-{sym}", sym, Side.BUY, quantity=qty,
+                           position_intent=PositionIntent.BUY_TO_OPEN)  # fmt: skip
+        self.broker.submit(req)
+        self.broker.simulate_fill(req.client_order_id)
+        reconcile.note_sent(self.dir, "fast", req, NOW)
+        record.note_opened(self.dir, "main", sym, NOW)
+
+    def stored(self, listing_: PickList) -> None:
+        assert listing_.known_at is not None
+        record.store_list(self.dir, listing_, listing_.known_at, 130, weekly=False)
+
+    def invoke(self, *args: str) -> tuple[int, str]:
+        r = CliRunner().invoke(self.app, ["picks", *args])
+        return r.exit_code, r.output
+
+    def run(self, *rows: str, send: bool = True) -> tuple[int, str]:
+        self.file.write_text(listing(*rows))
+        flags = ["--no-dry-run"] if send else []
+        return self.invoke("run", "--book", "fast", "--file", str(self.file), *flags)
+
+    def orders(self) -> dict[tuple[str, Side], float | None]:
+        return {
+            (o.symbol, o.side): o.quantity or o.notional
+            for o in self.broker.open_orders()
+            if not o.client_order_id.startswith("seed-")
+        }
+
+
+def test_ntsk_below_its_stated_close_is_sold_not_topped_up(
+    settings: Settings, tmp_path: Path
+) -> None:
+    f = Fast(settings, tmp_path)
+    f.hold("AAA", 10.0)
+    f.stored(plist(date(2026, 12, 3), ("AAA", 0.05, NTSK)))
+    _set_close(settings, FRI, 32.5, datetime(2026, 12, 4, 21, 45, tzinfo=UTC))
+    code, out = f.run(f'AAA,0.05,"{NTSK}"')
+    assert code == 0, out
+    assert "AAA: sell_condition" in out and "sent sell AAA" in out
+    assert f.orders() == {("AAA", Side.SELL): 10.0}
+    codes = [r["code"] for r in journal.rows(f.dir) if r.get("symbol") == "AAA"]
+    assert journal.SELL_CONDITION in codes
+
+
+def test_ntsk_past_its_stated_hold_is_sold(settings: Settings, tmp_path: Path) -> None:
+    f = Fast(settings, tmp_path)
+    f.hold("AAA", 10.0)
+    for d in (date(2026, 11, 30), date(2026, 12, 1), date(2026, 12, 2), date(2026, 12, 3)):
+        f.stored(plist(d, ("AAA", 0.05, NTSK)))  # entered 12-01; 3 sessions held by 12-04
+    code, out = f.run(f'AAA,0.05,"{NTSK}"')
+    assert code == 0 and "AAA: stated_hold" in out, out
+    assert f.orders() == {("AAA", Side.SELL): 10.0}
+    codes = [r["code"] for r in journal.rows(f.dir) if r.get("symbol") == "AAA"]
+    assert journal.STATED_HOLD in codes
+
+
+def test_an_unparseable_condition_keeps_todays_top_up(settings: Settings, tmp_path: Path) -> None:
+    f = Fast(settings, tmp_path)
+    f.hold("AAA", 10.0)
+    f.stored(plist(date(2026, 12, 3), ("AAA", 0.05, JUNK)))
+    _set_close(settings, FRI, 32.5, datetime(2026, 12, 4, 21, 45, tzinfo=UTC))
+    code, out = f.run(f'AAA,0.05,"{JUNK}"')
+    assert code == 0 and "sent buy AAA" in out, out
+    assert list(f.orders()) == [("AAA", Side.BUY)]
+
+
+@pytest.mark.parametrize("send", [False, True])
+def test_manage_with_no_list_sells_only_the_due_names(
+    settings: Settings, tmp_path: Path, send: bool
+) -> None:
+    f = Fast(settings, tmp_path)
+    f.hold("AAA", 10.0)
+    f.hold("BBB", 4.0)
+    f.stored(plist(date(2026, 12, 3), ("AAA", 0.05, NTSK), ("BBB", 0.05, NTSK)))
+    _set_close(settings, FRI, 32.5, datetime(2026, 12, 4, 21, 45, tzinfo=UTC))  # AAA only
+    code, out = f.invoke("manage", "--book", "fast", *(["--no-dry-run"] if send else []))
+    assert code == 0, out
+    assert "AAA: sell_condition" in out and "BBB" not in out
+    if send:
+        assert "sent sell AAA" in out and f.orders() == {("AAA", Side.SELL): 10.0}
+        again = f.invoke("manage", "--book", "fast", "--no-dry-run")
+        assert again[0] == 0 and f.orders() == {("AAA", Side.SELL): 10.0}  # same id, no new
+    else:
+        assert "would sell AAA" in out and f.orders() == {}
+        assert not (f.dir / journal.JOURNAL).exists() or all(
+            r.get("code") != journal.SELL_CONDITION for r in journal.rows(f.dir)
+        )
+
+
+def test_manage_with_nothing_due_sends_nothing(settings: Settings, tmp_path: Path) -> None:
+    f = Fast(settings, tmp_path)
+    f.hold("AAA", 10.0)
+    f.stored(plist(date(2026, 12, 3), ("AAA", 0.05, NTSK)))
+    code, out = f.invoke("manage", "--book", "fast", "--no-dry-run")
+    assert code == 0 and "nothing due" in out and f.orders() == {}, out
+
+
+def test_manage_closes_a_name_past_the_profile_limit(settings: Settings, tmp_path: Path) -> None:
+    f = Fast(settings, tmp_path)
+    f.hold("AAA", 10.0)
+    for d in (date(2026, 11, 27), date(2026, 11, 30), date(2026, 12, 1), date(2026, 12, 2)):
+        f.stored(plist(d, ("AAA", 0.05, "no terms")))  # entered 11-30; 5 sessions by 12-07
+    code, out = f.invoke("manage", "--book", "fast", "--no-dry-run")
+    assert code == 0 and "held 5 sessions" in out and f.orders() == {("AAA", Side.SELL): 10.0}
+
+
+def test_manage_refuses_after_the_open(settings: Settings, tmp_path: Path) -> None:
+    f = Fast(settings, tmp_path)
+    f.now = datetime(2026, 12, 7, 15, 0, tzinfo=UTC)  # 10:00 New York, Monday
+    code, out = f.invoke("manage", "--book", "fast")
+    assert code == 1 and "has opened" in out
+
+
+def test_manage_honours_the_kill_switch(settings: Settings, tmp_path: Path) -> None:
+    f = Fast(settings, tmp_path)
+    f.hold("AAA", 10.0)
+    f.stored(plist(date(2026, 12, 3), ("AAA", 0.05, NTSK)))
+    _set_close(settings, FRI, 32.5, datetime(2026, 12, 4, 21, 45, tzinfo=UTC))
+    assert f.invoke("stop", "--book", "fast", "--reason", "away")[0] == 0
+    code, out = f.invoke("manage", "--book", "fast", "--no-dry-run")
+    assert code == 1 and "ENGAGED (manual)" in out and f.orders() == {}
+
+
+def test_the_ledger_horizon_is_the_picks_stated_hold(settings: Settings, tmp_path: Path) -> None:
+    from tradepartner.picks import ledger as lg
+
+    f = Fast(settings, tmp_path)
+    code, out = f.run(f'AAA,0.05,"{NTSK}"', 'BBB,0.05,"no terms"')
+    assert code == 0, out
+    rows = {p.ticker: p for p in lg.predictions(f.dir)}
+    assert rows["AAA"].horizon == 3 and rows["BBB"].horizon == 1  # BBB: the profile default
+    assert rows["AAA"].sell_condition == "close below 33.00, or at hold_days"

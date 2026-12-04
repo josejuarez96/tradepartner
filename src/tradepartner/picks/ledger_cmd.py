@@ -17,7 +17,7 @@ import duckdb
 from tradepartner.calendar import is_session, next_session, session_close, session_open
 from tradepartner.config import Settings
 from tradepartner.execution.lock import LockHeld, run_lock
-from tradepartner.picks import journal, journal_risk
+from tradepartner.picks import journal, journal_exec, journal_risk
 from tradepartner.picks import ledger as lg
 from tradepartner.picks.commands import (
     eligible_rows,
@@ -97,6 +97,10 @@ def build_rows(
         ticker: str, source: str, direction: str, weight: float, row: object, reason: str
     ) -> None:
         horizon = getattr(row, "horizon", None)
+        if horizon is None:
+            # the pick's own stated hold (B13, #3941), within what the ledger can score
+            stated = journal_exec.hold_days(reason)
+            horizon = stated if stated is not None and stated <= lcfg.max_horizon_sessions else None
         horizon = picks.horizon if horizon is None else horizon
         comparison = getattr(row, "comparison", None) or picks.comparison
         if orders is not None:
@@ -134,7 +138,7 @@ def build_rows(
                 comparison=comparison,
                 probability=getattr(row, "probability", None),
                 reason=reason,
-                sell_condition=getattr(row, "sell_condition", ""),
+                sell_condition=getattr(row, "sell_condition", "") or journal_exec.sell_text(reason),
                 model=picks.model,
                 prompt_version=picks.prompt_version,
                 traded=traded,

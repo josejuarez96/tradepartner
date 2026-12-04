@@ -41,6 +41,8 @@ REFUSED_LIST = "refused_list"  # the list or the plan was refused
 REFUSED_LOCK = "refused_lock"  # another run held the book's lock
 SKEPTIC_CUT = "skeptic_cut"
 AGED_OUT = "aged_out"  # closed at the hold limit whatever the list says
+STATED_HOLD = "stated_hold"  # closed at the pick's own stated hold_days (#3941)
+SELL_CONDITION = "sell_condition"  # closed when its checkable sell condition was met (#3941)
 SIDE_FLIP = "side_flip"  # held on one side, the list now names it on the other: closed in full
 DROPPED_FROM_LIST = "dropped_from_list"  # held, no longer on the list: closed in full
 REBALANCE_TRIM = "rebalance_trim"  # held and still on the list: cut back to weight
@@ -172,11 +174,13 @@ def _note_plan(
     cuts: Iterable[str],
     closes: Iterable[tuple[str, str]],
     aged: Iterable[str],
+    stated: Mapping[str, str] | None = None,
 ) -> int:
     """The interventions of one stored run: each skeptic cut, and each close the plan
     makes (`closes`: symbol and the note `plan_orders` gave it), as aged out, dropped from
-    the list or trimmed. Keyed per list and name, so a rerun adds nothing. Returns how many
-    rows were appended. Never raises."""
+    the list or trimmed. A name in `stated` (symbol to `stated_hold` or `sell_condition`)
+    is closed on the pick's own terms and carries that code. Keyed per list and name, so a
+    rerun adds nothing. Returns how many rows were appended. Never raises."""
     n = 0
     on_list = {t for t, w in picks if w != 0}
     weight = dict(picks)
@@ -185,7 +189,9 @@ def _note_plan(
                   list_date=list_date.isoformat())  # fmt: skip
     aged_set = set(aged)
     for sym, how in sorted(set(closes)):
-        if sym in aged_set:
+        if sym in (stated or {}):
+            code = (stated or {})[sym]
+        elif sym in aged_set:
             code = AGED_OUT
         elif sym not in on_list:
             code = DROPPED_FROM_LIST
