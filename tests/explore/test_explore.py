@@ -1428,3 +1428,24 @@ def test_deprecated_explore_keys_in_an_env_file_warn_and_are_ignored(
         s = Settings(_env_file=env)
     assert s.explore.promote_min_abs_t == 2.0
     assert "pass_min_abs_t" in caplog.text and "max_looks_per_question" in caplog.text
+
+
+def test_an_exit_only_the_other_policy_cannot_value_keeps_its_last_close_there(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    """Configured `severe_v1`, other `failure_v1`: on NYSE the other policy does not shock
+    an `unknown` exit. That caveat is never a refusal (the configured policy already
+    valued the look), and its comparison is printed (#3856)."""
+    from tradepartner.explore.log import format_result
+
+    _delist_c(store, "unknown")
+    s = Settings(_env_file=None, explore={"delisting_failure_return": "severe_v1"})
+    res = run_question(store, s, parse_question(_q(BELOW, ALL_OTHER)), NOW)
+    r = res.rows[0]
+    assert r.other_policy == "failure_v1"
+    assert r.mean_event == pytest.approx((1.5 - 0.55 * 3) / 8)
+    assert r.mean_event_other == pytest.approx(1.5 / 8)
+    assert r.mean_comparison_other is not None and r.mean_comparison is not None
+    assert r.mean_comparison_other != r.mean_comparison
+    assert not any("could not value" in n for n in res.other_policy_notes)
+    assert "comparison under failure_v1: mean" in format_result(res, prior_runs=0, cost_bp=None)

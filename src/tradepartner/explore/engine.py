@@ -398,7 +398,11 @@ class _ExitValues:
         reads: _StopReads,
         settings: Settings,
         policy: DelistingFailureReturn | None = None,
+        *,
+        last_close_unshocked: bool = False,
     ) -> None:
+        # #3856: the other-policy caveat keeps the last close where its policy refuses
+        self.last_close_unshocked = last_close_unshocked
         self.reads = reads
         self.policy: DelistingFailureReturn = (
             policy if policy is not None else settings.explore.delisting_failure_return
@@ -449,6 +453,9 @@ class _ExitValues:
                 self.counts,
             )
         except ValueError as err:
+            if self.last_close_unshocked:
+                self._memo[sid] = 1.0
+                return 1.0
             raise QuestionError(str(err)) from err
         out = delisting_exit_factor(valuation, float(self._rclose[sid]))
         self._memo[sid] = out
@@ -929,6 +936,11 @@ def run_question(
             other_values = _ExitValues(stop_reads, settings, other)
             other_rows = _rows_for(other_values)
         except QuestionError as err:
+            # #3856: the other policy is a caveat, never a refusal. An exit it cannot
+            # value keeps its last close there, so a comparison-only change is still seen;
+            # the configured policy above keeps main's refusal unchanged.
+            other_values = _ExitValues(stop_reads, settings, other, last_close_unshocked=True)
+            other_rows = _rows_for(other_values)
             other_notes = [
                 f"the other delisting policy ({other}) could not value every exit, so its "
                 f"result is not reported: {err}"
