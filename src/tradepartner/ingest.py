@@ -5523,6 +5523,9 @@ def _build_filings(
         chain_build = build_chains(filings, settings, master, types, ingested_at=ingested_at)
         master = replace(master, chains=chain_build.chains, chain_refusals=chain_build.refusals)
     ciks = _issuer_ciks(master)
+    preload = getattr(_unwrap(filings), "preload_first_known", None)
+    if preload is not None:  # one scan of the stored index, not one per CIK
+        preload(ciks)
     records = [record for cik in ciks for record in filings.facts(cik, list(FACT_NAMES))]
     if fetch and settings.edgar.statement_facts_enabled:
         for cik in ciks:
