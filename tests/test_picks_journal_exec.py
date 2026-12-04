@@ -376,11 +376,34 @@ def test_a_damaged_sizes_file_is_skipped_never_raised(tmp_path: Path) -> None:
         (tmp_path / reconcile.SENT).read_text().replace('"quantity": 10.0', '"quantity": null')
     )
     (tmp_path / reconcile.SIZES).write_text(
-        'not json\n{"book": "slow", "client_order_id": "order-a", "quantity": "NaN"}\n'
+        'not json\n{"book": "slow", "client_order_id": "order-a", "quantity": "NaN", '
+        '"known_at": "2026-12-08T15:00:00+00:00"}\n'
+        '{"book": "slow", "client_order_id": null, "notional": 9.0, '
+        '"known_at": "2026-12-08T15:00:00+00:00"}\n'
         '{"book": "slow", "client_order_id": "order-a", "notional": 250.0}\n'
+        '{"book": "slow", "client_order_id": "order-a", "notional": 250.0, '
+        '"known_at": "2026-12-08T15:00:00+00:00"}\n'
     )
     (got,) = reconcile.sent_orders(tmp_path, BOOK)
     assert (got.quantity, got.notional) == (None, 250.0)
+    (tmp_path / reconcile.SIZES).write_bytes(b"\xff\xfe not utf-8\n")
+    (got,) = reconcile.sent_orders(tmp_path, BOOK)  # an unreadable file: unsized, no raise
+    assert (got.quantity, got.notional) == (None, None)
+    reconcile.note_sizes(tmp_path, BOOK, [got], {"order-a": _broker_order(10)}, SENT_AT)  # no raise
+
+
+def test_a_size_known_after_the_journal_time_is_not_used(settings: Settings) -> None:
+    d = _book(settings)
+    _drop_sent_size(d)
+    (old,) = reconcile.sent_orders(d, BOOK)
+    reconcile.note_sizes(
+        d, BOOK, [old], {"order-a": _broker_order(10)}, datetime(2026, 12, 12, 15, tzinfo=UTC)
+    )
+    at = datetime(2026, 12, 9, 22, tzinfo=UTC)  # a rerun as of before the size was stored
+    assert reconcile.sent_orders(d, BOOK, at)[0].quantity is None
+    assert reconcile.sent_orders(d, BOOK)[0].quantity == 10
+    line = journal_cmd.snapshot_step(settings, lambda: at, BOOK)
+    assert "waiting 1" in line and _rows(d, journal_exec.SHORTFALL) == []
 
 
 def test_a_broken_store_is_a_line_never_a_stopped_nightly(settings: Settings) -> None:

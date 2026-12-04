@@ -430,7 +430,7 @@ def write_execution_rows(
         lists=tuple(x for x in record.stored_lists(directory) if x.known_at and x.known_at <= at),
         rows=tuple(rows),
         keys=frozenset(str(r["key"]) for r in rows if "key" in r),
-        sent=tuple(reconcile.sent_orders(directory, book)),
+        sent=tuple(reconcile.sent_orders(directory, book, at)),
         fills=reconcile.recorded_fills(directory, book, at),
     )
     snaps = sorted(

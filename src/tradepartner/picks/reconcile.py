@@ -113,10 +113,12 @@ def note_sent(directory: Path, book: str, request: OrderRequest, at: datetime) -
     )
 
 
-def sent_orders(directory: Path, book: str) -> list[Sent]:
-    """The book's logged orders in write order."""
+def sent_orders(directory: Path, book: str, now: datetime | None = None) -> list[Sent]:
+    """The book's logged orders in write order. A size the broker's record supplied later
+    (`note_sizes`) counts only when the book knew it by `now` (every size, when `now` is
+    None)."""
     out: dict[str, Sent] = {}
-    recorded = _recorded_sizes(directory, book)
+    recorded = _recorded_sizes(directory, book, now)
     for r in _read(directory / SENT, book):  # write order: a void retires only earlier rows
         cid = str(r["client_order_id"])
         if r.get("void"):
@@ -136,23 +138,31 @@ def sent_orders(directory: Path, book: str) -> list[Sent]:
     return list(out.values())
 
 
-def _recorded_sizes(directory: Path, book: str) -> dict[str, tuple[float | None, float | None]]:
-    """The sizes `note_sizes` stored from the broker's order records, by client order id (the
-    first row for an order wins; a damaged line or size is skipped, never raised)."""
-    path = directory / SIZES
+def _recorded_sizes(
+    directory: Path, book: str, now: datetime | None = None
+) -> dict[str, tuple[float | None, float | None]]:
+    """The sizes `note_sizes` stored from the broker's order records, by client order id,
+    those known by `now` when given (the first row for an order wins; an unreadable file, a
+    damaged line or a bad size is skipped, never raised)."""
     out: dict[str, tuple[float | None, float | None]] = {}
-    if not path.exists():
+    try:
+        lines = (directory / SIZES).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
         return out
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in lines:
         try:
             r = json.loads(line)
-        except ValueError:
+            known = datetime.fromisoformat(str(r["known_at"]))
+            cid = r["client_order_id"]
+            if r.get("book") != book or not isinstance(cid, str):
+                continue
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
             continue
-        if not isinstance(r, dict) or r.get("book") != book or "client_order_id" not in r:
+        if now is not None and known > now:
             continue
         quantity, notional = _size(r.get("quantity")), _size(r.get("notional"))
-        if (quantity is not None or notional is not None) and str(r["client_order_id"]) not in out:
-            out[str(r["client_order_id"])] = (quantity, notional)
+        if (quantity is not None or notional is not None) and cid not in out:
+            out[cid] = (quantity, notional)
     return out
 
 
@@ -193,7 +203,7 @@ def note_sizes(
                 )
                 added += 1
             return added
-    except OSError:
+    except (OSError, ValueError):
         return 0
 
 
