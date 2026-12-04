@@ -2607,10 +2607,14 @@ def _raw_bound(variant: _Variant, marking_bound: date) -> date:
 
 
 def _decision_bound(variant: _Variant, plan: Plan, marked: Sequence[str]) -> date:
-    """Keep the last eligible mark for each held name at a decision session."""
+    """Keep the plan's read session and the last eligible mark for each held name."""
     names = set(marked)
+    settings = variant.settings
+    read = _read_session(
+        plan.session, settings.strategy.signal_delay_sessions, settings.schedule.rebalance_cadence
+    )
     return min(
-        [plan.session]
+        [plan.session, read]
         + [day for book in variant.books for sid, day in book.marked_at.items() if sid in names]
     )
 
