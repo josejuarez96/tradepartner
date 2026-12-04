@@ -62,7 +62,9 @@ def hold_days(reason: str) -> int | None:
         head, sep, rest = part.partition(":")
         if sep and head.strip().lower() == "hold_days":
             value = rest.strip()
-            return int(value) if value.isdecimal() and int(value) > 0 else None
+            if value.isdecimal() and len(value) <= 4 and int(value) > 0:
+                return int(value)
+            return None
     return None
 
 
@@ -71,21 +73,27 @@ def parse_condition(text: str, hold: int | None = None) -> Condition:
     `close below X`, `close above X` (a raw daily close; `$` allowed) and `after N sessions`
     (N completed sessions after the entry session). Anything else, including `and`, a
     repeated clause of the same kind or a non-positive number, leaves the condition
-    unchecked: it is recorded as text and never guessed at. A fast book's `hold_days` is
-    not a condition of its own, but the pick's own `hold_days: N` (`hold`) is a written time
-    exit: an `or at hold_days` clause reads as `after N sessions`. Without a valid `hold`
-    the clause cannot be read, so the condition stays unchecked."""
+    unchecked: it is recorded as text and never guessed at. A fast book's `hold_days` is not a
+    clause of its own, but the pick's own `hold_days: N` (`hold`) is a written time exit: an
+    `or at hold_days` clause is met at the close of the pick's last held session (N-1 sessions
+    after entry). Without a valid `hold` the clause cannot be read and the condition stays
+    unchecked."""
     text = text.strip().rstrip(".").strip()
     if not text:
         return Condition("")
     below = above = None
     sessions = None
     clauses = [c.strip() for c in re.split(r"\s*,?\s+or\s+", text, flags=re.IGNORECASE)]
-    if any(_HOLD_DAYS.fullmatch(c) for c in clauses):
-        if hold is None or hold <= 0:
-            return Condition(text)
-        clauses = [f"after {hold} sessions" if _HOLD_DAYS.fullmatch(c) else c for c in clauses]
+    if any(_HOLD_DAYS.fullmatch(c) for c in clauses) and (hold is None or hold <= 0):
+        return Condition(text)
     for clause in clauses:
+        if _HOLD_DAYS.fullmatch(clause):
+            # the book closes at the open after its Nth held session (`rules.aged_out` counts
+            # the entry session), so the decision is the close with N-1 sessions after entry
+            if sessions is not None or hold is None:
+                return Condition(text)
+            sessions = hold - 1
+            continue
         price = _PRICE.fullmatch(clause)
         after = _AFTER.fullmatch(clause)
         if price:

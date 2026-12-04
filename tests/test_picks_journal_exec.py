@@ -124,12 +124,15 @@ def test_real_desk_sell_condition_is_checked() -> None:
     assert text == "close below 33.00, or at hold_days"
     assert journal_exec.hold_days(_NTSK_REASON) == 3
     c = journal_exec.parse_condition(text, journal_exec.hold_days(_NTSK_REASON))
-    assert (c.checked, c.below, c.above, c.sessions) == (True, 33.0, None, 3)
+    assert (c.checked, c.below, c.above, c.sessions) == (True, 33.0, None, 2)
     entry = date(2026, 12, 3)
     assert journal_exec.condition_state(c, entry, date(2026, 12, 4), 32.5) == "met"
     assert journal_exec.condition_state(c, entry, date(2026, 12, 4), 36.0) == "not_met"
-    # the written time exit: three sessions after entry it is met even above 33
-    assert journal_exec.condition_state(c, entry, date(2026, 12, 8), 36.0) == "met"
+    # hold_days 3 holds sessions 12-03, 12-04, 12-07 and the book sells at the 12-08 open
+    # (rules.aged_out), decided at the 12-07 close: the time exit is met there, not a day later
+    assert journal_exec.condition_state(c, entry, date(2026, 12, 7), 36.0) == "met"
+    one = journal_exec.parse_condition("close below 33, or at hold_days", 1)
+    assert journal_exec.condition_state(one, entry, entry, 36.0) == "met"  # sold next open
 
 
 @pytest.mark.parametrize(
@@ -491,3 +494,29 @@ def test_a_dividend_in_the_window_is_flagged_and_left_out_of_the_medians(
     view = note_cmd.read_management(journal.rows(d), BOOK, datetime(2026, 12, 9, 22, tzinfo=UTC),
                                     note.NoteConfig())  # fmt: skip
     assert (view.shortfalls, view.unmeasured) == (0, 1)
+
+
+@pytest.mark.parametrize("hold", [1, 2, 3, 5])
+def test_time_exit_is_met_on_the_close_the_book_decides_to_sell(hold: int) -> None:
+    """Agrees with `rules.aged_out`: it drops a name for the session after the close where
+    this condition first reads met."""
+    from tradepartner.calendar import next_session
+    from tradepartner.picks.rules import Pick, PickList, aged_out
+
+    listed = date(2026, 12, 2)
+    entry = next_session(listed)
+    cond = journal_exec.parse_condition("close below 1, or at hold_days", hold)
+    lists = [PickList(listed, (Pick("AAA", 0.05, "r"),))]
+    day, first_met = entry, None
+    for _ in range(8):
+        if first_met is None and journal_exec.condition_state(cond, entry, day, 50.0) == "met":
+            first_met = day
+        day = next_session(day)
+    assert first_met is not None
+    nxt = next_session(first_met)
+    assert aged_out(lists[:1], PickList(first_met, (Pick("AAA", 0.05, "r"),)), nxt, hold) == {"AAA"}
+    prev = max(d for d in [entry, first_met] if d < first_met) if first_met > entry else None
+    if prev is not None:
+        assert (
+            aged_out(lists[:1], PickList(prev, (Pick("AAA", 0.05, "r"),)), first_met, hold) == set()
+        )
