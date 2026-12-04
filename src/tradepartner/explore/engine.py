@@ -50,6 +50,7 @@ from tradepartner.explore.spec import Condition, Question, QuestionError
 from tradepartner.store import registry
 from tradepartner.store.asof import (
     _adjustment_events_as_of,
+    _has_table,
     adjusted_prices_as_of,
     packaged_dividend_reviews,
     prices_as_of,
@@ -99,6 +100,8 @@ class Row:
     comparison_delisted: int = 0
     # clustered SE of the same-date difference (`same_date_t` = `same_date_diff` / this)
     same_date_se: float | None = None
+    # clusters G behind `same_date_se`: intervals and promotion read t(G - 1) (#3891)
+    same_date_clusters: int = 0
 
 
 @dataclass(frozen=True)
@@ -524,13 +527,22 @@ class _EventPrices:
     """Evaluate event-vintage prices one security at a time."""
 
     def __init__(self, p: pl.DataFrame, raw: pl.DataFrame, actions: pl.DataFrame) -> None:
+        volume = (
+            pl.col("volume").cast(pl.Float64)
+            if "volume" in raw.columns
+            else pl.lit(None, dtype=pl.Float64).alias("volume")
+        )
         base = (
             p.select("rid", "security_id", "session", "cl")
-            .join(raw.select("security_id", "session", "close"), on=["security_id", "session"])
+            .join(
+                raw.select("security_id", "session", "close", volume),
+                on=["security_id", "session"],
+            )
             .sort("rid")
         )
         self.length = base.height
         self.spans: dict[str, tuple[int, list[date], list[datetime], np.ndarray[Any, Any]]] = {}
+        self.volumes: dict[str, np.ndarray[Any, Any]] = {}
         for key, part in base.partition_by(
             "security_id", as_dict=True, maintain_order=True
         ).items():
@@ -541,6 +553,7 @@ class _EventPrices:
                 frame["cl"].to_list(),
                 frame["close"].to_numpy(),
             )
+            self.volumes[key[0]] = frame["volume"].to_numpy().astype(float)
         revisions: dict[tuple[str, str, str | date], list[dict[str, Any]]] = defaultdict(list)
         for action in actions.iter_rows(named=True):
             key = (
@@ -568,9 +581,16 @@ class _EventPrices:
                         )
                     self.active[action["security_id"]].append((action, next_known))
 
-    def for_security(self, sid: str, n: int) -> np.ndarray[Any, Any]:
-        """Rows are lags 0..n; columns are event days of one security."""
+    def for_security(self, sid: str, n: int, *, volume: bool = False) -> np.ndarray[Any, Any]:
+        """Rows are lags 0..n; columns are event days of one security.
+
+        Each cell is the bar `lag` bars before the event, on the basis of the actions
+        known at the event's close with an ex-date after that bar and on or before the
+        event. Closes take every such factor; `volume=True` reads volume instead, which
+        only a split rescales (by the inverse of its price factor, #3869)."""
         _start, days, closes, raw = self.spans[sid]
+        if volume:
+            raw = self.volumes[sid]
         size = len(raw)
         window = np.full((n + 1, size), np.nan)
         for lag in range(n + 1):
@@ -578,6 +598,8 @@ class _EventPrices:
                 window[lag, lag:] = raw[: size - lag]
             delta = np.zeros(size + 1)
             for action, next_known in self.active.get(sid, []):
+                if volume and action["action_type"] != "split":
+                    continue
                 first = bisect_left(days, action["ex_date"])
                 lower = max(first, bisect_left(closes, action["known_at"]))
                 upper = min(first + lag, size)
@@ -587,7 +609,7 @@ class _EventPrices:
                     factor = float(action["factor"])
                     if not math.isfinite(factor) or factor <= 0:
                         raise ValueError("invalid historical corporate-action factor")
-                    log_factor = math.log(factor)
+                    log_factor = -math.log(factor) if volume else math.log(factor)
                     delta[lower] += log_factor
                     delta[upper] -= log_factor
             window[lag] *= np.exp(np.cumsum(delta[:-1]))
@@ -618,6 +640,23 @@ class _EventPrices:
             ]
         return pl.Series(result)
 
+    def rel_volume(self, n: int) -> pl.Series:
+        """Each panel row's volume over the mean of its `n` prior bars, all on the split
+        basis known at that row's close (#3869); null without `n` prior bars or volume,
+        or with a zero base."""
+        result: list[float | None] = [None] * self.length
+        for sid, (start, days, _closes, _raw) in self.spans.items():
+            if n >= len(days):
+                continue
+            w = self.for_security(sid, n, volume=True)
+            base = np.mean(w[1:], axis=0)
+            valid = np.isfinite(w).all(axis=0) & (base > 0)
+            ratio = np.divide(w[0], base, out=np.full(len(days), np.nan), where=valid)
+            result[start : start + len(days)] = [
+                float(r) if good else None for r, good in zip(ratio, valid, strict=True)
+            ]
+        return pl.Series(result, dtype=pl.Float64)
+
 
 def _price_windows(p: pl.DataFrame, raw: pl.DataFrame, actions: pl.DataFrame) -> _EventPrices:
     """Build an in-memory event-vintage price evaluator."""
@@ -631,15 +670,33 @@ def _late_bar_keys(
 
     Requiring a prior revision excludes an initial bulk load, even when its
     import stamped every historical row at the load time.
+
+    Keys are mapped through the chain known at `t`, as `prices_as_of` keys
+    them: a correction stored under a predecessor is the successor's bar
+    (#3872). A session both ids put rows on therefore counts once; whether
+    that pair is a correction is the count-only question left to #3886.
     """
     if not sessions:
         return set()
+    # no successor_chains table (a store below schema 31) is no chain, as the reads say
+    chained = _has_table(conn, "successor_chains")
+    chain = (
+        "SELECT COALESCE(c.successor_id, p.security_id), p.session, "
+        "arg_max(p.ingested_at, p.known_at), count(*) AS revisions "
+        "FROM prices_daily p LEFT JOIN successor_chains c "
+        "ON c.predecessor_id = p.security_id AND NOT c.retracted "
+        "AND c.known_at <= ? AND NOT EXISTS ("
+        "SELECT 1 FROM successor_chains n WHERE n.successor_id = c.successor_id "
+        "AND n.ingested_at > c.ingested_at) "
+        "WHERE p.known_at <= ? AND p.session <= ? "
+        "GROUP BY 1, 2"
+        if chained
+        else "SELECT security_id, session, arg_max(ingested_at, known_at), count(*) "
+        "FROM prices_daily WHERE known_at <= ? AND session <= ? GROUP BY security_id, session"
+    )
     rows = conn.execute(
-        "SELECT security_id, session, arg_max(ingested_at, known_at) AS stored, "
-        "count(*) AS revisions "
-        "FROM prices_daily WHERE known_at <= ? AND session <= ? "
-        "GROUP BY security_id, session HAVING count(*) > 1",
-        [t, sessions[-1]],
+        f"SELECT * FROM ({chain}) WHERE revisions > 1",
+        [t, t, sessions[-1]] if chained else [t, sessions[-1]],
     ).fetchall()
     index = {day: i for i, day in enumerate(sessions)}
     return {
@@ -687,7 +744,9 @@ def load(
     bar are taken; without it (a screen on one date) `common_ids` are the types known
     at `t`. `extra_needs` adds tables (`f4`, `facts`) beyond the conditions' own, and
     `revise_classes` reads the classification revisions even for a universe that is not
-    common-only (an event frame carries each event's industry as of its close)."""
+    common-only (an event frame carries each event's industry as of its close). A
+    `rel_volume` condition, or `rel_volume` in `extra_needs`, builds the event-vintage
+    windows too, so volume is read on each event's split basis (#3869)."""
     needs = q.needs() | set(extra_needs)
     if "f4" in needs and not settings.events.sec_forms_read_enabled:
         raise QuestionError(
@@ -702,6 +761,9 @@ def load(
         if c.name in {"price_vs_sma", "return", "new_extreme", "spy_vs_sma"}
     ]
     width = max((int(c.params["n"]) for c in price_conditions), default=0)
+    volume_needed = "rel_volume" in extra_needs or any(
+        c.name == "rel_volume" for c in (*q.event, *q.comparison)
+    )
     windows = (
         _price_windows(
             p,
@@ -710,7 +772,7 @@ def load(
                 conn, t, settings, dividend_reviews=packaged_dividend_reviews()
             ),
         )
-        if width
+        if width or volume_needed
         else None
     )
     late_bars = (
@@ -970,6 +1032,7 @@ def _row(
     clusters = 0
     sd_dates = 0
     sd_se_out: float | None = None
+    sd_clusters = 0
     era_diffs: tuple[float | None, ...] = ()
     if has_comparison and e.height and c.height:
         both = dh.select("y", "blk", pl.col("ev"))
@@ -986,7 +1049,7 @@ def _row(
         sd_dates = per.height
         if sd_dates:
             dd = (per["true"] - per["false"]).to_list()
-            sd, sd_se, _ = stats.cluster_mean(dd, per["blk"].to_list())
+            sd, sd_se, sd_clusters = stats.cluster_mean(dd, per["blk"].to_list())
             sd_se_out = sd_se
             sd_t = sd / sd_se if sd_se and not math.isnan(sd_se) else nan
             era_diffs = _era_diffs(per, eras or [])
@@ -1014,6 +1077,7 @@ def _row(
         max(h, BLOCK_MIN),
         era_diffs,
         same_date_se=sd_se_out,
+        same_date_clusters=sd_clusters,
     )
 
 

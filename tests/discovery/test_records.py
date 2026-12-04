@@ -36,6 +36,7 @@ def _row(kind: str = "null", look: str = "look-1") -> dict[str, object]:
         "same_date_effect": 0.001, "t": 1.0, "n_events": 10, "n_independent": 5,
         "era_signs": [1, 1, 1],
         "by_horizon": [{"horizon": 5, "independent": 150, "same_date_t": 2.5}],
+        "intervals": [{"horizon": 5, "clusters": 30}],
         "incremental_oos": None, "residual_hotspots": [],
         "data_gaps": [], "looks_in_question": 1, "looks_total": 1, "reason": "",
         "supersedes": None,
@@ -70,6 +71,39 @@ def test_a_look_gets_exactly_one_finding(tmp_path: Path) -> None:
     with pytest.raises(RecordError, match="already has a finding"):
         append_finding(p, _row("effect"))
     assert len(verified_rows(p)) == 1
+
+
+def test_findings_carry_data_use(tmp_path: Path) -> None:
+    p = tmp_path / "findings.jsonl"
+    assert append_finding(p, _row())["data_use"] == "own"
+    assert (
+        append_finding(p, {**_row(look="look-2"), "data_use": "research_only:sharadar"})["data_use"]
+        == "research_only:sharadar"
+    )
+    with pytest.raises(RecordError, match="data_use"):
+        append_finding(p, {**_row(look="look-3"), "data_use": "unknown"})
+
+
+def test_finding_inherits_plan_data_use() -> None:
+    plan = {
+        "name": "x",
+        "parameters": {"outcome": "forward_return"},
+        "question_id": "q",
+        "look_id": "look-1",
+        "fingerprint": "abc",
+        "data_use": "research_only:sharadar",
+    }
+    result = {
+        "headline": [],
+        "passed": False,
+        "pass_reasons": [],
+        "at": T.isoformat(),
+        "window": ["2019-01-01", "2023-12-31"],
+    }
+    assert (
+        finding_from_look(plan, result, [plan | {"kind": "plan"}])["data_use"]
+        == "research_only:sharadar"
+    )
 
 
 def test_bad_kind_or_target_is_refused(tmp_path: Path) -> None:
@@ -187,6 +221,7 @@ def test_record_campaign_keeps_aggregates_and_the_looklog_hash(tmp_path: Path) -
         n_events=300, n_independent=200, era_signs=[1, -1, 1], looks_in_question=5,
         looks_total=5,
     )  # fmt: skip
+    assert row["data_use"] == "research_only:unspecified"
     assert row["engine"] == "campaign" and row["look_ids"] == []
     assert row["campaign"] == {  # type: ignore[comparison-overlap]
         "folder": str(folder.resolve()),
@@ -211,13 +246,15 @@ def test_record_campaign_cli(tmp_path: Path) -> None:
             "--statement", "s", "--kind", "null", "--target", "business",
             "--window-start", "2019-01-01", "--window-end", "2023-12-31",
             "--n-events", "9", "--n-independent", "9", "--looks-in-question", "2",
-            "--looks-total", "2", "--era-sign", "1", "--era-sign", "-1"]  # fmt: skip
+            "--looks-total", "2", "--era-sign", "1", "--era-sign", "-1",
+            "--data-use", "research_only:sharadar"]  # fmt: skip
     r = CliRunner().invoke(app, args)
     assert r.exit_code == 0, r.output
     out = CliRunner().invoke(app, ["discovery", "findings"]).output
     assert "f-1" in out and "campaign" in out and "target=business" in out
     line = json.loads((tmp_path / "data" / "discovery" / "findings.jsonl").read_text())
     assert line["era_signs"] == [1, -1]
+    assert line["data_use"] == "research_only:sharadar"
 
 
 def test_a_campaign_finding_cannot_be_promoted(tmp_path: Path) -> None:
