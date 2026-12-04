@@ -113,11 +113,13 @@ class _ScaleProvider(FakeProvider):
         )
         return self._bars(t, ids, sessions_from or self._sessions[0])
 
-    def raw_prices(self, t: datetime, ids: list[str] | tuple[str, ...]) -> pl.DataFrame:
-        self._record("raw_prices", t, ids=ids)
+    def raw_prices(
+        self, t: datetime, ids: list[str] | tuple[str, ...], sessions_from: date | None = None
+    ) -> pl.DataFrame:
+        self._record("raw_prices", t, ids=ids, sessions_from=sessions_from)
         through = bisect_right(self._sessions, last_completed_session(t))
         n_sessions = len(self._sessions)
-        return (
+        frame = (
             pl.concat(
                 [
                     self._raw_by_id.slice(self._name_index[sid] * n_sessions, through)
@@ -127,6 +129,7 @@ class _ScaleProvider(FakeProvider):
             if ids
             else self._raw_by_id.slice(0, 0)
         )
+        return frame if sessions_from is None else frame.filter(pl.col("session") >= sessions_from)
 
     def marking_changed_ids(
         self, previous_t: datetime, t: datetime, ids: list[str] | tuple[str, ...]

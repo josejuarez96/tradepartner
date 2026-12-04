@@ -180,10 +180,12 @@ class DataProvider(Protocol):
         and only the frame is shorter (strategy-lab T99); `None` bounds nothing."""
         ...
 
-    def raw_prices(self, t: datetime, ids: Sequence[str]) -> pl.DataFrame:
-        """`prices_as_of(t, ids)`: unadjusted bars known at `t`, latest revision. Used only
-        for the raw fill price behind reported `shares` and the per-share commission
-        (req 2; costs are charged on shares actually traded), never for a ratio."""
+    def raw_prices(
+        self, t: datetime, ids: Sequence[str], sessions_from: date | None = None
+    ) -> pl.DataFrame:
+        """`prices_as_of(t, ids, sessions_from=...)`: unadjusted bars known at `t`,
+        latest revision. The optional lower session bound drops only older bars;
+        the point-in-time `known_at` cut is unchanged."""
         ...
 
     def listing_ends(self, t: datetime, ids: Sequence[str]) -> pl.DataFrame:

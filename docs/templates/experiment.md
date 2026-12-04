@@ -134,7 +134,7 @@ expected_effect = "<words: the prior, at or below the brief's haircuts for retur
 # floor = 60.0
 # t_metric = "net_bp"
 # t_floor = 1.0
-# t = "min" # or a declared cluster_by value
+# t = "min" # the only value: the study's one t (its se_method statistic)
 # cost_bps = 30.0
 # borrow_bps = 0.0
 

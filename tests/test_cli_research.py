@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 import shutil
 import signal
@@ -1154,6 +1155,67 @@ def test_study_refuses_a_thin_quarter_window_before_the_dataset_is_read(
     assert out.exit_code == 2, out.output
     assert "at least 8 entry quarters" in out.output
     assert _count("research_results") == 0  # refusals write nothing: the run stays open
+
+
+@pytest.mark.parametrize("entry_start", [None, "2018-03-01"], ids=["no-sub-window", "entry_start"])
+def test_quarter_cluster_t_study_runs_to_ok_through_the_cli(
+    study_ready: int,
+    config_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry_start: str | None,
+) -> None:
+    """#3707: a `quarter_cluster_t` study, its design round-tripped through `params_json`
+    (so `entry_start` is ISO text), runs to `ok` with the method in the artifact.
+
+    The fixture spans 2 entry quarters, so the minimum G of 8 is patched to 2 (the
+    refusal under 8 is tested above; the null calibration is in test_se_method.py).
+    """
+    from tradepartner.research.event_study import stats
+
+    monkeypatch.setattr(stats, "QUARTER_CLUSTER_MIN_QUARTERS", 2)
+    run = _first_int(_open_study(study_ready, config_file), "run")
+    _quarter_cluster_registration(entry_start)
+    out = _cli("experiment", "study", "--run", str(run))
+    assert out.exit_code == 0, out.output
+    assert f"run {run}: ok" in out.stdout
+    [(outcome, artifact)] = _rows(
+        "SELECT outcome, artifact_path FROM research_results WHERE run_id = ?", run
+    )
+    assert outcome == "ok"
+    body = json.loads(Path(artifact).read_text())
+    assert body["meta"]["se_method"] == "quarter_cluster_t"
+    readings = body["summary"]["kill"]["long"]["readings"]
+    assert readings
+    for reading in readings.values():
+        assert reading["quarters"] == 2  # both fixture quarters hold events from 2018-03-01
+        assert math.isfinite(reading["z_eq"]) and "t_raw" in reading
+
+
+def test_study_refuses_a_kill_line_t_that_is_not_min_before_the_dataset_is_read(
+    study_ready: int, config_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3704: an older stored design naming a clustering kind is refused (exit 2), the run
+    stays open and nothing is read."""
+    run = _first_int(_open_study(study_ready, config_file), "run")
+    with open_for_write(get_settings()) as conn:
+        [(params,)] = conn.execute(
+            "SELECT params_json FROM research_registrations WHERE slug = ?", [STUDY]
+        ).fetchall()
+        registration = json.loads(params)
+        registration["study"]["kill"][0]["t"] = "quarter"
+        conn.execute(
+            "UPDATE research_registrations SET params_json = ? WHERE slug = ?",
+            [json.dumps(registration), STUDY],
+        )
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("dataset read before the kill-line t check")
+
+    monkeypatch.setattr(cli, "load_dataset", forbidden)
+    out = _cli("experiment", "study", "--run", str(run))
+    assert out.exit_code == 2, out.output
+    assert 't must be "min"' in out.output
+    assert _count("research_results") == 0
 
 
 def test_study_refuses_a_run_with_a_result_row(study_ready: int, config_file: Path) -> None:
