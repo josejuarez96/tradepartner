@@ -66,6 +66,8 @@ class Scored:
     net: dict[date, float]
     no_open: dict[str, int] = field(default_factory=dict)
     min_cash: float = 0.0
+    cash_by_day: dict[date, float] = field(default_factory=dict)
+    shares_by_day: dict[date, dict[str, float]] = field(default_factory=dict)
 
 
 def simulate(
@@ -88,6 +90,8 @@ def simulate(
     net: dict[date, float] = {}
     no_open: dict[str, int] = {}
     min_cash = 0.0
+    cash_by_day: dict[date, float] = {}
+    shares_by_day: dict[date, dict[str, float]] = {}
     opens, closes = market.opens, market.closes
     started = False
     for day in days:
@@ -146,10 +150,14 @@ def simulate(
         if started:
             value = sum(q * last.get(t, 0.0) for t, q in shares.items())
             equity[day] = cash + value
+            cash_by_day[day] = cash
+            shares_by_day[day] = dict(shares)
             if equity[day] > 0:
                 gross[day] = sum(abs(q * last.get(t, 0.0)) for t, q in shares.items()) / equity[day]
                 net[day] = value / equity[day]
-    return Scored(equity, turnover, carried, gone, gross, net, no_open, min_cash)
+    return Scored(
+        equity, turnover, carried, gone, gross, net, no_open, min_cash, cash_by_day, shares_by_day
+    )
 
 
 def max_drawdown(values: Sequence[float]) -> float:
