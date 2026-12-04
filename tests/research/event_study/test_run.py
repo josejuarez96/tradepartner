@@ -748,3 +748,24 @@ def test_stage_b_on_synthetic_store(
     assert changed_event["mcap"] == early["mcap"]
     assert changed_event["beta"] == early["beta"]
     assert changed_event["r_2"] != early["r_2"]
+
+
+@pytest.mark.parametrize("kind", ["event_date", "month", "quarter"])
+def test_run_study_refuses_a_kill_line_t_that_is_not_min_before_any_read(
+    tmp_path: Path, kind: str
+) -> None:
+    """#3704: a stored design naming a clustering kind would read the one statistic under
+    another name; `run_study` refuses it before opening the store."""
+    from tradepartner.research.event_study.run import run_study
+
+    design = {
+        "kill": [{"name": "long", "t": kind}],
+        "configurations": 1,
+        "horizons": [1],
+        "groups": ["a", "b", "c"],
+    }
+    parsed = SimpleNamespace(
+        study=design, window_start=date(2018, 6, 1), window_end=date(2018, 6, 8), slug="x"
+    )
+    with pytest.raises(ValueError, match=r'kill line .* t must be "min"'):
+        run_study(handle(tmp_path), parsed, [])

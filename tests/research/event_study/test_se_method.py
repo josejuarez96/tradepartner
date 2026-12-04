@@ -316,3 +316,37 @@ def test_thin_window_reason_from_frozen_dates() -> None:
     assert sub is not None and "entry_start 2016-07-01" in sub
     # a sub-window starting before the window is judged from the window start
     assert thin_window_reason(date(2015, 4, 1), date(2017, 3, 31), [date(2010, 1, 1)]) is None
+
+
+def test_quarter_cluster_t_at_an_e1_subwindow_with_unequal_quarters_is_mildly_liberal() -> None:
+    """#3707 (the auditor's harness): 16 entry quarters of very unequal size (10 to 500 events).
+
+    iid spreads, true mean 0, 1,500 seeded replications. With few, unequal clusters the
+    cluster-robust t is liberal: measured .073 at the 1.645 line (nominal .05) and .174 at
+    1.0 (nominal .159), never NaN. The ceiling below is a seeded regression ceiling, not a
+    claim of calibration; an E1-sized sub-window reads its t line as a gate, not evidence.
+    """
+    sizes = [15, 300, 40, 500, 25, 120, 10, 260, 60, 420, 30, 200, 12, 350, 80, 150]
+    quarters = [i for i, n in enumerate(sizes) for _ in range(n)]
+    rng = np.random.default_rng(909)
+    z_eq = [
+        quarter_cluster_stats(
+            [float(v) for v in rng.normal(0.0, 0.12, len(quarters))],
+            quarters,
+            min_quarters=QUARTER_CLUSTER_MIN_QUARTERS,
+        )["z_eq"]
+        for _ in range(1500)
+    ]
+    assert not any(math.isnan(z) for z in z_eq)
+    rate_1645 = float(np.mean([z > 1.645 for z in z_eq]))
+    assert 0.033 <= rate_1645 <= 0.09
+    assert float(np.mean([z > 1.0 for z in z_eq])) <= 0.20
+
+
+def test_thin_window_reason_takes_a_datetime_entry_start() -> None:
+    """#3707 nit: a `datetime` is a `date` to isinstance and used to raise TypeError."""
+    from datetime import UTC, datetime
+
+    start = datetime(2020, 1, 2, 9, 30, tzinfo=UTC)
+    assert thin_window_reason(date(2015, 1, 2), date(2023, 12, 29), [start]) is None
+    assert thin_window_reason(date(2015, 1, 2), date(2020, 6, 30), [start]) is not None

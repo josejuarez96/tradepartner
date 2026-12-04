@@ -1828,6 +1828,9 @@ def _experiment_study(settings: Settings, run_id: int, *, real: Settings | None 
         raise _refusal(ValueError(f"run {run_id}: {record.slug} has no [study] table"), settings)
     try:
         n_configurations = _study_configurations(record.slug, design)
+        for line in design.get("kill", ()):  # #3704: the one t; refuse before the run is spent
+            if line.get("t", "min") != "min":
+                raise ValueError(f'{record.slug}: kill line {line.get("name")!r} t must be "min"')
         # Knowable from the frozen dates: refuse before `load_dataset` reads anything (#3679).
         if design.get("se_method") == "quarter_cluster_t":
             thin = thin_window_reason(
