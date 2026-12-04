@@ -1595,6 +1595,60 @@ def _insert_reason(path: Path, row: dict[str, Any]) -> None:
         )
 
 
+def _register_failure_policy(path: Path, policy: str = "failure_v1") -> None:
+    frozen = Settings(
+        _env_file=None,
+        strategy={"top_fraction": 0.5},
+        holdout={"start": HOLDOUT[0], "end": HOLDOUT[1]},
+        gap={"count_share_threshold": 0.05},
+        backtest={"delisting_failure_return": policy},
+    )
+    with open_for_write(_store(path)) as conn:
+        registry.register_hypothesis(
+            conn,
+            slug="h-failure-policy",
+            family="momentum",
+            title="failure policy",
+            doc_path="docs/hypotheses/h-failure-policy.md",
+            doc_sha256="0" * 64,
+            params=frozen_params_of(frozen, family="momentum"),
+            in_sample_start=IN_SAMPLE_START,
+            holdout_start=HOLDOUT[0],
+            holdout_end=HOLDOUT[1],
+            registered_by="test",
+            settings=frozen,
+        )
+
+
+def test_a_failure_return_policy_refuses_an_empty_reasons_table(store: Path) -> None:
+    _register_failure_policy(store)
+    with open_read_only(_store(store)) as conn:
+        before = conn.execute("SELECT count(*) FROM trials").fetchone()
+    with pytest.raises(ValueError, match=r"refused_delisting_reasons.*2019-05-31.*episodes.*EDGAR"):
+        run_hypothesis("h-failure-policy", None, None, Flags(), store_path=store)
+    with open_read_only(_store(store)) as conn:
+        assert conn.execute("SELECT count(*) FROM trials").fetchone() == before
+
+
+def test_a_failure_return_policy_refuses_reasons_known_only_after_cutoff(store: Path) -> None:
+    _register_failure_policy(store)
+    _insert_reason(store, _reason(datetime(2019, 6, 1, tzinfo=UTC)))
+    with pytest.raises(ValueError, match="refused_delisting_reasons"):
+        run_hypothesis("h-failure-policy", None, None, Flags(), store_path=store)
+
+
+def test_none_policy_runs_with_an_empty_reasons_table(store: Path) -> None:
+    outcome = run_hypothesis(SLUG, None, None, Flags(), store_path=store)
+    assert outcome.status == "ok"
+
+
+def test_failure_return_policy_runs_with_a_reason_known_at_cutoff(store: Path) -> None:
+    _register_failure_policy(store)
+    _insert_reason(store, _reason(read_time(date(2019, 1, 31))))
+    outcome = run_hypothesis("h-failure-policy", None, None, Flags(), store_path=store)
+    assert outcome.status == "ok"
+
+
 def _coverage(conn: duckdb.DuckDBPyConnection, trial_id: int) -> dict[date, dict[str, int]]:
     found: dict[date, dict[str, int]] = {}
     for session, name, value in conn.execute(
@@ -1755,6 +1809,10 @@ def test_a_severe_unknown_shock_and_its_coverage_are_both_counted(
             registered_by="test",
             settings=frozen,
         )
+    _insert_reason(
+        fixture_store_path,
+        _reason(read_time(date(2019, 1, 31)), security_id="SEC_CLEAN_MERGER"),
+    )
     outcome = run_hypothesis(
         "h-severe", None, None, Flags(), synthetic=True, store_path=fixture_store_path
     )

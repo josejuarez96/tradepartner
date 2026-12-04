@@ -501,6 +501,28 @@ def run_hypothesis(
             )
         sessions = gap_sessions(window, cadence)
         cutoff = read_time(sessions[-1], cadence) if sessions else None
+        if params.backtest.delisting_failure_return != "none" and cutoff is not None:
+            episodes = int(
+                conn.execute(
+                    "SELECT count(*) FROM delistings "
+                    "WHERE form IN ('25', '25-NSE') AND known_at <= ?",
+                    [cutoff],
+                ).fetchall()[0][0]
+            )
+            if episodes:
+                reason_rows = int(
+                    conn.execute(
+                        "SELECT count(*) FROM delisting_reasons WHERE known_at <= ?", [cutoff]
+                    ).fetchall()[0][0]
+                )
+                if reason_rows == 0:
+                    raise ValueError(
+                        f"{slug}: refused_delisting_reasons: at data cutoff {cutoff.isoformat()}, "
+                        f"{episodes} Form 25 episodes have 0 delisting_reasons rows; "
+                        "populate them via the EDGAR ingest switch "
+                        "(edgar.delisting_reasons_enabled) before running "
+                        f"backtest.delisting_failure_return={params.backtest.delisting_failure_return!r}"
+                    )
         refused = decision.outcome not in ("run", "needs_gap")
         holdout = decision.kind == "holdout" and not refused
         if holdout:
