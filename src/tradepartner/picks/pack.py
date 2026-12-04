@@ -19,12 +19,12 @@ WINDOWS: dict[str, int] = {"ret_1w": 7, "ret_1m": 30, "ret_3m": 91, "ret_12m": 3
 BASE_SLACK_DAYS = 5
 HIGH_DAYS = 365
 #: The statement facts the pack asks for; any the store lacks is reported, not invented.
-FACTS: tuple[str, ...] = ("revenue", "net_income", "total_assets", "total_equity", "gross_profit")
+FACTS: tuple[str, ...] = ("revenue", "net_income", "total_assets", "book_equity", "gross_profit")
 #: The bases each fact is printed on (#3914): flows as the latest discrete quarter, the
 #: latest trailing twelve months and the latest reported year; balance-sheet values as
 #: the latest instant. Each is its own column group `<fact>_<basis><suffix>`.
 FACT_BASES: dict[str, tuple[str, ...]] = {
-    n: ("instant",) if n in ("total_assets", "total_equity") else ("quarter", "ttm", "annual")
+    n: ("instant",) if n in ("total_assets", "book_equity") else ("quarter", "ttm", "annual")
     for n in FACTS
 }
 FACT_SUFFIXES: tuple[str, ...] = ("", "_period_end", "_period_days", "_known_at", "_reason")
