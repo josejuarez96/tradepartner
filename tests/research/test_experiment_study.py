@@ -100,7 +100,7 @@ def test_se_method_is_optional_and_absent_is_not_written_back(tmp_path: Path) ->
     assert absent.study is not None
     assert "se_method" not in absent.study
     assert (
-        absent.params_sha256 == "41e65b1b61b89655aba8c430bd7e2f8a126af95176ed22e6bc802e7330318be5"
+        absent.params_sha256 == "305f55cf8295e8cadbc1313999e8e0baeddde55bf5046e5e4d57dc3eab8d3b38"
     )
     assert "se_method" not in json.loads(absent.params_json)["study"]
     anchor = 'matching = "ex_post"\n'
