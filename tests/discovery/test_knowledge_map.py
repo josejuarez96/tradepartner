@@ -79,8 +79,9 @@ def test_backfill_is_append_only_and_idempotent(tmp_path: Path) -> None:
     first = _finding(path, "Historical statement.", [])
     before = records.verified_rows(path)[0]["hash"]
     mapping = {first: {"topics": ["market_relative"], "method": "subgroup search", "inputs": []}}
-    assert knowledge_map.backfill(path, mapping, NOW) == 1
-    assert knowledge_map.backfill(path, mapping, NOW) == 0
+    pins = {first: knowledge_map.statement_sha256("Historical statement.")}
+    assert knowledge_map.backfill(path, mapping, NOW, pins) == 1
+    assert knowledge_map.backfill(path, mapping, NOW, pins) == 0
     rows = records.verified_rows(path)
     assert rows[0]["hash"] == before
     assert knowledge_map.metadata(rows, first)["method"] == "subgroup search"
@@ -91,8 +92,12 @@ def test_backfill_recheck_links_are_idempotent(tmp_path: Path) -> None:
     old = _finding(path, "Original result.", [])
     new = _finding(path, "Rechecked result.", [])
     link = {old: {"by": new, "event": "rechecked_by", "reason": "recheck"}}
-    assert knowledge_map.backfill_rechecks(path, link, NOW) == 1
-    assert knowledge_map.backfill_rechecks(path, link, NOW) == 0
+    pins = {
+        old: knowledge_map.statement_sha256("Original result."),
+        new: knowledge_map.statement_sha256("Rechecked result."),
+    }
+    assert knowledge_map.backfill_rechecks(path, link, NOW, pins) == 1
+    assert knowledge_map.backfill_rechecks(path, link, NOW, pins) == 0
     rows = records.verified_rows(path)
     assert records.derive_status(rows, old) == "superseded"
     assert rows[-1]["event"] == "rechecked_by" and records.replacement_of(rows, old) == new
@@ -197,12 +202,19 @@ def test_seed_covers_f1_to_f30_and_every_entry_validates(tmp_path: Path) -> None
         "f-25": ("f-29", "rechecked_by"),
         "f-21": ("f-30", "rechecked_by"),
     }
+    assert set(seed["pins"]) == set(seed["findings"])
     path = tmp_path / "findings.jsonl"
     for i in range(30):
         _finding(path, f"Statement {i + 1}.", [])
     before = [r["hash"] for r in records.verified_rows(path)]
-    assert knowledge_map.backfill(path, seed["findings"], NOW) == 30
-    assert knowledge_map.backfill_rechecks(path, seed["replacements"], NOW) == 4
+    with pytest.raises(records.RecordError, match="not the one the seed was written for"):
+        knowledge_map.backfill(path, seed["findings"], NOW, seed["pins"])  # other statements
+    with pytest.raises(records.RecordError, match="not the one the seed was written for"):
+        knowledge_map.backfill_rechecks(path, seed["replacements"], NOW, seed["pins"])
+    assert len(records.verified_rows(path)) == 30  # nothing appended on a pin mismatch
+    pins = {f"f-{i}": knowledge_map.statement_sha256(f"Statement {i}.") for i in range(1, 31)}
+    assert knowledge_map.backfill(path, seed["findings"], NOW, pins) == 30
+    assert knowledge_map.backfill_rechecks(path, seed["replacements"], NOW, pins) == 4
     rows = records.verified_rows(path)
     assert [r["hash"] for r in rows[:30]] == before  # the historical rows are untouched
     gone = {f"f-{i}" for i in range(1, 31)} - {
@@ -228,4 +240,66 @@ def test_map_cli_backfill_flaw_and_status_commands(tmp_path: Path) -> None:
     )
     assert bad.exit_code == 2
     r = CliRunner().invoke(app, ["discovery", "map-backfill"])
-    assert r.exit_code == 0 and "appended 1 metadata row(s) and 0 supersession" in r.output
+    assert r.exit_code == 1 and "not the one the seed was written for" in r.output
+
+
+def test_a_link_resting_on_null_or_suspect_findings_is_not_shown_as_supported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "findings.jsonl"
+    null = records.append_finding(
+        path,
+        {"known_at": NOW.isoformat(), "question_id": "q", "look_ids": [], "kind": "null",
+         "target": "return", "engine": "campaign", "statement": "It failed."},
+    )["id"]  # fmt: skip
+    flawed = _finding(path, "Flawed lead.", ["sharadar.sep.close"])
+    lead = _finding(path, "Clean lead.", [])
+    records.append_data_flaw(path, "sharadar.sep.close", "split-adjusted", NOW)
+    links = [
+        {"from": "a", "to": "b", "findings": [null]},
+        {"from": "c", "to": "d", "findings": [flawed]},
+        {"from": "e", "to": "f", "findings": [null, lead]},
+    ]
+    seed = {**knowledge_map.seed(), "links": links}
+    monkeypatch.setattr(knowledge_map, "seed", lambda: seed)
+    out = knowledge_map.render(records.verified_rows(path))
+    assert f"- a → b [not supported: null] ({null} null)" in out
+    assert f"- c → d [suspect] ({flawed} suspect)" in out
+    assert f"- e → f [supported] ({null} null, {lead} lead)" in out
+
+
+def test_dropping_an_input_in_later_metadata_does_not_clear_a_flaw(tmp_path: Path) -> None:
+    path = tmp_path / "findings.jsonl"
+    f = _finding(path, "Used the flawed column.", [])
+    records.append_metadata(path, f, {"inputs": ["sharadar.sep.close"]}, NOW)
+    records.append_data_flaw(path, "sharadar.sep.close", "split-adjusted", NOW)
+    records.append_metadata(path, f, {"inputs": []}, NOW)
+    assert records.derive_status(records.verified_rows(path), f) == "suspect"
+
+
+def test_backfilled_market_state_must_be_known_by_the_finding_time(tmp_path: Path) -> None:
+    path = tmp_path / "findings.jsonl"
+    f = _finding(path, "Old.", [])
+    later = datetime(2026, 12, 5, tzinfo=UTC)
+    with pytest.raises(records.RecordError, match="known after the finding"):
+        records.append_metadata(
+            path, f, {"market_state": "rising", "market_state_known_at": later.isoformat()}, later
+        )
+    records.append_metadata(
+        path, f, {"market_state": "rising", "market_state_known_at": NOW.isoformat()}, later
+    )
+
+
+def test_status_from_new_rows_is_read_as_known(tmp_path: Path) -> None:
+    path = tmp_path / "findings.jsonl"
+    old = _finding(path, "Old.", ["sharadar.sep.close"])
+    flaw_at, recheck_at = datetime(2026, 12, 5, tzinfo=UTC), datetime(2026, 12, 7, tzinfo=UTC)
+    records.append_data_flaw(path, "sharadar.sep.close", "split-adjusted", flaw_at)
+    new = records.append_finding(
+        path,
+        {"known_at": recheck_at.isoformat(), "question_id": "q", "look_ids": [],
+         "kind": "null", "target": "return", "engine": "campaign", "statement": "Recheck."},
+    )["id"]  # fmt: skip
+    records.append_status(path, old, "rechecked_by", "recheck", recheck_at, replacement=str(new))
+    at = [NOW, datetime(2026, 12, 6, tzinfo=UTC), recheck_at]
+    assert [read_findings(path, t)[0].status for t in at] == ["lead", "suspect", "superseded"]

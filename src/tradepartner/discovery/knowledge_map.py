@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime
 from pathlib import Path
@@ -23,13 +24,37 @@ def metadata(rows: list[dict[str, object]], finding_id: str) -> dict[str, Any]:
     return cast(dict[str, Any], records.metadata_for(rows, finding_id))
 
 
-def backfill(path: Path, mapping: dict[str, dict[str, object]], now: datetime) -> int:
+def statement_sha256(statement: str) -> str:
+    """The pin a seed entry carries for the finding row it was written against."""
+    return hashlib.sha256(statement.encode("utf-8")).hexdigest()
+
+
+def check_pins(rows: list[dict[str, object]], pins: dict[str, str]) -> set[str]:
+    """The finding ids present in `rows`; `RecordError` if any pinned id holds another
+    statement (a clone, a team store or a rebuilt register), before anything is written."""
+    ids = {str(r["id"]): str(r.get("statement", "")) for r in rows if r.get("row") == "finding"}
+    wrong = [i for i, sha in pins.items() if i in ids and statement_sha256(ids[i]) != sha]
+    if wrong:
+        raise records.RecordError(
+            "this register is not the one the seed was written for: "
+            + ", ".join(wrong)
+            + " hold other statements; nothing appended"
+        )
+    return set(ids)
+
+
+def backfill(
+    path: Path, mapping: dict[str, dict[str, object]], now: datetime, pins: dict[str, str]
+) -> int:
     """Append each mapped finding's annotations once; preserve original hashes.
 
-    The already-annotated test runs under the append's lock (`once`), so two overlapping
+    Every mapped id must be pinned, and the pins must match (`check_pins`). The
+    already-annotated test runs under the append's lock (`once`), so two overlapping
     backfills cannot both write. A finding not in the register is skipped.
     """
-    ids = {str(r["id"]) for r in records.verified_rows(path) if r.get("row") == "finding"}
+    if unpinned := set(mapping) - set(pins):
+        raise records.RecordError(f"seed entries without a pin: {sorted(unpinned)}")
+    ids = check_pins(records.verified_rows(path), pins)
     count = 0
     for finding_id, fields in mapping.items():
         if finding_id not in ids:
@@ -42,13 +67,19 @@ def backfill(path: Path, mapping: dict[str, dict[str, object]], now: datetime) -
     return count
 
 
-def backfill_rechecks(path: Path, replacements: dict[str, dict[str, str]], now: datetime) -> int:
+def backfill_rechecks(
+    path: Path, replacements: dict[str, dict[str, str]], now: datetime, pins: dict[str, str]
+) -> int:
     """Append each known supersession or recheck link once both finding ids exist.
 
     `replacements` maps an old id to `{"by": new id, "event": "superseded_by" |
-    "rechecked_by", "reason": ...}`. The already-linked test runs under the append's lock.
+    "rechecked_by", "reason": ...}`; both ids must be pinned and match. The already-linked
+    test runs under the append's lock.
     """
-    ids = {str(r["id"]) for r in records.verified_rows(path) if r.get("row") == "finding"}
+    named = set(replacements) | {link["by"] for link in replacements.values()}
+    if unpinned := named - set(pins):
+        raise records.RecordError(f"recheck links without a pin: {sorted(unpinned)}")
+    ids = check_pins(records.verified_rows(path), pins)
     count = 0
     for old, link in replacements.items():
         new = link["by"]
@@ -60,6 +91,33 @@ def backfill_rechecks(path: Path, replacements: dict[str, dict[str, str]], now: 
             continue
         count += 1
     return count
+
+
+_SUPPORTS = ("lead", "screen", "weak")
+
+
+def _link_line(rows: list[dict[str, object]], link: dict[str, Any], ids: set[str]) -> str:
+    """One subject link, each finding with its derived status; the link's own label is
+    `supported` only if a current lead backs it, else `null`, `suspect` or `superseded`."""
+    shown: list[tuple[str, str]] = []
+    for finding_id in link.get("findings", []):
+        if finding_id not in ids:
+            continue
+        status = records.derive_status(rows, finding_id)
+        if status == "lead" and metadata(rows, finding_id).get("strength") == "weak":
+            status = "weak"
+        shown.append((finding_id, status))
+    statuses = {st for _, st in shown}
+    if statuses & set(_SUPPORTS):
+        label = "supported"
+    elif "suspect" in statuses:
+        label = "suspect"
+    elif statuses - {"superseded"}:
+        label = "not supported: " + "/".join(sorted(statuses - {"superseded"}))
+    else:
+        label = "no current finding"
+    detail = ", ".join(f"{i} {st}" for i, st in shown) or "none in the register"
+    return f"- {link['from']} → {link['to']} [{label}] ({detail})"
 
 
 def render(rows: list[dict[str, object]], *, gaps: bool = False) -> str:
@@ -144,14 +202,7 @@ def render(rows: list[dict[str, object]], *, gaps: bool = False) -> str:
     lines.extend(["## Subject links", ""])
     for link in definitions.get("links", []):
         if isinstance(link, dict):
-            current = [
-                finding_id
-                for finding_id in link.get("findings", [])
-                if any(str(r["id"]) == finding_id for r in findings)
-                and records.derive_status(rows, finding_id) != "superseded"
-            ]
-            if current:
-                lines.append(f"- {link['from']} → {link['to']} ({', '.join(current)})")
+            lines.append(_link_line(rows, link, {str(r["id"]) for r in findings}))
     lines.append("")
     if gaps:
         lines.extend(["## Open questions and Untested explanations", ""])

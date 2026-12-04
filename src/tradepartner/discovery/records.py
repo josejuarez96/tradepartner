@@ -181,8 +181,7 @@ def derive_status(rows: list[dict[str, object]], finding_id: str) -> str:
     if not found:
         raise RecordError(f"no finding {finding_id}")
     status = "null" if found[0]["kind"] == "null" else "lead"
-    raw_inputs = metadata_for(rows, finding_id).get("inputs", [])
-    inputs = set(str(x) for x in raw_inputs) if isinstance(raw_inputs, list) else set()
+    inputs = declared_inputs(rows, finding_id)
     for r in rows:
         if r["row"] == "data_flaw" and r.get("input") in inputs and status != "superseded":
             status = "suspect"
@@ -248,6 +247,26 @@ def _validate_metadata(row: dict[str, object]) -> None:
         raise RecordError("each explanation needs a distinguishing test and status")
 
 
+def declared_inputs(rows: list[dict[str, object]], finding_id: str) -> set[str]:
+    """Every input the finding ever declared (its row and all its metadata rows).
+
+    A union, so a later metadata row that drops an input cannot clear a data flaw: only a
+    recheck clears suspect.
+    """
+    out: set[str] = set()
+    for r in rows:
+        if r.get("row") == "finding" and r.get("id") == finding_id:
+            raw = r.get("inputs", [])
+        elif r.get("row") == "metadata" and r.get("finding_id") == finding_id:
+            fields = r.get("fields")
+            raw = fields.get("inputs", []) if isinstance(fields, dict) else []
+        else:
+            continue
+        if isinstance(raw, list):
+            out.update(str(x) for x in raw)
+    return out
+
+
 def metadata_for(rows: list[dict[str, object]], finding_id: str) -> dict[str, object]:
     """Latest append-only metadata overlay for one finding."""
     found = next((r for r in rows if r.get("row") == "finding" and r.get("id") == finding_id), None)
@@ -294,7 +313,12 @@ def append_metadata(
     _validate_metadata({**fields, "known_at": _utc(known_at)})
 
     def check(rows: list[dict[str, object]]) -> None:
-        metadata_for(rows, finding_id)
+        found = metadata_for(rows, finding_id)
+        if fields.get("market_state_known_at") and datetime.fromisoformat(
+            str(fields["market_state_known_at"])
+        ) > datetime.fromisoformat(str(found["known_at"])):
+            # a market state must be known by the finding's own time, not the backfill's
+            raise RecordError("market state cannot be known after the finding")
         if once and any(
             r.get("row") == "metadata" and r.get("finding_id") == finding_id for r in rows
         ):

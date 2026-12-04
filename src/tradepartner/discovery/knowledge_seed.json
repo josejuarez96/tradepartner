@@ -81,7 +81,8 @@
       "inputs": [],
       "population": "eligible common stocks, stock-date sample (not limited to decliners)",
       "uncertain": [
-        "source.table.column lineage not verified from register statement; inputs intentionally empty"
+        "source.table.column lineage not verified from register statement; inputs intentionally empty",
+        "population read from the campaign report (eligible stock-date sample), not from the statement"
       ]
     },
     "f-8": {
@@ -93,7 +94,8 @@
       "inputs": [],
       "population": "eligible common stocks, stock-date sample (not limited to decliners)",
       "uncertain": [
-        "source.table.column lineage not verified from register statement; inputs intentionally empty"
+        "source.table.column lineage not verified from register statement; inputs intentionally empty",
+        "population read from the campaign report (eligible stock-date sample), not from the statement"
       ]
     },
     "f-9": {
@@ -112,10 +114,12 @@
         "share_issuance"
       ],
       "method": "ML ladder",
-      "inputs": [],
+      "inputs": [
+        "sharadar.sep.close"
+      ],
       "population": "stocks after a 20% decline",
       "uncertain": [
-        "source.table.column lineage not verified from register statement; inputs intentionally empty"
+        "inferred input: same model family as a price-leak recheck (f-29/f-30 name split-adjusted price in the forecast inputs); not rechecked, verify against campaign code"
       ]
     },
     "f-11": {
@@ -124,10 +128,12 @@
         "avoidance"
       ],
       "method": "portfolio test",
-      "inputs": [],
+      "inputs": [
+        "sharadar.sep.close"
+      ],
       "population": "stocks after a 20% decline",
       "uncertain": [
-        "source.table.column lineage not verified from register statement; inputs intentionally empty"
+        "inferred input: same model family as a price-leak recheck (f-29/f-30 name split-adjusted price in the forecast inputs); not rechecked, verify against campaign code"
       ]
     },
     "f-12": {
@@ -138,7 +144,8 @@
       "inputs": [],
       "population": "stocks after a 20% decline",
       "uncertain": [
-        "source.table.column lineage not verified from register statement; inputs intentionally empty"
+        "source.table.column lineage not verified from register statement; inputs intentionally empty",
+        "population inferred from the campaign (priced-in, after a 20% decline); the statement names no decline"
       ]
     },
     "f-13": {
@@ -149,7 +156,8 @@
       "inputs": [],
       "population": "stocks after a 20% decline",
       "uncertain": [
-        "source.table.column lineage not verified from register statement; inputs intentionally empty"
+        "source.table.column lineage not verified from register statement; inputs intentionally empty",
+        "population inferred from the campaign (priced-in, after a 20% decline); the statement names no decline"
       ]
     },
     "f-14": {
@@ -198,7 +206,8 @@
       "inputs": [],
       "population": "eligible common stocks, stock-date sample (not limited to decliners)",
       "uncertain": [
-        "source.table.column lineage not verified from register statement; inputs intentionally empty"
+        "source.table.column lineage not verified from register statement; inputs intentionally empty",
+        "population read from the campaign report (eligible stock-date sample), not from the statement"
       ]
     },
     "f-18": {
@@ -210,7 +219,8 @@
       "inputs": [],
       "population": "eligible common stocks, stock-date sample (not limited to decliners)",
       "uncertain": [
-        "source.table.column lineage not verified from register statement; inputs intentionally empty"
+        "source.table.column lineage not verified from register statement; inputs intentionally empty",
+        "population read from the campaign report (eligible stock-date sample), not from the statement"
       ]
     },
     "f-19": {
@@ -229,10 +239,12 @@
         "share_issuance"
       ],
       "method": "ML ladder",
-      "inputs": [],
+      "inputs": [
+        "sharadar.sep.close"
+      ],
       "population": "stocks after a 20% decline",
       "uncertain": [
-        "source.table.column lineage not verified from register statement; inputs intentionally empty"
+        "inferred input: same model family as a price-leak recheck (f-29/f-30 name split-adjusted price in the forecast inputs); not rechecked, verify against campaign code"
       ]
     },
     "f-21": {
@@ -268,10 +280,12 @@
         "deterioration"
       ],
       "method": "subgroup search",
-      "inputs": [],
+      "inputs": [
+        "sharadar.sep.close"
+      ],
       "population": "decliners, cause delistings within a year",
       "uncertain": [
-        "source.table.column lineage not verified from register statement; inputs intentionally empty"
+        "inferred input: same subgroup search as f-22, whose recheck (f-27) found the split-adjusted price drove its rules; not rechecked, verify against campaign code"
       ],
       "strength": "weak"
     },
@@ -280,13 +294,14 @@
         "operating_cash_flow",
         "avoidance"
       ],
-      "method": "subgroup search",
+      "method": "portfolio test",
       "inputs": [
         "sharadar.sep.close"
       ],
       "population": "monthly decliner book and broad eligible-stock book",
       "uncertain": [
-        "exact price column inferred from split-adjustment review; verify against campaign code"
+        "exact price column inferred from split-adjustment review; verify against campaign code",
+        "a portfolio test of a rule found by subgroup search (f-22)"
       ]
     },
     "f-25": {
@@ -294,13 +309,14 @@
         "avoidance",
         "capital_preservation"
       ],
-      "method": "portfolio test",
+      "method": "pre-registered hypothesis",
       "inputs": [
         "sharadar.sep.close"
       ],
       "population": "monthly decliner book",
       "uncertain": [
-        "exact price column inferred from split-adjustment review; verify against campaign code"
+        "exact price column inferred from split-adjustment review; verify against campaign code",
+        "method read from the avoid-list report's pre-registered flag rule"
       ]
     },
     "f-26": {
@@ -309,11 +325,14 @@
         "risk_estimation",
         "capital_preservation"
       ],
-      "method": "portfolio test",
-      "inputs": [],
+      "method": "pre-registered hypothesis",
+      "inputs": [
+        "sharadar.sep.close"
+      ],
       "population": "monthly decliner book",
       "uncertain": [
-        "source.table.column lineage not verified from register statement; inputs intentionally empty"
+        "inferred input: same model family as a price-leak recheck (f-29/f-30 name split-adjusted price in the forecast inputs); not rechecked, verify against campaign code",
+        "method from the statement's pre-registered avoid-flag rule"
       ]
     },
     "f-27": {
@@ -416,7 +435,6 @@
       "from": "revenue_growth",
       "to": "returns",
       "findings": [
-        "f-19",
         "f-12"
       ]
     },
@@ -475,5 +493,37 @@
       "event": "rechecked_by",
       "reason": "price-leak recheck: issuance sort still passes with traded-close price"
     }
+  },
+  "pins": {
+    "f-1": "d2d0dea4d4320820b17773503fda80c773380b8b129a6588a2cdc08ce930e75a",
+    "f-2": "a82ac8266b11a8e4e9e8b8b4eb4e663a3de499c787672e222689ec0641318efb",
+    "f-3": "1c61ffba57eb79da8e8cb4320b3fa5c9eb8bf78a61b910b665973b1bedb3a26a",
+    "f-4": "bef35234d1b350ac899771407b13b82bf456ee878a52b85ff5e9c67bb01787fc",
+    "f-5": "902ba7112b69583617d088a4e00b6372e7fab90cb72639d25e0ed5c5b8badeec",
+    "f-6": "b32d56b9a55f06bac8c3bd6b9578b76e7e1ef9c87d72b6a2bf75ef0517737520",
+    "f-7": "33bd3e62beb7219a7ec58514121d5d681475641d88f8bdc8c432e060f6bdf84a",
+    "f-8": "a8fa7c3bbd3859b3b2100d1832f4c394f10b81d063b7d25e68537560e66a11fc",
+    "f-9": "e9c7b669b87a1b2c4f1e55d1deba62edfee87aa284e56061b3fc03c56ec08b4e",
+    "f-10": "189c7d129119caa7fe552a930980eedd590e8f16be105f96643feec94c42ede9",
+    "f-11": "b04f3d3812faa57f65f05e59bbab842667291754026e60f596325acf81f8dcf3",
+    "f-12": "a416994b85e752471fae8d2503fd1a57e2133c5ff68080e8f067afcc809e571f",
+    "f-13": "14e478e584404f10fe2f4de96de0e93f17de8ee7a287b2690e331f3950ac9020",
+    "f-14": "aca6e595b076af8d533b8e631b270bf14dca80cc466afa6277eea0e20552ffcc",
+    "f-15": "750deb3896e4eac024ba39e9889d28c9049c154e7046eb40b352e567a841949c",
+    "f-16": "8002143f69ed8064f6e0754861fc61cccdd79dbf4df3b9ec31138d4468e2264c",
+    "f-17": "a9e20bfef4cd0bc996e3a31bc8d4556a5c40d620c9cfb597f2efc4b8694d5b86",
+    "f-18": "2387d53af11ecedefa47f91586144d85db7c68cab9b7f6e0f2d50f2ee7216277",
+    "f-19": "c9d98fd2d4b3834af8d11621a92ba1e9eaf82a3e043d87394e5de1f1a1be4091",
+    "f-20": "dcd71e28ca58a5caa276e68b1cb8c93709c33be5091931e6c42556a53a3e1a98",
+    "f-21": "ac09fea3deefadd283edce78853dc3696b53df3e1307276a5e1e35955d06d195",
+    "f-22": "d24217322fc583535ba3f89a3c0f501ea0f6196b2eef564e8fff5e9f27138ba6",
+    "f-23": "f79e4bfa3f08e7b83febb52e5c27b6d253f372b6ce3dec492b3f70ccac81b1d7",
+    "f-24": "47f9e7e82e6052a9b750483fde9cd5df7e6ad5082b46c62f5cbf1ca7deb18905",
+    "f-25": "77be14f4b7ebb22a5bedddbdd8ae06b39a895034a1720f70c0db06c63af271fb",
+    "f-26": "1ea304dfcacf9dbe6e0d383d6be592ce760c6aa799c2d3b25ab6f1455f2a29af",
+    "f-27": "ecfbc21c553970d63e953a55b10397aac3bc98fcacfa1005eabf01ae5b160b90",
+    "f-28": "b254eaa237cb7a2076c19c6ba3f4e7d017adcc30adb721b51d254bcb45bc070a",
+    "f-29": "2f19d317583d981786c7b877efa8fd2c12b7c2182a74092c58306d1e11719622",
+    "f-30": "163370efc64ab938d4b5e4ed95061ce3387e4cc0fc31de810b43c27356d198a4"
   }
 }

@@ -6040,10 +6040,16 @@ def make_app(
         try:
             seed = discovery_map.seed()
             count = discovery_map.backfill(
-                discovery_records.findings_path(s.store.path), seed["findings"], clock()
+                discovery_records.findings_path(s.store.path),
+                seed["findings"],
+                clock(),
+                seed["pins"],
             )
             linked = discovery_map.backfill_rechecks(
-                discovery_records.findings_path(s.store.path), seed["replacements"], clock()
+                discovery_records.findings_path(s.store.path),
+                seed["replacements"],
+                clock(),
+                seed["pins"],
             )
         except (discovery_records.RecordError, OSError) as exc:
             raise _fail(_scrubbed(f"discovery: {exc}", s), 1) from None
