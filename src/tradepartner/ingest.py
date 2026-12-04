@@ -7,8 +7,8 @@ order, `edgar` then `alpaca` (the price side fetches the names the master
 lists, read from the store as last committed), and every source runs whatever
 an earlier one did (#2180, bar a locked store): a failed EDGAR chunk leaves the master as the last
 good run wrote it, so the price side still ingests, and the run exits non-zero
-if any source was not `ok`. Rates and the assets snapshot still wait for all
-`ok`.
+if any source was not `ok`. Rates run whatever an earlier source did, bar a
+locked store; the assets snapshot still waits for all `ok`.
 
 **One atomic chunk per source.** Each source is fetched before its write
 transaction: EDGAR with no store connection open (a recording pass), the
@@ -909,7 +909,8 @@ def ingest_session(
     Under `all` the snapshot runs **last**, after every other source has
     committed `ok`, and only while `borrow.enabled` is on and `assets` is
     given (the CLI always gives it): off, no request is made and nothing is
-    written for it.
+    written for it. Under `all` rates run whatever an earlier source did, bar
+    a locked store (#3552).
     `statement_backfill` (#2826, T365) runs only `statement_backfill_session`;
     it needs the edgar source and no other rebuild or restamp flag."""
     if statement_backfill:
@@ -1083,7 +1084,7 @@ def ingest_session(
     if (
         source == "all"
         and rates is not None
-        and all(run.status == OK for run in runs)
+        and all(run.status != LOCKED for run in runs)
         and rates_seeded(settings)
     ):
         runs.extend(ingest_rates(settings, rates, clock=clock, dry_run=dry_run).runs)
