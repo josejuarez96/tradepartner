@@ -414,7 +414,7 @@ _SCAN_RUNS_HERE = pytest.mark.skipif(
     (platform.system(), platform.machine()) not in _GITLEAKS_TARBALLS
     or shutil.which("sha256sum") is None
     or shutil.which("curl") is None,
-    reason="the pinned gitleaks release has no tarball listed here for this platform",
+    reason="needs network, curl, sha256sum and a platform listed in _GITLEAKS_TARBALLS",
 )
 
 
@@ -439,8 +439,13 @@ def test_the_secret_scan_passes_a_clean_pr_and_scans_main_in_full(tmp_path: Path
     _commit(repo, "settings.py", "GITHUB_TOKEN = None\n")
     clean = _run_scan(repo, tmp_path, "pull_request", "refs/pull/1/merge")
     assert clean.returncode == 0, clean.stdout + clean.stderr
-    # the same token on main, outside any PR range, is found by main's full-history scan
+    # main's scan reads main's history only: a token on another fetched branch is not its finding
+    _git(repo, "switch", "-q", "-c", "stray", "main")
+    _commit(repo, "stray.py", f'T = "{_fake_token()}"\n')
     _git(repo, "switch", "-q", "main")
+    main_only = _run_scan(repo, tmp_path, "push", "refs/heads/main")
+    assert main_only.returncode == 0, main_only.stdout + main_only.stderr
+    # the same token on main, outside any PR range, is found by main's full-history scan
     _commit(repo, "old.py", f'T = "{_fake_token()}"\n')
     on_main = _run_scan(repo, tmp_path, "push", "refs/heads/main")
     assert on_main.returncode == 1, on_main.stdout + on_main.stderr

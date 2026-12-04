@@ -204,7 +204,7 @@ jobs:
           if [ "$EVENT_NAME" = "pull_request" ]; then
             "$RUNNER_TEMP/gitleaks-bin"/gitleaks git --redact --no-banner --log-opts="origin/${BASE_REF}..HEAD" .
           elif [ "$EVENT_NAME" = "push" ] && [ "$REF" = "refs/heads/main" ]; then
-            "$RUNNER_TEMP/gitleaks-bin"/gitleaks git --redact --no-banner .
+            "$RUNNER_TEMP/gitleaks-bin"/gitleaks git --redact --no-banner --log-opts="HEAD" .
           elif [ "$EVENT_NAME" = "push" ]; then
             "$RUNNER_TEMP/gitleaks-bin"/gitleaks git --redact --no-banner --log-opts="origin/main..HEAD" .
           else
