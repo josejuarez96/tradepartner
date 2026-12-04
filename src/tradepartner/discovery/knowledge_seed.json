@@ -340,10 +340,12 @@
         "operating_cash_flow"
       ],
       "method": "recheck",
-      "inputs": [],
+      "inputs": [
+        "sharadar.sep.closeunadj"
+      ],
       "population": "decliners (subgroup search)",
       "uncertain": [
-        "source.table.column lineage not verified from register statement; inputs intentionally empty"
+        "input read from the statement's traded close (closeunadj); other inputs not verified against campaign code"
       ]
     },
     "f-28": {
@@ -352,10 +354,12 @@
         "avoidance"
       ],
       "method": "recheck",
-      "inputs": [],
+      "inputs": [
+        "sharadar.sep.closeunadj"
+      ],
       "population": "monthly decliner book and broad eligible-stock book",
       "uncertain": [
-        "source.table.column lineage not verified from register statement; inputs intentionally empty"
+        "input read from the statement's traded close (closeunadj); other inputs not verified against campaign code"
       ]
     },
     "f-29": {
@@ -364,10 +368,12 @@
         "capital_preservation"
       ],
       "method": "recheck",
-      "inputs": [],
+      "inputs": [
+        "sharadar.sep.closeunadj"
+      ],
       "population": "monthly decliner book and broad eligible-stock book",
       "uncertain": [
-        "source.table.column lineage not verified from register statement; inputs intentionally empty"
+        "input read from the statement's traded close (closeunadj); other inputs not verified against campaign code"
       ]
     },
     "f-30": {
@@ -376,10 +382,12 @@
         "avoidance"
       ],
       "method": "recheck",
-      "inputs": [],
+      "inputs": [
+        "sharadar.sep.closeunadj"
+      ],
       "population": "stocks after a 20% decline",
       "uncertain": [
-        "source.table.column lineage not verified from register statement; inputs intentionally empty"
+        "input read from the statement's traded close (closeunadj); other inputs not verified against campaign code"
       ]
     }
   },

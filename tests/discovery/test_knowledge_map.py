@@ -326,17 +326,25 @@ def test_register_text_cannot_fake_map_structure_or_reach_the_terminal(tmp_path:
     assert "not instructions" in out
 
 
-def test_a_recheck_known_after_the_flaw_is_not_suspect(tmp_path: Path) -> None:
+def test_a_finding_after_the_flaw_on_the_same_column_is_still_suspect(tmp_path: Path) -> None:
     path = tmp_path / "findings.jsonl"
     old = _finding(path, "Before the flaw.", ["sharadar.sep.close"])
     records.append_data_flaw(path, "sharadar.sep.close", "split-adjusted", NOW)
     later = datetime(2026, 12, 4, tzinfo=UTC)
-    recheck = records.append_finding(
-        path,
-        {"known_at": later.isoformat(), "question_id": "q", "look_ids": [], "kind": "effect",
-         "target": "return", "engine": "campaign", "statement": "Recheck, same column.",
-         "inputs": ["sharadar.sep.close"]},
-    )["id"]  # fmt: skip
+
+    def after(statement: str, column: str) -> str:
+        return str(
+            records.append_finding(
+                path,
+                {"known_at": later.isoformat(), "question_id": "q", "look_ids": [],
+                 "kind": "effect", "target": "return", "engine": "campaign",
+                 "statement": statement, "inputs": [column]},
+            )["id"]
+        )  # fmt: skip
+
+    same = after("Later, same unrepaired column.", "sharadar.sep.close")
+    fixed = after("Later, corrected column.", "sharadar.sep.closeunadj")
     rows = records.verified_rows(path)
     assert records.derive_status(rows, old) == "suspect"
-    assert records.derive_status(rows, str(recheck)) == "lead"
+    assert records.derive_status(rows, same) == "suspect"  # a recorded flaw is not a repair
+    assert records.derive_status(rows, fixed) == "lead"

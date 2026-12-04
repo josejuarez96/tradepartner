@@ -131,7 +131,8 @@ def _link_line(rows: list[dict[str, object]], link: dict[str, Any], ids: set[str
 
 
 def render(rows: list[dict[str, object]], *, gaps: bool = False) -> str:
-    """Render the current map, retaining the register's exact statement text."""
+    """Render the current map; register text is quoted via `inert` (flattened, `<>` and
+    backticks dropped, cut at 4000 characters), never paraphrased."""
     definitions = seed()
     lines = [
         "# Discovery knowledge map",
