@@ -1319,6 +1319,16 @@ def own_changes_since(
 _C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
 
 
+def _is_octal_escape(src: str, i: int) -> bool:
+    """Whether ``src[i]`` starts a git ``\\ooo`` escape: three octal digits, value <= 255.
+
+    git writes every non-printable byte that way, so a non-octal digit or a value past
+    255 is a malformed name, left to the caller to fail closed on (#3885).
+    """
+    digits = src[i + 1 : i + 4]
+    return len(digits) == 3 and all(d in "01234567" for d in digits) and int(digits, 8) <= 255
+
+
 def _c_unquote(path: str) -> str:
     """The raw name of a path git C-quotes in ``--name-only`` output, else ``path`` (#3885).
 
@@ -1338,7 +1348,7 @@ def _c_unquote(path: str) -> str:
         elif src[i + 1] in _C_ESCAPES:
             out.append(_C_ESCAPES[src[i + 1]])
             i += 2
-        elif src[i + 1] in "01234567" and len(src) >= i + 4:
+        elif _is_octal_escape(src, i):
             out.append(int(src[i + 1 : i + 4], 8))
             i += 4
         else:

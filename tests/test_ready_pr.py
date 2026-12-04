@@ -1172,6 +1172,12 @@ def test_c_unquote_reads_git_c_quoted_names() -> None:
     assert ready_pr._c_unquote('"half"') == "half"  # git only quotes a name needing it
 
 
+def test_c_unquote_leaves_a_malformed_escape_unchanged() -> None:
+    """#3885: a bad `\\ooo` is not decoded, so the caller sees it as changed and fails closed."""
+    assert ready_pr._c_unquote('"a\\12x"') == '"a\\12x"'  # not three octal digits
+    assert ready_pr._c_unquote('"a\\777"') == '"a\\777"'  # past 255, not a byte
+
+
 def test_main_merged_after_review_does_not_make_the_review_stale() -> None:
     """Paths main brought in since the review are not the PR's own changes."""
     r = FakeRunner(
