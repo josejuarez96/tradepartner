@@ -144,11 +144,22 @@ def test_mirror_skips_links_and_secrets_refuses_sealed_changes_and_bad_paths(
     arch = root / "picks" / "fast" / "archive" / "run-1"
     arch.mkdir(parents=True)
     (arch / "manifest.json").write_text("sealed")
+    live = root / "picks" / "fast" / "archive" / "run-2"  # no manifest yet: not sealed
+    live.mkdir()
+    (live / "pack.csv").write_text("partial")
     (root / "secret.txt").write_text("KEY=1")
     (root / "picks" / "fast" / "link.txt").symlink_to(root / "secret.txt")
     (root / "picks" / "fast" / ".env.local").write_text("KEY=2")
     res = rb.backup_records(root, SOURCES, dest, now=NOW, mirror=["picks"])
     assert res.ok and not (dest / "files/picks/fast/link.txt").exists()
+    assert res.skipped == ("picks/fast/archive/run-2",)
+    assert not (dest / "files/picks/fast/archive/run-2/pack.csv").exists()
+    (live / "pack.csv").write_text("changed while unsealed")  # no refusal before the seal
+    (live / "manifest.json").write_text("m")
+    assert rb.backup_records(root, SOURCES, dest, now=NOW, mirror=["picks"]).ok
+    assert (
+        dest / "files/picks/fast/archive/run-2/pack.csv"
+    ).read_text() == "changed while unsealed"
     assert not (dest / "files/picks/fast/.env.local").exists()
     (arch / "manifest.json").write_text("edited")
     res = rb.backup_records(root, SOURCES, dest, now=NOW, mirror=["picks"])

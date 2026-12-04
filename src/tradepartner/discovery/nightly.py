@@ -208,7 +208,13 @@ def _backup_step(s: Settings, clock: Callable[[], datetime], dcfg: DiscoveryConf
     )  # fmt: skip
     if not result.ok:
         raise RuntimeError("; ".join(result.refused))
-    return f"{result.files} file(s) held, {len(result.copied)} copied now"
+    note = ""
+    if result.skipped:
+        note += f"; {len(result.skipped)} unsealed archive run(s) skipped"
+    if not (store_folder(s) / "picks").is_dir():
+        where = store_folder(s) / "picks"
+        note += f"; WARNING no desk folder at {where} (is data/picks beside the store?)"
+    return f"{result.files} file(s) held, {len(result.copied)} copied now{note}"
 
 
 def default_steps(

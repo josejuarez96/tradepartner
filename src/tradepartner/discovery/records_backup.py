@@ -36,7 +36,7 @@ from pathlib import Path
 MANIFEST = "manifest.json"
 LOCK = ".lock"
 LOCK_TIMEOUT_SECONDS = 120.0
-SEALED = "archive"  # a mirrored folder of this name is write-once: a change or loss is refused
+SEALED = "archive"  # <mirrored folder>/archive/<run>/ is write-once once it holds manifest.json
 
 
 @dataclass(frozen=True)
@@ -47,6 +47,7 @@ class RecordsBackup:
     unchanged: int
     refused: tuple[str, ...]
     manifest_written: bool
+    skipped: tuple[str, ...] = ()  # unsealed run folders left for a later pass
 
     @property
     def ok(self) -> bool:
@@ -112,6 +113,16 @@ def _sources(root: Path, sources: Sequence[str], dest: Path) -> list[Path]:
         elif p.is_file():
             found.add(p)
     return sorted(found)
+
+
+def _run_folder(rel: str) -> str | None:
+    """`.../archive/<run>` for a file inside a desk archive run folder, else None."""
+    parts = Path(rel).parts
+    if SEALED in parts:
+        i = parts.index(SEALED)
+        if len(parts) > i + 2:
+            return "/".join(parts[: i + 2])
+    return None
 
 
 def _mirror_sources(root: Path, sources: Sequence[str], dest: Path) -> list[Path]:
@@ -195,8 +206,16 @@ def _backup_locked(
         else:
             refused.append(f"{rel}: source is not an append of its backup (kept the copy)")
             table[rel] = {"bytes": len(old), "sha256": _digest(old)}
+    skipped: list[str] = []
     for src in mirrored or []:
         rel = src.relative_to(root).as_posix()
+        run = _run_folder(rel)
+        if run is not None and not (
+            (root / run / MANIFEST).is_file() or f"{run}/{MANIFEST}" in previous
+        ):
+            if run not in skipped:
+                skipped.append(run)  # a run still in flight, or one that never sealed
+            continue
         seen.add(rel)
         try:
             data = src.read_bytes()
@@ -206,7 +225,7 @@ def _backup_locked(
             continue
         target = dest / "files" / rel
         old = target.read_bytes() if target.is_file() else None
-        if old is not None and old != data and SEALED in src.relative_to(root).parts:
+        if old is not None and old != data and run is not None:
             refused.append(f"{rel}: a sealed archive file changed (kept the copy)")
             table[rel] = {"bytes": len(old), "sha256": _digest(old), "mirror": True}
         elif old != data:
@@ -219,7 +238,7 @@ def _backup_locked(
     for rel in sorted(set(previous) - seen):
         if previous[rel].get("mirror"):
             table[rel] = previous[rel]  # a mirrored file that vanished keeps its copy
-            if SEALED in Path(rel).parts:
+            if _run_folder(rel) is not None:
                 refused.append(f"{rel}: sealed archive file is gone (kept the copy)")
             continue
         refused.append(f"{rel}: source file is gone (kept the copy)")
@@ -229,4 +248,4 @@ def _backup_locked(
         body = {"written_at": now.isoformat(), "files": dict(sorted(table.items()))}
         _write_atomic(dest / MANIFEST, (json.dumps(body, indent=1) + "\n").encode("utf-8"))
         manifest_written = True
-    return RecordsBackup(tuple(copied), unchanged, tuple(refused), manifest_written)
+    return RecordsBackup(tuple(copied), unchanged, tuple(refused), manifest_written, tuple(skipped))

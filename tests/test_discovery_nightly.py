@@ -254,3 +254,9 @@ def test_the_backup_covers_both_pick_locations(tmp_path: Path) -> None:
     assert (held / "picks/fast/journal/2026-12-03.run-1.md").is_file()
     again = nt.nightly(s, lambda: NOW, lambda _: None)
     assert all(r.ok for r in again)
+
+
+def test_the_backup_warns_when_there_is_no_desk_folder_beside_the_store(tmp_path: Path) -> None:
+    s = _hb(tmp_path)
+    _store(s)
+    assert "WARNING no desk folder" in nt._backup_step(s, lambda: NOW, nt.DiscoveryConfig())
