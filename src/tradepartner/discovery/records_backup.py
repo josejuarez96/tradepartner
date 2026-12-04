@@ -115,6 +115,15 @@ def _sources(root: Path, sources: Sequence[str], dest: Path) -> list[Path]:
     return sorted(found)
 
 
+def _readable_manifest(path: Path) -> bool:
+    """True when the run's manifest.json exists and parses as a JSON object (a half-written
+    one is not a seal)."""
+    try:
+        return isinstance(json.loads(path.read_bytes()), dict)
+    except (OSError, ValueError):
+        return False
+
+
 def _run_folder(rel: str) -> str | None:
     """`.../archive/<run>` for a file inside a desk archive run folder, else None."""
     parts = Path(rel).parts
@@ -211,7 +220,7 @@ def _backup_locked(
         rel = src.relative_to(root).as_posix()
         run = _run_folder(rel)
         if run is not None and not (
-            (root / run / MANIFEST).is_file() or f"{run}/{MANIFEST}" in previous
+            _readable_manifest(root / run / MANIFEST) or f"{run}/{MANIFEST}" in previous
         ):
             if run not in skipped:
                 skipped.append(run)  # a run still in flight, or one that never sealed

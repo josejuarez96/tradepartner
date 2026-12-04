@@ -242,14 +242,14 @@ def test_the_backup_covers_both_pick_locations(tmp_path: Path) -> None:
     (desk / "files").mkdir()
     (desk / "journal").mkdir()
     (code / "sent.jsonl").write_text('{"a":1}\n')
-    (desk / "archive" / "run-1" / "manifest.json").write_text('{"sealed":true}')
+    (desk / "archive" / "run-1" / "manifest.json").write_text('{"sealed": true}')
     (desk / "files" / "2026-12-03.run-1.csv").write_text("ticker,weight\nAAA,0.05\n")
     (desk / "journal" / "2026-12-03.run-1.md").write_text("journal\n")
     res = nt.nightly(s, lambda: NOW, lambda _: None)
     assert all(r.ok for r in res)
     held = tmp_path / "backups/records/files"
     assert (held / "data/picks/fast/sent.jsonl").is_file()
-    assert (held / "picks/fast/archive/run-1/manifest.json").read_text() == '{"sealed":true}'
+    assert (held / "picks/fast/archive/run-1/manifest.json").read_text() == '{"sealed": true}'
     assert (held / "picks/fast/files/2026-12-03.run-1.csv").is_file()
     assert (held / "picks/fast/journal/2026-12-03.run-1.md").is_file()
     again = nt.nightly(s, lambda: NOW, lambda _: None)

@@ -143,7 +143,7 @@ def test_mirror_skips_links_and_secrets_refuses_sealed_changes_and_bad_paths(
     root, dest = _tree(tmp_path)
     arch = root / "picks" / "fast" / "archive" / "run-1"
     arch.mkdir(parents=True)
-    (arch / "manifest.json").write_text("sealed")
+    (arch / "manifest.json").write_text('{"sealed": true}')
     live = root / "picks" / "fast" / "archive" / "run-2"  # no manifest yet: not sealed
     live.mkdir()
     (live / "pack.csv").write_text("partial")
@@ -155,7 +155,10 @@ def test_mirror_skips_links_and_secrets_refuses_sealed_changes_and_bad_paths(
     assert res.skipped == ("picks/fast/archive/run-2",)
     assert not (dest / "files/picks/fast/archive/run-2/pack.csv").exists()
     (live / "pack.csv").write_text("changed while unsealed")  # no refusal before the seal
-    (live / "manifest.json").write_text("m")
+    (live / "manifest.json").write_text('{"m": 1')  # truncated: not a seal
+    res = rb.backup_records(root, SOURCES, dest, now=NOW, mirror=["picks"])
+    assert res.ok and not (dest / "files/picks/fast/archive/run-2/manifest.json").exists()
+    (live / "manifest.json").write_text('{"m": 1}')
     assert rb.backup_records(root, SOURCES, dest, now=NOW, mirror=["picks"]).ok
     assert (
         dest / "files/picks/fast/archive/run-2/pack.csv"
@@ -165,7 +168,8 @@ def test_mirror_skips_links_and_secrets_refuses_sealed_changes_and_bad_paths(
     res = rb.backup_records(root, SOURCES, dest, now=NOW, mirror=["picks"])
     assert (
         not res.ok
-        and (dest / "files/picks/fast/archive/run-1/manifest.json").read_text() == "sealed"
+        and (dest / "files/picks/fast/archive/run-1/manifest.json").read_text()
+        == '{"sealed": true}'
     )
     (arch / "manifest.json").unlink()
     assert not rb.backup_records(root, SOURCES, dest, now=NOW, mirror=["picks"]).ok
