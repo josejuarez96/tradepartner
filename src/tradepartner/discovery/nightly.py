@@ -29,7 +29,7 @@ from tradepartner.cli_record import _configured_secrets, scrub_text
 from tradepartner.config import Settings
 from tradepartner.discovery import records_backup
 from tradepartner.execution.alerts import Alerter
-from tradepartner.picks import guard, reconcile
+from tradepartner.picks import guard, journal_cmd, reconcile
 from tradepartner.picks import ledger_cmd as picks_ledger
 from tradepartner.picks.commands import picks_dir
 from tradepartner.picks.rules import PicksConfig
@@ -132,17 +132,40 @@ def _screens_step() -> str:
 
 
 def _guard_step(s: Settings, book: str) -> str:
+    """The book's switch and reconcile line; raises on a reconcile break or a torn fills
+    store (the latter needs a hand: it stops attribution's fills, so the nightly alerts)."""
+    torn = reconcile.fills_file_problem(picks_dir(s, PicksConfig().select(book)), book)
+    try:
+        line = _guard_line(s, book)
+    except RuntimeError as exc:
+        raise RuntimeError(f"{exc}; {book}: {torn}" if torn else str(exc)) from None
+    if torn:
+        raise RuntimeError(f"{line}; {book}: {torn}")
+    return line
+
+
+def _guard_line(s: Settings, book: str) -> str:
     cfg = PicksConfig().select(book)
     directory = picks_dir(s, cfg)
     state = guard.derive(guard.rows(directory, book), guard.GuardConfig())
     last = reconcile.last_result(directory, book)
     switch = guard.explain(state) if state.engaged else "switch open"
+    capped = guard.capped_symbols(guard.rows(directory, book))
+    note = (
+        f"ATTENTION liquidation skipped for {', '.join(capped)} (attempt cap; check by hand); "
+        if capped
+        else ""
+    )
     if last is None:
+        if capped:
+            raise RuntimeError(f"{book}: {note}{switch}, reconcile never")
         return f"{book}: {switch}, reconcile never"
     if not last["ok"]:
         raw = last["breaks"]
         n = len(raw) if isinstance(raw, list) else 0
-        raise RuntimeError(f"{book}: last reconcile {last['at']} has {n} break(s); {switch}")
+        raise RuntimeError(f"{book}: {note}last reconcile {last['at']} has {n} break(s); {switch}")
+    if capped:
+        raise RuntimeError(f"{book}: {note}{switch}, reconcile ok {last['at']}")
     return f"{book}: {switch}, reconcile ok {last['at']}"
 
 
@@ -183,6 +206,7 @@ def default_steps(
     steps: list[Step] = [(f"resolve {b}", partial(_resolve_step, s, clock, b)) for b in books]
     steps.append(("screens", _screens_step))
     steps += [(f"guard {b}", partial(_guard_step, s, b)) for b in books]
+    steps += [(f"journal {b}", partial(journal_cmd.snapshot_step, s, clock, b)) for b in books]
     steps.append(("backup records", lambda: _backup_step(s, clock, dcfg)))
     return steps
 

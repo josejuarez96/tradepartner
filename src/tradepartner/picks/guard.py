@@ -34,6 +34,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from tradepartner.adapters.broker import OrderRequest, PositionIntent, Side
 from tradepartner.config import RiskConfig
 from tradepartner.execution.risk import round_down
+from tradepartner.picks import journal
 from tradepartner.picks.reconcile import Break
 from tradepartner.picks.rules import Refused
 
@@ -110,6 +111,8 @@ def append(directory: Path, book: str, kind: str, at: datetime, **fields: object
         row = {**body, "prev": prev, "hash": _digest(prev, body)}
         with (directory / GUARD).open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, sort_keys=True) + "\n")
+    # the management journal keeps a row per guard action (never raises: records only)
+    journal.note_guard(directory, book, kind, at, fields)
 
 
 def rows(directory: Path, book: str) -> list[dict[str, object]]:
@@ -157,6 +160,18 @@ def derive(book_rows: Iterable[Mapping[str, object]], cfg: GuardConfig) -> Switc
         engaged, cause, since = True, CRASHED, None
         detail = f"run {pending} started and never ended"
     return SwitchState(engaged, cause, detail, since, ref, high, last_run)
+
+
+def capped_symbols(book_rows: Iterable[Mapping[str, object]]) -> list[str]:
+    """Names whose liquidation hit the attempt cap and was skipped, since the last `resume`
+    (pure): the items `discovery status` shows as ATTENTION until the owner checks them."""
+    names: set[str] = set()
+    for r in book_rows:
+        if r["type"] == "resume":
+            names.clear()
+        elif r["type"] == "liq_capped":
+            names.add(str(r["symbol"]))
+    return sorted(names)
 
 
 def triggers(state: SwitchState, equity: float, cfg: GuardConfig, risk: RiskConfig) -> str | None:

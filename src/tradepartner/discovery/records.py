@@ -20,13 +20,15 @@ import hashlib
 import json
 import math
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
+from tradepartner.explore.passrule import PromotionRule, check_promotion
 from tradepartner.picks.record import RecordError, _digest, _rows
 
 __all__ = [
     "FINDINGS",
+    "LookAlreadyRecorded",
     "RecordError",
     "append_finding",
     "append_status",
@@ -48,6 +50,10 @@ _OUTCOME_TARGET = {
     "excess_comparison": "return",
     "vol_change": "risk",
 }
+
+
+class LookAlreadyRecorded(RecordError):
+    """A look already has its finding (another run wrote it first)."""
 
 
 def findings_path(store_path: str | Path) -> Path:
@@ -107,6 +113,10 @@ def _append(
             if check is not None:
                 check(rows)
             prev = str(rows[-1]["hash"]) if rows else ""
+            if fh.tell() > 0:  # a final row that lost its newline must not fuse with ours
+                fh.seek(fh.tell() - 1)
+                if fh.read(1) != "\n":
+                    fh.write("\n")
             if body.get("row") == "finding":
                 body = {**body, "id": f"f-{sum(1 for r in rows if r['row'] == 'finding') + 1}"}
             row = {**body, "prev": prev, "hash": _digest(prev, body)}
@@ -135,7 +145,7 @@ def append_finding(path: Path, row: dict[str, object]) -> dict[str, object]:
         done = {str(i) for r in rows if r["row"] == "finding" for i in r["look_ids"]}  # type: ignore[attr-defined]
         again = [i for i in row["look_ids"] if i in done]  # type: ignore[attr-defined]
         if again:
-            raise RecordError(f"look {again[0]} already has a finding")
+            raise LookAlreadyRecorded(f"look {again[0]} already has a finding")
 
     return _append(path, {"row": "finding", **_clean(row)}, one_per_look)  # type: ignore[dict-item]
 
@@ -157,21 +167,41 @@ def derive_status(rows: list[dict[str, object]], finding_id: str) -> str:
 
 
 def append_status(
-    path: Path, finding_id: str, event: str, reason: str, known_at: datetime
+    path: Path,
+    finding_id: str,
+    event: str,
+    reason: str,
+    known_at: datetime,
+    promotion: PromotionRule | None = None,
 ) -> dict[str, object]:
-    """Append a `promote` (lead to screen) or `retire` event; an invalid move is refused."""
+    """Append a `promote` (lead to screen) or `retire` event; an invalid move is refused.
+
+    A `promote` needs the `promotion` rule (from config) and the finding must clear it
+    (`check_promotion`: same-date |t| and independent events at every horizon, the same
+    sign in a majority of eras); it is the only bar on the way to a paper screen.
+    """
     if event not in ("promote", "retire") or not reason.strip():
         raise RecordError("a status event is promote or retire, with a reason")
-    rows = verified_rows(path)
-    now = derive_status(rows, finding_id)
-    if (
-        event == "promote"
-        and next(r for r in rows if r.get("id") == finding_id)["engine"] != "explore"
-    ):
-        raise RecordError("a campaign finding cannot be promoted: it did not pass the code's rule")
-    allowed = {"promote": ("lead",), "retire": ("lead", "screen")}[event]
-    if now not in allowed:
-        raise RecordError(f"cannot {event} {finding_id}: it is {now}")
+
+    def check(rows: list[dict[str, object]]) -> None:
+        # every test reads the rows under the append's lock, so two runs cannot both pass
+        now = derive_status(rows, finding_id)
+        found = next(r for r in rows if r.get("id") == finding_id)
+        if event == "promote" and found["engine"] != "explore":
+            raise RecordError(
+                "a campaign finding cannot be promoted: it did not pass the code's rule"
+            )
+        allowed = {"promote": ("lead",), "retire": ("lead", "screen")}[event]
+        if now not in allowed:
+            raise RecordError(f"cannot {event} {finding_id}: it is {now}")
+        if event == "promote":
+            if promotion is None:
+                raise RecordError("a promotion needs its rule (explore config)")
+            if why := check_promotion(found, promotion):
+                raise RecordError(
+                    f"{finding_id} does not clear the promotion bar: " + "; ".join(why)
+                )
+
     return _append(
         path,
         {
@@ -181,6 +211,7 @@ def append_status(
             "reason": reason,
             "known_at": _utc(known_at),
         },
+        check,
     )
 
 
@@ -191,7 +222,12 @@ def _sign(x: float | None) -> int:
 def finding_from_look(
     plan: dict[str, object], result: dict[str, object], looks: list[dict[str, object]]
 ) -> dict[str, object]:
-    """The finding row for one answered look (pure): `passed` is the result row's, from code.
+    """The finding row for one answered look (pure).
+
+    A result row from the two tiers has a `label` (interesting, nothing seen or too few
+    independent events): `interesting` is an `effect` finding, the others `null`. A row from
+    before the tiers has `passed`, which maps as it always did (pass: effect, else null) and
+    is never rewritten; old finding rows read as written.
 
     Several horizons give one row: the headline numbers are those of the horizon with the
     smallest |same-date t| (a pass needs every horizon, so the weakest tells the truth).
@@ -207,23 +243,20 @@ def finding_from_look(
         return abs(t)
 
     weak = min(heads, key=strength) if heads else {}
-    passed = bool(result["passed"])
+    label = result.get("label")
+    passed = (label == "interesting") if label is not None else bool(result["passed"])
     plans = [p for p in looks if p.get("kind") == "plan"]
     effect = weak.get("same_date_diff")
-    verdict = (
-        "passed the code's rule"
-        if passed
-        else "did not pass: "
-        + "; ".join(
-            str(x)
-            for x in result["pass_reasons"]  # type: ignore[attr-defined]
-        )
-    )
+    reasons = "; ".join(str(x) for x in result.get("pass_reasons", []))  # type: ignore[attr-defined]
+    if label is not None:
+        verdict = f"read as: {label}"
+    else:
+        verdict = "passed the code's rule" if passed else f"did not pass: {reasons}"
     statement = (
         f"{plan['name']}: {outcome} at h{weak.get('horizon')}, same-date effect {effect}, "
         f"t {weak.get('same_date_t')}, {weak.get('independent')} independent events; {verdict}"
     )
-    return {
+    row: dict[str, object] = {
         "known_at": datetime.fromisoformat(str(result["at"])).astimezone(UTC).isoformat(),
         "question_id": plan["question_id"],
         "look_ids": [plan["look_id"]],
@@ -249,9 +282,46 @@ def finding_from_look(
         "data_gaps": [],
         "looks_in_question": sum(1 for p in plans if p["question_id"] == plan["question_id"]),
         "looks_total": len(plans),
-        "reason": "; ".join(str(x) for x in result["pass_reasons"]),  # type: ignore[attr-defined]
+        "reason": reasons,
         "supersedes": None,
     }
+    if label is not None:  # new rows only: old rows keep their shape
+        row["label"] = label
+        row["expected_sign"] = plan.get("expected_sign")
+        row["intervals"] = result.get("intervals", [])
+        # the counts saved with the result (what its report printed), not those of the plans
+        # present when this finding is written, which a parallel look may have grown
+        row["looks_in_question"] = result.get("looks_in_question", row["looks_in_question"])
+        row["followups_in_question"] = result.get(
+            "followups_in_question",
+            sum(
+                1 for p in plans if p["question_id"] == plan["question_id"] and p.get("prompted_by")
+            ),
+        )
+    return row
+
+
+def _check_campaign(
+    window: tuple[str, str],
+    n_events: int,
+    n_independent: int,
+    era_signs: list[int],
+    looks_in_question: int,
+    looks_total: int,
+) -> None:
+    """Refuse an entry whose counts, window or era signs cannot be real."""
+    if n_events < 0 or n_independent < 0 or n_independent > n_events:
+        raise RecordError("events and independent events must be >= 0, independent <= events")
+    if looks_in_question < 0 or looks_total < looks_in_question:
+        raise RecordError("looks in the question must be >= 0 and no more than the looks total")
+    try:
+        start, end = (date.fromisoformat(w) for w in window)
+    except ValueError:
+        raise RecordError(f"window must be two YYYY-MM-DD dates, got {window}") from None
+    if start > end:
+        raise RecordError(f"window starts after it ends: {window}")
+    if any(e not in (-1, 0, 1) for e in era_signs):
+        raise RecordError("each era sign is -1, 0 or +1")
 
 
 def record_campaign(
@@ -278,6 +348,8 @@ def record_campaign(
     The LOOKLOG is read from `folder/LOOKLOG.txt` and hashed by code; a folder without one is
     refused. Nothing but these aggregates is stored.
     """
+    _check_campaign(window, n_events, n_independent, era_signs, looks_in_question, looks_total)
+    folder = folder.resolve()
     log = folder / "LOOKLOG.txt"
     if not log.is_file():
         raise RecordError(f"no LOOKLOG.txt in {folder}")
@@ -323,6 +395,12 @@ def format_findings(rows: list[dict[str, object]]) -> str:
         out.append(
             f"{r['id']}  {r['known_at']}  {derive_status(rows, str(r['id']))}  "
             f"{r['kind']}  target={r['target']}  {r['engine']}  "
-            f"looks {r['looks_in_question']}/{r['looks_total']}  {r['statement']}"
+            f"looks {r['looks_in_question']} of {r['looks_total']}"
+            + (
+                f" ({r['followups_in_question']} follow-ups)"
+                if "followups_in_question" in r
+                else ""
+            )
+            + f"  {r['statement']}"
         )
     return "\n".join(out)

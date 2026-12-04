@@ -20,7 +20,15 @@ from tradepartner.explore import stats
 from tradepartner.explore.conditions import CONDITIONS, Ctx
 from tradepartner.explore.engine import Row, run_question
 from tradepartner.explore.log import Plan, append_plan, append_result, log_path, read_log
-from tradepartner.explore.passrule import PassRule, evaluate
+from tradepartner.explore.passrule import (
+    INTERESTING,
+    NOTHING,
+    TOO_FEW,
+    LookRule,
+    PromotionRule,
+    check_promotion,
+    read_look,
+)
 from tradepartner.explore.runner import run_file
 from tradepartner.explore.spec import QuestionError, parse_question
 from tradepartner.store import schema
@@ -159,6 +167,11 @@ def test_other_conditions_fire(store: duckdb.DuckDBPyConnection) -> None:
     assert _run(store, _q(vol)).rows[0].events == 0  # flat volume never doubles
     ret = '[[event]]\ncondition = "return"\nn = 1\nthreshold = 0.1\nside = "above"\n'
     assert _run(store, _q(ret)).rows[0].events == 1  # A's jump at 54
+
+
+def test_a_standalone_spy_condition_runs(store: duckdb.DuckDBPyConnection) -> None:
+    spy_up = '[[event]]\ncondition = "spy_vs_sma"\nn = 5\nside = "above"\n'
+    assert _run(store, _q(spy_up)).rows[0].events > 0
 
 
 def test_outcome_kinds(store: duckdb.DuckDBPyConnection) -> None:
@@ -353,7 +366,7 @@ def test_log_is_append_only_and_cli_runs_end_to_end(tmp_path: Path) -> None:
     r1 = CliRunner().invoke(app, ["explore", "run", str(q), "--cost-bp", "10"])
     assert r1.exit_code == 0, r1.output
     assert "CAVEATS" in r1.output and "this is run 1" in r1.output and "10bp" in r1.output
-    assert "did not pass (computed by code)" in r1.output
+    assert "too few independent events (computed by code; not a pass or fail)" in r1.output
     r2 = CliRunner().invoke(app, ["explore", "run", str(q), "--cost-bp", "20"])
     assert "this is run 2" in r2.output and "20bp" in r2.output
     log = log_path(db)
@@ -561,7 +574,7 @@ def test_log_numbers_parallel_runs_apart_and_records_the_dates(tmp_path: Path) -
     schema.init_schema(conn)
     _populate(conn)
     cfg = _settings().explore
-    rule = PassRule.from_config(cfg)
+    rule = LookRule.from_config(cfg)
     res = run_question(conn, _settings(), parse_question(REG + _q(BELOW)), NOW)
     path = tmp_path / "log.jsonl"
     plans: list[Plan] = []
@@ -582,9 +595,7 @@ def test_log_numbers_parallel_runs_apart_and_records_the_dates(tmp_path: Path) -
         t.join()
     assert sorted(p.look_id for p in plans) == sorted(f"look-{i}" for i in range(1, 9))
     q = parse_question(REG + _q(BELOW))
-    append_result(
-        path, now=NOW, plan=plans[0], q=q, result=res, verdict=evaluate(res.rows, 1, rule)
-    )
+    append_result(path, now=NOW, plan=plans[0], q=q, result=res, reading=read_look(res.rows, rule))
     entry = read_log(path)[-1]
     assert entry["window"] == [res.window[0].isoformat(), res.window[1].isoformat()]  # type: ignore[union-attr]
     assert entry["last_session"] == res.last_session.isoformat()
@@ -608,7 +619,7 @@ def test_plan_row_is_on_disk_when_the_engine_raises(tmp_path: Path) -> None:
     assert plan["spec_text"] == text
     assert plan["file_sha256"] == hashlib.sha256(text.encode()).hexdigest()
     assert plan["expected_sign"] == "+" and plan["proposer"] == "human"
-    assert plan["prompted_by"] is None and plan["pass_rule"]["min_abs_t"] == 3.0  # type: ignore[index]
+    assert plan["prompted_by"] is None and plan["look_rule"]["interval_level"] == 0.9  # type: ignore[index]
     assert len(plan["fingerprint"]) == 64  # type: ignore[arg-type]
 
 
@@ -669,7 +680,7 @@ def test_same_spec_is_refused_with_the_prior_result_shown(tmp_path: Path) -> Non
     q.write_text(REG + _q(BELOW, ALL_OTHER))
     run_file(q, s, NOW, None)
     # same file again, then the same spec renamed under another question with a flipped sign
-    with pytest.raises(QuestionError, match=r"duplicate look.*look-1.*passed=False"):
+    with pytest.raises(QuestionError, match=r"duplicate look.*look-1.*label="):
         run_file(q, s, NOW, None)
     q2 = tmp_path / "q2.toml"
     q2.write_text(
@@ -693,29 +704,25 @@ def test_a_look_that_raised_does_not_block_a_rerun_but_counts(tmp_path: Path) ->
     assert len(read_log(log_path(db))) == 2
 
 
-def test_look_budget_and_follow_up_budget(tmp_path: Path) -> None:
+def test_look_and_follow_up_counts_are_printed_never_refused(tmp_path: Path) -> None:
     db = _file_store(tmp_path)
-    s = Settings(
-        _env_file=None,
-        store={"path": str(db)},
-        explore={"max_looks_per_question": 3, "max_followups_per_question": 1},
-    )
+    s = Settings(_env_file=None, store={"path": str(db)})
 
     def write(cost: int, extra: str = "") -> Path:
         f = tmp_path / f"q{cost}.toml"
         f.write_text(REG + extra + _q(BELOW, ALL_OTHER))
         return f
 
-    run_file(write(1), s, NOW, 1.0)
-    run_file(write(2, 'prompted_by = "look-1"\n'), s, NOW, 2.0)
-    with pytest.raises(QuestionError, match="follow-up budget spent"):
-        run_file(write(3, 'prompted_by = "look-2"\n'), s, NOW, 3.0)
-    run_file(write(4), s, NOW, 4.0)  # an unprompted look still has budget
-    with pytest.raises(QuestionError, match="look budget spent"):
-        run_file(write(5), s, NOW, 5.0)
-    other = tmp_path / "other.toml"
-    other.write_text(REG.replace("q1", "q2") + _q(BELOW, ALL_OTHER))
-    run_file(other, s, NOW, 6.0)  # budgets are per question
+    outs = [run_file(write(1), s, NOW, 1.0)]
+    for i in range(2, 15):  # past the old 12-look and 5-follow-up caps
+        outs.append(run_file(write(i, 'prompted_by = "look-1"\n'), s, NOW, float(i)))
+    assert "looks under this question: 1 (0 follow-ups)" in outs[0]
+    assert "looks under this question: 14 (13 follow-ups)" in outs[-1]
+    with pytest.raises(QuestionError, match="duplicate look"):  # duplicates stay refused
+        run_file(write(1), s, NOW, 1.0)
+    res = [r for r in read_log(log_path(db)) if r["kind"] == "result"]
+    assert res[-1]["looks_in_question"] == 14 and res[-1]["followups_in_question"] == 13
+    assert all("label" in r and "passed" not in r for r in res)
 
 
 def test_unregistered_files_are_refused_before_any_row(tmp_path: Path) -> None:
@@ -746,6 +753,7 @@ def _row(**kw: object) -> Row:
         "t": 5.0,
         "same_date_diff": 0.01,
         "same_date_t": 3.5,
+        "same_date_se": 0.01 / 3.5,
         "same_date_dates": 200,
         "clusters": 30,
         "era_diffs": (0.01, 0.02, 0.005),
@@ -753,36 +761,127 @@ def _row(**kw: object) -> Row:
     return Row(**{**base, **kw})  # type: ignore[arg-type]
 
 
-RULE = PassRule.from_config(Settings(_env_file=None).explore)
+RULE = LookRule.from_config(Settings(_env_file=None).explore)
+PROMO = PromotionRule.from_config(Settings(_env_file=None).explore)
 
 
-def test_pass_rule_is_computed_by_code_from_config() -> None:
-    assert evaluate([_row()], 1, RULE).passed
-    assert evaluate(
-        [_row(same_date_t=-3.5, same_date_diff=-0.01, era_diffs=(-1, -1, -1))], -1, RULE
-    ).passed
-    for bad, why in (
-        (_row(same_date_t=2.99), "|t|"),
-        (_row(independent=99), "independent"),
-        (_row(era_diffs=(0.01, -0.02, 0.005)), "2019-01-01..2021-12-31"),
-        (_row(era_diffs=(0.01, None, 0.005)), "2019-01-01..2021-12-31"),
-        (_row(same_date_diff=-0.01), "registered sign"),
-        (_row(same_date_diff=None, same_date_t=None), "no same-date"),
-    ):
-        v = evaluate([bad], 1, RULE)
-        assert not v.passed and why in " ".join(v.reasons), (why, v)
-    # every horizon must pass: one weak horizon fails the look
-    assert not evaluate([_row(), _row(horizon=20, same_date_t=1.0)], 1, RULE).passed
+def test_a_look_is_labelled_never_passed_or_failed() -> None:
+    clear = read_look([_row()], RULE)  # diff 0.01, se 0.002: the 90% interval leaves zero
+    assert clear.label == INTERESTING
+    assert clear.intervals[0]["low"] == pytest.approx(0.01 - 1.6449 * (0.01 / 3.5), abs=1e-5)
+    assert clear.intervals[0]["level"] == 0.90
+    assert (
+        read_look([_row(same_date_diff=0.001, same_date_se=0.00286)], RULE).label == NOTHING
+    )  # interval spans zero
+    assert read_look([_row(same_date_diff=-0.01)], RULE).label == INTERESTING  # either sign
+    assert read_look([_row(independent=29)], RULE).label == TOO_FEW
+    assert read_look([_row(same_date_se=None)], RULE).label == TOO_FEW  # no interval
+    assert read_look([], RULE).label == TOO_FEW
+    # every horizon must read clearly: one muddy horizon is not interesting
+    assert (
+        read_look(
+            [_row(), _row(horizon=20, same_date_diff=0.0005, same_date_se=0.0025)], RULE
+        ).label
+        == NOTHING
+    )
 
 
-def test_pass_thresholds_come_from_config() -> None:
-    loose = PassRule.from_config(
+def test_a_look_without_a_comparison_is_never_interesting() -> None:
+    drift = _row(comparison_n=0, mean_comparison=None, median_comparison=None)
+    assert read_look([drift], RULE).label == NOTHING  # drift against zero is not an effect
+
+
+def test_promotion_honours_the_sign_registered_in_the_plan() -> None:
+    assert check_promotion(_finding(expected_sign="+"), PROMO) == []
+    assert check_promotion(_finding(expected_sign="-"), PROMO)
+    assert check_promotion(_finding(expected_sign=None), PROMO) == []  # old rows: none stored
+
+
+def test_a_zero_same_date_effect_keeps_its_interval() -> None:
+    zero = _row(same_date_diff=0.0, same_date_t=0.0, same_date_se=0.002)
+    reading = read_look([zero], RULE)
+    assert reading.label == NOTHING and reading.intervals[0]["low"] is not None
+
+
+def test_the_event_floor_applies_without_a_comparison_too() -> None:
+    few = _row(comparison_n=0, mean_comparison=None, median_comparison=None, independent=5)
+    assert read_look([few], RULE).label == TOO_FEW
+    assert read_look([_row(events=0, independent=0)], RULE).label == TOO_FEW
+
+
+def test_the_plan_row_keeps_the_era_dates(tmp_path: Path) -> None:
+    rule = LookRule.from_config(Settings(_env_file=None).explore).as_json()
+    assert rule["eras"][0] == ["2016-01-01", "2018-12-31"]  # type: ignore[index]
+
+
+def test_label_thresholds_come_from_config() -> None:
+    loose = LookRule.from_config(
         Settings(
-            _env_file=None, explore={"pass_min_abs_t": 2.0, "pass_min_independent": 50}
+            _env_file=None, explore={"interval_level": 0.5, "label_min_independent": 10}
         ).explore
     )
-    assert evaluate([_row(same_date_t=2.5, independent=60)], 1, loose).passed
-    assert not evaluate([_row(same_date_t=2.5, independent=60)], 1, RULE).passed
+    r = _row(same_date_diff=0.001, same_date_se=0.00286, independent=15)  # spans zero
+    assert read_look([r], loose).label == NOTHING
+    assert (
+        read_look([_row(same_date_diff=0.003, same_date_se=0.00286, independent=15)], loose).label
+        == INTERESTING
+    )
+    assert (
+        read_look([_row(same_date_diff=0.003, same_date_se=0.00286, independent=15)], RULE).label
+        == TOO_FEW
+    )
+
+
+def _finding(**kw: object) -> dict[str, object]:
+    base: dict[str, object] = {
+        "same_date_effect": 0.01,
+        "era_signs": [1, 1, -1],
+        "by_horizon": [{"horizon": 5, "independent": 150, "same_date_t": 2.1}],
+    }
+    return {**base, **kw}
+
+
+def test_promotion_is_t_two_with_the_sign_in_a_majority_of_eras() -> None:
+    assert check_promotion(_finding(), PROMO) == []  # |t| 2.1 and 2 of 3 eras
+    assert check_promotion(
+        _finding(by_horizon=[{"horizon": 5, "independent": 150, "same_date_t": 1.9}]), PROMO
+    )
+    assert check_promotion(_finding(era_signs=[1, -1, -1]), PROMO)  # one of three: no majority
+    assert check_promotion(_finding(era_signs=[1, -1]), PROMO)  # half is not a majority
+    assert check_promotion(_finding(era_signs=[1, 0, None]), PROMO)
+    assert check_promotion(_finding(same_date_effect=-0.01), PROMO)  # t and effect disagree
+    assert check_promotion(
+        _finding(by_horizon=[{"horizon": 5, "independent": 99, "same_date_t": 3.0}]), PROMO
+    )
+    two = {"horizon": 20, "independent": 150, "same_date_t": 1.0}
+    assert check_promotion(_finding(by_horizon=[_finding()["by_horizon"][0], two]), PROMO)  # type: ignore[index]
+    assert check_promotion(_finding(by_horizon=[]), PROMO)
+
+
+def test_promotion_thresholds_come_from_config() -> None:
+    strict = PromotionRule.from_config(
+        Settings(
+            _env_file=None, explore={"promote_min_abs_t": 3.0, "promote_min_era_share": 0.7}
+        ).explore
+    )
+    assert check_promotion(_finding(), strict)
+    assert (
+        check_promotion(
+            _finding(
+                by_horizon=[{"horizon": 5, "independent": 150, "same_date_t": 3.5}],
+                era_signs=[1, 1, 1],
+            ),
+            strict,
+        )
+        == []
+    )
+
+
+def test_bad_tier_config_is_refused() -> None:
+    for bad in ({"interval_level": 1.0}, {"interval_level": 0.0}, {"label_min_independent": 0},
+                {"promote_min_abs_t": 0}, {"promote_min_era_share": 1.0}):  # fmt: skip
+        with pytest.raises(ValueError):
+            Settings(_env_file=None, explore=bad)
 
 
 def test_engine_reports_same_date_effect_per_era(store: duckdb.DuckDBPyConnection) -> None:
@@ -801,17 +900,9 @@ def test_engine_reports_same_date_effect_per_era(store: duckdb.DuckDBPyConnectio
     )
 
 
-def test_a_look_without_a_comparison_cannot_pass() -> None:
-    assert not evaluate([_row(same_date_diff=None, same_date_t=None, era_diffs=())], 1, RULE).passed
-
-
 def test_bad_era_config_is_refused() -> None:
     with pytest.raises(ValueError, match="ordered"):
         Settings(_env_file=None, explore={"eras": [(date(2020, 1, 1), date(2019, 1, 1))]})
-    with pytest.raises(ValueError, match="follow"):
-        Settings(
-            _env_file=None, explore={"max_looks_per_question": 2, "max_followups_per_question": 3}
-        )
 
 
 def test_fingerprint_ignores_order_of_conditions_horizons_and_zero_cost() -> None:
@@ -844,7 +935,7 @@ def test_log_tells_a_running_look_from_an_abandoned_one(tmp_path: Path) -> None:
         file_hash="h",
         q=q,
         cost_bp=None,
-        rule=PassRule.from_config(s.explore),
+        rule=LookRule.from_config(s.explore),
         cfg=s.explore,
     )
     assert "running (no result yet)" in format_log(s, NOW + timedelta(minutes=59))
@@ -1196,3 +1287,122 @@ def test_the_delisting_policy_is_part_of_the_look(tmp_path: Path) -> None:
         "failure_v1",
         "severe_v1",
     ]
+
+
+@pytest.mark.parametrize("known_before", [False, True])
+def test_split_changes_a_flag_only_when_known_by_the_event(
+    store: duckdb.DuckDBPyConnection, known_before: bool
+) -> None:
+    from tradepartner.explore.engine import event_flags, load
+
+    q = parse_question(_q(BIG_DROP))
+    before = load(store, _settings(), q, NOW, S[119])
+    original = event_flags(before, q)[0][before.p["security_id"].to_list().index("SEC_A") + 50]
+    assert original
+    known = session_close(S[49] if known_before else S[51])
+    store.execute(
+        "INSERT INTO corporate_actions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ["SEC_A", "split", S[50], 2.0, None, "split-50", False, known, known, "alpaca", "action"],
+    )
+    after = load(store, _settings(), q, NOW, S[119])
+    changed = event_flags(after, q)[0][after.p["security_id"].to_list().index("SEC_A") + 50]
+    assert changed is (not known_before)
+
+
+def test_late_bar_revision_is_counted_in_look_notes(store: duckdb.DuckDBPyConnection) -> None:
+    late = session_close(S[60])
+    store.execute(
+        "INSERT INTO prices_daily VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ["SEC_A", S[50], 7.0, 7.0, 7.0, 7.0, 1_000_000, late, late, "alpaca", "bar"],
+    )
+    result = _run(store, _q(BIG_DROP))
+    assert any("late bar corrections" in note and "1" in note for note in result.notes)
+
+
+def test_bulk_loaded_bar_is_not_counted_as_a_correction(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    stamp = session_close(S[60])
+    store.execute(
+        "UPDATE prices_daily SET known_at = ?, ingested_at = ? "
+        "WHERE security_id = 'SEC_A' AND session = ?",
+        [stamp, stamp, S[50]],
+    )
+    result = _run(store, _q(BIG_DROP))
+    assert any("0 event flags use late bar corrections" in note for note in result.notes)
+
+
+def test_retyped_action_revision_is_kept_to_retire_an_old_split(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    from tradepartner.store.asof import _adjustment_events_as_of
+
+    for kind, known in (("split", session_close(S[49])), ("other", session_close(S[51]))):
+        store.execute(
+            "INSERT INTO corporate_actions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                "SEC_A",
+                kind,
+                S[50],
+                2.0,
+                None,
+                "retyped-50",
+                False,
+                known,
+                known,
+                "alpaca",
+                "action",
+            ],
+        )
+    actions = _adjustment_events_as_of(store, NOW, _settings())
+    found = actions.filter(pl.col("source_action_id") == "retyped-50")
+    assert found["action_type"].to_list() == ["split", "other"]
+    assert found["factor"].to_list() == [0.5, None]
+
+
+def test_same_spec_rerun_has_same_fingerprint(tmp_path: Path) -> None:
+    fingerprints = []
+    for name in ("first", "rerun"):
+        directory = tmp_path / name
+        directory.mkdir()
+        db = _file_store(directory)
+        spec = directory / "question.toml"
+        spec.write_text(REG + _q(BIG_DROP))
+        run_file(spec, _settings(path=str(db)), NOW, None)
+        plan = next(row for row in read_log(log_path(db)) if row.get("kind") == "plan")
+        fingerprints.append(plan["fingerprint"])
+    assert fingerprints[0] == fingerprints[1]
+
+
+@pytest.mark.parametrize(
+    ("key", "new"),
+    [
+        ("PASS_MIN_ABS_T", "promote_min_abs_t"),
+        ("PASS_MIN_INDEPENDENT", "promote_min_independent"),
+        ("MAX_LOOKS_PER_QUESTION", "never capped"),
+        ("MAX_FOLLOWUPS_PER_QUESTION", "never capped"),
+    ],
+)
+def test_deprecated_explore_env_keys_warn_and_are_ignored(
+    key: str, new: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr("tradepartner.config._WARNED_EXPLORE_KEYS", set())
+    monkeypatch.setenv(f"EXPLORE__{key}", "987")
+    with caplog.at_level("WARNING"):
+        s = Settings(_env_file=None)
+    assert s.explore == Settings(_env_file=None, explore={}).explore.model_copy()
+    text = " ".join(r.getMessage() for r in caplog.records)
+    assert key.lower() in text and new in text and "987" not in text  # name, never the value
+    assert text.count(key.lower()) == 1
+
+
+def test_deprecated_explore_keys_in_an_env_file_warn_and_are_ignored(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("tradepartner.config._WARNED_EXPLORE_KEYS", set())
+    env = tmp_path / ".env"
+    env.write_text("EXPLORE__PASS_MIN_ABS_T=3\nEXPLORE__MAX_LOOKS_PER_QUESTION=12\n")
+    with caplog.at_level("WARNING"):
+        s = Settings(_env_file=env)
+    assert s.explore.promote_min_abs_t == 2.0
+    assert "pass_min_abs_t" in caplog.text and "max_looks_per_question" in caplog.text

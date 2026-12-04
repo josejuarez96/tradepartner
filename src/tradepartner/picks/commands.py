@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import statistics
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -22,9 +23,10 @@ from tradepartner.config import RiskConfig, Settings
 from tradepartner.discovery import screens
 from tradepartner.execution.lock import LockHeld, run_lock
 from tradepartner.execution.wrapper import SuppliedOrderError, submit_supplied_orders
-from tradepartner.picks import guard, reconcile, record
+from tradepartner.picks import guard, journal, reconcile, record
 from tradepartner.picks.rules import (
     Facts,
+    LedgerRefused,
     PickList,
     PicksConfig,
     PlannedOrder,
@@ -62,6 +64,20 @@ def picks_dir(s: Settings, cfg: PicksConfig) -> Path:
 
 def _fail(message: str) -> Refused:
     return Refused(message)
+
+
+@contextlib.contextmanager
+def _refusing_missing_paper_keys() -> Iterator[None]:
+    """Turn a broker build with no usable paper key pair into one refusal line: the adapter's
+    own text (variables and cause, never a value, by its contract), no traceback. The error
+    is matched by name because the execution boundary keeps this module from importing the
+    trading adapter (ADR 0003); that name is pinned in the test that drives `build_broker`."""
+    try:
+        yield
+    except Exception as err:
+        if type(err).__name__ != "AlpacaPaperCredentialsError":
+            raise
+        raise Refused(f"refused: {err}; nothing submitted") from None
 
 
 def resolve_ids(conn: duckdb.DuckDBPyConnection, ticker: str, on: date, now: datetime) -> list[str]:
@@ -177,13 +193,21 @@ def run_picks(
     cfg = PicksConfig().select(book)
     s = settings()
     directory = picks_dir(s, cfg)
+    journaled = False  # a refusal gets exactly one journal row, from the nearest handler
     try:
         with run_lock(s, cfg.book_id):
-            b = broker(s, clock, cfg.book_id)
+            with _refusing_missing_paper_keys():
+                b = broker(s, clock, cfg.book_id)
             try:
                 if _gate(s, directory, cfg, b, clock(), dry_run, out):
                     return
-            except Refused:
+            except Refused as err:
+                if not dry_run:
+                    journaled = True
+                    journal.note(
+                        directory, book, journal.REFUSED_GATE, clock(),
+                        lines=journal.clip(err.lines),
+                    )  # fmt: skip
                 raise
             except Exception as err:
                 # a failed liquidation keeps its hard_loss cause; it is retried next run
@@ -201,7 +225,15 @@ def run_picks(
                 _run(file, dry_run, settings, clock, b, out, cfg, run_id)
             except Exception as err:
                 if not dry_run:
+                    if isinstance(err, Refused):
+                        journaled = True
+                        journal.note(
+                            directory, book, journal.REFUSED_LIST, clock(), run_id=run_id,
+                            lines=journal.clip(err.lines),
+                        )  # fmt: skip
                     guard.append(directory, book, "run_end", clock(), outcome="failed")
+                if isinstance(err, LedgerRefused):
+                    raise  # refused before the list was stored or any order went: no switch
                 _engage_failed(directory, book, clock(), dry_run, f"run {run_id}: {err}")
                 if isinstance(err, Refused) and not dry_run:
                     raise Refused(
@@ -211,7 +243,15 @@ def run_picks(
             if not dry_run:
                 guard.append(directory, book, "run_end", clock(), outcome="ok")
     except LockHeld as err:
+        if not dry_run:
+            journal.note(directory, book, journal.REFUSED_LOCK, clock(), lines=[str(err)[:300]])
         raise _fail(f"refused: {err}") from None
+    except Refused as err:  # missing paper keys, a stop between the gate and the run start
+        if not dry_run and not journaled:
+            journal.note(
+                directory, book, journal.REFUSED_GATE, clock(), lines=journal.clip(err.lines)
+            )
+        raise
 
 
 def _engage_failed(directory: Path, book: str, at: datetime, dry_run: bool, why: str) -> None:
@@ -371,10 +411,31 @@ def _liquidate(
         out(f"  not liquidating {sym}: an order for it is still open")
         del held[sym]
     decimals = s.alpaca.quantity_decimals or 0
+    earlier = set(guard.capped_symbols(guard.rows(directory, book)))
+    for sym in sorted(earlier & set(held)):
+        out(
+            f"  ATTENTION {sym}: skipped at the attempt cap earlier; "
+            "check by hand, then `picks resume`"
+        )
+        del held[sym]
     attempts = {sym: _closed_attempts(b, now, book, sym, held[sym], decimals) for sym in held}
+    for sym in sorted(s_ for s_, n in attempts.items() if n >= ATTEMPT_CAP):
+        # one stuck name never stops the rest (#3785): skip it, say so, record it for `status`
+        out(
+            f"  ATTENTION {sym}: {ATTEMPT_CAP} liquidation orders ended without closing it; "
+            "not retried, check by hand"
+        )
+        if not dry_run:
+            guard.append(directory, book, "liq_capped", now, symbol=sym, attempts=attempts[sym])
+        del held[sym], attempts[sym]
     requests = guard.liquidation_orders(held, now.date(), book, decimals, attempts)
     if not requests:
-        out(f"book {book}: stopped (hard_loss), nothing to liquidate; release with `picks resume`")
+        left = (
+            "nothing else to liquidate"
+            if guard.capped_symbols(guard.rows(directory, book))
+            else "nothing to liquidate"
+        )
+        out(f"book {book}: stopped (hard_loss), {left}; release with `picks resume`")
         return
     for r in requests:
         verb = "would " if dry_run else ""
@@ -386,6 +447,11 @@ def _liquidate(
         reconcile.note_sent(directory, book, r, now)
         record.note_opened(directory, cfg.book_id, r.symbol, now)
 
+    for r in requests:
+        journal.note(
+            directory, book, journal.LIQUIDATION, now,
+            f"liq:{r.client_order_id}", symbol=r.symbol, side=r.side.value, quantity=r.quantity,
+        )  # fmt: skip
     try:
         submit_supplied_orders(
             b,
@@ -400,6 +466,7 @@ def _liquidate(
         raise Refused(f"refused: {err}") from None
 
 
+ATTEMPT_CAP = 20
 _ENDED_UNFILLED = frozenset({OrderStatus.CANCELLED, OrderStatus.EXPIRED, OrderStatus.REJECTED})
 
 
@@ -407,9 +474,10 @@ def _closed_attempts(
     b: Broker, now: datetime, book: str, sym: str, qty: float, decimals: int
 ) -> int:
     """How many of today's liquidation orders for `sym` the broker already ended without
-    closing it. A send the broker never saw (unsure) counts as none, so its id is reused."""
+    closing it, at most `ATTEMPT_CAP`. A send the broker never saw (unsure) counts as none, so
+    its id is reused."""
     n = 0
-    while n < 20:
+    while n < ATTEMPT_CAP:
         (probe,) = guard.liquidation_orders({sym: qty}, now.date(), book, decimals, {sym: n})
         try:
             order = b.get_order(probe.client_order_id)
@@ -418,7 +486,7 @@ def _closed_attempts(
         if order.status not in _ENDED_UNFILLED:
             return n  # open, or filled (a fill that raced the holdings read is not a failure)
         n += 1
-    raise Refused(f"refused: {sym}: 20 liquidation orders ended without closing it; check by hand")
+    return n  # at the cap: the caller skips this name
 
 
 def _run(
@@ -551,6 +619,12 @@ def _run(
     if not dry_run:
         # written before any order goes, so no outcome can be observed first
         record_run(s, cfg, picks, text, now, placed, write=True, out=out, aged=frozenset(aged))
+        journal.note_plan(
+            directory, cfg.book, now, list_date=picks.list_date, session=session,
+            picks=[(p.ticker, p.weight) for p in picks.picks], cuts=picks.cuts,
+            closes=[(o.request.symbol, o.note) for o in orders if o.note in ("sell", "cover")],
+            aged=aged,
+        )  # fmt: skip
     sent_lines = send_orders(
         b,
         orders,
