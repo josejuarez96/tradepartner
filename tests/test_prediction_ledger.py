@@ -1276,3 +1276,27 @@ def test_paired_difference_never_mixes_horizons_or_runs() -> None:
     cuts.append(mk("skeptic_cut", 0.0, 5, "r2"))
     diff, _, dates, na, nb = lg.paired_difference(keeps, cuts)
     assert (dates, na, nb) == (1, 1, 1) and diff == pytest.approx(0.1)
+
+
+def test_backfill_waits_then_refuses_as_busy_while_another_process_holds_the_write_lock(
+    settings: Settings, tmp_path: Path
+) -> None:
+    """#3964 item 2: the backfill reads the store through `read_store`, so a holder of the write
+    lock is a clear busy refusal (no traceback, nothing written), not an IO error."""
+    from test_picks_store_busy import release, store_locked, waiting
+
+    s = waiting(settings, 1)
+    _store(s, SECTOR)
+    _store_lists(tmp_path, "fast", [("2026-12-04", datetime(2026, 12, 4, 22, 30, tzinfo=UTC))])
+    with store_locked(s.store.path) as proc:
+        r = CliRunner().invoke(
+            _app(s, now=LATER), ["picks", "predict", "--book", "fast", "--backfill"]
+        )
+        release(proc)
+    assert r.exit_code == 1 and "the store is busy" in r.output, r.output
+    assert "Traceback" not in r.output and "IO Error" not in r.output
+    assert not (_fast_dir(tmp_path) / lg.PREDICTIONS).exists()
+    again = CliRunner().invoke(
+        _app(s, now=LATER), ["picks", "predict", "--book", "fast", "--backfill"]
+    )
+    assert again.exit_code == 0, again.output

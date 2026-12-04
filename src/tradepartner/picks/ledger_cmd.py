@@ -395,7 +395,7 @@ def predict_backfill(
         for o in sent:
             if at <= o.at < opens:
                 orders.setdefault(o.symbol, []).append(o.client_order_id)
-        with duckdb.connect(s.store.path, read_only=True) as conn:
+        with read_store(s) as conn:
             # what that run closed on the picks' own terms, as known then (#3941)
             known = [x for x in lists[: i + 1] if x.known_at is None or x.known_at <= at]
             aged |= frozenset(stated_exits(conn, known, lst.list_date, at))
