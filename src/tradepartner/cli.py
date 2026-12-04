@@ -6036,6 +6036,7 @@ def make_app(
             list[int] | None, typer.Option("--era-sign", help="+1, -1 or 0, once per era")
         ] = None,
         data_gap: Annotated[list[str] | None, typer.Option("--data-gap")] = None,
+        data_use: Annotated[str, typer.Option("--data-use")] = "research_only:unspecified",
     ) -> None:
         """Enter an outside campaign's aggregates, its folder path and its LOOKLOG hash."""
         s = settings()
@@ -6057,6 +6058,7 @@ def make_app(
                 looks_in_question=looks_in_question,
                 looks_total=looks_total,
                 data_gaps=data_gap,
+                data_use=data_use,
             )
         except (discovery_records.RecordError, OSError) as exc:
             raise _fail(_scrubbed(f"discovery: {exc}", s), 1) from None
