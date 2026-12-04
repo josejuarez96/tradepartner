@@ -51,6 +51,77 @@ def test_read_paths_and_result() -> None:
         ar.extract_result("not json\n")
 
 
+def test_manifest_copies_final_agent_usage_and_memory_hash(tmp_path: Path) -> None:
+    root, run, files, meta = _fixture(tmp_path)
+    for agent, cost in (("analyst", 0.51), ("skeptic", 0.23)):
+        (run / f"{agent}.stream.jsonl").write_text(
+            json.dumps(
+                {
+                    "type": "result",
+                    "result": "done",
+                    "total_cost_usd": cost,
+                    "duration_ms": 104000,
+                    "num_turns": 23,
+                    "usage": {"input_tokens": 12, "output_tokens": 34},
+                }
+            )
+            + "\n"
+        )
+    m = json.loads(
+        ar.seal(
+            run,
+            root=root,
+            files=files,
+            meta=meta,
+            sealed_at=datetime(2026, 12, 3, tzinfo=UTC),
+            status="ok",
+        ).read_text()
+    )
+    assert m["agents"]["analyst"] == {
+        "total_cost_usd": 0.51,
+        "duration_ms": 104000,
+        "num_turns": 23,
+        "usage": {"input_tokens": 12, "output_tokens": 34},
+    }
+    assert m["agents"]["skeptic"]["total_cost_usd"] == 0.23
+    assert m["memory_sha256"] is None
+    assert m["data_use"] == "own"
+
+
+def test_manifest_hashes_supplied_research_memory(tmp_path: Path) -> None:
+    root, run, files, meta = _fixture(tmp_path)
+    memory = tmp_path / "memory.md"
+    memory.write_text("dated research memory")
+    meta["memory_path"] = str(memory)
+    m = json.loads(
+        ar.seal(
+            run,
+            root=root,
+            files=files,
+            meta=meta,
+            sealed_at=datetime(2026, 12, 3, tzinfo=UTC),
+            status="ok",
+        ).read_text()
+    )
+    assert m["memory_sha256"] == ar.sha256_file(memory)
+
+
+def test_manifest_respects_research_only_data_use(tmp_path: Path) -> None:
+    root, run, files, meta = _fixture(tmp_path)
+    meta["data_use"] = "research_only:sharadar"
+    m = json.loads(
+        ar.seal(
+            run,
+            root=root,
+            files=files,
+            meta=meta,
+            sealed_at=datetime(2026, 12, 3, tzinfo=UTC),
+            status="ok",
+        ).read_text()
+    )
+    assert m["data_use"] == "research_only:sharadar"
+
+
 def _fixture(tmp: Path) -> tuple[Path, Path, dict[str, Path], dict[str, object]]:
     root = tmp / "repo"
     (root / "data/filings").mkdir(parents=True)

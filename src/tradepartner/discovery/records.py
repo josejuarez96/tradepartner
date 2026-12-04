@@ -19,6 +19,7 @@ import fcntl
 import hashlib
 import json
 import math
+import re
 from collections.abc import Callable
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -140,6 +141,9 @@ def append_finding(path: Path, row: dict[str, object]) -> dict[str, object]:
     """
     if row["kind"] not in KINDS or row["target"] not in TARGETS or row["engine"] not in ENGINES:
         raise RecordError("a finding needs a known kind, target and engine")
+    data_use = str(row.get("data_use", "own"))
+    if data_use != "own" and not re.fullmatch(r"research_only:[A-Za-z0-9_.-]+", data_use):
+        raise RecordError("data_use must be own or research_only:<vendor>")
 
     def one_per_look(rows: list[dict[str, object]]) -> None:
         done = {str(i) for r in rows if r["row"] == "finding" for i in r["look_ids"]}  # type: ignore[attr-defined]
@@ -147,7 +151,7 @@ def append_finding(path: Path, row: dict[str, object]) -> dict[str, object]:
         if again:
             raise LookAlreadyRecorded(f"look {again[0]} already has a finding")
 
-    return _append(path, {"row": "finding", **_clean(row)}, one_per_look)  # type: ignore[dict-item]
+    return _append(path, {"row": "finding", **_clean(row), "data_use": data_use}, one_per_look)  # type: ignore[dict-item]
 
 
 def derive_status(rows: list[dict[str, object]], finding_id: str) -> str:
@@ -257,6 +261,7 @@ def finding_from_look(
         f"t {weak.get('same_date_t')}, {weak.get('independent')} independent events; {verdict}"
     )
     row: dict[str, object] = {
+        "data_use": plan.get("data_use", "own"),
         "known_at": datetime.fromisoformat(str(result["at"])).astimezone(UTC).isoformat(),
         "question_id": plan["question_id"],
         "look_ids": [plan["look_id"]],
@@ -342,6 +347,7 @@ def record_campaign(
     looks_in_question: int,
     looks_total: int,
     data_gaps: list[str] | None = None,
+    data_use: str = "research_only:unspecified",
 ) -> dict[str, object]:
     """Enter an outside campaign's aggregates, with its folder and the hash of its LOOKLOG.
 
@@ -356,6 +362,7 @@ def record_campaign(
     return append_finding(
         path,
         {
+            "data_use": data_use,
             "known_at": _utc(known_at),
             "question_id": question_id,
             "look_ids": [],

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import random
+import re
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import replace
@@ -13,9 +14,10 @@ from pathlib import Path
 
 import duckdb
 
-from tradepartner.calendar import is_session, next_session, session_close
+from tradepartner.calendar import is_session, next_session, session_close, session_open
 from tradepartner.config import Settings
 from tradepartner.execution.lock import LockHeld, run_lock
+from tradepartner.picks import journal, journal_risk
 from tradepartner.picks import ledger as lg
 from tradepartner.picks.commands import (
     eligible_rows,
@@ -85,6 +87,11 @@ def build_rows(
     asof = picks.list_date
     pools = sector_pool(conn, asof, known_at, cfg) if is_session(asof) else {}
     batch = pick_names | set(picks.candidates) | set(picks.cuts)
+    candidate_names: set[str] = set()
+    if not lg.valid_data_use(picks.data_use):
+        problems.append("data_use must be own or research_only:<vendor>")
+    if picks.archive_sha256 and not re.fullmatch(r"[0-9a-f]{64}", picks.archive_sha256):
+        problems.append("archive_sha256 must be a SHA-256 hex digest")
 
     def one(
         ticker: str, source: str, direction: str, weight: float, row: object, reason: str
@@ -132,6 +139,8 @@ def build_rows(
                 prompt_version=picks.prompt_version,
                 traded=traded,
                 order_ids=tuple((orders or {}).get(ticker, ())) if traded else (),
+                data_use=picks.data_use,
+                archive_sha256=picks.archive_sha256,
             )
         )
 
@@ -139,7 +148,24 @@ def build_rows(
         direction = pk.direction or ("short" if pk.weight < 0 else "long")
         # the control book's list is a screen's, written by no analyst
         source = pk.source or ("mechanical" if cfg.profile.list_source == "screen" else "analyst")
-        if source not in ("analyst", "human", "mechanical"):
+        if source == "candidate":
+            if pk.ticker in candidate_names:
+                problems.append(f"{pk.ticker}: duplicate candidate")
+            candidate_names.add(pk.ticker)
+            if pk.weight != 0 or pk.probability is not None:
+                problems.append(f"{pk.ticker}: a candidate needs zero weight and no probability")
+            if not is_session(asof):
+                problems.append(f"{pk.ticker}: {asof} is not a trading session")
+            if not resolve_ids(conn, pk.ticker, asof, known_at):
+                problems.append(f"{pk.ticker}: unknown ticker on {asof}")
+            continue
+        if source in ("analyst_pass", "skeptic_cut") and pk.weight != 0:
+            problems.append(f"{pk.ticker}: an untraded forecast needs zero weight")
+            continue
+        if source in ("analyst_pass", "skeptic_cut") and pk.probability is None:
+            problems.append(f"{pk.ticker}: an untraded forecast needs a stated probability")
+            continue
+        if source not in ("analyst", "human", "mechanical", "analyst_pass", "skeptic_cut"):
             problems.append(f"{pk.ticker}: a pick row cannot be source {lg.inert(source, 20)}")
             continue
         if pk.weight != 0 and direction != ("short" if pk.weight < 0 else "long"):
@@ -264,12 +290,50 @@ def _predict_file(
     with duckdb.connect(s.store.path, read_only=True) as conn:
         rows, problems = build_rows(
             conn, picks, book=book, cfg=cfg, lcfg=lcfg, known_at=now,
-            run_id=run_id_of(text), orders=None,
+            run_id=picks.run_id or run_id_of(text), orders=None,
         )  # fmt: skip
+    directory = picks_dir(s, cfg)
+    if any(pk.source == "candidate" for pk in picks.picks) and now >= session_open(
+        next_session(picks.list_date)
+    ):
+        problems.append("candidate recorded after the next session open")
     if not problems:
-        problems = _append_rows(picks_dir(s, cfg), rows, lcfg, now, skip_existing=False)
+        # Explicit untraded forecasts are idempotent for a rerun of the same desk record.
+        untraded = all(
+            p.source in ("analyst_pass", "skeptic_cut", "candidate") for p in picks.picks
+        )
+        # Verify the other chain before writing any predictions.
+        if any(p.source == "candidate" for p in picks.picks):
+            try:
+                lg.candidates(directory)
+            except RecordError as err:
+                problems.append(str(err))
+        if not problems:
+            problems = _append_rows(directory, rows, lcfg, now, skip_existing=untraded)
     if problems:
         raise Refused(*[f"refused: {p}" for p in problems])
+    candidate_rows: list[dict[str, object]] = []
+    for pk in picks.picks:
+        if pk.source == "candidate":
+            candidate_rows.append(
+                {
+                    "run_id": picks.run_id or run_id_of(text),
+                    "book": book,
+                    "asof": picks.list_date.isoformat(),
+                    "known_at": now.astimezone(UTC).isoformat(),
+                    "ticker": pk.ticker,
+                    "reason": pk.reason,
+                    "data_use": picks.data_use,
+                    "archive_sha256": picks.archive_sha256,
+                }
+            )
+    if candidate_rows:
+        existing = lg.candidates(directory)
+        keys = {(r["book"], r["asof"], r["ticker"]) for r in existing}
+        lg.append_chain(
+            directory / lg.CANDIDATES,
+            [r for r in candidate_rows if (r["book"], r["asof"], r["ticker"]) not in keys],
+        )
     by_source: dict[str, int] = defaultdict(int)
     for r in rows:
         by_source[r.source] += 1
@@ -370,7 +434,7 @@ def record_run(
     with duckdb.connect(s.store.path, read_only=True) as conn:
         rows, problems = build_rows(
             conn, picks, book=cfg.book, cfg=cfg, lcfg=lcfg, known_at=now,
-            run_id=run_id_of(text), orders=orders, aged=aged,
+            run_id=picks.run_id or run_id_of(text), orders=orders, aged=aged,
         )  # fmt: skip
     if not problems:
         problems = _append_rows(
@@ -417,6 +481,60 @@ def window_return(
             return None, f"{ticker}: no close on {d}"
     run = simulate([Rebalance(days[0], {ticker: 1.0})], market, list(days), 1.0, cost_bp)
     return run.equity[days[-1]] - 1.0, ""
+
+
+def _note_paths(
+    directory: Path,
+    book: str,
+    rows: Sequence[dict[str, object]],
+    due: Sequence[lg.Prediction],
+    markets: dict[date, Market],
+    now: datetime,
+) -> None:
+    """The management journal's trade path for each prediction just resolved (#3870): worst
+    and best close against the entry open, their sessions, and realized volatility, from the
+    bars `_resolve_book` already loaded (known by `now`). Never raises: records only."""
+    by_id = {p.id: p for p in due}
+    for row in rows:
+        try:
+            if row["status"] != "resolved":
+                continue
+            p = by_id[str(row["prediction_id"])]
+            market = markets[p.asof]
+            days = _sessions(
+                date.fromisoformat(str(row["entry_session"])),
+                date.fromisoformat(str(row["exit_session"])),
+            )
+            entry = market.opens.get(p.ticker, {}).get(days[0])
+            path = journal_risk.trade_path(
+                entry or 0.0,
+                days,
+                market.closes.get(p.ticker, {}),
+                market.splits.get(p.ticker),
+                p.direction,
+            )
+            if path is None:
+                continue
+            journal.note_record(
+                directory,
+                journal_risk.PATH,
+                book,
+                now,
+                f"path:{book}:{p.id}",
+                {
+                    "prediction_id": p.id,
+                    "ticker": p.ticker,
+                    "source": p.source,
+                    "traded": p.traded,
+                    "direction": p.direction,
+                    "asof": p.asof.isoformat(),
+                    "entry_session": days[0].isoformat(),
+                    "exit_session": days[-1].isoformat(),
+                    **journal_risk.path_body(path),
+                },
+            )
+        except Exception:  # records only
+            continue
 
 
 def _resolve_book(
@@ -528,6 +646,7 @@ def _resolve_book(
             rows.append(body)
     if rows:
         lg.append_chain(directory / lg.RESOLUTIONS, rows)
+        _note_paths(directory, book, rows, due, markets, now)
     done = sum(r["status"] == "resolved" for r in rows)
     out(
         f"{len(due)} due: {done} resolved, {len(rows) - done} unresolvable, "
@@ -590,6 +709,7 @@ def _report_book(
         rows = [r for r in scored if r.pred.screen == name and r.pred.source != "random_control"]
         out("  " + lg.stat_line(lg.inert(name, 24) if name else "(none)", lg.stat(rows)))
     analyst = [r for r in scored if r.pred.source == "analyst"]
+    passes = [r for r in scored if r.pred.source == "analyst_pass"]
     unpicked = [r for r in scored if r.pred.source == "screen"]
     keeps = [r for r in analyst if r.pred.traded]
     cuts = [r for r in scored if r.pred.source == "skeptic_cut"]
@@ -605,6 +725,7 @@ def _report_book(
     paired(
         "  analyst picks minus unpicked screen candidates", analyst, unpicked, "analyst", "unpicked"
     )
+    paired("  analyst picks minus reviewed passes", analyst, passes, "analyst", "passes")
     paired("  traded keeps minus skeptic cuts", keeps, cuts, "keeps", "cuts")
     pct, covered = lg.control_percentile(
         analyst,

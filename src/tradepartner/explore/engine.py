@@ -50,6 +50,7 @@ from tradepartner.explore.spec import Condition, Question, QuestionError
 from tradepartner.store import registry
 from tradepartner.store.asof import (
     _adjustment_events_as_of,
+    _has_table,
     adjusted_prices_as_of,
     packaged_dividend_reviews,
     prices_as_of,
@@ -706,15 +707,33 @@ def _late_bar_keys(
 
     Requiring a prior revision excludes an initial bulk load, even when its
     import stamped every historical row at the load time.
+
+    Keys are mapped through the chain known at `t`, as `prices_as_of` keys
+    them: a correction stored under a predecessor is the successor's bar
+    (#3872). A session both ids put rows on therefore counts once; whether
+    that pair is a correction is the count-only question left to #3886.
     """
     if not sessions:
         return set()
+    # no successor_chains table (a store below schema 31) is no chain, as the reads say
+    chained = _has_table(conn, "successor_chains")
+    chain = (
+        "SELECT COALESCE(c.successor_id, p.security_id), p.session, "
+        "arg_max(p.ingested_at, p.known_at), count(*) AS revisions "
+        "FROM prices_daily p LEFT JOIN successor_chains c "
+        "ON c.predecessor_id = p.security_id AND NOT c.retracted "
+        "AND c.known_at <= ? AND NOT EXISTS ("
+        "SELECT 1 FROM successor_chains n WHERE n.successor_id = c.successor_id "
+        "AND n.ingested_at > c.ingested_at) "
+        "WHERE p.known_at <= ? AND p.session <= ? "
+        "GROUP BY 1, 2"
+        if chained
+        else "SELECT security_id, session, arg_max(ingested_at, known_at), count(*) "
+        "FROM prices_daily WHERE known_at <= ? AND session <= ? GROUP BY security_id, session"
+    )
     rows = conn.execute(
-        "SELECT security_id, session, arg_max(ingested_at, known_at) AS stored, "
-        "count(*) AS revisions "
-        "FROM prices_daily WHERE known_at <= ? AND session <= ? "
-        "GROUP BY security_id, session HAVING count(*) > 1",
-        [t, sessions[-1]],
+        f"SELECT * FROM ({chain}) WHERE revisions > 1",
+        [t, t, sessions[-1]] if chained else [t, sessions[-1]],
     ).fetchall()
     index = {day: i for i, day in enumerate(sessions)}
     return {
