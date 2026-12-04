@@ -273,8 +273,7 @@ def test_event_stage_delisting_and_causal_matching(
             as_of: date,
             through: date,
             facts_read: str,
-            fact: tuple[float, datetime] | None = None,
-            baseline: tuple[date, float] | None = None,
+            history: list[tuple[date, float, datetime]] | None = None,
         ) -> float:
             return 1.0
 
@@ -475,6 +474,18 @@ def test_event_stage_delisting_and_causal_matching(
             [(date(2018, 6, 5), 2.0, datetime(2018, 6, 5, 12, tzinfo=UTC))],
             True,
         ),
+        # Two facts filed after the split, both already post-split: the walk gives the first
+        # back too, so the second's baseline is the split-dated 1.0M, not the raw 2.0M.
+        (
+            [
+                (date(2018, 5, 30), 1_000_000.0, datetime(2018, 5, 30, 20, tzinfo=UTC)),
+                (date(2018, 6, 3), 2_000_000.0, datetime(2018, 6, 6, 12, tzinfo=UTC)),
+                (date(2018, 6, 4), 2_100_000.0, datetime(2018, 6, 6, 12, tzinfo=UTC)),
+            ],
+            27_300_000.0,
+            [(date(2018, 6, 5), 2.0, datetime(2018, 6, 5, 12, tzinfo=UTC))],
+            True,
+        ),
         # The key off (its default, #3070) keeps the old reading: split again, 54.6M.
         (
             [
@@ -519,6 +530,7 @@ def test_event_stage_delisting_and_causal_matching(
         "split-known-at-event",
         "split-known-after-event",
         "post-split-fact-not-split-twice",
+        "two-post-split-facts-walk-the-baseline",
         "post-split-fact-key-off-splits-twice",
         "pre-split-fact-key-on-split-once",
         "split-after-price-date",
@@ -694,6 +706,8 @@ def test_stage_b_on_synthetic_store(
     artifact = json.loads(result.artifact_path.read_text())
     early = next(row for row in artifact["events"] if row["event_id"] == "e")
     assert early["mcap"] == expected_mcap  # facts known after the event stay excluded
+    # #3701: the setting that changes the market cap is recorded, only when on.
+    assert artifact["meta"].get("shares_split_dating", False) is split_dating
     assert early["entry"] == "2018-06-07"
     assert early["r_2"] == pytest.approx(11 / 13 - 1)  # adjusted open reflects dividend
     assert early["peer_n_2"] == 1

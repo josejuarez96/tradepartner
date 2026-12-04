@@ -546,24 +546,28 @@ def run_study(
         assert isinstance(latest_date, date)  # `eligible` holds dated facts only
         # Universe rule 8 (#3681): the raw close is post-split, so a share count dated
         # before a split is carried over the splits known at the read time.
-        earlier = [
-            (fact["as_of_date"], float(str(fact["value"])))
-            for fact in facts
-            if isinstance(fact.get("as_of_date"), date)
-            and fact["as_of_date"] < latest_date  # type: ignore[operator]
-            and isinstance(fact.get("value"), (int, float))
-            and float(str(fact["value"])) > 0
-        ]
-        latest_value = float(str(latest["value"]))
-        latest_known = latest.get("known_at")
-        shares = latest_value * reader.split_factor(
+        by_date: dict[date, tuple[float, datetime]] = {}
+        for fact in facts:  # sorted by (as_of_date, known_at): the last revision per date wins
+            fact_day, fact_value, fact_known = (
+                fact.get("as_of_date"),
+                fact.get("value"),
+                fact.get("known_at"),
+            )
+            if (
+                isinstance(fact_day, date)
+                and fact_day <= latest_date
+                and isinstance(fact_value, (int, float))
+                and fact_value > 0
+                and isinstance(fact_known, datetime)
+            ):
+                by_date[fact_day] = (float(fact_value), fact_known)
+        shares = float(str(latest["value"])) * reader.split_factor(
             sid,
             known_at,
             as_of=latest_date,
             through=prior,
             facts_read=str(design["facts_read"]),
-            fact=(latest_value, latest_known) if isinstance(latest_known, datetime) else None,
-            baseline=earlier[-1] if earlier else None,  # type: ignore[arg-type]
+            history=[(day, *by_date[day]) for day in sorted(by_date)],
         )
         mcap = shares * float(prior_raw["close"])
         beta = _beta(
@@ -641,6 +645,9 @@ def run_study(
             "slug": run.slug,
             "max_read_t": reader.max_read_t,
             "matching": matching,
+            # #3701: the live setting changes the market cap, so the artifact records it
+            # (only when on, so every earlier artifact keeps its bytes).
+            **({"shares_split_dating": True} if cfg.universe.shares_split_dating else {}),
         },
         "events": processed,
         "summary": summary,
