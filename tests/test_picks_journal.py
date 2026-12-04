@@ -360,7 +360,9 @@ def test_the_nightly_has_a_journal_step_per_book_and_a_rerun_adds_nothing(
     assert next(r for r in res if r.name == "journal slow").ok, out
     n = len(journal.rows(_dir(settings)))
     nt.nightly(settings, lambda: NOW + timedelta(minutes=5), lambda _: None)
-    assert len(journal.rows(_dir(settings))) == n == 1
+    rows = journal.rows(_dir(settings))
+    assert len(rows) == n  # the snapshot, plus #3887's execution and condition rows
+    assert [r["row"] for r in rows].count("snapshot") == 1
     assert (
         json.loads(journal.journal_path(_dir(settings)).read_text().splitlines()[0])["row"]
         == "snapshot"

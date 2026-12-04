@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -58,6 +59,8 @@ class Sent:
     symbol: str
     side: Side
     at: datetime
+    quantity: float | None = None
+    notional: float | None = None
 
 
 @dataclass(frozen=True)
@@ -103,6 +106,8 @@ def note_sent(directory: Path, book: str, request: OrderRequest, at: datetime) -
             "symbol": request.symbol,
             "side": request.side.value,
             "at": at.astimezone(UTC).isoformat(),
+            "quantity": request.quantity,
+            "notional": request.notional,
         },
     )
 
@@ -116,9 +121,24 @@ def sent_orders(directory: Path, book: str) -> list[Sent]:
             out.pop(cid, None)
         elif cid not in out:
             out[cid] = Sent(
-                cid, str(r["symbol"]), Side(str(r["side"])), datetime.fromisoformat(str(r["at"]))
+                cid,
+                str(r["symbol"]),
+                Side(str(r["side"])),
+                datetime.fromisoformat(str(r["at"])),
+                _size(r.get("quantity")),
+                _size(r.get("notional")),
             )
     return list(out.values())
+
+
+def _size(x: object) -> float | None:
+    """A recorded size (records only, #3887): a finite positive number, else None, so a
+    damaged size can never refuse a run."""
+    try:
+        v = float(str(x)) if x is not None else None
+    except ValueError:
+        return None
+    return v if v is not None and math.isfinite(v) and v > 0 else None
 
 
 def book_holdings(
