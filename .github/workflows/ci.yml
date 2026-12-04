@@ -188,7 +188,9 @@ jobs:
       # `train/**` push its range over main, a push to main the full history. The binary is
       # pinned by version and SHA-256 (a changed download fails the step), kept in
       # $RUNNER_TEMP and never run from the checkout. `--redact` keeps finding text out of
-      # the log. gitleaks exits 1 on a finding, which fails the job. No expression is
+      # the log. `--diff-merges=first-parent` gives each merge commit its diff against its
+      # first parent, so a key typed while resolving a conflict is scanned too.
+      # gitleaks exits 1 on a finding, which fails the job. No expression is
       # interpolated into the script: event values arrive through `env:`.
       - name: Secret scan (gitleaks, commit range)
         env:
@@ -205,11 +207,11 @@ jobs:
           (cd "$RUNNER_TEMP" && echo "5bc41815076e6ed6ef8fbecc9d9b75bcae31f39029ceb55da08086315316e3ba  $tarball" | sha256sum -c -)
           tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP/gitleaks-bin" gitleaks
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            "$RUNNER_TEMP/gitleaks-bin"/gitleaks git --redact --no-banner --log-opts="origin/${BASE_REF}..HEAD" .
+            "$RUNNER_TEMP/gitleaks-bin"/gitleaks git --redact --no-banner --log-opts="--diff-merges=first-parent origin/${BASE_REF}..HEAD" .
           elif [ "$EVENT_NAME" = "push" ] && [ "$REF" = "refs/heads/main" ]; then
-            "$RUNNER_TEMP/gitleaks-bin"/gitleaks git --redact --no-banner --log-opts="HEAD" .
+            "$RUNNER_TEMP/gitleaks-bin"/gitleaks git --redact --no-banner --log-opts="--diff-merges=first-parent HEAD" .
           elif [ "$EVENT_NAME" = "push" ]; then
-            "$RUNNER_TEMP/gitleaks-bin"/gitleaks git --redact --no-banner --log-opts="origin/main..HEAD" .
+            "$RUNNER_TEMP/gitleaks-bin"/gitleaks git --redact --no-banner --log-opts="--diff-merges=first-parent origin/main..HEAD" .
           else
             echo "Secret scan: no commit range is defined for event '$EVENT_NAME'" >&2
             exit 1
