@@ -1287,16 +1287,22 @@ def own_changes_since(
     file counts when its own patch against main differs at the two commits. So a main
     merge, even one touching a file the PR also edits, does not stale a review (#1851).
     Paths no reviewer gates (docs/plans, changelog.d) are dropped by ``required_reviews``.
+    A ``touched`` path git C-quotes in ``--name-only`` output (a ``"``, ``\\``, tab or newline
+    in the name) is unquoted here first; the raw ``-z`` name could not match it otherwise,
+    and the unquoted path counts as changed, to fail closed (#3885).
     """
     out: list[str] = []
-    for path in r.git("diff", "--no-renames", "--name-only", "-z", f"{sha}..{head}").split("\0"):
-        if not path or path not in touched:
+    paths = r.git("diff", "--no-renames", "--name-only", "-z", f"{sha}..{head}").split("\0")
+    changed = set(paths)
+    for path in touched:
+        raw = path[1:-1].encode().decode("unicode_escape") if path.startswith('"') else path
+        if raw not in changed:
             continue
-        if r.git("ls-tree", sha, "--", path) == r.git("ls-tree", head, "--", path):
+        if r.git("ls-tree", sha, "--", raw) == r.git("ls-tree", head, "--", raw):
             continue
-        if r.git("diff", "--numstat", sha, head, "--", path).startswith("-\t-"):
+        if r.git("diff", "--numstat", sha, head, "--", raw).startswith("-\t-"):
             out.append(path)  # binary: no line patch to compare
-        elif _own_patch(r, main_ref, sha, path) != _own_patch(r, main_ref, head, path):
+        elif _own_patch(r, main_ref, sha, raw) != _own_patch(r, main_ref, head, raw):
             out.append(path)
     return out
 

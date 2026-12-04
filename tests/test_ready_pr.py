@@ -1075,6 +1075,47 @@ def test_real_git_non_ascii_path_makes_review_stale(
     assert ready_pr.own_changes_since(runner, "main", reviewed_sha, [path]) == [path]
 
 
+def test_real_git_c_quoted_touched_path_makes_the_review_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3885: `touched` may hold a path `--name-only` C-quotes (merge_train's `pr_data`
+    reads the PR's paths that way), while `own_changes_since` lists raw `-z` names. The
+    path changed after the review, so it must count as changed (fail closed)."""
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(tmp_path), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    path = 'scripts/a"b.py'
+    git("init", "-b", "main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.com")
+    git("config", "core.quotePath", "true")
+    git("commit", "--allow-empty", "-m", "base")
+    git("switch", "-c", "feature")
+    file = tmp_path / path
+    file.parent.mkdir(parents=True)
+    file.write_text("first\n")
+    git("add", path)
+    git("commit", "-m", "reviewed")
+    reviewed_sha = git("rev-parse", "HEAD")
+    file.write_text("second\n")
+    git("add", path)
+    git("commit", "-m", "changed")
+    quoted = git(
+        "-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", "main"
+    ).strip()
+    assert quoted == '"scripts/a\\"b.py"'  # git C-quotes a `"` even with quotePath=false
+    runner = ready_pr.ShellRunner(tmp_path)
+    assert ready_pr.own_changes_since(runner, "main", reviewed_sha, [quoted]) == [quoted]
+
+
 def test_main_merged_after_review_does_not_make_the_review_stale() -> None:
     """Paths main brought in since the review are not the PR's own changes."""
     r = FakeRunner(
