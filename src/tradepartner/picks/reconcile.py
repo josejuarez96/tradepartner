@@ -58,6 +58,8 @@ class Sent:
     symbol: str
     side: Side
     at: datetime
+    quantity: float | None = None
+    notional: float | None = None
 
 
 @dataclass(frozen=True)
@@ -103,6 +105,8 @@ def note_sent(directory: Path, book: str, request: OrderRequest, at: datetime) -
             "symbol": request.symbol,
             "side": request.side.value,
             "at": at.astimezone(UTC).isoformat(),
+            "quantity": request.quantity,
+            "notional": request.notional,
         },
     )
 
@@ -116,7 +120,12 @@ def sent_orders(directory: Path, book: str) -> list[Sent]:
             out.pop(cid, None)
         elif cid not in out:
             out[cid] = Sent(
-                cid, str(r["symbol"]), Side(str(r["side"])), datetime.fromisoformat(str(r["at"]))
+                cid,
+                str(r["symbol"]),
+                Side(str(r["side"])),
+                datetime.fromisoformat(str(r["at"])),
+                None if r.get("quantity") is None else float(str(r["quantity"])),
+                None if r.get("notional") is None else float(str(r["notional"])),
             )
     return list(out.values())
 

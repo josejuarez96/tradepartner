@@ -77,6 +77,14 @@ def test_golden_note() -> None:
     assert first.startswith("What changed this week:") and first.endswith(".")
 
 
+def test_execution_section_names_components_and_exit_reasons() -> None:
+    d = _data()
+    view = note.ExecutionView("slow", 3, 12.0, 4.0, None, 1, 2, 1)
+    text = note.render(note.NoteData(**{**d.__dict__, "execution": (view,)}), note.NoteConfig())
+    assert "overnight $+12.00, execution $+4.00, missed exposure n/a" in text
+    assert "stated condition 1, mechanical 2, unknown 1" in text
+
+
 def test_cant_tell_yet_under_two_standard_errors_and_at_or_above() -> None:
     cfg = note.NoteConfig()
     under = note.lead_line(note.Paired(0.03, 0.02, 20, 40, 40), cfg)

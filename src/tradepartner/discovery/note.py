@@ -269,6 +269,7 @@ class NoteData:
     books: tuple[BookLine, ...] = ()
     ledgers: tuple[LedgerView, ...] = ()
     attributions: tuple[AttributionView, ...] = ()
+    execution: tuple[ExecutionView, ...] = ()
     findings: tuple[FindingLine, ...] = ()
     data_gaps: tuple[str, ...] = ()
     #: problems that need the owner (a broken chain, a failed nightly); the first leads
@@ -278,6 +279,20 @@ class NoteData:
     status_text: str = ""
     status_ok: bool = True
     extra_questions: tuple[str, ...] = field(default=())
+
+
+@dataclass(frozen=True)
+class ExecutionView:
+    """One book's recorded shortfall medians and exit reason counts."""
+
+    book: str
+    count: int
+    overnight: float | None
+    execution: float | None
+    missed: float | None
+    stated: int
+    mechanical: int
+    unknown: int
 
 
 def chance_passes(looks: int, bar_t: float) -> float:
@@ -363,6 +378,21 @@ def render(d: NoteData, cfg: NoteConfig) -> str:
         )
         out.append("- " + agreement_line(v.agreement, cfg))
 
+    out += ["", "## Execution and exits"]
+    if not d.execution:
+        out.append("- No execution journal rows yet.")
+    for ex in d.execution:
+        out.append(
+            f"- {_tok(ex.book)}: median per-order shortfall to date (n={ex.count}): "
+            f"overnight {_money(ex.overnight)}, execution {_money(ex.execution)}, "
+            f"missed exposure {_money(ex.missed)}. Paper figures do not model impact, "
+            "queue or price improvement."
+        )
+        out.append(
+            f"  - Exits to date: stated condition {ex.stated}, mechanical {ex.mechanical}, "
+            f"unknown {ex.unknown}."
+        )
+
     since = d.now.timestamp() - cfg.look_back_days * 86400
     new = [f for f in d.findings if f.known_at.timestamp() > since]
     out += ["", "## Learned this week"]
@@ -419,6 +449,10 @@ def render(d: NoteData, cfg: NoteConfig) -> str:
         f"about {chance_passes(looks, cfg.bar_t):.1f} would pass by chance alone.",
     ]
     return "\n".join(out) + "\n"
+
+
+def _money(x: float | None) -> str:
+    return "n/a" if x is None else f"${x:+,.2f}"
 
 
 def _finding_line(f: FindingLine, cfg: NoteConfig) -> str:

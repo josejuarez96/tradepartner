@@ -14,6 +14,7 @@ import tempfile
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
+from statistics import median
 
 import duckdb
 
@@ -21,6 +22,7 @@ from tradepartner.config import Settings
 from tradepartner.dashboard import desk_data
 from tradepartner.discovery import attribution as at
 from tradepartner.discovery import attribution_cmd, nightly, note, records
+from tradepartner.picks import journal, journal_exec
 from tradepartner.picks import ledger as lg
 from tradepartner.picks.commands import picks_dir
 from tradepartner.picks.record import RecordError
@@ -46,6 +48,31 @@ def notes_dir(s: Settings) -> Path:
 
 def _known(row: dict[str, object], now: datetime) -> bool:
     return datetime.fromisoformat(str(row["known_at"])) <= now
+
+
+def read_execution(directory: Path, book: str, now: datetime) -> note.ExecutionView | None:
+    """Summarize one book's execution rows known by the note time."""
+    if not journal.journal_path(directory).exists():
+        return None
+    rows = [r for r in journal.rows(directory) if _known(r, now)]
+    shortfalls = [r for r in rows if r.get("row") == journal_exec.SHORTFALL]
+    exits = [r for r in rows if r.get("row") == journal_exec.EXIT]
+
+    def med(key: str) -> float | None:
+        values = [float(str(r[key])) for r in shortfalls if r.get(key) is not None]
+        return median(values) if values else None
+
+    kinds = [str(r.get("exit_kind")) for r in exits]
+    return note.ExecutionView(
+        book,
+        len(shortfalls),
+        med("overnight_delay"),
+        med("execution"),
+        med("missed_exposure"),
+        kinds.count("stated_condition"),
+        sum(k in ("aged_out", "dropped_from_list", "guard", "liquidation") for k in kinds),
+        kinds.count("unknown"),
+    )
 
 
 def matched_clusters(analyst: list[lg.Scored], unpicked: list[lg.Scored]) -> int:
@@ -203,8 +230,17 @@ def gather(
         (needs if broken else unread).append(text)
 
     ledgers, attributions = [], []
+    execution: list[note.ExecutionView] = []
     for book in pcfg.books:
         directory = picks_dir(s, pcfg.select(book))
+        try:
+            view_exec = read_execution(directory, book, now)
+            if view_exec is not None:
+                execution.append(view_exec)
+        except RecordError as err:
+            failed(f"execution journal {book}", err, broken=True)
+        except _READ_ERRORS as err:
+            failed(f"execution journal {book}", err)
         try:
             view = read_ledger(directory, book, now, cfg)
         except RecordError as err:
@@ -277,6 +313,7 @@ def gather(
         books=tuple(books),
         ledgers=tuple(ledgers),
         attributions=tuple(attributions),
+        execution=tuple(execution),
         findings=tuple(findings),
         data_gaps=tuple(gaps),
         needs=tuple(needs),
