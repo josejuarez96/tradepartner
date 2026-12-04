@@ -35,12 +35,11 @@ from tradepartner.cli_record import _configured_secrets, scrub_text
 from tradepartner.config import Settings
 from tradepartner.discovery import records_backup, screens
 from tradepartner.discovery.commands import run_screen
-from tradepartner.execution.alerts import Alerter, raise_alert
+from tradepartner.execution.alerts import raise_alert
 from tradepartner.picks import guard, journal_cmd, reconcile
 from tradepartner.picks import ledger_cmd as picks_ledger
 from tradepartner.picks.commands import picks_dir
 from tradepartner.picks.rules import PicksConfig, Refused
-from tradepartner.store.db import open_for_write
 
 NEW_YORK = ZoneInfo("America/New_York")
 STATE_NAME = "discovery_nightly.json"
@@ -104,20 +103,21 @@ def _alert_token(name: str) -> str:
 
 def alert_failure(s: Settings, clock: Callable[[], datetime], step: str, message: str) -> bool:
     """Journal and deliver one `run_failed` alert for the step (deduplicated per day and
-    step by `Alerter`). Returns False when even that failed (store busy): the heartbeat
-    `/fail` and the exit code are then the signal."""
+    step by the store). Returns False when no channel delivered it."""
     try:
-        with open_for_write(s) as conn:
-            Alerter(s, conn, clock).write(
-                "run_failed",
-                None,
-                _session_date(clock()),
-                f"discovery nightly step {step} failed: {message}",
-                book_id=_alert_token(step),
-            )
-    except Exception:  # an alert that cannot be written must not stop the other steps
-        return False
-    return True
+        wait = DiscoveryConfig().alert_store_wait_seconds
+    except Exception:
+        wait = 0
+    result = raise_alert(
+        s,
+        "run_failed",
+        f"discovery nightly step {step} failed: {message}",
+        session=_session_date(clock()),
+        book_id=_alert_token(step),
+        clock=clock,
+        store_wait_seconds=wait,
+    )
+    return not result.startswith("not delivered")
 
 
 def alert_job(s: Settings, clock: Callable[[], datetime], job: str, book: str, message: str) -> str:
@@ -350,13 +350,19 @@ def _write_streak(s: Settings, counts: dict[str, dict[str, object]]) -> None:
 
 
 def _note_shadow(
-    s: Settings, clock: Callable[[], datetime], book: str, ok: bool, detail: str
+    s: Settings,
+    clock: Callable[[], datetime],
+    book: str,
+    ok: bool,
+    detail: str,
+    dcfg: DiscoveryConfig | None = None,
 ) -> str:
     """Record the shadow step's outcome for `book` and alert once when its straight
     failures reach `DiscoveryConfig.shadow_max_consecutive_failures`. A success resets the
     count; a second run on the same nightly session does not count twice, so the alert fires
     once per streak. Returns the step's line."""
     counts = _read_streak(s)
+    dcfg = dcfg or DiscoveryConfig()
     session = _session_date(clock()).isoformat()
     prev = counts.get(book)
     if ok:
@@ -366,15 +372,20 @@ def _note_shadow(
                 _write_streak(s, counts)
         return detail
     try:
-        streak = 1 if prev is None else int(str(prev["count"]))
+        streak = 1 if prev is None else max(1, int(str(prev["count"])))
     except (KeyError, ValueError):
         prev, streak = None, 1  # a damaged entry starts the streak again
     alerted = prev is not None and bool(prev.get("alerted"))
     if prev is not None and prev.get("session") != session:
         streak += 1  # a new nightly session on a still-failing step
-    threshold = DiscoveryConfig().shadow_max_consecutive_failures
+    threshold = dcfg.shadow_max_consecutive_failures
     if streak >= threshold and not alerted:
-        # one alert per streak; an alert that could not be written is tried again next night
+        # Persist the marker before delivery: a later streak write failure cannot repeat it.
+        counts[book] = {"count": streak, "session": session, "alerted": True}
+        try:
+            _write_streak(s, counts)
+        except OSError:
+            return detail
         alerted = alert_failure(
             s,
             clock,
@@ -388,7 +399,9 @@ def _note_shadow(
     return detail
 
 
-def _shadow_step(s: Settings, clock: Callable[[], datetime], book: str) -> str:
+def _shadow_step(
+    s: Settings, clock: Callable[[], datetime], book: str, dcfg: DiscoveryConfig | None = None
+) -> str:
     """The book's shadow management books (#3894): records only, so any failure, an import
     failure included, is one line and never a failed nightly. After
     `shadow_max_consecutive_failures` straight failures it sends one `run_failed` alert
@@ -396,12 +409,12 @@ def _shadow_step(s: Settings, clock: Callable[[], datetime], book: str) -> str:
     try:
         from tradepartner.picks import shadow_cmd
 
-        detail = shadow_cmd.nightly_step(s, clock, book)
-        ok = ": shadow skipped" not in detail
+        outcome = shadow_cmd.nightly_step_result(s, clock, book)
+        detail, ok = outcome.detail, outcome.ok
     except Exception as exc:
         detail = f"{book}: shadow skipped ({type(exc).__name__})"
         ok = False
-    return _note_shadow(s, clock, book, ok, detail)
+    return _note_shadow(s, clock, book, ok, detail, dcfg)
 
 
 def default_steps(
@@ -414,7 +427,7 @@ def default_steps(
     steps.append(("screens", partial(_screens_step, s, clock, dcfg.screens)))
     steps += [(f"guard {b}", partial(_guard_step, s, b)) for b in books]
     steps += [(f"journal {b}", partial(journal_cmd.snapshot_step, s, clock, b)) for b in books]
-    steps += [(f"shadow {b}", partial(_shadow_step, s, clock, b)) for b in books]
+    steps += [(f"shadow {b}", partial(_shadow_step, s, clock, b, dcfg)) for b in books]
     steps.append(("backup records", lambda: _backup_step(s, clock, dcfg)))
     return steps
 
