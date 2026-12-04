@@ -2009,3 +2009,29 @@ def test_pack_holdings_keep_a_name_with_no_bars_in_the_store(
             conn, settings, cfg, date(2026, 12, 11), datetime(2026, 12, 12, tzinfo=UTC)
         )
     assert [(x.ticker, x.entry_price, x.last_price) for x in held] == [("ZZZ", None, None)]
+    assert not held[0].filled  # no recorded fill: listed, not held
+
+
+def test_a_listed_name_without_a_recorded_fill_is_not_shown_as_held() -> None:
+    from tradepartner.picks.pack import holdings, summary
+
+    lists = [lst(FRI, ("AAA", 0.05), ("NTSK", 0.05))]
+    h = holdings(
+        lists, {FRI: MON}, {}, {}, date(2026, 12, 8), fill_cost={"NTSK": 10.0}, filled={"NTSK"}
+    )
+    assert {x.ticker: x.filled for x in h} == {"AAA": False, "NTSK": True}
+    md = summary(
+        as_of=date(2026, 12, 8), n_universe=1, price_session=None, edgar_known_at=None,
+        facts_known_at=None, coverage={}, missing_facts=[], held=h, sources=[], tbill=None,
+        book="fast", events="", screens="",
+    )  # fmt: skip
+    held_part, _, listed_part = md.partition("## Listed, not yet filled")
+    assert "| NTSK" in held_part and "AAA" not in held_part.split("## Current pick-book")[-1]
+    assert "- AAA (long)" in listed_part and "NTSK" not in listed_part
+    nothing = holdings(lists, {FRI: MON}, {}, {}, date(2026, 12, 8), filled=set())
+    md = summary(
+        as_of=date(2026, 12, 8), n_universe=1, price_session=None, edgar_known_at=None,
+        facts_known_at=None, coverage={}, missing_facts=[], held=nothing, sources=[], tbill=None,
+        book="fast", events="", screens="",
+    )  # fmt: skip
+    assert "\nnone\n" in md and "- AAA (long)" in md

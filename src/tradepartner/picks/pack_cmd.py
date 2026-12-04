@@ -317,6 +317,8 @@ def _holdings(
     for sid, session, o, c in frame.select("security_id", "session", "open", "close").iter_rows():
         opens.setdefault(ticker_of[sid], {})[session] = o
         closes.setdefault(ticker_of[sid], {})[session] = c
+    costs = _fill_costs(picks_dir(s, cfg), cfg.book, t)
+    # the book's recorded fills decide what is held; a listed name without one is not held
     return holdings(
         lists,
         {x.list_date: next_session(x.list_date) for x in lists},
@@ -324,7 +326,8 @@ def _holdings(
         closes,
         day,
         cfg.profile.max_hold_sessions,
-        _fill_costs(picks_dir(s, cfg), cfg.book, t),
+        costs,
+        set(costs),
     )
 
 
