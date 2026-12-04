@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -36,6 +36,20 @@ def _data() -> note.NoteData:
                 "slow: +1.2% vs SPY +0.8% since 2026-11-02, 5 lists, beats 61 of 100 random lists",
                 "drawdown 3.1% against SPY 2.0%",
                 "switch open, reconcile ok 2026-12-04T21:00:00+00:00",
+                "Return on invested capital, 2026-11-02 to 2026-12-04 (22 snapshot intervals, "
+                "average capital $9,000, the larger of each interval's opening and closing "
+                "gross): book +1.50% (P&L $+135), SPY on the same capital "
+                "+0.90% ($+81), difference +0.60%. Price return, from the journal's own "
+                "snapshots; a short window is a gauge, not evidence.",
+            ),
+        ),
+        management=(
+            note.ManagementView(
+                "slow",
+                note.RiskView(date(2026, 12, 4), 20, ("AAA", 0.05), ("BBB", 0.12), 20.0, 14.5,
+                              "sample correlations"),
+                (("aged_out", 2, 5), ("skeptic_cut", 4, 31)),
+                34, 9, -0.031, 0.042, 0.018,
             ),
         ),
         ledgers=(
@@ -75,14 +89,6 @@ def test_golden_note() -> None:
     assert text == GOLDEN.read_text(encoding="utf-8")
     first = text.splitlines()[0]
     assert first.startswith("What changed this week:") and first.endswith(".")
-
-
-def test_execution_section_names_components_and_exit_reasons() -> None:
-    d = _data()
-    view = note.ExecutionView("slow", 3, 12.0, 4.0, None, 1, 2, 1)
-    text = note.render(note.NoteData(**{**d.__dict__, "execution": (view,)}), note.NoteConfig())
-    assert "overnight $+12.00, execution $+4.00, missed exposure n/a" in text
-    assert "stated condition 1, mechanical 2, unknown 1" in text
 
 
 def test_cant_tell_yet_under_two_standard_errors_and_at_or_above() -> None:
@@ -284,6 +290,19 @@ def test_campaign_findings_are_not_passes_and_looks_are_not_mixed() -> None:
     text = note.render(d, note.NoteConfig())
     assert "2 new findings (0 passed the code's rule)" in text.splitlines()[0]
     assert "49 looks to date, 1 passed" in text  # 40 explore + 9 campaign, summed by engine
+
+
+def test_suspect_and_superseded_findings_are_not_listed_as_added_information() -> None:
+    d = _data()
+    stale = (
+        note.FindingLine("f-3", "suspect", "information_value", "risk", "x", 9, 9, RUN, 1),
+        note.FindingLine("f-4", "superseded", "information_value", "risk", "y", 9, 9, RUN, 1),
+    )
+    d = note.NoteData(**{**d.__dict__, "findings": (*d.findings, *stale)})
+    text = note.render(d, note.NoteConfig())
+    line = next(x for x in text.splitlines() if x.startswith("- Data sources that added"))
+    assert "f-2" in line and "f-3" not in line and "f-4" not in line
+    assert "1 suspect" in text and "1 superseded" in text  # still counted, flagged by status
 
 
 def test_the_all_tag_is_a_hotspot_group_and_hostile_errors_are_inert(

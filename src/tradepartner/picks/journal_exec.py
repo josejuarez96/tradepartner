@@ -1,4 +1,10 @@
-"""Pure execution shortfall and written sell-condition rules for nightly journal rows."""
+"""Pure pieces of the journal's execution and exit records (#3887): implementation shortfall
+per order, the written sell condition checked per held name and session, and how each exit
+is classed. No store, no files: the figures in, the figures out. The edge is
+`journal_exec_cmd.py`, run by the nightly journal step (never by the order path).
+
+Records only: nothing here sizes, times or sends an order.
+"""
 
 from __future__ import annotations
 
@@ -15,10 +21,22 @@ SHORTFALL = "implementation_shortfall"
 CONDITION = "sell_condition_check"
 EXIT = "sell_condition_exit"
 
+#: how an exit is classed: the written condition, or one of the mechanical exits
+STATED = "stated_condition"
+MECHANICAL = ("aged_out", "dropped_from_list", "side_flip", "liquidation", "guard")
+UNKNOWN = "unknown"
+
+#: condition states
+MET, NOT_MET, UNCHECKED, UNKNOWN_STATE = "met", "not_met", "unchecked", "unknown"
+
+_PRICE = re.compile(r"close\s+(below|above)\s+\$?(\d+(?:\.\d+)?)", re.IGNORECASE)
+_AFTER = re.compile(r"after\s+(\d+)\s+(?:trading\s+)?sessions?", re.IGNORECASE)
+
 
 @dataclass(frozen=True)
 class Condition:
-    """The checkable clauses found in one pick's written sell condition."""
+    """The checkable clauses of one pick's written sell condition. `checked` is False when
+    any part of the text is not one of the forms below: such a condition is never judged."""
 
     text: str
     below: float | None = None
@@ -27,65 +45,84 @@ class Condition:
     checked: bool = False
 
 
-def parse_condition(reason: str) -> Condition:
-    """Accept only close thresholds and session counts, joined by `or`."""
-    found = re.search(r"(?:^|\|)\s*sell:\s*([^|]+)", reason, re.IGNORECASE)
-    text = found.group(1).strip() if found else ""
-    hold = re.search(r"(?:^|\|)\s*hold_days:\s*(\d+)\s*(?=\||$)", reason, re.IGNORECASE)
+def sell_text(reason: str) -> str:
+    """The `sell: ...` segment of a pick's reason (` | `-separated segments), or ''."""
+    for part in reason.split("|"):
+        head, sep, rest = part.partition(":")
+        if sep and head.strip().lower() == "sell":
+            return rest.strip()
+    return ""
+
+
+def parse_condition(text: str) -> Condition:
+    """Parse a written sell condition. Only these clauses are checkable, joined by `or`:
+    `close below X`, `close above X` (a raw daily close; `$` allowed) and `after N sessions`
+    (N completed sessions after the entry session). Anything else, including `and`, a
+    repeated clause of the same kind or a non-positive number, leaves the condition
+    unchecked: it is recorded as text and never guessed at. A fast book's `hold_days` is
+    not part of the condition (its exit is the mechanical `aged_out`)."""
+    text = text.strip().rstrip(".").strip()
+    if not text:
+        return Condition("")
     below = above = None
-    sessions = int(hold.group(1)) if hold else None
-    valid = bool(text or hold)
-    for clause in re.split(r"\s*,?\s+or\s+", text, flags=re.IGNORECASE) if text else []:
-        match = re.fullmatch(r"close\s+(below|above)\s+(\d+(?:\.\d+)?)", clause, re.IGNORECASE)
-        period = re.fullmatch(r"after\s+(\d+)\s+sessions?", clause, re.IGNORECASE)
-        if match:
-            price = float(match.group(2))
-            if price <= 0 or not math.isfinite(price):
-                valid = False
-            elif match.group(1).lower() == "below":
-                below = price
+    sessions = None
+    for clause in re.split(r"\s*,?\s+or\s+", text, flags=re.IGNORECASE):
+        clause = clause.strip()
+        price = _PRICE.fullmatch(clause)
+        after = _AFTER.fullmatch(clause)
+        if price:
+            value = float(price.group(2))
+            if not (math.isfinite(value) and value > 0):
+                return Condition(text)
+            if price.group(1).lower() == "below":
+                if below is not None:
+                    return Condition(text)
+                below = value
             else:
-                above = price
-        elif period:
-            value = int(period.group(1))
-            if value <= 0 or (sessions is not None and sessions != value):
-                valid = False
-            sessions = value
+                if above is not None:
+                    return Condition(text)
+                above = value
+        elif after:
+            n = int(after.group(1))
+            if n <= 0 or sessions is not None:
+                return Condition(text)
+            sessions = n
         else:
-            valid = False
-    if sessions is not None and sessions <= 0:
-        valid = False
-    return Condition(
-        text or (f"hold_days: {sessions}" if hold else ""), below, above, sessions, valid
-    )
+            return Condition(text)
+    return Condition(text, below, above, sessions, True)
 
 
-def condition_state(
-    condition: Condition,
-    session: date,
-    entry: date,
-    close: float | None,
-    close_session: date | None,
-) -> str:
-    """Evaluate using a close from this session only; unknown data never fires a clause."""
-    if not condition.checked:
-        return "unchecked"
+def sessions_held(entry: date, session: date) -> int:
+    """Completed sessions after the entry session up to `session` (0 on the entry day)."""
     days = all_sessions()
-    held = max(0, bisect_right(days, session) - bisect_right(days, entry))
-    time_met = condition.sessions is not None and held >= condition.sessions
-    price_needed = condition.below is not None or condition.above is not None
-    price_ok = close is not None and math.isfinite(close) and close > 0 and close_session == session
+    return max(0, bisect_right(days, session) - bisect_right(days, entry))
+
+
+def condition_state(condition: Condition, entry: date, session: date, close: float | None) -> str:
+    """Whether the condition was met at `session`'s close (pure). `close` must be that
+    session's own close, known by the session's end, on the same share basis as the
+    written prices (the caller passes None after a split since entry). A clause whose
+    input is missing never fires: with a price clause and no usable close the state is
+    `unknown` unless another clause is met."""
+    if not condition.checked:
+        return UNCHECKED
+    time_met = condition.sessions is not None and sessions_held(entry, session) >= (
+        condition.sessions
+    )
+    needs_price = condition.below is not None or condition.above is not None
     price_met = False
-    if price_ok and close is not None:
+    usable = close is not None and math.isfinite(close) and close > 0
+    if usable and close is not None:
         price_met = (condition.below is not None and close < condition.below) or (
             condition.above is not None and close > condition.above
         )
     if time_met or price_met:
-        return "met"
-    return "unknown" if price_needed and not price_ok else "not_met"
+        return MET
+    return UNKNOWN_STATE if needs_price and not usable else NOT_MET
 
 
 def shortfall(
+    *,
     decision: float,
     opening: float,
     fill: float | None,
@@ -97,65 +134,90 @@ def shortfall(
     fill_at: datetime | None,
     requested_notional: float | None = None,
 ) -> dict[str, object] | None:
-    """Dollar cost split, positive when price movement hurts the intended side."""
-    values = [decision, opening, intended_quantity, filled_quantity]
-    if any(not math.isfinite(v) for v in values) or decision <= 0 or opening <= 0:
+    """The implementation shortfall of one order in dollars, positive when the price moved
+    against the intended side (pure), split three ways that sum to the whole:
+
+    - overnight delay: intended shares times (open - decision close),
+    - execution: filled shares times (average fill - open),
+    - missed exposure: unfilled shares times (deadline close - open), the deadline being
+      the next session's close; None when that close is missing.
+
+    A buy by notional intends `notional / open` shares. Each part is also given in basis
+    points of the intended shares at the decision close. None for an invalid input
+    (non-finite or non-positive price, negative or overfilled size, unknown side, a fill
+    without its price or time): the caller names the skip."""
+    sign = {"buy": 1.0, "sell": -1.0}.get(side)
+    if sign is None:
         return None
-    if intended_quantity <= 0 or filled_quantity < 0:
+    for v in (decision, opening, intended_quantity, filled_quantity):
+        if not math.isfinite(v):
+            return None
+    if decision <= 0 or opening <= 0 or intended_quantity <= 0 or filled_quantity < 0:
         return None
-    if requested_notional is None and filled_quantity > intended_quantity + 1e-6:
-        return None
-    if requested_notional is not None and (
-        not math.isfinite(requested_notional) or requested_notional <= 0
+    if requested_notional is not None and not (
+        math.isfinite(requested_notional) and requested_notional > 0
     ):
         return None
-    if fill is not None and (not math.isfinite(fill) or fill <= 0):
+    for p in (fill, deadline_close):
+        if p is not None and not (math.isfinite(p) and p > 0):
+            return None
+    if filled_quantity > 0 and (fill is None or fill_at is None):
         return None
-    if deadline_close is not None and (not math.isfinite(deadline_close) or deadline_close <= 0):
-        return None
-    sign = 1 if side == "buy" else -1 if side == "sell" else 0
-    if sign == 0:
-        return None
-    if filled_quantity and (fill is None or fill_at is None):
-        return None
-    filled_notional = filled_quantity * fill if fill is not None else 0.0
-    missed = (
-        max(0.0, requested_notional - filled_notional) / opening
-        if requested_notional is not None
-        else intended_quantity - filled_quantity
-    )
-    result: dict[str, object] = {
+    filled_notional = filled_quantity * fill if fill is not None and filled_quantity > 0 else 0.0
+    if requested_notional is None:
+        if filled_quantity > intended_quantity * (1 + 1e-6):
+            return None
+        missed = intended_quantity - filled_quantity
+    else:
+        missed = max(0.0, requested_notional - filled_notional) / opening
+    overnight = sign * intended_quantity * (opening - decision)
+    execution = sign * filled_quantity * (fill - opening) if fill is not None else 0.0
+    miss = sign * missed * (deadline_close - opening) if deadline_close is not None else None
+    base = intended_quantity * decision
+
+    def bps(x: float | None) -> float | None:
+        return None if x is None else round(x / base * 1e4, 3)
+
+    out: dict[str, object] = {
         "decision_price": decision,
         "open_price": opening,
         "submit_at": submit_at.isoformat(),
         "fill_price": fill,
         "fill_at": fill_at.isoformat() if fill_at else None,
         "deadline_close": deadline_close,
-        "intended_quantity": intended_quantity,
+        "intended_quantity": round(intended_quantity, 6),
+        "intended_quantity_basis": (
+            "requested notional / open" if requested_notional is not None else "requested shares"
+        ),
+        "requested_notional": requested_notional,
         "filled_quantity": filled_quantity,
-        "intended_notional": requested_notional
-        if requested_notional is not None
-        else intended_quantity * opening,
-        "filled_notional": filled_notional,
-        "intended_quantity_basis": "notional_at_open"
-        if requested_notional is not None
-        else "requested_shares",
-        "overnight_delay": sign * intended_quantity * (opening - decision),
-        "execution": sign * filled_quantity * (fill - opening) if fill is not None else 0.0,
-        "missed_exposure": sign * missed * (deadline_close - opening)
-        if deadline_close is not None
-        else None,
+        "filled_notional": round(filled_notional, 6),
+        "overnight_delay": round(overnight, 6),
+        "execution": round(execution, 6),
+        "missed_exposure": None if miss is None else round(miss, 6),
+        "overnight_delay_bps": bps(overnight),
+        "execution_bps": bps(execution),
+        "missed_exposure_bps": bps(miss),
     }
-    if any(not math.isfinite(value) for value in result.values() if isinstance(value, float)):
+    if any(isinstance(v, float) and not math.isfinite(v) for v in out.values()):
         return None
-    return result
+    return out
 
 
-def exit_kind(codes: Sequence[str], condition_state_at_exit: str) -> str:
-    """Classify an actual exit conservatively from its recorded intervention reason."""
-    for code in ("liquidation", "aged_out", "dropped_from_list", "guard"):
-        if any(c == code or (code == "guard" and c.startswith("guard_")) for c in codes):
+def exit_kind(codes: Sequence[str], state_at_decision: str) -> str:
+    """Class an exit from the intervention codes recorded for it (pure). A liquidation or
+    guard wins, then `aged_out` and `side_flip` (the hold limit or the list's side forced
+    it, whatever the condition said). A name the list dropped is the written condition only
+    when that condition was met at the decision close the list was drawn from
+    (`state_at_decision`), else a discretionary `dropped_from_list`. No recorded code:
+    `unknown`. The condition being met when the name left is never enough on its own."""
+    if "liquidation" in codes:
+        return "liquidation"
+    if any(c.startswith("guard_") for c in codes):
+        return "guard"
+    for code in ("aged_out", "side_flip"):
+        if code in codes:
             return code
-    # A condition being true when the position vanished does not establish why it
-    # vanished. Only an explicit reason may attribute an exit to the written rule.
-    return "stated_condition" if "stated_condition" in codes else "unknown"
+    if "dropped_from_list" in codes:
+        return STATED if state_at_decision == MET else "dropped_from_list"
+    return UNKNOWN

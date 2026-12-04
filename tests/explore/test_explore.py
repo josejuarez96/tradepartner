@@ -18,7 +18,7 @@ from tradepartner.cli import make_app
 from tradepartner.config import Settings
 from tradepartner.explore import stats
 from tradepartner.explore.conditions import CONDITIONS, Ctx
-from tradepartner.explore.engine import Row, run_question
+from tradepartner.explore.engine import Result, Row, run_question
 from tradepartner.explore.log import Plan, append_plan, append_result, log_path, read_log
 from tradepartner.explore.passrule import (
     INTERESTING,
@@ -30,7 +30,7 @@ from tradepartner.explore.passrule import (
     read_look,
 )
 from tradepartner.explore.runner import run_file
-from tradepartner.explore.spec import QuestionError, parse_question
+from tradepartner.explore.spec import Question, QuestionError, parse_question
 from tradepartner.store import schema
 from tradepartner.store.db import configure_connection
 
@@ -1354,6 +1354,67 @@ def test_deprecated_explore_keys_in_an_env_file_warn_and_are_ignored(
         s = Settings(_env_file=env)
     assert s.explore.promote_min_abs_t == 2.0
     assert "pass_min_abs_t" in caplog.text and "max_looks_per_question" in caplog.text
+
+
+def _flags_and_result(
+    conn: duckdb.DuckDBPyConnection, settings: Settings, q: Question, t: datetime, cut: date
+) -> tuple[pl.DataFrame, pl.Series, Result]:
+    """(`p` with `ev`, its flags, the full result) of `q` read as of the close of `cut`."""
+    from tradepartner.explore.engine import event_flags, load
+
+    ld = load(conn, settings, q, t, cut)
+    ev = event_flags(ld, q)[0]
+    return ld.ctx.p.with_columns(ev.alias("ev")), ev, run_question(conn, settings, q, t)
+
+
+def test_a_predecessors_correction_counts_under_its_successor_and_moves_no_flag(
+    chain_fixture_store: duckdb.DuckDBPyConnection,
+) -> None:
+    from tradepartner.explore.engine import load
+    from tradepartner.store.db import insert_row
+
+    predecessor, successor = "0001000010", "0001000011"
+    t, cut = datetime(2020, 4, 2, 20, 0, tzinfo=UTC), date(2020, 4, 1)
+    settings = Settings(_env_file=None, explore={"fence_date": cut})
+    q = parse_question(_q(BELOW))
+    before_p, before_ev, before = _flags_and_result(chain_fixture_store, settings, q, t, cut)
+    assert before_ev.any()  # the question has flags to count
+    bar = chain_fixture_store.execute(
+        "SELECT max(session), arg_max(close, session) FROM prices_daily WHERE security_id = ?",
+        [predecessor],
+    ).fetchone()
+    assert bar is not None and bar[0] is not None
+    day, close = bar
+    # more than the grace later, but still known by the close read
+    revision = session_close(day + timedelta(days=20))
+    assert revision < t
+    insert_row(
+        chain_fixture_store,
+        "prices_daily",
+        {
+            "security_id": predecessor,
+            "session": day,
+            "open": close,
+            "high": close,
+            "low": close,
+            "close": close,
+            "volume": 1_000_000,
+            "known_at": revision,
+            "ingested_at": revision,
+            "source": "alpaca",
+            "provenance": "bar",
+        },
+    )
+    after_p, after_ev, after = _flags_and_result(chain_fixture_store, settings, q, t, cut)
+    late = load(chain_fixture_store, settings, q, t, cut, outcomes=True).late_bars
+    # every chained read files the predecessor's bar under the successor, so does the count
+    assert (successor, day) in late
+    assert (predecessor, day) not in late
+    assert after_ev.equals(before_ev)  # a diagnostic only: no flag moves
+    assert after_p.select("rid", "security_id", "session", "ev").equals(
+        before_p.select("rid", "security_id", "session", "ev")
+    )  # and no bar it selects on does
+    assert after.rows == before.rows  # and no outcome does
 
 
 def _split_with_volume(
