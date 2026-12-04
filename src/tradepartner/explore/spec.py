@@ -13,6 +13,7 @@ from typing import Any
 from tradepartner.explore.conditions import CONDITIONS, validate_condition
 
 OUTCOMES = ("forward_return", "excess_spy", "excess_comparison", "vol_change")
+PRICE_VINTAGE_RULE = "event_day_actions_v1"
 COMPARISONS = ("all_other", "same_date_fail", "conditions")
 
 
@@ -65,6 +66,7 @@ class Question:
         import hashlib
 
         p = _canonical({**self.params(), "cost_bp": cost_bp or None})  # 0bp is no cost
+        p["price_vintage_rule"] = PRICE_VINTAGE_RULE
         if delisting_policy is not None:
             p["delisting_failure_return"] = delisting_policy
         for key in (

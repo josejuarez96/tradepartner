@@ -297,14 +297,24 @@ def _fill_rows(path: Path, book: str) -> tuple[list[dict[str, object]], str]:
         return [], ""
     rows: list[dict[str, object]] = []
     bad = 0
-    for ln in path.read_text(encoding="utf-8").splitlines():
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as err:
+        return [], (
+            f"{path.name} cannot be read ({err.__class__.__name__}); no fill is appended to "
+            f"it until you inspect {path}"
+        )
+    for ln in text.splitlines():
         if not ln:
             continue
         try:
             r = json.loads(ln)
             if r.get("book") == book:
-                for key in ("client_order_id", "side", "quantity", "price", "filled_at"):
+                for key in ("client_order_id", "side"):
                     r[key]
+                float(str(r["quantity"]))
+                float(str(r["price"]))
+                datetime.fromisoformat(str(r["filled_at"]))
                 datetime.fromisoformat(str(r["known_at"]))
                 rows.append(r)
         except (ValueError, KeyError, TypeError, AttributeError):
@@ -336,13 +346,29 @@ def _fills_lock(directory: Path) -> Iterator[None]:
             fcntl.flock(fh, fcntl.LOCK_UN)
 
 
+def _fill_key(r: Mapping[str, object], line: int) -> str:
+    """One broker fill's identity across its revisions (a row with no id stands alone)."""
+    return str(r["broker_fill_id"]) if "broker_fill_id" in r else f"line-{line}"
+
+
+def _same_fill(r: Mapping[str, object], f: Fill) -> bool:
+    """Whether the stored revision `r` says what the broker's fill `f` says now."""
+    return (
+        float(str(r["quantity"])) == f.quantity
+        and float(str(r["price"])) == f.price
+        and datetime.fromisoformat(str(r["filled_at"])) == f.filled_at.astimezone(UTC)
+    )
+
+
 def note_fills(
     directory: Path, book: str, sent: Sequence[Sent], fills: Iterable[Fill], at: datetime
 ) -> tuple[int, str]:
-    """Append the book's own fills (orders in its `sent.jsonl`) not yet in `fills.jsonl`,
-    each stamped `known_at = at` (when the book learned of it, never earlier), once per
-    broker fill id, under a lock held across the read and the append. Returns (how many were
-    added, a problem line). A torn file is refused with a line naming it and nothing is
+    """Append the book's own fills (orders in its `sent.jsonl`) that `fills.jsonl` does not
+    already say, each stamped `known_at = at` (when the book learned of it, never earlier),
+    under a lock held across the read and the append. A fill the broker later corrects is
+    appended again as a new revision under the same `broker_fill_id` (the old row stays);
+    `recorded_fills` reads the latest revision known by the read time. Returns (how many rows
+    were added, a problem line). A torn file is refused with a line naming it and nothing is
     appended; this never raises, so the reconciliation that calls it always completes."""
     ids = {s.client_order_id for s in sent}
     path = directory / FILLS
@@ -351,47 +377,56 @@ def note_fills(
             rows, problem = _fill_rows(path, book)
             if problem:
                 return 0, problem
-            seen = {str(r["broker_fill_id"]) for r in rows if "broker_fill_id" in r}
+            latest = {_fill_key(r, i): r for i, r in enumerate(rows)}  # file order: last wins
             added = 0
             for f in fills:
-                if f.client_order_id in ids and f.broker_fill_id not in seen:
-                    seen.add(f.broker_fill_id)
-                    added += 1
-                    _append(
-                        path,
-                        {
-                            "book": book,
-                            "client_order_id": f.client_order_id,
-                            "symbol": f.symbol,
-                            "side": f.side.value,
-                            "quantity": f.quantity,
-                            "price": f.price,
-                            "filled_at": f.filled_at.astimezone(UTC).isoformat(),
-                            "broker_fill_id": f.broker_fill_id,
-                            "known_at": at.astimezone(UTC).isoformat(),
-                        },
-                    )
+                if f.client_order_id not in ids:
+                    continue
+                have = latest.get(f.broker_fill_id)
+                if have is not None and _same_fill(have, f):
+                    continue
+                row: dict[str, object] = {
+                    "book": book,
+                    "client_order_id": f.client_order_id,
+                    "symbol": f.symbol,
+                    "side": f.side.value,
+                    "quantity": f.quantity,
+                    "price": f.price,
+                    "filled_at": f.filled_at.astimezone(UTC).isoformat(),
+                    "broker_fill_id": f.broker_fill_id,
+                    "known_at": at.astimezone(UTC).isoformat(),
+                }
+                latest[f.broker_fill_id] = row
+                added += 1
+                _append(path, row)
             return added, ""
     except OSError as err:
         return 0, f"{FILLS} not written: {err.__class__.__name__}"
 
 
 def recorded_fills(directory: Path, book: str, now: datetime) -> dict[str, list[RecordedFill]]:
-    """The book's stored fills by client order id, only those the book knew by `now`
-    (a torn line is skipped; `fills_file_problem` names it)."""
-    out: dict[str, list[RecordedFill]] = {}
-    for r in _fill_rows(directory / FILLS, book)[0]:
+    """The book's stored fills by client order id: for each broker fill, its latest revision
+    the book knew by `now` (a torn line is skipped; `fills_file_problem` names it)."""
+    chosen: dict[str, dict[str, object]] = {}
+    for i, r in enumerate(_fill_rows(directory / FILLS, book)[0]):
         known = datetime.fromisoformat(str(r["known_at"]))
-        if known <= now:
-            out.setdefault(str(r["client_order_id"]), []).append(
-                RecordedFill(
-                    str(r["side"]),
-                    float(str(r["quantity"])),
-                    float(str(r["price"])),
-                    datetime.fromisoformat(str(r["filled_at"])),
-                    known,
-                )
+        key = _fill_key(r, i)
+        earlier = chosen.get(key)
+        if known <= now and (
+            earlier is None or known >= datetime.fromisoformat(str(earlier["known_at"]))
+        ):
+            chosen[key] = r  # the latest revision the book knew by `now`
+    out: dict[str, list[RecordedFill]] = {}
+    for r in chosen.values():
+        out.setdefault(str(r["client_order_id"]), []).append(
+            RecordedFill(
+                str(r["side"]),
+                float(str(r["quantity"])),
+                float(str(r["price"])),
+                datetime.fromisoformat(str(r["filled_at"])),
+                datetime.fromisoformat(str(r["known_at"])),
             )
+        )
     return out
 
 

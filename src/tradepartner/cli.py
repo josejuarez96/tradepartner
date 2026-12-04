@@ -518,7 +518,9 @@ from tradepartner.corpus import departure_fetch
 from tradepartner.dashboard import desk_data as picks_desk
 from tradepartner.discovery import attribution_cmd as discovery_attribution
 from tradepartner.discovery import commands as discovery_commands
+from tradepartner.discovery import knowledge_map as discovery_map
 from tradepartner.discovery import nightly as discovery_nightly
+from tradepartner.discovery import note_cmd as discovery_note
 from tradepartner.discovery import records as discovery_records
 from tradepartner.diskfloor import ingest_floor_refusal, low_disk_warning
 from tradepartner.execution import (
@@ -1030,6 +1032,11 @@ def _print_report(report: HealthReport) -> None:
         f"{report.gaps.missing_sessions} missing sessions"
     )
     _print_session_holes(report)
+    if report.clock_suspect_sec_forms:
+        echo(
+            "clock-suspect ownership rows (read at the filing-date close, #3864): "
+            + ", ".join(f"{k} {v}" for k, v in report.clock_suspect_sec_forms.items())
+        )
     gap = report.survivorship
     echo(
         f"survivorship gap: {gap.missing.height} names missing, "
@@ -5940,6 +5947,26 @@ def make_app(
             raise _fail(_scrubbed(str(exc), s), 1) from None
         _echo_scrubbed(report, s)
 
+    @explore_app.command("frame")
+    def explore_frame(
+        file: Annotated[
+            Path, typer.Argument(help="a TOML question file (event, universe, horizons)")
+        ],
+    ) -> None:
+        """Write the question's event frame (one parquet row per event) under discovery/frames/."""
+        s = settings()
+        if (missing := _store_missing(s)) is not None:
+            raise missing
+        try:
+            report = explore_runner.frame_file(file, s, clock())
+        except (explore_spec.QuestionError, OSError) as exc:
+            raise _fail(_scrubbed(f"explore: {exc}", s), 1) from None
+        except StoreLockedError as exc:
+            raise _fail(_scrubbed(f"store busy: {exc}", s), 1) from None
+        except schema.SchemaVersionError as exc:
+            raise _fail(_scrubbed(str(exc), s), 1) from None
+        _echo_scrubbed(report, s)
+
     @explore_app.command("log")
     def explore_log() -> None:
         """Print the exploration log with its count."""
@@ -5991,6 +6018,82 @@ def make_app(
             raise _fail(_scrubbed(f"discovery: {exc}", s), 1) from None
         _echo_scrubbed(discovery_records.format_findings(rows), s)
 
+    @discovery_app.command("map")
+    def discovery_map_cmd(
+        gaps: Annotated[
+            bool, typer.Option("--gaps", help="open questions and untested explanations")
+        ] = False,
+    ) -> None:
+        """Render current findings by domain and subject."""
+        s = settings()
+        try:
+            rows = discovery_records.verified_rows(discovery_records.findings_path(s.store.path))
+            output = discovery_map.render(rows, gaps=gaps)
+        except (discovery_records.RecordError, OSError) as exc:
+            raise _fail(_scrubbed(f"discovery: {exc}", s), 1) from None
+        _echo_scrubbed(output, s)
+
+    @discovery_app.command("map-backfill")
+    def discovery_map_backfill() -> None:
+        """Append checked-in metadata for historical f-1 through f-30 where present."""
+        s = settings()
+        try:
+            seed = discovery_map.seed()
+            count = discovery_map.backfill(
+                discovery_records.findings_path(s.store.path),
+                seed["findings"],
+                clock(),
+                seed["pins"],
+            )
+            linked = discovery_map.backfill_rechecks(
+                discovery_records.findings_path(s.store.path),
+                seed["replacements"],
+                clock(),
+                seed["pins"],
+            )
+        except (discovery_records.RecordError, OSError) as exc:
+            raise _fail(_scrubbed(f"discovery: {exc}", s), 1) from None
+        typer.echo(f"appended {count} metadata row(s) and {linked} supersession row(s)")
+
+    @discovery_app.command("data-flaw")
+    def discovery_data_flaw(
+        input_name: Annotated[str, typer.Argument(help="source.table.column")],
+        reason: Annotated[str, typer.Option("--reason")],
+    ) -> None:
+        """Append an input flaw; dependent findings become suspect."""
+        s = settings()
+        try:
+            discovery_records.append_data_flaw(
+                discovery_records.findings_path(s.store.path), input_name, reason, clock()
+            )
+        except (discovery_records.RecordError, OSError) as exc:
+            raise _fail(_scrubbed(f"discovery: {exc}", s), 1) from None
+        _echo_scrubbed(f"recorded data flaw for {input_name}", s)
+
+    @discovery_app.command("finding-status")
+    def discovery_finding_status(
+        finding_id: Annotated[str, typer.Argument()],
+        event: Annotated[str, typer.Option("--event")],
+        reason: Annotated[str, typer.Option("--reason")],
+        replacement: Annotated[str | None, typer.Option("--replacement")] = None,
+    ) -> None:
+        """Append suspect, superseded_by or rechecked_by for a finding."""
+        if event not in ("suspect", "superseded_by", "rechecked_by"):
+            raise _fail("discovery: invalid finding-status event", 2)
+        s = settings()
+        try:
+            discovery_records.append_status(
+                discovery_records.findings_path(s.store.path),
+                finding_id,
+                event,
+                reason,
+                clock(),
+                replacement=replacement,
+            )
+        except (discovery_records.RecordError, OSError) as exc:
+            raise _fail(_scrubbed(f"discovery: {exc}", s), 1) from None
+        typer.echo(f"recorded {event} for {finding_id}")
+
     @discovery_app.command("record-campaign")
     def discovery_record_campaign(
         folder: Annotated[Path, typer.Argument(help="the campaign folder (has LOOKLOG.txt)")],
@@ -6010,6 +6113,17 @@ def make_app(
             list[int] | None, typer.Option("--era-sign", help="+1, -1 or 0, once per era")
         ] = None,
         data_gap: Annotated[list[str] | None, typer.Option("--data-gap")] = None,
+        topic: Annotated[list[str] | None, typer.Option("--topic")] = None,
+        inform: Annotated[list[str] | None, typer.Option("--inform")] = None,
+        method: Annotated[str | None, typer.Option("--method")] = None,
+        input_name: Annotated[list[str] | None, typer.Option("--input")] = None,
+        population: Annotated[str | None, typer.Option("--population")] = None,
+        market_state: Annotated[str | None, typer.Option("--market-state")] = None,
+        market_state_known_at: Annotated[
+            str | None, typer.Option("--market-state-known-at")
+        ] = None,
+        question_resolution: Annotated[str | None, typer.Option("--question-resolution")] = None,
+        data_use: Annotated[str, typer.Option("--data-use")] = "research_only:unspecified",
     ) -> None:
         """Enter an outside campaign's aggregates, its folder path and its LOOKLOG hash."""
         s = settings()
@@ -6031,8 +6145,21 @@ def make_app(
                 looks_in_question=looks_in_question,
                 looks_total=looks_total,
                 data_gaps=data_gap,
+                topics=topic,
+                informs=inform,
+                method=method,
+                inputs=input_name,
+                population=population,
+                question_resolution=question_resolution,
+                market_state=market_state,
+                market_state_known_at=(
+                    datetime.fromisoformat(market_state_known_at)
+                    if market_state_known_at is not None
+                    else None
+                ),
+                data_use=data_use,
             )
-        except (discovery_records.RecordError, OSError) as exc:
+        except (discovery_records.RecordError, OSError, ValueError) as exc:
             raise _fail(_scrubbed(f"discovery: {exc}", s), 1) from None
         typer.echo(f"recorded {row['id']} ({kind}, {target}) from {folder}")
 
@@ -6107,7 +6234,9 @@ def make_app(
         ticker: Annotated[
             str | None, typer.Option(help="the issuer, when an agent filed it")
         ] = None,
-        section: Annotated[str, typer.Option(help="mdna, risk or all")] = "all",
+        section: Annotated[
+            str, typer.Option(help="mdna, risk, 8k (an 8-K's items) or all")
+        ] = "all",
         max_chars: Annotated[int, typer.Option(help="most characters to print")] = 20_000,
         run_id: _ResearchRunOpt = None,
         json_out: _ResearchJsonOpt = False,
@@ -7708,16 +7837,33 @@ def make_app(
 
     @picks_app.command("predict")
     def picks_predict(
-        file: Annotated[Path, typer.Option(help="the pick file, with horizon and comparison")],
+        file: Annotated[
+            Path | None, typer.Option(help="the pick file, with horizon and comparison")
+        ] = None,
         book: Annotated[
             str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
         ] = "slow",
+        backfill: Annotated[
+            bool,
+            typer.Option(
+                "--backfill",
+                help="record the book's already stored lists (no file); stored rows are skipped",
+            ),
+        ] = False,
     ) -> None:
         """Validate a pick file as dated predictions and append them to the book's ledger."""
         try:
-            picks_ledger.predict_file(
-                file, settings=settings, clock=clock, out=typer.echo, book=book
-            )
+            if backfill == (file is not None):
+                raise PicksRefused("refused: give exactly one of --file and --backfill")
+            if backfill:
+                picks_ledger.predict_stored(
+                    settings=settings, clock=clock, out=typer.echo, book=book
+                )
+            else:
+                assert file is not None
+                picks_ledger.predict_file(
+                    file, settings=settings, clock=clock, out=typer.echo, book=book
+                )
         except PicksRefused as err:
             raise picks_refusal(err) from None
 
@@ -7854,6 +8000,16 @@ def make_app(
             )
         except PicksRefused as err:
             raise picks_refusal(err) from None
+
+    @discovery_app.command("weekly-note")
+    def discovery_weekly_note_cmd() -> None:
+        """Write the week's plain-English note (code-computed, no LLM) under the discovery
+        folder: ledger, findings, attribution, nightly status and the books' scoreboard."""
+        s = settings()
+        try:
+            discovery_note.weekly_note(settings=settings, clock=clock, out=typer.echo)
+        except (PicksRefused, ValueError, OSError) as exc:
+            raise _fail(_scrubbed(f"weekly-note: {exc}", s), 1) from None
 
     return app
 
