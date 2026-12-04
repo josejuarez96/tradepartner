@@ -1,4 +1,8 @@
-"""Summary statistics for an event study: month-clustered inference and independence."""
+"""Summary statistics for an event study: month-clustered inference and independence.
+
+`student_t_cdf` and `student_t_quantile` give the t(G - 1) reference a cluster-robust t
+needs with few clusters G (#3891); copied from the parked event-study calibration
+(`fix/3679-event-study-se-calibration`, PR #3703), which is not on main."""
 
 from __future__ import annotations
 
@@ -76,3 +80,58 @@ def independent_events(si: list[int], security: list[str], horizon: int) -> int:
 def date_blocks(si: list[int], horizon: int) -> int:
     """Distinct `horizon`-session blocks that hold at least one event."""
     return len({s // horizon for s in si})
+
+
+def _betainc(a: float, b: float, x: float) -> float:
+    """Regularised incomplete beta `I_x(a, b)` by the continued fraction (Lentz)."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    front = math.exp(
+        math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log1p(-x)
+    )
+    if x > (a + 1.0) / (a + b + 2.0):
+        return 1.0 - _betainc(b, a, 1.0 - x)
+    tiny = 1e-300
+    c, d = 1.0, 1.0 - (a + b) * x / (a + 1.0)
+    d = 1.0 / (d if abs(d) > tiny else tiny)
+    h = d
+    for m in range(1, 500):
+        for numerator in (
+            m * (b - m) * x / ((a + 2 * m - 1) * (a + 2 * m)),
+            -(a + m) * (a + b + m) * x / ((a + 2 * m) * (a + 2 * m + 1)),
+        ):
+            d = 1.0 + numerator * d
+            d = 1.0 / (d if abs(d) > tiny else tiny)
+            c = 1.0 + numerator / (c if abs(c) > tiny else tiny)
+            h *= d * c
+        if abs(d * c - 1.0) < 1e-14:
+            break
+    return front * h / a
+
+
+def student_t_cdf(t: float, df: int) -> float:
+    """Student t distribution function with `df` degrees of freedom."""
+    if df < 1:
+        raise ValueError("df must be at least 1")
+    if math.isnan(t):
+        return math.nan
+    if math.isinf(t):
+        return 1.0 if t > 0 else 0.0
+    tail = 0.5 * _betainc(df / 2.0, 0.5, df / (df + t * t))
+    return 1.0 - tail if t > 0 else tail
+
+
+def student_t_quantile(p: float, df: int) -> float:
+    """Inverse of `student_t_cdf` by bisection, for `0 < p < 1`."""
+    if not 0.0 < p < 1.0:
+        raise ValueError("p must be in (0, 1)")
+    low, high = -1e3, 1e3
+    for _ in range(200):
+        mid = (low + high) / 2.0
+        if student_t_cdf(mid, df) < p:
+            low = mid
+        else:
+            high = mid
+    return (low + high) / 2.0
