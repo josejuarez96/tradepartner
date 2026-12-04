@@ -591,6 +591,7 @@ from tradepartner.picks import commands as picks_commands
 from tradepartner.picks import guard_cmd as picks_guard_cmd
 from tradepartner.picks import ledger_cmd as picks_ledger
 from tradepartner.picks import pack_cmd as picks_pack_module
+from tradepartner.picks import shadow_cmd as picks_shadow
 from tradepartner.picks.rules import Refused as PicksRefused
 from tradepartner.repair import (
     HeaderLookup,
@@ -7865,6 +7866,17 @@ def make_app(
         """Score the stored lists from stored prices against SPY, QQQ and a random control."""
         try:
             picks_commands.report_picks(settings=settings, clock=clock, out=typer.echo, book=book)
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("shadow")
+    def picks_shadow_command(
+        book: Annotated[str, typer.Option(help="pick book id")],
+        report: Annotated[bool, typer.Option("--report", help="paired daily differences")] = False,
+    ) -> None:
+        """Update the book's shadow records, optionally reporting every paired variant."""
+        try:
+            typer.echo(picks_shadow.run_book(settings(), book, clock(), report=report))
         except PicksRefused as err:
             raise picks_refusal(err) from None
 

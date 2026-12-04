@@ -110,9 +110,17 @@ def _code_sha256() -> str:
 
     from tradepartner.explore import conditions, engine
     from tradepartner.explore import stats as stats_mod
-    from tradepartner.store import asof, classify
+    from tradepartner.store import asof, classify, statement_derivation
 
-    mods = (sys.modules[__name__], engine, conditions, stats_mod, asof, classify)
+    mods = (
+        sys.modules[__name__],
+        engine,
+        conditions,
+        stats_mod,
+        asof,
+        classify,
+        statement_derivation,  # the fact features' quarters (#3914)
+    )
     return hashlib.sha256("".join(inspect.getsource(m) for m in mods).encode()).hexdigest()
 
 
