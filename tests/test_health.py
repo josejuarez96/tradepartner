@@ -62,6 +62,7 @@ from tradepartner.health import (
     INTEGRITY_RULES,
     KNOWN_AT_NOT_AFTER_INGESTED_AT,
     KNOWN_AT_NOT_NULL,
+    LISTING_TICKER_CHARACTERS,
     NO_BARS_AFTER_DELISTING,
     NO_DUPLICATE_BARS,
     NON_OVERLAPPING_LISTINGS,
@@ -113,6 +114,35 @@ from tradepartner.store.master import first_session
 from tradepartner.store.schema import TABLE_NAMES, TABLE_PROVENANCE_VALUES
 
 T_END = session_close(date(2020, 6, 30))
+
+
+def test_listing_ticker_characters_counts_bad_stored_rows(
+    fixture_store: duckdb.DuckDBPyConnection,
+) -> None:
+    row = {
+        "security_id": "SEC_STATIC_PRE2019",
+        "ticker": '"CNA"',
+        "exchange": "NYSE",
+        "class_title": None,
+        "valid_from": date(2018, 9, 4),
+        "known_at": datetime(2021, 1, 1, tzinfo=UTC),
+        "ingested_at": datetime(2021, 1, 1, tzinfo=UTC),
+        "source": "edgar",
+        "provenance": "snapshot",
+    }
+    for ticker in ('"CNA"', '"""CDTX"""', "BAD SPACE", "BRK.B", "BF-B"):
+        insert_row(fixture_store, "listings", row | {"ticker": ticker})
+    check = next(
+        check
+        for check in integrity_checks(fixture_store, T_END, _settings())
+        if check.rule == LISTING_TICKER_CHARACTERS
+    )
+    assert dict(zip(check.violations["ticker"], check.violations["rows"], strict=True)) == {
+        '"CNA"': 1,
+        '"""CDTX"""': 1,
+        "BAD SPACE": 1,
+    }
+    assert LISTING_TICKER_CHARACTERS in health_report(fixture_store, T_END, _settings()).failures
 
 
 def test_filename_health_counts_and_rejects_bad_10k_date(
