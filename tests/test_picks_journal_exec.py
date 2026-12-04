@@ -111,9 +111,61 @@ def test_anything_else_is_unchecked_never_guessed(text: str) -> None:
     )
 
 
+#: the desk's real NTSK pick (data/picks/fast/archive/desk-fast-2026-12-03-*/final.csv), cut down
+_NTSK_REASON = (
+    "facts: 8-K 0001193125-26-485197 (filed 2026-12-02, accepted 21:10Z after the close) "
+    "Item 2.02 results | sell: close below 33.00, or at hold_days | hold_days: 3 | "
+    "event: Q3 FY27 results after close 2026-12-02"
+)
+
+
+def test_real_desk_sell_condition_is_checked() -> None:
+    text = journal_exec.sell_text(_NTSK_REASON)
+    assert text == "close below 33.00, or at hold_days"
+    assert journal_exec.hold_days(_NTSK_REASON) == 3
+    c = journal_exec.parse_condition(text, journal_exec.hold_days(_NTSK_REASON))
+    assert (c.checked, c.below, c.above, c.sessions) == (True, 33.0, None, 3)
+    entry = date(2026, 12, 3)
+    assert journal_exec.condition_state(c, entry, date(2026, 12, 4), 32.5) == "met"
+    assert journal_exec.condition_state(c, entry, date(2026, 12, 4), 36.0) == "not_met"
+    # N completed sessions after entry, as in `after 3 sessions`: 12-04 (1), 12-07 (2), 12-08 (3)
+    assert journal_exec.condition_state(c, entry, date(2026, 12, 7), 36.0) == "not_met"
+    assert journal_exec.condition_state(c, entry, date(2026, 12, 8), 36.0) == "met"
+    assert journal_exec.stated_time_exit_met(c, entry, date(2026, 12, 7)) is False
+    assert journal_exec.stated_time_exit_met(c, entry, date(2026, 12, 8)) is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "close below 33 or at hold_days or on bad news",
+        "close below 33 at hold_days",
+    ],
+)
+def test_hold_days_clause_with_junk_stays_unchecked(text: str) -> None:
+    assert journal_exec.parse_condition(text, 3).checked is False
+
+
+@pytest.mark.parametrize("hold", [None, 0, -2])
+def test_hold_days_clause_without_a_valid_hold_days_is_unchecked(hold: int | None) -> None:
+    assert journal_exec.parse_condition("close below 33.00, or at hold_days", hold).checked is False
+
+
+@pytest.mark.parametrize(
+    ("reason", "want"),
+    [
+        ("a | hold_days: 5 | b", 5),
+        ("a | hold_days: x", None),
+        ("a | hold_days: 0", None),
+        ("a", None),
+    ],
+)
+def test_hold_days_reads_the_picks_own_segment(reason: str, want: int | None) -> None:
+    assert journal_exec.hold_days(reason) == want
+
+
 def test_sell_text_is_the_sell_segment_and_hold_days_is_not_part_of_it() -> None:
-    reason = "facts: x (0001) | sell: close below 33 | hold_days: 5 | event: y"
-    assert journal_exec.sell_text(reason) == "close below 33"
+    assert journal_exec.sell_text(_NTSK_REASON) == "close below 33.00, or at hold_days"
     assert journal_exec.sell_text("facts: x | hold_days: 5") == ""
 
 
@@ -442,3 +494,25 @@ def test_a_dividend_in_the_window_is_flagged_and_left_out_of_the_medians(
     view = note_cmd.read_management(journal.rows(d), BOOK, datetime(2026, 12, 9, 22, tzinfo=UTC),
                                     note.NoteConfig())  # fmt: skip
     assert (view.shortfalls, view.unmeasured) == (0, 1)
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 5])
+def test_at_hold_days_and_after_n_sessions_give_the_same_count(n: int) -> None:
+    stated = journal_exec.parse_condition("close below 33 or at hold_days", n)
+    written = journal_exec.parse_condition(f"close below 33 or after {n} sessions")
+    assert stated.sessions == written.sessions == n
+    entry = date(2026, 12, 3)
+    for day in (date(2026, 12, 4), date(2026, 12, 7), date(2026, 12, 8), date(2026, 12, 9)):
+        assert journal_exec.condition_state(stated, entry, day, 36.0) == (
+            journal_exec.condition_state(written, entry, day, 36.0)
+        )
+    assert stated.stated_time_exit and not written.stated_time_exit
+    assert journal_exec.stated_time_exit_met(written, entry, date(2026, 12, 9)) is None
+
+
+def test_the_check_row_marks_the_time_exit_as_the_desks_stated_plan(settings: Settings) -> None:
+    d = _book(settings, '"facts: x | sell: close below 10, or at hold_days | hold_days: 1"')
+    journal_cmd.snapshot_step(settings, lambda: datetime(2026, 12, 9, 22, tzinfo=UTC), BOOK)
+    checks = _rows(d, journal_exec.CONDITION)
+    assert checks and all("stated_time_exit_met" in c for c in checks)
+    assert checks[-1]["stated_time_exit_met"] is True and checks[-1]["state"] == "met"

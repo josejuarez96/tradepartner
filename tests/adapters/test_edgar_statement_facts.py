@@ -1470,6 +1470,26 @@ def test_a_different_concept_alone_stores_no_row_in_the_name() -> None:
     assert {r.fact_name: r.value for r in result.records} == {"debt_issued_long_term": 4.0}
 
 
+def test_debt_balances_map_to_their_own_tags_and_the_mixed_tag_stores_nothing() -> None:
+    """#3808: `LongTermDebtNoncurrent` is `long_term_debt`, `LongTermDebtCurrent`
+    is `long_term_debt_current` (instants); the mixed `LongTermDebt` alone is no row."""
+    both = parse_defaults(
+        payload(
+            {
+                "LongTermDebtNoncurrent": [entry(K2020, "2020-12-31", 700)],
+                "LongTermDebtCurrent": [entry(K2020, "2020-12-31", 50)],
+            }
+        )
+    )
+    assert {r.fact_name: r.value for r in both.records} == {
+        "long_term_debt": 700.0,
+        "long_term_debt_current": 50.0,
+    }
+    assert all(r.period_start is None for r in both.records)
+    mixed = parse_defaults(payload({"LongTermDebt": [entry(K2020, "2020-12-31", 750)]}))
+    assert mixed.records == ()
+
+
 def test_eps_reads_usd_per_share_in_precedence_order() -> None:
     data = payload({"EarningsPerShareBasic": [entry(K2020, FY2020, 1.5)]}, unit="USD/shares")
     assert {r.fact_name: r.value for r in parse_defaults(data).records} == {"eps_basic": 1.5}

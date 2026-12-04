@@ -64,9 +64,10 @@ def test_every_listed_setting_changes_hash(key: str) -> None:
 # then #3390's `BUILD_RULES_VERSION` 11 (at 10 the hash is c5591bf7...12cfe).
 # then #3325's `BUILD_RULES_VERSION` 12 (at 11 the hash is 0b36a3c6...b69452).
 # then #3792's added statement names and the default EPS units (at 12 with the eight
-# names the hash is 12d62e30...bb4437; a store seeded then backfills additively).
+# names the hash is 12d62e30...bb4437; a store seeded then backfills additively),
+# then #3808's two debt balance names (before them the hash is c7555f68...edaa99).
 PRE_3792_DEFAULT_HASH = "12d62e301d2eb3b01b74e30e447c6fd3d85d381a47a0939a61865f0b82bb4437"
-MAIN_DEFAULT_HASH = "c7555f68a85d73b418a627ef288cf299757c140a1e0cd12ba58e735805edaa99"
+MAIN_DEFAULT_HASH = "d845bdde25b007919e9887d0f5eb03e4068a1b41e02a790865bdbb4cba456972"
 
 
 def test_hash_at_defaults_equals_the_hex_pinned_from_main() -> None:

@@ -108,6 +108,11 @@ _STATEMENT_TAGS: dict[str, tuple[str, ...]] = {
         "us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
     ),
     "depreciation_nonproduction": ("us-gaap:DepreciationAndAmortization",),
+    # #3808 (owner's word on #3797, 2026-12-03): the two debt balances, one tag
+    # each. The mixed `LongTermDebt` (current maturities included) is never
+    # stored; total debt is their sum at read time (`store.total_debt`).
+    "long_term_debt": ("us-gaap:LongTermDebtNoncurrent",),
+    "long_term_debt_current": ("us-gaap:LongTermDebtCurrent",),
 }
 
 #: Names read in a unit other than `edgar.statement_units` (#2826: EPS).
@@ -406,6 +411,12 @@ class EdgarConfig(BaseModel):
     # so the total stays at or under `requests_per_second`; the answer and the
     # cache are the one-at-a-time fetch's (1 is that path, no thread started).
     filename_fetch_workers: int = Field(default=4, ge=1, le=8)
+    # #3931: how many CIKs' stamp fetches (the submissions payload and the
+    # first SGML anchor header) are in flight at once. As above, every request
+    # goes through the one process-wide limiter and its rate-limit block, and
+    # the answer, the counts and the cache are the one-at-a-time path's (1 is
+    # that path: no thread started).
+    stamp_fetch_workers: int = Field(default=4, ge=1, le=8)
     # #2932: a CIK whose filing-name fetch still fails after the retries (a
     # 5xx, a timeout, a connection error) gets no filename answer this run and
     # nothing cached for the failed filing, and the run goes on; past this
