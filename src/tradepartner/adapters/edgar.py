@@ -433,20 +433,21 @@ def parse_company_tickers(
     payload: Mapping[str, Any], fetched_at: datetime
 ) -> list[CompanySnapshotEntry]:
     """`company_tickers_exchange.json` rows, each known at `fetched_at`.
-    A row with no ticker or no exchange is skipped."""
+    A row with no ticker after removing surrounding quotes, or no exchange, is skipped."""
     fetched_at = ensure_tz_aware_utc(fetched_at, field_name="fetched_at")
     fields = list(payload["fields"])
     at = {name: fields.index(name) for name in ("cik", "name", "ticker", "exchange")}
     entries: list[CompanySnapshotEntry] = []
     for row in payload["data"]:
         ticker, exchange = row[at["ticker"]], row[at["exchange"]]
+        ticker = _trading_symbol(str(ticker)) if ticker is not None else ""
         if not ticker or not exchange:
             continue
         entries.append(
             CompanySnapshotEntry(
                 _cik(row[at["cik"]]),
                 str(row[at["name"]]),
-                str(ticker),
+                ticker,
                 normalize_exchange(str(exchange)),
                 fetched_at,
             )
