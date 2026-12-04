@@ -12,6 +12,7 @@ import math
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
+from itertools import pairwise
 from typing import Literal
 
 Weighting = Literal["equal", "hold"]
@@ -311,3 +312,121 @@ def hold_membership(
         held=tuple((*live, *entering)),
         entries=new_entries,
     )
+
+
+# --- opt-in construction: per-name cap and inverse-volatility weights (#3961) ----------
+
+#: Relative slack when comparing a weight with the cap or the book total with `n * cap`,
+#: so 10 names at 0.1 against a 0.1 cap are not "over" by a rounding step.
+_CAP_TOLERANCE = 1e-12
+
+
+def cap_weights(weights: Mapping[str, float], cap: float) -> dict[str, float]:
+    """`weights` with no name above `cap` (a fraction of the book), the total unchanged.
+
+    A name above the cap is set to it and the excess goes pro rata (by current weight) to
+    the names still under it; the step repeats until none is over (each pass can lift a
+    name past the cap, so it is a loop, not one pass). The total is `math.fsum(weights)`,
+    never raised: a result that sums above it by rounding is scaled down by that ratio.
+    Raises `ValueError` for a `cap` outside `(0, 1]`, a negative or non-finite weight, or
+    a book that cannot meet the cap (`n * cap` below the total, i.e. fewer names than
+    total / cap): the book is refused, never left over-weighted. The result is ordered by
+    `security_id`.
+    """
+    if not (math.isfinite(cap) and 0 < cap <= 1):
+        raise ValueError(f"cap must be in (0, 1], got {cap}")
+    for sid, weight in weights.items():
+        if not (math.isfinite(weight) and weight >= 0):
+            raise ValueError(f"weight for {sid} must be finite and non-negative, got {weight}")
+    total = math.fsum(weights.values())
+    if len(weights) * cap < total * (1 - _CAP_TOLERANCE):
+        raise ValueError(
+            f"per-name cap {cap} cannot be met: {len(weights)} names at most "
+            f"{len(weights) * cap:.6g} of the book, which holds {total:.6g}; "
+            f"needs at least {math.ceil(total / cap - _CAP_TOLERANCE)} names"
+        )
+    capped: set[str] = set()
+    result = dict(weights)
+    while True:
+        over = {
+            sid
+            for sid, weight in result.items()
+            if sid not in capped and weight > cap * (1 + _CAP_TOLERANCE)
+        }
+        if not over:
+            break
+        capped |= over
+        free = [sid for sid in result if sid not in capped]
+        fixed = len(capped) * cap
+        free_total = math.fsum(result[sid] for sid in free)
+        if not free or free_total <= 0:
+            # Feasible by the check above, so only exactly-full books reach here.
+            result = {sid: (cap if sid in capped else result[sid]) for sid in result}
+            break
+        scale = (total - fixed) / free_total
+        result = {sid: (cap if sid in capped else result[sid] * scale) for sid in result}
+    result = {sid: min(weight, cap) for sid, weight in result.items()}
+    summed = math.fsum(result.values())
+    if summed > total:
+        result = {sid: weight * (total / summed) for sid, weight in result.items()}
+        if math.fsum(result.values()) > total:
+            result = {sid: math.nextafter(w, 0) for sid, w in result.items()}
+    return {sid: result[sid] for sid in sorted(result)}
+
+
+def daily_volatility(closes: Sequence[float]) -> float | None:
+    """The sample (n - 1) standard deviation of the simple daily returns of consecutive
+    `closes`, or `None` when it is undefined: fewer than 3 closes (under 2 returns), or a
+    non-positive or non-finite close. 0.0 for a flat series (the caller excludes it)."""
+    if len(closes) < 3 or any(not (math.isfinite(c) and c > 0) for c in closes):
+        return None
+    returns = [later / earlier - 1.0 for earlier, later in pairwise(closes)]
+    mean = math.fsum(returns) / len(returns)
+    variance = math.fsum((r - mean) ** 2 for r in returns) / (len(returns) - 1)
+    return math.sqrt(variance)
+
+
+@dataclass(frozen=True)
+class InverseVolBook:
+    """`inverse_vol_weights`' result: the `weights` and the names it left out, each sorted
+    by `security_id`: `no_history` (no usable sigma) and `zero_sigma` (sigma 0)."""
+
+    weights: dict[str, float]
+    no_history: tuple[str, ...]
+    zero_sigma: tuple[str, ...]
+
+
+def inverse_vol_weights(
+    selected: Collection[str], sigmas: Mapping[str, float | None], total: float
+) -> InverseVolBook:
+    """Weights proportional to 1 / sigma over `selected`, summing to `total` (the book
+    the equal-weight selection would have held).
+
+    The rule for a name that has no sigma: `sigmas.get(sid)` is `None` (too little
+    history) leaves it out and lists it in `no_history`; sigma 0 (or below, or non-finite)
+    leaves it out and lists it in `zero_sigma`; there is never a division by zero. The
+    weights are rescaled over the names kept, so the book holds the same total and fewer
+    names; with none kept the book is empty (all cash). Raises `ValueError` for a `total`
+    outside `[0, 1]`.
+    """
+    if not (math.isfinite(total) and 0 <= total <= 1):
+        raise ValueError(f"total must be in [0, 1], got {total}")
+    no_history: list[str] = []
+    zero_sigma: list[str] = []
+    inverse: dict[str, float] = {}
+    for sid in sorted(selected):
+        sigma = sigmas.get(sid)
+        if sigma is None:
+            no_history.append(sid)
+        elif not (math.isfinite(sigma) and sigma > 0):
+            zero_sigma.append(sid)
+        else:
+            inverse[sid] = 1.0 / sigma
+    norm = math.fsum(inverse.values())
+    if not inverse or not (math.isfinite(norm) and norm > 0):
+        return InverseVolBook({}, tuple(no_history), tuple(sorted(zero_sigma + list(inverse))))
+    weights = {sid: total * value / norm for sid, value in inverse.items()}
+    summed = math.fsum(weights.values())
+    if summed > total:
+        weights = {sid: weight * (total / summed) for sid, weight in weights.items()}
+    return InverseVolBook(weights, tuple(no_history), tuple(zero_sigma))

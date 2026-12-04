@@ -17,7 +17,7 @@ from tradepartner.calendar import all_sessions, session_close
 from tradepartner.cli import make_app
 from tradepartner.config import Settings
 from tradepartner.explore import stats
-from tradepartner.explore.conditions import CONDITIONS, Ctx
+from tradepartner.explore.conditions import CONDITIONS, Ctx, fundamental_yoy_asof
 from tradepartner.explore.engine import Result, Row, run_question
 from tradepartner.explore.log import Plan, append_plan, append_result, log_path, read_log
 from tradepartner.explore.passrule import (
@@ -280,6 +280,8 @@ def test_fundamental_known_after_the_event_day_never_triggers() -> None:
         return {
             "security_id": "SEC_A",
             "fact_name": "revenue",
+            "xbrl_tag": "us-gaap:Revenues",
+            "period_start": end - timedelta(days=days),
             "period_end": end,
             "period_days": days,
             "value": value,
@@ -305,6 +307,170 @@ def test_fundamental_known_after_the_event_day_never_triggers() -> None:
     vals = flag.to_list()
     assert vals[9] is None  # not yet reported: unknown, never true
     assert all(v is True for v in vals[10:])  # +30% year over year from its known_at on
+
+
+def test_fundamental_q2_growth_uses_discrete_quarters() -> None:
+    rows = []
+    for year, q1, h1 in ((2018, 10.0, 30.0), (2019, 20.0, 50.0)):
+        for end, value in ((date(year, 3, 31), q1), (date(year, 6, 30), h1)):
+            start = date(year, 1, 1)
+            rows.append(
+                {
+                    "security_id": "SEC_A",
+                    "fact_name": "revenue",
+                    "xbrl_tag": "us-gaap:Revenues",
+                    "period_start": start,
+                    "period_end": end,
+                    "period_days": (end - start).days,
+                    "value": value,
+                    "known_at": datetime(year, 8, 1, tzinfo=UTC),
+                }
+            )
+    base = _ctx(facts=pl.DataFrame(rows))
+    event = pl.DataFrame(
+        {"rid": [0], "security_id": ["SEC_A"], "cl": [datetime(2019, 9, 1, tzinfo=UTC)]}
+    )
+    ctx = Ctx(event, base.cal, base.spy_id, base.ciks, base.f4, base.facts)
+    got = fundamental_yoy_asof(ctx, "revenue", "quarter", 400)
+    assert got["g"][0] == pytest.approx(0.5)  # Q2: (50 - 20) / (30 - 10) - 1
+
+
+def test_fundamental_q4_growth_is_annual_less_nine_months_once_both_are_known() -> None:
+    k_2019 = datetime(2020, 2, 20, tzinfo=UTC)  # the 2019 10-K
+    rows = []
+    for year, m9, fy, known_fy in (
+        (2018, 60.0, 100.0, datetime(2019, 2, 20, tzinfo=UTC)),
+        (2019, 70.0, 130.0, k_2019),
+    ):
+        for end, value, known in (
+            (date(year, 9, 30), m9, datetime(year, 11, 1, tzinfo=UTC)),
+            (date(year, 12, 31), fy, known_fy),
+        ):
+            start = date(year, 1, 1)
+            rows.append(
+                {
+                    "security_id": "SEC_A",
+                    "fact_name": "revenue",
+                    "xbrl_tag": "us-gaap:Revenues",
+                    "period_start": start,
+                    "period_end": end,
+                    "period_days": (end - start).days,
+                    "value": value,
+                    "known_at": known,
+                }
+            )
+    base = _ctx(facts=pl.DataFrame(rows))
+    cl = [datetime(2020, 2, 19, tzinfo=UTC), k_2019]
+    event = pl.DataFrame({"rid": [0, 1], "security_id": ["SEC_A"] * 2, "cl": cl})
+    ctx = Ctx(event, base.cal, base.spy_id, base.ciks, base.f4, base.facts)
+    got = fundamental_yoy_asof(ctx, "revenue", "quarter", 400)
+    assert got["g"][0] is None  # the day before the 10-K: Q4 2019 unknown, Q3 not derivable
+    assert got["g"][1] == pytest.approx(0.5)  # Q4: (130 - 70) / (100 - 60) - 1
+    assert got["ka"][1] == k_2019
+
+
+def _fact_row(
+    start: date, end: date, value: float, known: datetime, tag: str = "us-gaap:Revenues"
+) -> dict[str, object]:
+    return {
+        "security_id": "SEC_A",
+        "fact_name": "revenue",
+        "xbrl_tag": tag,
+        "period_start": start,
+        "period_end": end,
+        "period_days": (end - start).days,
+        "value": value,
+        "known_at": known,
+    }
+
+
+def _quarter_g(rows: list[dict[str, object]], closes: list[datetime]) -> list[float | None]:
+    base = _ctx(facts=pl.DataFrame(rows))
+    event = pl.DataFrame(
+        {"rid": list(range(len(closes))), "security_id": ["SEC_A"] * len(closes), "cl": closes},
+        schema_overrides={"cl": pl.Datetime("us", "UTC")},
+    )
+    ctx = Ctx(event, base.cal, base.spy_id, base.ciks, base.f4, base.facts)
+    got: list[float | None] = fundamental_yoy_asof(ctx, "revenue", "quarter", 400)["g"].to_list()
+    return got
+
+
+def test_fundamental_a_later_reported_quarter_never_changes_an_earlier_event() -> None:
+    """quant-auditor on #3938: a three-month figure first known a year later wins over
+    the subtraction only from its own known_at, whatever the panel's last close."""
+    rows = []
+    for year, q1, h1 in ((2018, 10.0, 30.0), (2019, 20.0, 50.0)):
+        known = datetime(year, 8, 1, tzinfo=UTC)
+        rows += [
+            _fact_row(date(year, 1, 1), date(year, 3, 31), q1, known),
+            _fact_row(date(year, 1, 1), date(year, 6, 30), h1, known),
+        ]
+    rows.append(  # a comparative Q2 2019, first stored with the 2020 10-Q
+        _fact_row(date(2019, 4, 1), date(2019, 6, 30), 31.0, datetime(2020, 8, 1, tzinfo=UTC))
+    )
+    early, later = datetime(2019, 9, 1, tzinfo=UTC), datetime(2020, 9, 1, tzinfo=UTC)
+    assert _quarter_g(rows, [early]) == [pytest.approx(0.5)]  # (50 - 20) / (30 - 10) - 1
+    assert _quarter_g(rows, [early, later]) == [pytest.approx(0.5), pytest.approx(0.55)]
+
+
+def test_fundamental_growth_is_withdrawn_when_its_quarter_turns_underivable() -> None:
+    """quant-auditor on #3938: a later earlier-figure that leaves Q3 underivable withdraws
+    the growth from its known_at on, rather than keeping the stale value."""
+    rows = []
+    for year, h1, m9 in ((2018, 30.0, 50.0), (2019, 40.0, 70.0)):
+        known = datetime(year, 11, 1, tzinfo=UTC)
+        rows += [
+            _fact_row(date(year, 1, 1), date(year, 6, 30), h1, known),
+            _fact_row(date(year, 1, 1), date(year, 9, 30), m9, known),
+        ]
+    late = datetime(2020, 3, 1, tzinfo=UTC)  # a seven-month figure, stored late
+    rows.append(_fact_row(date(2019, 1, 1), date(2019, 7, 31), 50.0, late))
+    before, after = datetime(2020, 2, 1, tzinfo=UTC), datetime(2020, 3, 2, tzinfo=UTC)
+    assert _quarter_g(rows, [before, after]) == [pytest.approx(0.5), None]  # Q3: 30 / 20 - 1
+
+
+def test_fundamental_quarters_mixing_concepts_are_not_subtracted() -> None:
+    rows = []
+    for year, q1, h1 in ((2018, 10.0, 30.0), (2019, 20.0, 50.0)):
+        known = datetime(year, 8, 1, tzinfo=UTC)
+        tag = (
+            "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax" if year == 2019 else None
+        )
+        rows += [
+            _fact_row(date(year, 1, 1), date(year, 3, 31), q1, known),
+            _fact_row(date(year, 1, 1), date(year, 6, 30), h1, known, tag or "us-gaap:Revenues"),
+        ]
+    # Q2 2019 cannot be made; Q1 2019 against Q1 2018 is the latest pair: +100%
+    assert _quarter_g(rows, [datetime(2019, 9, 1, tzinfo=UTC)]) == [pytest.approx(1.0)]
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_fundamental_quarter_growth_at_a_close_ignores_every_later_fact(seed: int) -> None:
+    """Property: the growth at each close equals the one computed from only the facts
+    known by that close, with the panel cut there (no look-ahead, panel-independent)."""
+    import random
+
+    rng = random.Random(seed)
+    rows: list[dict[str, object]] = []
+    for year in range(2015, 2020):
+        start = date(year, 1, 1)
+        ends = [date(year, 3, 31), date(year, 6, 30), date(year, 9, 30), date(year, 12, 31)]
+        for i, end in enumerate(ends):
+            filed = datetime(end.year, end.month, 1, tzinfo=UTC) + timedelta(days=75)
+            known = filed + timedelta(days=rng.choice([0, 0, 0, 200, 500]))
+            tag = rng.choice(["us-gaap:Revenues"] * 5 + ["us-gaap:SalesRevenueNet"])
+            if rng.random() < 0.85:  # year to date
+                rows.append(_fact_row(start, end, rng.uniform(-5, 100) * (i + 1), known, tag))
+            if i and rng.random() < 0.4:  # a reported three months, maybe much later
+                q_known = known + timedelta(days=rng.choice([0, 30, 400]))
+                q_start = ends[i - 1] + timedelta(days=1)
+                rows.append(_fact_row(q_start, end, rng.uniform(-5, 100), q_known, tag))
+    closes = [datetime(2016, 1, 15, tzinfo=UTC) + timedelta(days=37 * k) for k in range(60)]
+    full = _quarter_g(rows, closes)
+    for cl, got in zip(closes, full, strict=True):
+        known_rows = [r for r in rows if r["known_at"] <= cl]  # type: ignore[operator]
+        alone = _quarter_g(known_rows, [cl]) if known_rows else [None]
+        assert got == alone[0] or (got is not None and got == pytest.approx(alone[0])), cl
 
 
 def test_insider_conditions_say_so_when_form4_reads_are_off(
@@ -507,6 +673,8 @@ def test_a_loss_report_replaces_the_earlier_growth_signal() -> None:
         return {
             "security_id": "SEC_A",
             "fact_name": "income",
+            "xbrl_tag": "us-gaap:Revenues",
+            "period_start": end - timedelta(days=90),
             "period_end": end,
             "period_days": 90,
             "value": value,
@@ -1237,6 +1405,77 @@ def test_the_delisting_policy_is_part_of_the_look(tmp_path: Path) -> None:
     ]
 
 
+# ---- #3831: every forward-return look also reports its result under the other policy ----
+
+
+def test_every_forward_return_look_also_reports_the_other_policy(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    from tradepartner.explore.log import format_result
+
+    # C's exits after its last bar carry no failure reason (`unknown`): failure_v1 keeps
+    # the last close, severe_v1 shocks it -0.55 on NYSE. The three delisted exits each
+    # move by -0.55 of an entry of 8 (see the neighbouring failure_v1 test).
+    _delist_c(store, None)
+    res = _run(store, _q(BELOW))
+    r = res.rows[0]
+    assert r.delisted == 3 and r.events == 8
+    assert r.mean_event == pytest.approx(1.5 / 8)
+    assert r.other_policy == "severe_v1"
+    assert r.mean_event_other == pytest.approx((1.5 - 0.55 * 3) / 8)
+    text = format_result(res, prior_runs=0, cost_bp=None)
+    assert "severe_v1" in text and "failure shock" in text
+    assert any("severe_v1" in n for n in res.other_policy_notes)
+
+
+def test_the_other_delisting_policy_is_part_of_the_same_look(tmp_path: Path) -> None:
+    db = _file_store(tmp_path)
+    q = tmp_path / "q.toml"
+    q.write_text(REG + _q(BELOW, ALL_OTHER))
+    run_file(q, _settings(path=str(db)), NOW, None)
+    rows = read_log(log_path(db))
+    assert [r["kind"] for r in rows] == ["plan", "result"]  # one look, not two
+    head = rows[1]["headline"][0]  # type: ignore[index]
+    assert head["other_policy"] == "severe_v1"
+    assert "other_policy" in head and "mean_event_other" in head
+
+
+def test_a_comparison_only_policy_change_is_printed(store: duckdb.DuckDBPyConnection) -> None:
+    """C never events but is an `all_other` comparison; its exits end after the last event
+    window, so the other policy moves the comparison (and both differences), and at
+    horizon 2 nothing else in the table: the report must still show it (#3856, Greptile
+    on log.py)."""
+    from tradepartner.explore.log import format_result
+
+    _delist_c(store, "unknown")  # failure_v1 keeps the last close, severe_v1 shocks NYSE -0.55
+    res = _run(store, _q(BELOW, ALL_OTHER, horizons="2, 5"))
+    r2, r5 = res.rows
+    # horizon 2: every event exits on or before C's last bar, so no event is valued, but
+    # C's 2-session exits after it are
+    assert r2.delisted == 0 and r2.events == 8
+    assert r2.mean_event == r2.mean_event_other
+    assert r2.mean_comparison_other is not None and r2.mean_comparison is not None
+    assert r2.mean_comparison_other != r2.mean_comparison
+    assert r2.diff_other is not None and r2.diff_other != r2.diff
+    head2 = (
+        f"h2 event mean {_bp(r2.mean_event)} comparison mean "
+        f"{_bp(r2.mean_comparison_other)} difference {_bp(r2.diff_other)}"
+    )
+    assert any(head2 in n for n in res.other_policy_notes)
+    # horizon 5 shows both: the three event exits and the one comparison exit after the bar
+    assert r5.delisted == 3 and r5.comparison_delisted == 1
+    assert r5.mean_event_other == pytest.approx((1.5 - 0.55 * 3) / 8)
+    assert r5.mean_comparison_other != r5.mean_comparison
+    assert r5.diff_other is not None and r5.diff_other != r5.diff
+    text = format_result(res, prior_runs=0, cost_bp=None)
+    assert "comparison under severe_v1: mean" in text
+    assert f"difference {_bp(r5.diff_other)}  t {r5.t_other:.2f}" in text
+
+
+def _bp(x: float | None) -> str:
+    return "n/a" if x is None or x != x else f"{x * 1e4:+.1f}bp"
+
+
 @pytest.mark.parametrize("known_before", [False, True])
 def test_split_changes_a_flag_only_when_known_by_the_event(
     store: duckdb.DuckDBPyConnection, known_before: bool
@@ -1354,6 +1593,31 @@ def test_deprecated_explore_keys_in_an_env_file_warn_and_are_ignored(
         s = Settings(_env_file=env)
     assert s.explore.promote_min_abs_t == 2.0
     assert "pass_min_abs_t" in caplog.text and "max_looks_per_question" in caplog.text
+
+
+def test_the_other_policy_that_cannot_value_an_exit_says_so_in_notes_and_stays_visible(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    """Configured `failure_v1`, other `severe_v1`: ARCA appears in no version's shock map,
+    so `severe_v1` cannot value C's event exits and keeps their last close. That caveat
+    is never a refusal, the line saying so is printed and logged, and `severe_v1`'s own
+    numbers are shown (#3856, quant-auditor rounds 2 and 3)."""
+    from tradepartner.explore.log import format_result
+
+    store.execute("UPDATE listings SET exchange = 'ARCA' WHERE security_id = 'SEC_C'")
+    _delist_c(store, "unknown", exchange="ARCA")
+    res = run_question(store, _settings(), parse_question(_q(BELOW, ALL_OTHER)), NOW)
+    r = res.rows[0]
+    assert r.other_policy == "severe_v1"
+    assert r.delisted == 3 and r.mean_event == pytest.approx(1.5 / 8)  # failure_v1: no shock
+    assert r.mean_event_other == pytest.approx(1.5 / 8)  # severe_v1: the last close
+    assert any("cannot value every exit" in n and "ARCA" in n for n in res.other_policy_notes), (
+        res.other_policy_notes
+    )
+    text = format_result(res, prior_runs=0, cost_bp=None)
+    assert "cannot value every exit" in text  # the caveat is printed, not hidden
+    assert "  under severe_v1: mean" in text  # and the other policy's table line too
+    assert "comparison under severe_v1: mean" in text
 
 
 def _flags_and_result(

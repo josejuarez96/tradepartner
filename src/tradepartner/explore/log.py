@@ -42,6 +42,16 @@ def _headline(r: Row) -> dict[str, object]:
         "same_date_t": r.same_date_t,
         "same_date_clusters": r.same_date_clusters,
         "era_diffs": list(r.era_diffs),
+        # #3831: the same look's headline under the other delisting policy (one look, both)
+        "other_policy": r.other_policy,
+        "mean_event_other": r.mean_event_other,
+        "median_event_other": r.median_event_other,
+        "mean_comparison_other": r.mean_comparison_other,
+        "median_comparison_other": r.median_comparison_other,
+        "diff_other": r.diff_other,
+        "t_other": r.t_other,
+        "same_date_diff_other": r.same_date_diff_other,
+        "same_date_t_other": r.same_date_t_other,
     }
 
 
@@ -212,11 +222,30 @@ def format_result(
             f"non-overlapping) {r.independent}  date blocks {r.blocks}",
             f"  event: mean {fmt(r.mean_event)}  median {fmt(r.median_event)}",
         ]
+        if r.other_policy is not None:
+            other = (
+                f"  under {r.other_policy}: mean {fmt(r.mean_event_other)}  median "
+                f"{fmt(r.median_event_other)}"
+            )
+            if r.same_date_diff_other is not None and r.same_date_t_other is not None:
+                tv = r.same_date_t_other
+                t = "n/a" if tv != tv else f"{tv:.2f}"
+                other += f"  same-date difference {fmt(r.same_date_diff_other)}  t {t}"
+            lines.append(other)
         if r.comparison_n:
             lines.append(
                 f"  comparison (n {r.comparison_n}): mean {fmt(r.mean_comparison)}  "
                 f"median {fmt(r.median_comparison)}"
             )
+            if r.other_policy is not None:
+                other_cmp = (
+                    f"  comparison under {r.other_policy}: mean "
+                    f"{fmt(r.mean_comparison_other)}  median {fmt(r.median_comparison_other)}"
+                )
+                if r.diff_other is not None and r.t_other is not None:
+                    t = "n/a" if r.t_other != r.t_other else f"{r.t_other:.2f}"
+                    other_cmp += f"  difference {fmt(r.diff_other)}  t {t}"
+                lines.append(other_cmp)
         if r.diff is not None:
             what = "difference" if r.comparison_n else "mean vs zero"
             lines.append(

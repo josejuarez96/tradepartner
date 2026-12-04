@@ -13,9 +13,14 @@ import pytest
 from typer.testing import CliRunner
 
 from tradepartner import cli, heartbeat
+from tradepartner.calendar import all_sessions, last_completed_session, session_close
 from tradepartner.config import Settings
+from tradepartner.discovery import commands as discovery_commands
 from tradepartner.discovery import nightly as nt
+from tradepartner.discovery import screens
 from tradepartner.execution.alerts import Alerter
+from tradepartner.picks import reconcile
+from tradepartner.picks.rules import PicksConfig
 from tradepartner.store.journal import alerts_for
 from tradepartner.store.schema import init_schema
 
@@ -25,6 +30,7 @@ URL = "https://hc-ping.example.com/discovery-secret"
 
 
 def _store(s: Settings) -> None:
+    Path(s.store.path).parent.mkdir(parents=True, exist_ok=True)
     with duckdb.connect(s.store.path) as conn:
         init_schema(conn)
 
@@ -40,6 +46,13 @@ def _alert_count(s: Settings, step: str) -> int:
 def _no_notification(monkeypatch: pytest.MonkeyPatch) -> None:
     """No real macOS notification from a test."""
     monkeypatch.setattr(Alerter, "_macos", lambda self, kind, message: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_seed_screen(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No screen is configured here: the seed screen needs prices this fixture store lacks.
+    The screens step's own cases pass their files and the seed default directly."""
+    monkeypatch.setenv("DISCOVERY_SCREENS", "[]")
 
 
 @pytest.fixture
@@ -118,7 +131,7 @@ def test_the_default_steps_run_on_an_empty_store_and_back_up(tmp_path: Path) -> 
     (tmp_path / "data" / "picks" / "ledger.jsonl").write_text('{"a":1}\n')
     out: list[str] = []
     res = nt.nightly(s, lambda: NOW, out.append)
-    assert all(r.ok for r in res), out
+    assert all(r.ok for r in res), [r.detail for r in res if not r.ok]
     names = [r.name for r in res]
     assert names[:2] == ["resolve slow", "resolve fast"] and "screens" in names
     assert (tmp_path / "backups/records/files/data/picks/ledger.jsonl").is_file()
@@ -230,6 +243,276 @@ def test_a_failed_state_write_is_a_failed_result_an_alert_and_a_fail_ping(
     assert [r.name for r in res if not r.ok] == ["record outcome"]
     assert _alert_count(s, "record outcome") == 1
     assert pings == [URL + "/fail"]
+
+
+# --- the nightly tells the truth (#3940) ---------------------------------------
+
+
+def _stop_fast(tmp_path: Path) -> None:
+    from tradepartner.picks import guard
+
+    guard.append(tmp_path / "data" / "picks" / "fast", "fast", "stop", NOW, reason="drill")
+
+
+def test_an_engaged_switch_makes_the_guard_step_attention_and_the_nightly_not_ok(
+    tmp_path: Path, pings: list[str]
+) -> None:
+    s = _hb(tmp_path, alert_heartbeat_url_discovery=URL)
+    _store(s)
+    _stop_fast(tmp_path)
+    out: list[str] = []
+    res = nt.nightly(s, lambda: NOW, out.append)
+    by_name = {r.name: r for r in res}
+    fast = by_name["guard fast"]
+    assert fast.attention and not fast.ok and "ENGAGED (manual)" in fast.detail
+    assert by_name["guard slow"].ok and not by_name["guard slow"].attention
+    assert any(line.startswith("ATTN guard fast:") for line in out)
+    state = json.loads((tmp_path / "data" / nt.STATE_NAME).read_text())
+    assert state["attention"] == ["guard fast"] and state["failed"] == []
+    assert pings == [URL + "/fail"]
+    assert _alert_count(s, "guard fast") == 0  # the stop alerted when it was written
+    healthy, line = nt.status_line(s, lambda: NOW)
+    assert not healthy and line.startswith("discovery ATTENTION")
+    assert "ATTENTION (guard fast)" in line and "ATTENTION fast: kill switch ENGAGED" in line
+
+
+def test_the_nightly_command_exits_1_on_an_engaged_switch(tmp_path: Path, pings: list[str]) -> None:
+    s = _hb(tmp_path)
+    _store(s)
+    _stop_fast(tmp_path)
+    app = cli.make_app(settings=lambda: s, clock=lambda: NOW)
+    result = CliRunner().invoke(app, ["discovery", "nightly"])
+    assert result.exit_code == 1 and "ATTN guard fast" in result.output
+
+
+def test_a_step_whose_records_failed_is_failed_not_ok(tmp_path: Path, pings: list[str]) -> None:
+    s = _hb(tmp_path)
+    _store(s)
+
+    def swallowed() -> str:
+        raise RuntimeError("fast: snapshot written; execution rows not recorded (IOException)")
+
+    res = nt.nightly(s, lambda: NOW, lambda _: None, steps=[("journal fast", swallowed)])
+    assert not res[0].ok and not res[0].attention
+    healthy, line = nt.status_line(s, lambda: NOW)
+    assert not healthy and "FAILED (journal fast)" in line
+
+
+def test_desk_alert_command_writes_one_run_failed_alert_per_day(
+    tmp_path: Path, pings: list[str]
+) -> None:
+    s = _hb(tmp_path)
+    _store(s)
+    app = cli.make_app(settings=lambda: s, clock=lambda: NOW)
+    runner = CliRunner()
+    args = ["discovery", "alert", "desk", "--book", "fast", "--message", "exited 1"]
+    first = runner.invoke(app, args)
+    assert first.exit_code == 0 and "alert: stored" in first.output, first.output
+    assert runner.invoke(app, args).exit_code == 0
+    with duckdb.connect(s.store.path, read_only=True) as conn:
+        rows = alerts_for(conn, kind="run_failed", session=SESSION, book_id="deskfast")
+    assert len(rows) == 1 and rows[0].message == "desk run failed (book fast): exited 1"
+    assert runner.invoke(app, ["discovery", "alert", "paper", "--message", "x"]).exit_code == 2
+
+
+def test_desk_alert_without_a_store_still_delivers(tmp_path: Path, pings: list[str]) -> None:
+    s = _hb(tmp_path)  # no store file
+    app = cli.make_app(settings=lambda: s, clock=lambda: NOW)
+    result = CliRunner().invoke(app, ["discovery", "alert", "desk", "--message", "x"])
+    assert result.exit_code == 0 and "delivered without the store" in result.output
+    assert not Path(s.store.path).exists()
+
+
+# --- screens (#3837): every configured screen runs for the latest session -----------------
+
+CLOSES = {
+    "SEC_SPY": [100.0 + 0.1 * i for i in range(120)],
+    "SEC_A": [10.0] * 50 + [8.0] * 4 + [12.0] * 66,
+    "SEC_B": [10.0] * 120,
+}
+SESSIONS = [d for d in all_sessions() if d >= date(2019, 1, 2)][:120]
+SNOW = session_close(date(2019, 6, 21))  # Friday 16:00 ET
+SNIGHT = last_completed_session(SNOW)  # so the latest completed session is Friday 2019-06-21
+SCREEN = """
+[screen]
+id = "below-5"
+top_n = 1
+[screen.rank]
+by = "dollar_volume"
+order = "highest"
+
+[[event]]
+condition = "price_vs_sma"
+n = 5
+side = "below"
+
+[comparison]
+kind = "all_other"
+
+[outcome]
+horizons = [5]
+"""
+
+
+def _priced_store(s: Settings) -> None:
+    known = datetime(2019, 1, 1, tzinfo=UTC)
+    with duckdb.connect(s.store.path) as conn:
+        init_schema(conn)
+        for sid, closes in CLOSES.items():
+            conn.execute(
+                "INSERT INTO securities VALUES (?,?,?,?,?,?,?,?,FALSE)",
+                [sid, "CIK" + sid, sid, sid == "SEC_SPY", known, known, "config", "snapshot"],
+            )
+            conn.execute(
+                "INSERT INTO listings VALUES (?,?,?,?,?,?,?,?,?,FALSE)",
+                [sid, sid[4:], "NYSE", "x", SESSIONS[0], known, known, "config", "snapshot"],
+            )
+            conn.execute(
+                "INSERT INTO classifications VALUES (?,?,?,?,?,?,?,?,?)",
+                [sid, 7372, "common", "common_default", known, known, "edgar", "filing", None],
+            )
+            for i, px in enumerate(closes):
+                at = session_close(SESSIONS[i])
+                conn.execute(
+                    "INSERT INTO prices_daily VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    [sid, SESSIONS[i], px, px, px, px, 1_000_000, at, at, "alpaca", "bar"],
+                )
+
+
+def _screen_file(tmp_path: Path, name: str = "s.toml", screen_id: str = "below-5") -> Path:
+    f = tmp_path / name
+    f.write_text('name = "t"\n' + SCREEN.replace('id = "below-5"', f'id = "{screen_id}"'))
+    return f
+
+
+def _screen_settings(tmp_path: Path) -> Settings:
+    return Settings(
+        _env_file=None,
+        store={"path": str(tmp_path / "store.duckdb"), "lock_retry_seconds": 0},
+    )
+
+
+def test_the_screens_step_runs_every_configured_screen_for_the_latest_session(
+    tmp_path: Path,
+) -> None:
+    f = _screen_file(tmp_path)
+    s = _screen_settings(tmp_path)
+    _priced_store(s)
+    names = dict(nt.default_steps(s, lambda: SNOW, nt.DiscoveryConfig(screens=[str(f)])))
+    assert "screens" in names
+    detail = names["screens"]()
+    assert detail == f"1 screen(s) ok for {SNIGHT}"  # the latest completed session
+    preview = discovery_commands.run_screen(s, lambda: SNOW, f, SNIGHT, save=False)
+    assert preview.startswith(f"screen below-5 on {SNIGHT}: ")  # the event set of the day
+    rows = screens.recorded(screens.screens_path(s.store.path), SNIGHT, "below-5")
+    assert len(rows) == 1
+    # a rerun records nothing new and still counts as ok
+    assert names["screens"]() == f"1 screen(s) ok for {SNIGHT}"
+    assert len(screens.recorded(screens.screens_path(s.store.path), SNIGHT)) == 1
+
+
+def test_a_night_with_no_prices_landed_is_skipped_not_failed(tmp_path: Path) -> None:
+    f = _screen_file(tmp_path)
+    s = _screen_settings(tmp_path)
+    _store(s)
+    cfg = nt.DiscoveryConfig(screens=[str(f)])
+    steps = dict(nt.default_steps(s, lambda: NOW, cfg))
+    assert steps["screens"]() == f"skipped: no prices landed for {last_completed_session(NOW)}"
+
+
+def test_a_partial_price_landing_fails_the_step(tmp_path: Path) -> None:
+    f = _screen_file(tmp_path)
+    s = _screen_settings(tmp_path)
+    _priced_store(s)
+    with duckdb.connect(s.store.path) as conn:
+        # most names lack a bar on the night: under the coverage floor, but not zero
+        conn.execute(
+            "DELETE FROM prices_daily WHERE session = ? AND security_id IN (?, ?)",
+            [SNIGHT, "SEC_A", "SEC_B"],
+        )
+    cfg = nt.DiscoveryConfig(screens=[str(f)])
+    steps = dict(nt.default_steps(s, lambda: SNOW, cfg))
+    with pytest.raises(RuntimeError, match="1 of 1 screen"):
+        steps["screens"]()
+
+
+def test_a_failed_screen_fails_the_step(tmp_path: Path) -> None:
+    good = _screen_file(tmp_path, "good.toml")
+    bad = tmp_path / "bad.toml"
+    bad.write_text('name = "t"\n[screen]\nid = "broken"\n')  # no top_n, no rank
+    s = _screen_settings(tmp_path)
+    _priced_store(s)
+    cfg = nt.DiscoveryConfig(screens=[str(good), str(bad)])
+    steps = dict(nt.default_steps(s, lambda: SNOW, cfg))
+    with pytest.raises(RuntimeError, match="1 of 2 screen"):
+        steps["screens"]()
+    assert screens.recorded(screens.screens_path(s.store.path), SNIGHT, "below-5")
+
+
+# --- a damaged fills.jsonl (#3836) is an ATTENTION item naming the book -------------------
+
+
+def _book_dir(s: Settings, book: str = "slow") -> Path:
+    cfg = PicksConfig().select(book)
+    assert not Path(cfg.data_dir).is_absolute()
+    return Path(s.store.path).parent / cfg.data_dir / cfg.profile.subdir
+
+
+def _reconcile_row(s: Settings, book: str, **extra: object) -> None:
+    directory = _book_dir(s, book)
+    directory.mkdir(parents=True, exist_ok=True)
+    row = {"book": book, "ok": True, "breaks": [], **extra}
+    (directory / reconcile.RESULTS).write_text(json.dumps(row) + "\n")
+    last = json.loads((directory / reconcile.RESULTS).read_text().splitlines()[-1])
+    assert last.get("fills_store") == extra.get("fills_store")
+
+
+def test_status_names_a_damaged_fills_book_as_attention(tmp_path: Path) -> None:
+    s = _hb(tmp_path)
+    _store(s)
+    _reconcile_row(s, "fast", fills_store="fills.jsonl is torn")
+    healthy, line = nt.status_line(s, lambda: NOW)
+    assert not healthy and line.startswith("discovery ATTENTION")
+    assert "ATTENTION" in line and "fast" in line and "fills.jsonl is torn" in line
+    _reconcile_row(s, "fast")
+    _healthy, clean = nt.status_line(s, lambda: NOW)
+    assert "fills.jsonl" not in clean
+
+
+def test_the_nightly_marks_a_damaged_fills_book_attention(tmp_path: Path, pings: list[str]) -> None:
+    s = _hb(tmp_path, alert_heartbeat_url_discovery=URL)
+    _store(s)
+    _reconcile_row(s, "slow", fills_store="fills.jsonl is torn")
+    out: list[str] = []
+    res = nt.nightly(s, lambda: NOW, out.append, steps=[("a", lambda: "ok")])
+    assert any("ATTENTION" in line and "slow" in line for line in out)
+    assert all(r.ok for r in res)  # an attention item, not a failed step
+    healthy, line = nt.status_line(s, lambda: NOW)
+    assert not healthy and "slow" in line and "fills.jsonl is torn" in line
+
+
+def test_a_torn_fills_file_is_named_once_by_the_torn_reconcile_path(tmp_path: Path) -> None:
+    s = _hb(tmp_path)
+    _store(s)
+    _reconcile_row(s, "slow")  # ok, so the guard step does not raise the store's torn file
+    directory = _book_dir(s, "slow")
+    (directory / reconcile.FILLS).write_text('{"book": "slow", "client_order_id": "o1", "sym')
+    problems = nt.fills_attention(s)
+    assert len(problems) == 1 and "slow" in problems[0] and "fills.jsonl" in problems[0]
+
+
+def test_a_recorded_torn_store_is_named_even_when_the_reconcile_is_ok(tmp_path: Path) -> None:
+    s = _hb(tmp_path)
+    _store(s)
+    _reconcile_row(s, "slow", ok=True, breaks=[], fills_store="fills.jsonl is torn: 1 line")
+    (nt.picks_dir(s, PicksConfig().select("slow")) / reconcile.FILLS).parent.mkdir(
+        parents=True, exist_ok=True
+    )
+    (nt.picks_dir(s, PicksConfig().select("slow")) / reconcile.FILLS).write_text("{torn")
+    _healthy, line = nt.status_line(s, lambda: NOW)
+    # the guard step also raises the same file's problem; the ATTENTION item is separate
+    assert line.count("fills.jsonl is torn") >= 1
+    assert [p for p in nt.fills_attention(s) if p.startswith("ATTENTION slow")]
 
 
 def test_the_backup_covers_both_pick_locations(tmp_path: Path) -> None:

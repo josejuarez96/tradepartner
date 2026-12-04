@@ -169,7 +169,9 @@ def _shortfall_body(
     if listing is None or listing.known_at is None:
         return None, "no list stored before the order", True
     if order.quantity is None and order.notional is None:
-        return None, "requested size not recorded at send", True
+        # not permanent: `reconcile` may still store the broker's order size (retried until the
+        # window ends, then recorded unmeasured)
+        return None, "requested size not recorded at send", False
     sym = order.symbol
     decided = load_series(conn, [sym], listing.list_date, listing.known_at)
     decision = _ok(decided.closes.get(sym, {}).get(listing.list_date))
@@ -438,7 +440,7 @@ def write_execution_rows(
         lists=tuple(x for x in record.stored_lists(directory) if x.known_at and x.known_at <= at),
         rows=tuple(rows),
         keys=frozenset(str(r["key"]) for r in rows if "key" in r),
-        sent=tuple(reconcile.sent_orders(directory, book)),
+        sent=tuple(reconcile.sent_orders(directory, book, at)),
         fills=reconcile.recorded_fills(directory, book, at),
     )
     snaps = sorted(
@@ -460,13 +462,19 @@ def write_execution_rows(
     return n, skipped
 
 
-def execution_line(s: Settings, book: str, at: datetime) -> str:
-    """`write_execution_rows` as one line for the nightly output. Never raises: these are
-    records only, so a failure is a line naming it, never a stopped nightly."""
+def execution_result(s: Settings, book: str, at: datetime) -> tuple[bool, str]:
+    """`write_execution_rows` as (recorded, one line for the nightly output). Never raises:
+    these are records only, so a failure is (False, a line naming it); the nightly's journal
+    step then reports FAILED rather than ok (#3940), and a rerun writes what is missing."""
     try:
         n, skipped = write_execution_rows(s, book, at)
     except Exception as err:  # records only
         reason = (str(err).splitlines() or [""])[0][:160]
-        return f"execution rows not recorded ({type(err).__name__}: {reason})"
+        return False, f"execution rows not recorded ({type(err).__name__}: {reason})"
     more = f" ({'; '.join(skipped[:5])}{'; ...' if len(skipped) > 5 else ''})" if skipped else ""
-    return f"execution rows {n}, waiting {len(skipped)}{more}"
+    return True, f"execution rows {n}, waiting {len(skipped)}{more}"
+
+
+def execution_line(s: Settings, book: str, at: datetime) -> str:
+    """`execution_result`'s line alone. Never raises."""
+    return execution_result(s, book, at)[1]

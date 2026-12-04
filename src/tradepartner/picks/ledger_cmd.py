@@ -17,13 +17,16 @@ import duckdb
 from tradepartner.calendar import is_session, next_session, session_close, session_open
 from tradepartner.config import Settings
 from tradepartner.execution.lock import LockHeld, run_lock
-from tradepartner.picks import journal, journal_risk
+from tradepartner.picks import journal, journal_exec, journal_risk
 from tradepartner.picks import ledger as lg
 from tradepartner.picks.commands import (
+    StoreBusy,
     eligible_rows,
     load_series,
     picks_dir,
+    read_store,
     resolve_ids,
+    stated_exits,
 )
 from tradepartner.picks.record import RecordError
 from tradepartner.picks.rules import LedgerRefused, PickList, PicksConfig, Refused, aged_out
@@ -97,6 +100,13 @@ def build_rows(
         ticker: str, source: str, direction: str, weight: float, row: object, reason: str
     ) -> None:
         horizon = getattr(row, "horizon", None)
+        if horizon is None:
+            # the pick's own stated hold (B13, #3941), within what the ledger can score
+            # it is sold at the open after N completed sessions past entry, so it is held
+            # through N + 1 closes counting the entry session, as `lg.exit_session` counts
+            stated = journal_exec.hold_days(reason)
+            if stated is not None and stated + 1 <= lcfg.max_horizon_sessions:
+                horizon = stated + 1
         horizon = picks.horizon if horizon is None else horizon
         comparison = getattr(row, "comparison", None) or picks.comparison
         if orders is not None:
@@ -134,7 +144,7 @@ def build_rows(
                 comparison=comparison,
                 probability=getattr(row, "probability", None),
                 reason=reason,
-                sell_condition=getattr(row, "sell_condition", ""),
+                sell_condition=getattr(row, "sell_condition", "") or journal_exec.sell_text(reason),
                 model=picks.model,
                 prompt_version=picks.prompt_version,
                 traded=traded,
@@ -214,8 +224,11 @@ def _append_rows(
     skip_existing: bool,
     write: bool = True,
     require_probability: bool = True,
+    appended: list[lg.Prediction] | None = None,
 ) -> list[str]:
-    """Check and append `rows`; all or none. Returns the refusal lines (nothing written)."""
+    """Check and append `rows`; all or none. Returns the refusal lines (nothing written).
+    The rows actually appended (after a rerun's already-stored ones are skipped) are added
+    to `appended` when given."""
     path = directory / lg.PREDICTIONS
     try:
         stored = {p.id: p for p in lg.predictions(directory)}
@@ -235,6 +248,8 @@ def _append_rows(
             lg.append_chain(path, [r.body() for r in rows])
         except RecordError as err:
             raise Refused(f"refused: {err}") from None
+        if appended is not None:
+            appended.extend(rows)
     return problems
 
 
@@ -309,7 +324,10 @@ def _predict_file(
             except RecordError as err:
                 problems.append(str(err))
         if not problems:
-            problems = _append_rows(directory, rows, lcfg, now, skip_existing=untraded)
+            appended: list[lg.Prediction] = []
+            problems = _append_rows(
+                directory, rows, lcfg, now, skip_existing=untraded, appended=appended
+            )
     if problems:
         raise Refused(*[f"refused: {p}" for p in problems])
     candidate_rows: list[dict[str, object]] = []
@@ -335,10 +353,14 @@ def _predict_file(
             [r for r in candidate_rows if (r["book"], r["asof"], r["ticker"]) not in keys],
         )
     by_source: dict[str, int] = defaultdict(int)
-    for r in rows:
+    for r in appended:
         by_source[r.source] += 1
+    skipped = (
+        "" if len(appended) == len(rows) else f" ({len(rows) - len(appended)} already recorded)"
+    )
     out(
-        f"recorded {len(rows)} predictions for {picks.list_date}: {dict(sorted(by_source.items()))}"
+        f"recorded {len(appended)} predictions for {picks.list_date}: "
+        f"{dict(sorted(by_source.items()))}{skipped}"
     )
 
 
@@ -386,6 +408,9 @@ def predict_backfill(
             if at <= o.at < opens:
                 orders.setdefault(o.symbol, []).append(o.client_order_id)
         with duckdb.connect(s.store.path, read_only=True) as conn:
+            # what that run closed on the picks' own terms, as known then (#3941)
+            known = [x for x in lists[: i + 1] if x.known_at is None or x.known_at <= at]
+            aged |= frozenset(stated_exits(conn, known, lst.list_date, at))
             rows, bad = build_rows(
                 conn, lst, book=cfg.book, cfg=cfg, lcfg=lcfg, known_at=at,
                 run_id=f"stored-{cfg.book}-{lst.list_date}", orders=orders, aged=aged,
@@ -431,11 +456,16 @@ def record_run(
     file carries) as predictions. Rows already stored are skipped, so a rerun adds nothing.
     With `write` False only the count is printed (dry run)."""
     lcfg = lg.LedgerConfig()
-    with duckdb.connect(s.store.path, read_only=True) as conn:
-        rows, problems = build_rows(
-            conn, picks, book=cfg.book, cfg=cfg, lcfg=lcfg, known_at=now,
-            run_id=picks.run_id or run_id_of(text), orders=orders, aged=aged,
-        )  # fmt: skip
+    try:
+        with read_store(s) as conn:
+            rows, problems = build_rows(
+                conn, picks, book=cfg.book, cfg=cfg, lcfg=lcfg, known_at=now,
+                run_id=picks.run_id or run_id_of(text), orders=orders, aged=aged,
+            )  # fmt: skip
+    except StoreBusy as err:
+        if not write:
+            raise  # before the list is stored: refused, no switch
+        raise Refused(*err.lines) from None  # after it: a failed run, as before
     if not problems:
         problems = _append_rows(
             picks_dir(s, cfg),
