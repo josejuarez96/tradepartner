@@ -154,7 +154,7 @@ def _recorded_sizes(
             r = json.loads(line)
             known = datetime.fromisoformat(str(r["known_at"]))
             cid = r["client_order_id"]
-            if r.get("book") != book or not isinstance(cid, str):
+            if r.get("book") != book or not isinstance(cid, str) or known.tzinfo is None:
                 continue
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
             continue

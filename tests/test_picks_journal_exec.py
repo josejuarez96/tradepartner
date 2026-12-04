@@ -381,11 +381,15 @@ def test_a_damaged_sizes_file_is_skipped_never_raised(tmp_path: Path) -> None:
         '{"book": "slow", "client_order_id": null, "notional": 9.0, '
         '"known_at": "2026-12-08T15:00:00+00:00"}\n'
         '{"book": "slow", "client_order_id": "order-a", "notional": 250.0}\n'
+        '{"book": "slow", "client_order_id": "order-a", "notional": 7.0, '
+        '"known_at": "2026-12-02T15:00:00"}\n'
         '{"book": "slow", "client_order_id": "order-a", "notional": 250.0, '
         '"known_at": "2026-12-08T15:00:00+00:00"}\n'
     )
     (got,) = reconcile.sent_orders(tmp_path, BOOK)
     assert (got.quantity, got.notional) == (None, 250.0)
+    now = datetime(2026, 12, 9, tzinfo=UTC)
+    assert reconcile.sent_orders(tmp_path, BOOK, now)[0].notional == 250.0  # naive known_at skipped
     (tmp_path / reconcile.SIZES).write_bytes(b"\xff\xfe not utf-8\n")
     (got,) = reconcile.sent_orders(tmp_path, BOOK)  # an unreadable file: unsized, no raise
     assert (got.quantity, got.notional) == (None, None)
