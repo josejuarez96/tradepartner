@@ -476,3 +476,79 @@ def test_signed_target_weights_rejects_an_exposure_out_of_range(gross: float, ne
     so the pure function refuses it as the config validator does (spec item 1)."""
     with pytest.raises(ValueError, match=r"gross|net"):
         signed_target_weights({"A": 1.0}, 0.5, gross, net, eligible=["A"])
+
+
+# --- opt-in construction: per-name cap and inverse-volatility weights (#3961) ----------
+
+from tradepartner.backtest.portfolio import (  # noqa: E402
+    cap_weights,
+    daily_volatility,
+    inverse_vol_weights,
+)
+
+
+def test_cap_redistributes_the_excess_pro_rata_to_the_uncapped_names() -> None:
+    """Hand-computed: 0.5 / 0.3 / 0.2 under a 0.4 cap. A's 0.1 excess splits 3:2, so B gets
+    0.06 and C 0.04: 0.4 / 0.36 / 0.24."""
+    got = cap_weights({"A": 0.5, "B": 0.3, "C": 0.2}, 0.4)
+    assert got == pytest.approx({"A": 0.4, "B": 0.36, "C": 0.24})
+    assert math.fsum(got.values()) <= 1.0
+
+
+def test_cap_iterates_until_no_name_exceeds_it() -> None:
+    """0.6 / 0.3 / 0.06 / 0.04 at a 0.35 cap. Pass 1: A to 0.35, excess 0.25 split over
+    0.4 (B x1.625 = 0.4875, C 0.0975, D 0.065). Pass 2: B to 0.35, excess 0.1375 split over
+    0.1625: C 0.0975 + 0.0825 = 0.18, D 0.065 + 0.055 = 0.12 (hand-checked)."""
+    got = cap_weights({"A": 0.6, "B": 0.3, "C": 0.06, "D": 0.04}, 0.35)
+    assert got == pytest.approx({"A": 0.35, "B": 0.35, "C": 0.18, "D": 0.12})
+    assert max(got.values()) <= 0.35
+
+
+def test_cap_leaves_a_book_inside_it_unchanged_and_an_exact_fit_passes() -> None:
+    book = {"A": 0.25, "B": 0.25, "C": 0.25, "D": 0.25}
+    assert cap_weights(book, 0.25) == book
+    assert cap_weights(book, 0.5) == book
+    tenth = {f"S{i}": 0.1 for i in range(10)}
+    assert cap_weights(tenth, 0.1) == tenth
+
+
+def test_cap_refuses_a_book_it_cannot_meet() -> None:
+    with pytest.raises(ValueError, match="cannot be met"):
+        cap_weights({"A": 0.5, "B": 0.5}, 0.4)
+    with pytest.raises(ValueError, match="at least 3 names"):
+        cap_weights({"A": 0.5, "B": 0.5}, 0.4)
+    with pytest.raises(ValueError, match="cap must be"):
+        cap_weights({"A": 1.0}, 0.0)
+
+
+def test_cap_keeps_a_partial_book_total() -> None:
+    """A 0.5-total book (rest cash) keeps its total: 0.4 / 0.1 at a 0.3 cap is 0.3 / 0.2."""
+    assert cap_weights({"A": 0.4, "B": 0.1}, 0.3) == pytest.approx({"A": 0.3, "B": 0.2})
+
+
+def test_daily_volatility_is_the_sample_stdev_of_simple_returns() -> None:
+    """100, 110, 99 returns +0.1 and -0.1: mean 0, variance 0.02 / 1, sigma sqrt(0.02)."""
+    assert daily_volatility([100.0, 110.0, 99.0]) == pytest.approx(math.sqrt(0.02))
+    assert daily_volatility([100.0, 100.0, 100.0]) == 0.0
+    assert daily_volatility([100.0, 110.0]) is None
+    assert daily_volatility([100.0, 0.0, 99.0]) is None
+
+
+def test_inverse_vol_weights_are_proportional_to_one_over_sigma() -> None:
+    """sigma 0.01 / 0.02 / 0.04 give 4 : 2 : 1 over 7, summing to the total 1.0."""
+    book = inverse_vol_weights(["A", "B", "C"], {"A": 0.01, "B": 0.02, "C": 0.04}, 1.0)
+    assert book.weights == pytest.approx({"A": 4 / 7, "B": 2 / 7, "C": 1 / 7})
+    assert math.fsum(book.weights.values()) <= 1.0
+    assert book.no_history == book.zero_sigma == ()
+
+
+def test_inverse_vol_leaves_out_short_history_and_zero_sigma_and_never_divides_by_zero() -> None:
+    book = inverse_vol_weights(
+        ["A", "B", "C", "D"], {"A": 0.01, "B": 0.02, "C": None, "D": 0.0}, 0.8
+    )
+    assert book.weights == pytest.approx({"A": 0.8 * 2 / 3, "B": 0.8 / 3})
+    assert book.no_history == ("C",)
+    assert book.zero_sigma == ("D",)
+    empty = inverse_vol_weights(["A", "B"], {"A": 0.0, "B": None}, 1.0)
+    assert empty.weights == {}
+    assert (empty.no_history, empty.zero_sigma) == (("B",), ("A",))

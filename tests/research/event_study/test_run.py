@@ -10,7 +10,14 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from tradepartner.research import NoRunHandle, _issue_run_handle
-from tradepartner.research.event_study.run import count_study_events, entry_session, run_study
+from tradepartner.research.event_study.run import (
+    MATCH_DROP_REASONS,
+    PRE_MATCH_DROP_REASONS,
+    count_study_events,
+    entry_session,
+    match_events,
+    run_study,
+)
 
 ET = ZoneInfo("America/New_York")
 
@@ -51,6 +58,65 @@ def test_shared_counts_use_exact_groups_and_one_exit_per_event() -> None:
         "n_traded_pre_normal": 0,
         "n_delisted_exits": 1,
     }
+
+
+def test_causal_pool_skips_and_counts_event_known_after_own_entry_open() -> None:
+    """#3876: a treated event known after its own entry open is skipped and counted."""
+    # The skipped event's row is out of `processed`, so its count must live in the
+    # matching reasons that run_study adds, never in an early reason counted off rows
+    # (that double-counted it against n_events_<group>).
+    assert "entry_after_open" in MATCH_DROP_REASONS
+    assert "entry_after_open" not in PRE_MATCH_DROP_REASONS
+    # Same quarter and stratum; the treated one is known after its own entry open
+    # and its mcap is no longer visible in its causal pool.
+    treated_known_at = instant(7, 10)
+    peer_known_at = instant(6, 16, 1)
+    event_rows = [
+        {
+            "event_id": "e",
+            "security_id": "ISSUER",
+            "group": "early",
+            "stratum": "A",
+            "quarter": 8061,
+            "entry": "2018-06-07",
+            "entry_index": 3,
+            "known_at": treated_known_at,
+            "mcap": 2.0e7,
+            "beta": 1.0,
+            "r_2": 0.0,
+            "rb_2": 0.0,
+        },
+        {
+            "event_id": "n",
+            "security_id": "PEER",
+            "group": "normal",
+            "stratum": "A",
+            "quarter": 8061,
+            "entry": "2018-06-07",
+            "entry_index": 3,
+            "known_at": peer_known_at,
+            "mcap": 1.0e7,
+            "beta": 1.0,
+            "r_2": 0.0,
+            "rb_2": 0.0,
+        },
+    ]
+    design = {
+        "matching": "entry_known",
+        "bucket_by": ["quarter"],
+        "peer_by": ["stratum"],
+        "peer_group": "normal",
+        "groups": ["early", "normal"],
+        "n_buckets": 1,
+        "min_bucket_events": 1,
+        "peer_window": 2,
+        "min_peers": 1,
+        "near_k": 1,
+        "horizons": [2],
+    }
+    processed, derived = match_events(event_rows, design)
+    assert [row["event_id"] for row in processed] == ["n"]
+    assert derived == {"n_traded_normal": 1, "n_dropped_entry_after_open_early": 1}
 
 
 def test_no_handle_precedes_every_read(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -198,6 +264,18 @@ def test_event_stage_delisting_and_causal_matching(
                 )
                 return changed, changed
             return bars, bars
+
+        def split_factor(
+            self,
+            _sid: str,
+            _known_at: datetime,
+            *,
+            as_of: date,
+            through: date,
+            facts_read: str,
+            history: list[tuple[date, float, datetime]] | None = None,
+        ) -> float:
+            return 1.0
 
         def shares(
             self, _sid: str, _known_at: datetime, *, fact_name: str, facts_read: str
@@ -350,18 +428,91 @@ def test_event_stage_delisting_and_causal_matching(
         if row["event_id"] == "e"
     )
     assert pooled_event["bucket"] == 1
+    # #3681: the side's flag is the line's own result whatever the line is called, not
+    # `summarise`'s max-horizon / primary-cost figure (forced to a pass here). The line
+    # has one event, so its own t is undefined and it is killed.
+    from typing import Any
+
+    from tradepartner.research.event_study import run as run_module
+
+    real_summarise = run_module.summarise
+
+    def passing_summarise(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        out: dict[str, Any] = real_summarise(*args, **kwargs)
+        out["secondary"]["kill_long"] = 0.0
+        return out
+
+    monkeypatch.setattr(run_module, "summarise", passing_summarise)
+    design["matching"] = "entry_known"
+    for line in design["kill"]:  # type: ignore[attr-defined]
+        if line["name"] == "long":
+            line["name"] = "long_main"
+    renamed = run_study(handle(tmp_path), parsed, events, settings=cfg)
+    assert renamed.secondary["kill_long_main"] == 1.0
+    assert renamed.secondary["kill_long"] == 1.0
 
 
 @pytest.mark.parametrize(
-    ("extra_facts", "expected_mcap"),
+    ("extra_facts", "expected_mcap", "extra_splits", "split_dating"),
     [
-        ([], 13_000_000.0),
+        ([], 13_000_000.0, [], False),
+        # #3681: a 2:1 split between the fact's date and the price date, known at the
+        # event, doubles the share count the raw close is multiplied by.
+        ([], 26_000_000.0, [(date(2018, 6, 5), 2.0, datetime(2018, 6, 5, 12, tzinfo=UTC))], False),
+        # No look-ahead: the same split becoming known after the event changes nothing.
+        ([], 13_000_000.0, [(date(2018, 6, 5), 2.0, datetime(2018, 6, 7, 12, tzinfo=UTC))], False),
+        # #3701 (#3055 shape): a fact dated 6-04 but filed after the 6-05 split already
+        # reports the post-split 2.1M (its baseline, 5-30, is 1.0M). With
+        # `universe.shares_split_dating` on, the runner gives the split back first
+        # (2.1M / 2 x 2 x 13 = 27.3M).
+        (
+            [
+                (date(2018, 5, 30), 1_000_000.0, datetime(2018, 5, 30, 20, tzinfo=UTC)),
+                (date(2018, 6, 4), 2_100_000.0, datetime(2018, 6, 6, 12, tzinfo=UTC)),
+            ],
+            27_300_000.0,
+            [(date(2018, 6, 5), 2.0, datetime(2018, 6, 5, 12, tzinfo=UTC))],
+            True,
+        ),
+        # Two facts filed after the split, both already post-split: the walk gives the first
+        # back too, so the second's baseline is the split-dated 1.0M, not the raw 2.0M.
+        (
+            [
+                (date(2018, 5, 30), 1_000_000.0, datetime(2018, 5, 30, 20, tzinfo=UTC)),
+                (date(2018, 6, 3), 2_000_000.0, datetime(2018, 6, 6, 12, tzinfo=UTC)),
+                (date(2018, 6, 4), 2_100_000.0, datetime(2018, 6, 6, 12, tzinfo=UTC)),
+            ],
+            27_300_000.0,
+            [(date(2018, 6, 5), 2.0, datetime(2018, 6, 5, 12, tzinfo=UTC))],
+            True,
+        ),
+        # The key off (its default, #3070) keeps the old reading: split again, 54.6M.
+        (
+            [
+                (date(2018, 5, 30), 1_000_000.0, datetime(2018, 5, 30, 20, tzinfo=UTC)),
+                (date(2018, 6, 4), 2_100_000.0, datetime(2018, 6, 6, 12, tzinfo=UTC)),
+            ],
+            54_600_000.0,
+            [(date(2018, 6, 5), 2.0, datetime(2018, 6, 5, 12, tzinfo=UTC))],
+            False,
+        ),
+        # Key on, a genuine pre-split count (not a post-split one) is still split once.
+        (
+            [(date(2018, 5, 30), 1_000_000.0, datetime(2018, 5, 30, 20, tzinfo=UTC))],
+            26_000_000.0,
+            [(date(2018, 6, 5), 2.0, datetime(2018, 6, 5, 12, tzinfo=UTC))],
+            True,
+        ),
+        # A split after the price date (6-06) is not applied even when known.
+        ([], 13_000_000.0, [(date(2018, 6, 7), 2.0, datetime(2018, 6, 5, 12, tzinfo=UTC))], False),
         (
             [
                 (date(2018, 6, 5), 1_500_000.0, datetime(2018, 6, 5, 20, tzinfo=UTC)),
                 (date(2018, 6, 4), 3_000_000.0, datetime(2018, 6, 6, 19, tzinfo=UTC)),
             ],
             19_500_000.0,
+            [],
+            False,
         ),
         (
             [
@@ -370,12 +521,29 @@ def test_event_stage_delisting_and_causal_matching(
                 (date(2018, 6, 5), 9_000_000.0, datetime(2018, 6, 7, 19, tzinfo=UTC)),
             ],
             22_750_000.0,
+            [],
+            False,
         ),
     ],
-    ids=["baseline", "late-older-period-amendment", "latest-period-revision"],
+    ids=[
+        "baseline",
+        "split-known-at-event",
+        "split-known-after-event",
+        "post-split-fact-not-split-twice",
+        "two-post-split-facts-walk-the-baseline",
+        "post-split-fact-key-off-splits-twice",
+        "pre-split-fact-key-on-split-once",
+        "split-after-price-date",
+        "late-older-period-amendment",
+        "latest-period-revision",
+    ],
 )
 def test_stage_b_on_synthetic_store(
-    tmp_path: Path, extra_facts: list[tuple[date, float, datetime]], expected_mcap: float
+    tmp_path: Path,
+    extra_facts: list[tuple[date, float, datetime]],
+    expected_mcap: float,
+    extra_splits: list[tuple[date, float, datetime]],
+    split_dating: bool,
 ) -> None:
     """The driver reads real as-of bars and shares from the T302 fixture store."""
     import duckdb
@@ -386,7 +554,8 @@ def test_stage_b_on_synthetic_store(
     cfg = build_event_study_store(tmp_path / "store.duckdb")
     cfg = cfg.model_copy(
         update={
-            "research": cfg.research.model_copy(update={"data_dir": str(tmp_path / "artifacts")})
+            "research": cfg.research.model_copy(update={"data_dir": str(tmp_path / "artifacts")}),
+            "universe": cfg.universe.model_copy(update={"shares_split_dating": split_dating}),
         }
     )
     conn = duckdb.connect(str(tmp_path / "store.duckdb"))
@@ -427,6 +596,21 @@ def test_stage_b_on_synthetic_store(
                 "provenance": "filing",
             },
         )
+        for ex_date, ratio, split_known in extra_splits:
+            insert_row(
+                conn,
+                "corporate_actions",
+                {
+                    "security_id": "ISSUER",
+                    "action_type": "split",
+                    "ex_date": ex_date,
+                    "ratio_or_amount": ratio,
+                    "known_at": split_known,
+                    "ingested_at": split_known,
+                    "source": "test",
+                    "provenance": "action",
+                },
+            )
         for as_of_date, value, known_at in extra_facts:
             insert_row(
                 conn,
@@ -522,6 +706,8 @@ def test_stage_b_on_synthetic_store(
     artifact = json.loads(result.artifact_path.read_text())
     early = next(row for row in artifact["events"] if row["event_id"] == "e")
     assert early["mcap"] == expected_mcap  # facts known after the event stay excluded
+    # #3701: the setting that changes the market cap is recorded, only when on.
+    assert artifact["meta"].get("shares_split_dating", False) is split_dating
     assert early["entry"] == "2018-06-07"
     assert early["r_2"] == pytest.approx(11 / 13 - 1)  # adjusted open reflects dividend
     assert early["peer_n_2"] == 1

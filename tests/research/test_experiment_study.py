@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from tradepartner.config import Settings
+from tradepartner.research.event_study.run import MATCH_DROP_REASONS, PRE_MATCH_DROP_REASONS
 from tradepartner.research.experiment import ExperimentFileError, parse_experiment_file
 
 FIXTURE = (
@@ -67,9 +68,10 @@ def test_delisting_return_is_optional_and_absent_is_not_written_back(tmp_path: P
     absent = _parse(tmp_path / "absent", source)
     assert absent.study is not None
     assert "delisting_return" not in absent.study
-    # Pinned from main before this change: the key must not move a registered hash.
+    # Re-pinned for #3893: the fixture's secondary now declares
+    # n_dropped_entry_after_open_<group>, which run_study counts for every group.
     assert (
-        absent.params_sha256 == "41e65b1b61b89655aba8c430bd7e2f8a126af95176ed22e6bc802e7330318be5"
+        absent.params_sha256 == "305f55cf8295e8cadbc1313999e8e0baeddde55bf5046e5e4d57dc3eab8d3b38"
     )
     assert "delisting_return" not in json.loads(absent.params_json)["study"]
     anchor = 'matching = "ex_post"\n'
@@ -169,3 +171,12 @@ def test_study_z_must_match_declared_interval_side(
     )
     with pytest.raises(ExperimentFileError, match=match):
         _parse(tmp_path, source)
+
+
+def test_c1b_study_declares_every_dropped_count_key(tmp_path: Path) -> None:
+    result = _parse(tmp_path, FIXTURE.read_text())
+    assert result.study is not None
+    declared = set(result.secondary)
+    for group in result.study["groups"]:
+        for reason in (*PRE_MATCH_DROP_REASONS, *MATCH_DROP_REASONS):
+            assert f"n_dropped_{reason}_{group}" in declared
