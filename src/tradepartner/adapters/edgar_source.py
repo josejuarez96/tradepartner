@@ -1595,7 +1595,11 @@ class EdgarFilingSource(FilingSource):
         quarter = first_quarter
         while quarter <= last:
             year, number = quarter
-            if self._settled(quarter, now):
+            # A settled quarter the index walk did not date (it settled only by
+            # this run's `now`, e.g. a rebuild's later chunk clock, #3908) reads
+            # its cached copy like an open quarter does: its cache is not
+            # fetched by this pass.
+            if self._settled(quarter, now) and quarter in state.settled_listed_on:
                 path = self._cache / "index" / f"{year}-QTR{number}.idx.gz"
                 text = gzip.decompress(path.read_bytes()).decode("utf-8")
                 listed_on = state.settled_listed_on[quarter]
