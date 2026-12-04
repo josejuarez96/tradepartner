@@ -19,7 +19,7 @@ from tradepartner.adapters.form4_compare import (
     compare_rows,
     declaration_from,
 )
-from tradepartner.config_data import FORM4_COMPARE_FIELDS, EventsConfig
+from tradepartner.config_data import FORM4_COMPARE_FIELDS, FORM4_UNCOMPARED_FIELDS, EventsConfig
 
 
 def row(**kw: object) -> Form4Transaction:
@@ -35,7 +35,9 @@ def decl(**kw: object) -> Declaration:
 
 
 def test_compared_fields_are_the_transaction_fields() -> None:
-    assert {f.name for f in fields(Form4Transaction)} == set(FORM4_COMPARE_FIELDS)
+    assert {f.name for f in fields(Form4Transaction)} - set(FORM4_UNCOMPARED_FIELDS) == set(
+        FORM4_COMPARE_FIELDS
+    )
 
 
 def test_identical_rows_agree_and_title_whitespace_is_collapsed() -> None:

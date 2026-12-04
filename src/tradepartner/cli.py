@@ -622,8 +622,18 @@ from tradepartner.repair_form4_multi_owner import (
 from tradepartner.repair_form4_multi_owner import (
     repair_form4_multi_owner as apply_form4_multi_owner_repair,
 )
+from tradepartner.repair_form4_officer_titles import (
+    OfficerTitleRepairRefused,
+)
+from tradepartner.repair_form4_officer_titles import (
+    build_manifest as build_form4_officer_titles_manifest,
+)
+from tradepartner.repair_form4_officer_titles import (
+    repair_form4_officer_titles as apply_form4_officer_titles_repair,
+)
 from tradepartner.repair_form4_roles import (
     RoleRepairRefused,
+    sha_file,
 )
 from tradepartner.repair_form4_roles import (
     build_manifest as build_form4_roles_manifest,
@@ -3609,6 +3619,58 @@ def make_app(
         except (StoreLockedError, ValueError, OSError) as exc:
             raise _fail(_scrubbed(f"manifest refused: {exc}", s), 1) from None
         typer.echo(f"form4 roles manifest: {count} rows")
+
+    @app.command("build-form4-officer-titles-manifest")
+    def build_form4_officer_titles_manifest_command(
+        output: Annotated[Path, typer.Option(help="reviewable JSON manifest path")],
+        zip_dir: Annotated[
+            Path | None, typer.Option(help="cached SEC insider zip directory")
+        ] = None,
+        xml: Annotated[
+            list[str] | None, typer.Option(help="ACCESSION=local XML path; repeatable")
+        ] = None,
+    ) -> None:
+        """Compare cached Form 4 bodies with stored nullable officer titles."""
+        s = settings()
+        if (missing := _store_missing(s)) is not None:
+            raise missing
+        try:
+            xml_files = dict(item.split("=", 1) for item in (xml or []))
+            if any(not key or not value for key, value in xml_files.items()):
+                raise ValueError("--xml requires ACCESSION=PATH")
+            cache_dir = zip_dir if zip_dir is not None else Path(s.edgar.cache_dir) / "insider"
+            summary = build_form4_officer_titles_manifest(
+                s,
+                sorted(cache_dir.glob("*_form345.zip")),
+                {key: Path(value) for key, value in xml_files.items()},
+                output,
+            )
+        except (StoreLockedError, ValueError, OSError) as exc:
+            raise _fail(_scrubbed(f"manifest refused: {exc}", s), 1) from None
+        typer.echo(f"form4 officer titles: {summary}; manifest sha256 {sha_file(output)}")
+
+    @app.command("repair-form4-officer-titles")
+    def repair_form4_officer_titles_command(
+        manifest: Annotated[Path, typer.Option(help="reviewed JSON manifest")],
+        release: Annotated[str, typer.Option(help="open named data release")],
+        expect_rows: Annotated[int, typer.Option(help="reviewed would-fill count")],
+        apply: Annotated[bool, typer.Option(help="write the titles; default is dry run")] = False,
+    ) -> None:
+        """Backfill only officer_title from the reviewed cached sources."""
+        s = settings()
+        if (missing := _store_missing(s)) is not None:
+            raise missing
+        try:
+            count = apply_form4_officer_titles_repair(
+                s,
+                manifest,
+                release,
+                expect_rows,
+                apply=apply,
+            )
+        except (StoreLockedError, OfficerTitleRepairRefused, OSError) as exc:
+            raise _fail(_scrubbed(f"repair refused: {exc}", s), 1) from None
+        typer.echo(f"form4 officer titles: {count} rows {'changed' if apply else 'would change'}")
 
     @app.command("repair-form4-titles")
     def repair_form4_titles_command(

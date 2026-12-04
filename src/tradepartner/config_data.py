@@ -706,6 +706,12 @@ FORM4_COMPARE_FIELDS: tuple[str, ...] = (
 )
 
 
+#: Form4Transaction fields outside the cross-source compare: free-text metadata (the
+#: filed officer title, #3973) that the bulk set and the XML may phrase differently and
+#: that a backfill fills after the row was written. Never an identity or a number.
+FORM4_UNCOMPARED_FIELDS: tuple[str, ...] = ("officer_title",)
+
+
 class EventsConfig(_ClosedConfig):
     """SEC ownership event forms (plan T305, spec amendment 2026-10-28, #2435).
 

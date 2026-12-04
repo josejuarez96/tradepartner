@@ -317,7 +317,7 @@ def test_implausible_form4_dates_are_warning_only(fixture_store: duckdb.DuckDBPy
         (2, accepted, date(2016, 6, 29)),  # four years late: plausible
     ):
         fixture_store.execute(
-            "INSERT INTO sec_form4_transactions VALUES (" + ", ".join(["?"] * 23) + ")",
+            "INSERT INTO sec_form4_transactions VALUES (" + ", ".join(["?"] * 24) + ")",
             [
                 "implausible",
                 "issuer",
@@ -342,6 +342,7 @@ def test_implausible_form4_dates_are_warning_only(fixture_store: duckdb.DuckDBPy
                 stamp,
                 "edgar",
                 "filing",
+                None,
             ],
         )
     report = health.health_report(fixture_store, T_END, _settings())

@@ -964,6 +964,7 @@ class Form4Transaction:
     ownership_form: str
     security_title: str
     date_of_original_submission: date | None
+    officer_title: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1050,6 +1051,9 @@ def parse_form4(xml_text: str) -> Form4Parse:
             line_no=line_no,
             is_director=_flag(owner, "isDirector"),
             is_officer=_flag(owner, "isOfficer"),
+            officer_title=_officer_title(
+                _child_text(owner, "reportingOwnerRelationship/officerTitle")
+            ),
             is_ten_percent_owner=_flag(owner, "isTenPercentOwner"),
             is_other=_flag(owner, "isOther"),
             date_of_original_submission=original,
@@ -1064,6 +1068,11 @@ def parse_form4(xml_text: str) -> Form4Parse:
         sorted(rows, key=lambda r: (r.line_no, [c for c, _ in owners].index(r.filer_cik)))
     )
     return Form4Parse(issuer_cik, _unique(c for c, _ in owners), ordered, skipped)
+
+
+def _officer_title(raw: str) -> str | None:
+    """Keep only the filed title, bounded to 200 characters; blank is unknown."""
+    return raw.strip()[:200] or None
 
 
 def _form4_fields(element: ET.Element) -> dict[str, Any] | None:

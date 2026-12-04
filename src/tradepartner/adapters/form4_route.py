@@ -31,6 +31,7 @@ from enum import Enum
 
 from tradepartner.adapters.edgar import Form4Transaction
 from tradepartner.adapters.edgar_insider_bulk import BulkAccession
+from tradepartner.config_data import FORM4_UNCOMPARED_FIELDS
 
 QUARTER_MISSING = "sec_forms_bulk_quarter_missing"
 BULK_MISSING = "sec_forms_bulk_missing"
@@ -183,6 +184,7 @@ def _comparable(row: Form4Transaction) -> tuple[object, ...]:
         if f.name == "security_title"
         else getattr(row, f.name)
         for f in fields(Form4Transaction)
+        if f.name not in FORM4_UNCOMPARED_FIELDS
     )
 
 

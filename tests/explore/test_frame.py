@@ -48,7 +48,7 @@ def _form4(
     director, officer, ten = kw.get("roles", (False, False, False))  # type: ignore[misc]
     conn.execute(
         "INSERT INTO sec_form4_transactions VALUES (?, 'CIK_A', ?, ?, ?, ?, ?, FALSE, ?, NULL, "
-        "?, 'A', ?, 10, ?, 'D', 'Common', NULL, ?, ?, ?, 'x', 'filing')",
+        "?, 'A', ?, 10, ?, 'D', 'Common', NULL, ?, ?, ?, 'x', 'filing', NULL)",
         [
             acc,
             filer,

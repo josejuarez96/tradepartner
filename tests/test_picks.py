@@ -536,7 +536,7 @@ def test_pack_form4_only_known_by_as_of(tmp_path: Path) -> None:
             conn.execute(
                 "INSERT INTO sec_form4_transactions VALUES (?, '0001', 'ins1', 0, TRUE, FALSE, "
                 "FALSE, FALSE, ?, NULL, 'P', 'A', ?, 10, NULL, 'D', 'Common', NULL, ?, ?, ?, "
-                "'x', 'filing')",
+                "'x', 'filing', NULL)",
                 [acc, tdate, shares, known, known, known],
             )
     now = datetime(2026, 12, 12, 12, 0, tzinfo=UTC)

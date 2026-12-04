@@ -638,7 +638,11 @@ registry; #83 took version 2 first, so the registry is version 3):
   migration creates the table and changes no row; a read-only version-48
   store opens and simply has no retraction (`store.retracted_rows` reads
   nothing there).
-- **A later DDL change goes to version 50**, with its own migration and a
+- **Version 50** (#3973): nullable `sec_form4_transactions.officer_title`, the
+  filed Form 4 officer title (free text, NULL where unfiled or not yet backfilled).
+  The migration is a bare `ADD COLUMN` (no rewrite) and changes no row; a read-only
+  version-49 store opens and simply has no titles.
+- **A later DDL change goes to version 51**, with its own migration and a
   note here, never a silent edit of the DDL below.
 
 Registry tables are not fact tables: like `ingestion_runs` they carry no
@@ -974,9 +978,10 @@ STATEMENT_FACT_BASIS_VALUES: tuple[str, ...] = ("reported", "derived")
 #: - 47 (#2490): nullable `resume_invocations.book_id`.
 #: - 48 (#3076): nullable `classifications.issuer_class`.
 #: - 49 (#3281, T389): additive `retracted_rows` side table.
-#: - A later DDL change goes to version 50, with its own migration and a
+#: - 50 (#3973): nullable `sec_form4_transactions.officer_title`.
+#: - A later DDL change goes to version 51, with its own migration and a
 #:   note here, never a silent edit of the DDL below.
-CURRENT_SCHEMA_VERSION = 49
+CURRENT_SCHEMA_VERSION = 50
 
 #: The last version without `delisting_reasons` (T326, version 43): the
 #: `snapshot_sightings` version (#2665). A named constant, not
@@ -1008,6 +1013,10 @@ _PRE_ISSUER_CLASS_VERSION = 47
 #: The last version without `retracted_rows` (#3281, T389, version 49): the
 #: `classifications.issuer_class` version. Named, never `CURRENT_SCHEMA_VERSION - 1`.
 _PRE_RETRACTED_ROWS_VERSION = 48
+
+#: Last version without `sec_form4_transactions.officer_title` (#3973, version 50).
+#: Named, never `CURRENT_SCHEMA_VERSION - 1`.
+_PRE_FORM4_OFFICER_TITLE_VERSION = 49
 
 #: Last version without the owner-entered Form 8937 allocation table.
 _PRE_SPINOFF_ALLOCATIONS_VERSION = 38
@@ -3608,6 +3617,7 @@ def _check_read_only(conn: duckdb.DuckDBPyConnection) -> None:
         _PRE_RESUME_BOOK_VERSION,
         _PRE_ISSUER_CLASS_VERSION,
         _PRE_RETRACTED_ROWS_VERSION,
+        _PRE_FORM4_OFFICER_TITLE_VERSION,
         CURRENT_SCHEMA_VERSION,
     ):
         # Version 4 serves fact and registry reads; versions 5 to 8 every journal
@@ -4063,6 +4073,15 @@ def _migrate_issuer_class(conn: duckdb.DuckDBPyConnection) -> None:
     existing = {row[1] for row in conn.execute("PRAGMA table_info('classifications')").fetchall()}
     if "issuer_class" not in existing:
         conn.execute("ALTER TABLE classifications ADD COLUMN issuer_class VARCHAR")
+
+
+def _migrate_form4_officer_title(conn: duckdb.DuckDBPyConnection) -> None:
+    """Add the nullable filed officer title on old Form 4 transaction tables."""
+    existing = {
+        row[1] for row in conn.execute("PRAGMA table_info('sec_form4_transactions')").fetchall()
+    }
+    if "officer_title" not in existing:
+        conn.execute("ALTER TABLE sec_form4_transactions ADD COLUMN officer_title VARCHAR")
 
 
 def _migrate_n_exposure(conn: duckdb.DuckDBPyConnection) -> None:
@@ -4931,6 +4950,7 @@ def init_schema(conn: duckdb.DuckDBPyConnection) -> None:
         _PRE_RESUME_BOOK_VERSION,
         _PRE_ISSUER_CLASS_VERSION,
         _PRE_RETRACTED_ROWS_VERSION,
+        _PRE_FORM4_OFFICER_TITLE_VERSION,
     )
     if max_version not in (None, *migratable, CURRENT_SCHEMA_VERSION):
         raise SchemaVersionError(
@@ -4995,6 +5015,7 @@ def init_schema(conn: duckdb.DuckDBPyConnection) -> None:
         _migrate_list_position(conn)
         _migrate_resume_book(conn)
         _migrate_issuer_class(conn)
+        _migrate_form4_officer_title(conn)
         _migrate_profitability_rebalance_counts(conn)
         _migrate_assets_intersection(conn)
         _relax_no_history_count(conn)

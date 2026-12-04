@@ -351,6 +351,7 @@ from tradepartner.calendar import (
     previous_session,
 )
 from tradepartner.config import Settings, clean_message
+from tradepartner.config_data import FORM4_UNCOMPARED_FIELDS
 from tradepartner.diskfloor import ingest_floor_refusal
 from tradepartner.gap import stale_listings_at
 from tradepartner.ingest_status import FAILED as FAILED
@@ -3913,7 +3914,9 @@ def write_sec_form_accession(
                     (
                         tuple(
                             sorted(
-                                (key, value) for key, value in row.items() if key != "ingested_at"
+                                (key, value)
+                                for key, value in row.items()
+                                if key not in ("ingested_at", *FORM4_UNCOMPARED_FIELDS)
                             )
                         )
                         for row in rows
