@@ -63,14 +63,16 @@ AGENTS_JSON=""
 seal_archive() {
   local rc=$? spec
   trap - EXIT
-  spec="$(python3 -I - "$BOOK" "$DATE" "$RUN_ID" "$DESK_MODEL" "${AP:-}" "${SP:-}" "${CUTOFF:-}" "$PACK" "${PACK%.csv}.md" "$WORK/$P.analyst-notes.md" "$DRAFT" "$WORK/$P.skeptic-out.md" "$WORK/$P.skeptic.csv" "$FINAL" "$JOURNAL" .claude/agents/desk-analyst.md .claude/agents/desk-skeptic.md "$UNTRADED" <<'PY'
-import json, sys
-b, d, rid, model, ap, sp, cutoff, pack, packmd, notes, draft, sout, skep, final, jr, ap_f, sp_f, untraded = sys.argv[1:]
+  spec="$(python3 -I - "$BOOK" "$DATE" "$RUN_ID" "$DESK_MODEL" "${AP:-}" "${SP:-}" "${CUTOFF:-}" "$PACK" "${PACK%.csv}.md" "$WORK/$P.analyst-notes.md" "$DRAFT" "$WORK/$P.skeptic-out.md" "$WORK/$P.skeptic.csv" "$FINAL" "$JOURNAL" .claude/agents/desk-analyst.md .claude/agents/desk-skeptic.md "$UNTRADED" "${PACK%.csv}.memory.md" <<'PY'
+import json, os, sys
+b, d, rid, model, ap, sp, cutoff, pack, packmd, notes, draft, sout, skep, final, jr, ap_f, sp_f, untraded, memory = sys.argv[1:]
 meta = {"run_id": rid, "book": b, "list_date": d, "model": model, "as_of": d, "cutoff": cutoff,
         "prompt_versions": {"analyst": ap, "skeptic": sp}}
 files = {"pack": pack, "pack_md": packmd, "analyst_notes": notes, "draft": draft, "skeptic_out": sout,
          "skeptic": skep, "final": final, "journal": jr, "analyst_prompt": ap_f, "skeptic_prompt": sp_f,
          "untraded": untraded}
+if os.path.isfile(memory):  # written by the pack only when the research-findings section is on
+    meta["memory_path"] = memory
 print(json.dumps({"meta": meta, "files": files}))
 PY
 )" || spec=""

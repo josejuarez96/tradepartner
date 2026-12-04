@@ -1955,6 +1955,77 @@ def test_pack_prints_period_days_beside_each_figure(settings: Settings, tmp_path
     assert "`_period_days` is the period length" in out.with_suffix(".md").read_text()
 
 
+def _register(settings: Settings) -> Path:
+    from tradepartner.discovery import records
+
+    path = records.findings_path(settings.store.path)
+    for text, kind in (("LEADSTMT", "effect"), ("NULLSTMT", "null")):
+        records.append_finding(
+            path,
+            {
+                "known_at": datetime(2026, 12, 1, tzinfo=UTC).isoformat(),
+                "question_id": "q-1",
+                "look_ids": [],
+                "kind": kind,
+                "target": "return",
+                "engine": "campaign",
+                "statement": text,
+                "looks_in_question": 1,
+                "looks_total": 1,
+            },
+        )
+    return path
+
+
+def test_the_memory_section_is_off_by_default_and_changes_nothing(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Off, the pack is byte-identical to one built without the feature; on, the only
+    difference is the section (everything else, in order, is the same bytes)."""
+    from tradepartner.discovery import memory
+
+    _store_with_bars(settings, ["AAA"], days=36)
+    _register(settings)
+    base = Path(settings.store.path).parent / "data" / "picks"
+    off = _pack(settings, "slow")
+    assert memory.HEADER not in off and "LEADSTMT" not in off
+    assert not (base / "pack-2026-12-10.memory.md").exists()
+    monkeypatch.setenv("PICKS_MEMORY_SECTION", "true")
+    on = _pack(settings, "slow")
+    section = (base / "pack-2026-12-10.memory.md").read_text()
+    assert section.startswith(memory.HEADER) and "LEADSTMT" in on and "NULLSTMT" not in on
+    assert on.replace("\n" + section, "", 1) == off  # the section is the only added text
+    from tradepartner.picks.archive import sha256_file
+
+    assert sha256_file(base / "pack-2026-12-10.memory.md") == memory.section_sha256(section)
+    monkeypatch.delenv("PICKS_MEMORY_SECTION")
+    assert _pack(settings, "slow") == off
+    assert not (base / "pack-2026-12-10.memory.md").exists()  # stale file removed
+
+
+def test_the_memory_section_with_no_register_is_an_empty_section(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _store_with_bars(settings, ["AAA"], days=36)
+    monkeypatch.setenv("PICKS_MEMORY_SECTION", "true")
+    assert "No current findings are recorded." in _pack(settings, "slow")
+
+
+def test_a_broken_register_refuses_the_pack_when_the_section_is_on(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tradepartner.picks.rules import Refused
+
+    _store_with_bars(settings, ["AAA"], days=36)
+    path = _register(settings)
+    path.write_text(path.read_text().replace("LEADSTMT", "EDITED"))
+    monkeypatch.setenv("PICKS_MEMORY_SECTION", "true")
+    with pytest.raises(Refused, match="findings register is refused"):
+        _pack(settings, "slow")
+    monkeypatch.delenv("PICKS_MEMORY_SECTION")
+    _pack(settings, "slow")  # off: the register is never read
+
+
 def test_a_held_name_without_bars_still_appears_in_the_pack_holdings() -> None:
     from tradepartner.picks.pack import holdings, summary
 
@@ -2043,3 +2114,23 @@ def test_a_fill_on_the_other_side_does_not_count_as_held() -> None:
     lists = [lst(FRI, ("AAA", -0.05), ("BBB", 0.05))]
     h = holdings(lists, {FRI: MON}, {}, {}, date(2026, 12, 8), filled={"AAA": 5.0, "BBB": 5.0})
     assert {x.ticker: x.filled for x in h} == {"AAA": False, "BBB": True}
+
+
+def test_the_whole_pack_md_is_byte_identical_with_the_memory_switch_off(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Off by default, off by explicit value and with a register present all give the same
+    bytes, and `summary` with `memory=""` is the text it gave before the argument existed."""
+    from tradepartner.picks.pack import summary
+
+    _store_with_bars(settings, ["AAA"], days=36)
+    _register(settings)
+    default = _pack(settings, "slow")
+    monkeypatch.setenv("PICKS_MEMORY_SECTION", "false")
+    explicit = _pack(settings, "slow")
+    assert explicit.encode() == default.encode()
+    kw = {"as_of": date(2026, 12, 10), "n_universe": 1, "price_session": None,
+          "edgar_known_at": None, "facts_known_at": None, "coverage": {"a": 1},
+          "missing_facts": [], "held": []}  # fmt: skip
+    assert summary(**kw, memory="").encode() == summary(**kw).encode()  # type: ignore[arg-type]
+    assert "Research findings" not in summary(**kw)  # type: ignore[arg-type]

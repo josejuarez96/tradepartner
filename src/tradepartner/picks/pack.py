@@ -324,6 +324,7 @@ def summary(
     book: str = "",
     events: str = "",
     screens: str = "",
+    memory: str = "",
 ) -> str:
     """The markdown summary: data age per source, coverage, and the book's holdings."""
     edgar = edgar_known_at.astimezone(UTC).date().isoformat() if edgar_known_at else "none"
@@ -357,6 +358,8 @@ def summary(
     lines += [events.rstrip("\n")] if events else []
     if screens:
         lines += ["", "## Recorded screens (the `candidates` column)", *screens.splitlines()]
+    if memory:
+        lines += ["", *memory.rstrip("\n").splitlines()]
     lines += ["", "## Current pick-book holdings"]
     unfilled = [h for h in held if not h.filled]
     held = [h for h in held if h.filled]
