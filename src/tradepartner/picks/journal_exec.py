@@ -23,7 +23,7 @@ EXIT = "sell_condition_exit"
 
 #: how an exit is classed: the written condition, or one of the mechanical exits
 STATED = "stated_condition"
-MECHANICAL = ("aged_out", "dropped_from_list", "side_flip", "liquidation", "guard")
+MECHANICAL = ("aged_out", "stated_hold", "dropped_from_list", "side_flip", "liquidation", "guard")
 UNKNOWN = "unknown"
 
 #: condition states
@@ -254,7 +254,9 @@ def exit_kind(codes: Sequence[str], state_at_decision: str) -> str:
         return "liquidation"
     if any(c.startswith("guard_") for c in codes):
         return "guard"
-    for code in ("aged_out", "side_flip"):
+    if "sell_condition" in codes:  # `picks run` / `picks manage` enforced the condition (#3941)
+        return STATED
+    for code in ("stated_hold", "aged_out", "side_flip"):
         if code in codes:
             return code
     if "dropped_from_list" in codes:

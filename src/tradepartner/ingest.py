@@ -201,7 +201,8 @@ transaction with the rows `adapters.borrow.snapshot_rows` returns and one
 `borrow_*` counts. `known_at` is the clock reading after the response and
 `ingested_at` a later reading, so `known_at <= ingested_at` holds. No
 staleness rule: the request succeeds, or only the failed run row is written.
-Under `--source all` it runs last and only while `borrow.enabled` is on.
+Under `--source all` it runs after rates and only while `borrow.enabled` is on;
+the independent SEC forms chunk follows it.
 `import_assets` (`--import-dir`) applies the recorder's files the same way,
 with no request, skipping any file at or before the latest observation (the
 newest `ok` run cursor).
@@ -210,10 +211,12 @@ newest `ok` run cursor).
 from __future__ import annotations
 
 import csv
+import fcntl
 import gzip
 import hashlib
 import json
 import logging
+import os
 import re
 import resource
 import sys
@@ -906,7 +909,7 @@ def ingest_session(
     `assets` (#1506, T171c) makes the borrow snapshot's one request
     (`alpaca_raw.assets_all`). `source="alpaca_assets"` runs only the
     snapshot, whatever `borrow.enabled` says (`ValueError` without `assets`).
-    Under `all` the snapshot runs **last**, after every other source has
+    Under `all` the snapshot runs after rates, after every earlier source has
     committed `ok`, and only while `borrow.enabled` is on and `assets` is
     given (the CLI always gives it): off, no request is made and nothing is
     written for it. Under `all` rates run whatever an earlier source did, bar
@@ -965,9 +968,28 @@ def ingest_session(
     if rebuild_classifications and source == "alpaca":
         raise ValueError("rebuild_classifications needs the edgar source")
     if rebuild_index:
-        return _rebuild_index_session(
-            settings, filings, clock=clock, dry_run=dry_run, prices=prices
+        index_fenced: set[str] = set()
+        result = _rebuild_index_session(
+            settings, filings, clock=clock, dry_run=dry_run, prices=prices, fenced_out=index_fenced
         )
+        if (
+            settings.events.sec_forms_enabled
+            and result.runs[0].source == "edgar"
+            and result.runs[0].status != LOCKED
+        ):
+            now = ensure_tz_aware_utc(clock(), field_name="clock()")
+            forms = _ingest_13d_chunk(
+                settings,
+                filings,
+                now,
+                clock,
+                "rebuild_index",
+                dry_run=dry_run,
+                edgar_ok=result.runs[0].status == OK,
+                fenced=frozenset(index_fenced),
+            )
+            return IngestResult((*result.runs, forms))
+        return result
     now = ensure_tz_aware_utc(clock(), field_name="clock()")
     cursor = expected_session(now, settings).isoformat()
     recorded = _Recorded(filings)
@@ -1090,6 +1112,24 @@ def ingest_session(
         runs.extend(ingest_rates(settings, rates, clock=clock, dry_run=dry_run).runs)
     if snapshot is not None and all(run.status == OK for run in runs):
         runs.append(_ingest_assets(settings, snapshot, now, clock, dry_run))
+    if (
+        source in ("all", "edgar")
+        and settings.events.sec_forms_enabled
+        and all(run.status != LOCKED for run in runs)
+    ):
+        edgar_ok = next((run.status == OK for run in runs if run.source == "edgar"), False)
+        runs.append(
+            _ingest_13d_chunk(
+                settings,
+                filings,
+                now,
+                clock,
+                cursor,
+                dry_run=dry_run,
+                edgar_ok=edgar_ok,
+                fenced=recorded.fenced,
+            )
+        )
     return IngestResult(tuple(runs))
 
 
@@ -1580,8 +1620,6 @@ class _Recorded(FilingSource):
         self._statement_filled: set[str] = set()  # #660: which CIKs, never the records
         self._events_asked: set[str] = set()  # #1358: which CIKs, never the records
         self.frozen = False
-        self.sec_subjects: frozenset[str] = frozenset()
-        self.sec_forms_subjects: frozenset[str] = frozenset()
         #: CIKs whose filename answer is partial (#1597, T184b), read at the fetch pass.
         self.filename_incomplete_ciks: set[str] = set()
         self.limited_ciks: frozenset[str] | None = None
@@ -1747,8 +1785,7 @@ def _unjudged_ciks(filings: FilingSource) -> Unjudged:
 
 
 def _prefetch(recorded: _Recorded, settings: Settings, *, dry_run: bool) -> None:
-    """The fetch pass: snapshot existing SEC subject CIKs, then ask every
-    filing question with no store connection open;
+    """The EDGAR fetch pass: ask every filing question with no store connection open;
     then `check_failures()` (T11h), if the source under `recorded` has one,
     before the lock; then `recorded` answers only from what it holds.
 
@@ -1769,11 +1806,6 @@ def _prefetch(recorded: _Recorded, settings: Settings, *, dry_run: bool) -> None
     later step can fail because an input was treated as absent), the gate
     still fails the run with the full list and names that error, so the
     error never hides the list."""
-    if settings.events.sec_forms_enabled and Path(settings.store.path).exists():
-        with open_read_only(settings, retry=True) as conn:
-            recorded.sec_subjects = frozenset(
-                cik for (cik,) in conn.execute("SELECT DISTINCT cik FROM securities").fetchall()
-            )
     try:
         _fetch_and_gate(recorded, settings)
     finally:
@@ -3208,8 +3240,10 @@ def _rebuild_index_session(
     clock: Callable[[], datetime],
     dry_run: bool,
     prices: PriceSource,
+    fenced_out: set[str] | None = None,
 ) -> IngestResult:
-    """Seed or repair the index in quarter chunks, then publish one ok gate row."""
+    """Seed or repair the index in quarter chunks, then publish one ok gate row.
+    The CIKs the final chunk fenced are added to `fenced_out` when it is given."""
     from tradepartner.store.build_fingerprint import build_fingerprint
 
     del prices  # the CLI permits rebuild only with --source edgar
@@ -3356,6 +3390,8 @@ def _rebuild_index_session(
         release = getattr(_unwrap(filings), "release_index", None)
         if callable(release):
             release()
+    if fenced_out is not None:
+        fenced_out |= recorded.fenced
     return IngestResult((final,))
 
 
@@ -4837,6 +4873,90 @@ SEC_FORMS_BACKFILL_SOURCES = frozenset({SEC_FORMS_SOURCE, "sec_insider_bulk"})
 _SEC_13D_FORMS = frozenset({"SC 13D", "SC 13D/A", "SCHEDULE 13D", "SCHEDULE 13D/A"})
 
 
+def _with_sec_forms_lock(
+    settings: Settings, cursor: str, work: Callable[[], SourceRun]
+) -> SourceRun:
+    """Hold the process-wide SEC forms lock through fetch, write and failure recording."""
+    path = Path(f"{settings.store.path}.sec_forms.lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except BlockingIOError:
+            return SourceRun(SEC_FORMS_SOURCE, OK, 0, cursor, "sec_forms skipped: lock held")
+        return work()
+    finally:
+        if locked:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _ingest_13d_chunk(
+    settings: Settings,
+    filings: FilingSource,
+    now: datetime,
+    clock: Callable[[], datetime],
+    cursor: str,
+    *,
+    dry_run: bool,
+    edgar_ok: bool = True,
+    fenced: frozenset[str] = frozenset(),
+) -> SourceRun:
+    """Fetch and write 13D rows after the other chunks have finished. CIKs the
+    EDGAR chunk fenced (#3550) get no 13D rows, as before the move."""
+    held: list[SecFormFiling] = []
+    raw = _unwrap(filings)
+    begin = getattr(raw, "begin_sec_forms_chunk", None)
+    sec_check = edgar_ok or callable(begin)
+
+    def prepare() -> None:
+        if callable(begin):
+            begin()
+        with open_read_only(settings, retry=True) as conn:
+            subjects = frozenset(
+                cik for (cik,) in conn.execute("SELECT DISTINCT cik FROM securities").fetchall()
+            )
+        if _SEC_13D_FORMS & frozenset(settings.events.sec_forms):
+            held.extend(raw.sec_forms_13d(subjects))
+        validation = getattr(raw, "validation_failures", None)
+        if validation is not None:  # the input-validation gate (#578), as `ingest_sec_forms`
+            counted = {label: getattr(raw, name, 0) for name, label in _EMPTY_COUNTS}
+            validation.raise_if_any(settings, counted)
+        if sec_check:
+            _check_source_failures(raw, dry_run=dry_run, fence=False)
+
+    def write(conn: duckdb.DuckDBPyConnection, _run_id: str) -> tuple[int, str]:
+        subjects = (
+            frozenset(
+                cik for (cik,) in conn.execute("SELECT DISTINCT cik FROM securities").fetchall()
+            )
+            - fenced
+        )
+        written_at = ensure_tz_aware_utc(clock(), field_name="clock()")
+        return _write_sec_forms(
+            conn, settings, raw, lambda: held, subjects, written_at, form4=False
+        )
+
+    return _with_sec_forms_lock(
+        settings,
+        cursor,
+        lambda: _run_source(
+            SEC_FORMS_SOURCE,
+            write,
+            settings,
+            now,
+            clock,
+            cursor,
+            dry_run,
+            prepare=prepare,
+            after_commit=getattr(raw, "record_failures", None) if sec_check else None,
+        ),
+    )
+
+
 def ingest_sec_forms(
     settings: Settings,
     filings: EdgarFilingSource,
@@ -4887,17 +5007,22 @@ def ingest_sec_forms(
         # The manifest digest leads, before any text `max_message_chars` can cut (T348).
         return added, f"{len(subjects)} subjects{_provenance_clause(provenance)}{message}"
 
-    run = _run_source(
-        SEC_FORMS_SOURCE,
-        work,
+    cursor = f"since={settings.events.sec_forms_backfill_start.isoformat()}"
+    run = _with_sec_forms_lock(
         settings,
-        now,
-        clock,
-        f"since={settings.events.sec_forms_backfill_start.isoformat()}",
-        dry_run=False,
-        mode="backfill",
-        prepare=prepare,
-        after_commit=getattr(filings, "record_failures", None),
+        cursor,
+        lambda: _run_source(
+            SEC_FORMS_SOURCE,
+            work,
+            settings,
+            now,
+            clock,
+            cursor,
+            dry_run=False,
+            mode="backfill",
+            prepare=prepare,
+            after_commit=getattr(filings, "record_failures", None),
+        ),
     )
     return IngestResult((run,))
 
@@ -4932,10 +5057,6 @@ def _ingest_filings(
     # recompute it (#564). A caller that hands an unfrozen source still
     # meets the input-validation gate before any row is written (#578).
     if not (isinstance(filings, _Recorded) and filings.frozen):
-        if settings.events.sec_forms_enabled:
-            recorded.sec_subjects = frozenset(
-                cik for (cik,) in conn.execute("SELECT DISTINCT cik FROM securities").fetchall()
-            )
         _fetch_and_gate(recorded, settings)
     now = ensure_tz_aware_utc(clock(), field_name="clock()")
     # Each run fetches only today's SEC ticker file. Stored sightings include
@@ -5044,31 +5165,24 @@ def _ingest_filings(
         raise ValueError(_REBUILD_EVENTS_NEEDS_SWITCH)
     sec_forms = ""
     form4_provenance: _Form4Provenance | None = None
-    if settings.events.sec_forms_enabled:
-        form4 = _FORM4_BACKFILL.get()
-        if form4:
-            form4_provenance = _Form4Provenance.start(
-                settings, run_id=run_id, writer="edgar", mode="backfill"
-            )
+    if settings.events.sec_forms_enabled and _FORM4_BACKFILL.get():
+        form4_provenance = _Form4Provenance.start(
+            settings, run_id=run_id, writer="edgar", mode="backfill"
+        )
         subjects = (
             frozenset(
                 cik for (cik,) in conn.execute("SELECT DISTINCT cik FROM securities").fetchall()
             )
             - fenced
         )
-        prefetch_subjects = (
-            filings.sec_forms_subjects
-            if isinstance(filings, _Recorded) and filings.frozen
-            else recorded.sec_forms_subjects
-        )
         sec_added, sec_forms = _write_sec_forms(
             conn,
             settings,
             _unwrap(filings),
-            lambda: recorded.sec_forms_13d(prefetch_subjects),
+            lambda: (),
             subjects,
             now,
-            form4=form4,
+            form4=True,
             provenance=form4_provenance,
         )
         added += sec_added
@@ -5349,13 +5463,6 @@ def _build_filings(
     if fetch and settings.edgar.filing_events_enabled:  # #1358: full history, every run
         for cik in ciks:
             filings.filing_events(cik)
-    if fetch and settings.events.sec_forms_enabled:
-        subjects = getattr(filings, "sec_subjects", frozenset()) | frozenset(
-            row["cik"] for row in master.securities
-        )
-        if isinstance(filings, _Recorded):
-            filings.sec_forms_subjects = subjects
-        filings.sec_forms_13d(subjects)
     link = settings.edgar.class_member_link
     facts, unmatched = fact_rows(
         records,

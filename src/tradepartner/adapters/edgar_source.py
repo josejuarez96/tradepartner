@@ -728,6 +728,7 @@ class EdgarFilingSource(FilingSource):
         self._stamp_pool_open = False
         self.stamp_prefetch_unused = 0
         self._sec_forms_request_active = False
+        self._sec_forms_chunk = False
         self._sec_forms_counted: set[tuple[str, str]] = set()
         self._clock_suspect_seen: set[tuple[str, str]] = set()
         self._open_quarters: dict[Quarter, str] = {}
@@ -4815,8 +4816,8 @@ class EdgarFilingSource(FilingSource):
     def record_failures(self) -> None:
         """The `after_commit` hook (T11h): advances `failed_filings.json`'s
         consecutive-counted-day counts for this run's per-document failures
-        (`_pending_failures`, messages included), and marks every
-        still-uncommitted FSN manifest `committed: true`.
+        (`_pending_failures`, messages included), and, for the EDGAR chunk,
+        marks every still-uncommitted FSN manifest `committed: true`.
 
         Counts advance at most once per Eastern calendar day, the day read
         from the clock now (commit time). A second writer the same day is
@@ -4826,11 +4827,12 @@ class EdgarFilingSource(FilingSource):
         preserved across an advance.
         """
         self._write_failure_store()
-        for period in self._cached_fsn_periods():
-            manifest = self._load_fsn_manifest(period)
-            if manifest is not None and not manifest.get("committed", False):
-                manifest["committed"] = True
-                self._save_fsn_manifest(period, manifest)
+        if not self._sec_forms_chunk:
+            for period in self._cached_fsn_periods():
+                manifest = self._load_fsn_manifest(period)
+                if manifest is not None and not manifest.get("committed", False):
+                    manifest["committed"] = True
+                    self._save_fsn_manifest(period, manifest)
         # The run is recorded: its in-memory failures and attempts end with it.
         self._pending_failures.clear()
         self._collision_failures.clear()
@@ -4948,8 +4950,25 @@ class EdgarFilingSource(FilingSource):
         message, so the run row's `ingest.max_message_chars` cut keeps it
         whatever the reasons' length (#884); `failed_filings.json` (written
         on a non-dry run by `record_failed_check`) holds them too, and
-        accepting one stays the hand edit there."""
-        reasons = [*self.outage_reasons(), *self.filing_reasons()]
+        accepting one stays the hand edit there. The independent SEC forms
+        chunk judges its own 13D failures without reusing EDGAR's counters."""
+        if self._sec_forms_chunk:
+            reasons = []
+            reason = self._threshold_reason(
+                "isolated CIK items", self._isolated_failures, self._isolated_attempts
+            )
+            if reason:
+                reasons.append(reason)
+            self._check_document_5xx(reasons)
+            self._check_per_document_group(reasons)
+            self._check_cross_day_pairs(reasons, forms=frozenset({"SC 13D", "SCHEDULE 13D"}))
+            failed = self.item_failed_ciks
+            if failed:
+                limit = self._settings.edgar.max_validation_listed
+                first = "; ".join(f"{cik} {m}" for cik, m in list(failed.items())[:limit])
+                reasons.append(f"isolated item failures: {len(failed)} CIKs; first: {first}")
+        else:
+            reasons = [*self.outage_reasons(), *self.filing_reasons()]
         if reasons:
             full_list, listing = self._unaccepted_listing()
             raise FilingFailuresError(
@@ -4959,6 +4978,23 @@ class EdgarFilingSource(FilingSource):
                 + f" and the FSN manifests under {self._fsn_root() / 'manifests'}"
                 + listing
             )
+
+    def begin_sec_forms_chunk(self) -> None:
+        """Judge SEC forms separately from the earlier EDGAR chunk's failures."""
+        self._sec_forms_chunk = True
+        self.validation_failures = ValidationFailures(self._cache / "validation", self._clock)
+        self._item_failed.clear()
+        self._isolated_attempts = 0
+        self._isolated_failures = 0
+        self._isolated_streak = 0
+        self._pending_failures.clear()
+        self._collision_failures.clear()
+        self._transient_failures.clear()
+        self._pre_floor_accessions.clear()
+        self._succeeded_this_run.clear()
+        self._per_document_attempted.clear()
+        self._quarantined_this_run.clear()
+        self.failed_filings = 0
 
     def outage_reasons(self) -> list[str]:
         """The reasons `check_failures` raises for an outage, which no fence
@@ -5140,7 +5176,9 @@ class EdgarFilingSource(FilingSource):
             f"edgar.filename_fetch_max_failed_share {share:g}; first: {first}"
         )
 
-    def _check_cross_day_pairs(self, reasons: list[str]) -> None:
+    def _check_cross_day_pairs(
+        self, reasons: list[str], *, forms: frozenset[str] | None = None
+    ) -> None:
         """One (error class, base form) pair with at least
         `edgar.min_failed_filings` distinct accessions, `accepted: true`
         entries excluded, across `failed_filings.json` and this run's
@@ -5149,6 +5187,8 @@ class EdgarFilingSource(FilingSource):
         pairs: dict[tuple[str, str], set[str]] = defaultdict(set)
         store = self._failure_store()
         for accession, entry in store.items():
+            if forms is not None and entry["base_form"] not in forms:
+                continue
             if accession in self._pending_failures:
                 continue  # judged below, by this run's own error
             if accession in self._pre_floor_accessions:
@@ -5162,6 +5202,8 @@ class EdgarFilingSource(FilingSource):
             if not entry.get("accepted", False):
                 pairs[(entry["error_class"], entry["base_form"])].add(accession)
         for accession, (error_class, base_form, message) in self._pending_failures.items():
+            if forms is not None and base_form not in forms:
+                continue
             if not self._accepted(accession, error_class, message):
                 pairs[(error_class, base_form)].add(accession)
         min_n = self._settings.edgar.min_failed_filings

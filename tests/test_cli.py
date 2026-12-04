@@ -254,6 +254,27 @@ def test_all_backfill_appends_fred_run(
         ).fetchone() == (1,)
 
 
+def test_all_backfill_failed_sec_forms_chunk_does_not_skip_fred(
+    monkeypatch: pytest.MonkeyPatch, secrets_set: Settings
+) -> None:
+    """The final sec_forms chunk never gates FRED (#3949)."""
+    done = _ok("edgar", "alpaca")
+    failed = IngestResult((*done.runs, SourceRun("sec_forms", "failed", 0, "c", "boom")))
+    _patched(monkeypatch, "backfill", failed)
+    rates = FixtureRateSource([RateObservation("DTB3", date(2020, 6, 29), 0.1, date(2020, 6, 30))])
+    result = _invoke(
+        secrets_set,
+        ["ingest", "--backfill", "--since", "2020-06-29"],
+        rate_source=lambda _settings: rates,
+        clock=lambda: datetime(2020, 7, 3, 22, tzinfo=UTC),
+    )
+    assert result.exit_code == 1, result.output
+    with duckdb.connect(str(secrets_set.store.path), read_only=True) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM ingestion_runs WHERE source='fred'"
+        ).fetchone() == (1,)
+
+
 class _Recorder:
     """Stands in for `ingest_session`/`backfill`, recording its arguments."""
 

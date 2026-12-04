@@ -565,6 +565,7 @@ from tradepartner.health import (
     health_verdict,
 )
 from tradepartner.ingest import (
+    SEC_FORMS_SOURCE,
     SOURCES,
     AssetsImport,
     IngestResult,
@@ -589,6 +590,7 @@ from tradepartner.netwait import wait_for_hosts
 from tradepartner.picks import commands as picks_commands
 from tradepartner.picks import guard_cmd as picks_guard_cmd
 from tradepartner.picks import ledger_cmd as picks_ledger
+from tradepartner.picks import manage as picks_manage
 from tradepartner.picks import pack_cmd as picks_pack_module
 from tradepartner.picks import shadow_cmd as picks_shadow
 from tradepartner.picks.rules import Refused as PicksRefused
@@ -3240,7 +3242,12 @@ def make_app(
             result = backfill(
                 s, prices=prices, filings=filings, since=start, source=source, clock=clock
             )
-            if source == "all" and result.ok and all_rates is not None:
+            # The final sec_forms chunk never gates FRED (#3949, #3888 part a).
+            if (
+                source == "all"
+                and IngestResult(tuple(r for r in result.runs if r.source != SEC_FORMS_SOURCE)).ok
+                and all_rates is not None
+            ):
                 fred = ingest_rates(s, all_rates, since=start, clock=clock)
                 result = IngestResult(result.runs + fred.runs)
         else:
@@ -7768,6 +7775,22 @@ def make_app(
                 broker=broker,
                 out=typer.echo,
                 book=book,
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("manage")
+    def picks_manage_cmd(
+        book: Annotated[str, typer.Option(help="pick book: slow (weekly) or fast (daily)")],
+        dry_run: Annotated[
+            bool, typer.Option("--dry-run/--no-dry-run", help="print orders, send none")
+        ] = True,
+    ) -> None:
+        """Exits only, no list: close held names past the profile's hold limit, past the
+        pick's stated hold_days, or at its sell condition. Safe to schedule daily."""
+        try:
+            picks_manage.manage_book(
+                dry_run, settings=settings, clock=clock, broker=broker, out=typer.echo, book=book
             )
         except PicksRefused as err:
             raise picks_refusal(err) from None
