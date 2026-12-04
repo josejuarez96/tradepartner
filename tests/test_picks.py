@@ -1927,7 +1927,13 @@ def test_pack_prints_period_days_beside_each_figure(settings: Settings, tmp_path
     with duckdb.connect(settings.store.path) as conn:
         conn.execute(
             "INSERT INTO statement_facts VALUES ('0001', 'net_income', 'NetIncomeLoss', "
-            "'2026-01-01', '2026-09-30', 273, 5.0, 'USD', '10-Q', 'acc-ni', 'reported', FALSE, "
+            "'2026-01-01', '2026-09-30', 272, 5.0, 'USD', '10-Q', 'acc-ni', 'reported', FALSE, "
+            "?, ?, 'x', 'filing')",
+            [early, early],
+        )
+        conn.execute(
+            "INSERT INTO statement_facts VALUES ('0001', 'total_assets', 'Assets', "
+            "NULL, '2026-09-30', 0, 9.0, 'USD', '10-Q', 'acc-ta', 'reported', FALSE, "
             "?, ?, 'x', 'filing')",
             [early, early],
         )
@@ -1944,6 +1950,6 @@ def test_pack_prints_period_days_beside_each_figure(settings: Settings, tmp_path
     assert reader.fieldnames is not None
     for n in ("revenue", "net_income", "total_assets", "total_equity", "gross_profit"):
         assert f"{n}_period_days" in reader.fieldnames
-    assert row["revenue_period_days"] == "90" and row["net_income_period_days"] == "273"
-    assert row["total_assets_period_days"] == ""
+    assert row["revenue_period_days"] == "90" and row["net_income_period_days"] == "272"
+    assert row["total_assets_period_days"] == "0" and row["total_equity_period_days"] == ""
     assert "`_period_days` is the period length" in out.with_suffix(".md").read_text()
