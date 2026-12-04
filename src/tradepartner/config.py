@@ -1299,6 +1299,41 @@ _DEPRECATED_EXPLORE_KEYS: dict[str, str] = {
 
 _WARNED_EXPLORE_KEYS: set[str] = set()
 
+# Fixed subject vocabulary for the append-only discovery register.
+DISCOVERY_DOMAINS: dict[str, tuple[str, ...]] = {
+    "Corporate financial condition": (
+        "operating_cash_flow",
+        "revenue_growth",
+        "share_issuance",
+        "deterioration",
+    ),
+    "Market behaviour": (
+        "stock_specific_decline",
+        "market_relative",
+        "future_volatility",
+        "recovery",
+    ),
+    "Economic application": (
+        "avoidance",
+        "risk_estimation",
+        "portfolio_construction",
+        "capital_preservation",
+    ),
+    "Information environment": ("disclosure_timing", "attention", "expectations"),
+    "Market participants": ("ownership", "flows", "short_interest"),
+    "Market structure": ("liquidity", "price_impact", "own_fills"),
+    "System dynamics": ("common_vs_specific_risk", "stress", "drift"),
+}
+DISCOVERY_METHODS = (
+    "pre-registered hypothesis",
+    "subgroup search",
+    "ML ladder",
+    "portfolio test",
+    "agent-proposed",
+    "recheck",
+)
+DISCOVERY_VALUE_DIMENSIONS = ("predictive", "incremental", "risk", "decision", "economic")
+
 
 class ExploreConfig(_ClosedConfig):
     """The discovery engine's event looks (#3784 PR 1; ADR-free, not frozen, part of no

@@ -1,15 +1,19 @@
 """The findings register (#3784 PR 2): `<store folder>/discovery/findings.jsonl`.
 
 Append-only and hash-chained with the helpers of `picks/record.py` (each row hashes the one
-before it, so an edit or reorder shows on the next read). Two row types:
+before it, so an edit or reorder shows on the next read). Row types:
 
 - `finding`: one per look result, pass or null, written by code (`finding_from_look`), or
   one per outside campaign (`record_campaign`: aggregates, a folder path, a LOOKLOG hash).
-- `status`: a `promote` (lead to screen) or `retire` event.
+- `status`: promote, retire, suspect, superseded_by or rechecked_by.
+- `metadata`: annotations for an older finding, without rewriting it.
+- `data_flaw`: an input lineage flaw affecting every dependent finding.
 
 **Status is derived, never a flag** (the pattern of `picks/guard.py`): a null finding is
-`null`; an effect or information-value finding is `lead`; a `promote` row makes it `screen`;
-a `retire` row makes it `retired`, for good. No row carries a status. Appends refuse when
+`null`, an effect or information-value finding `lead`; `promote` makes it `screen`,
+`retire` makes it `retired`. A `suspect` row, or a `data_flaw` row naming one of the
+finding's `inputs`, makes it `suspect`; a `superseded_by` / `rechecked_by` row makes it
+`superseded`, which is final, so a recheck is what clears a suspect. Appends refuse when
 the chain does not verify. A finding row holds aggregates only, never event rows.
 """
 
@@ -23,20 +27,27 @@ from collections.abc import Callable
 from datetime import UTC, date, datetime
 from pathlib import Path
 
+from tradepartner.config import DISCOVERY_DOMAINS, DISCOVERY_METHODS, DISCOVERY_VALUE_DIMENSIONS
 from tradepartner.explore.passrule import PromotionRule, check_promotion
 from tradepartner.picks.record import RecordError, _digest, _rows
 
 __all__ = [
     "FINDINGS",
+    "AlreadyAnnotated",
+    "AlreadySuperseded",
     "LookAlreadyRecorded",
     "RecordError",
+    "append_data_flaw",
     "append_finding",
+    "append_metadata",
     "append_status",
     "derive_status",
     "finding_from_look",
     "findings_path",
     "format_findings",
+    "metadata_for",
     "record_campaign",
+    "replacement_of",
     "verified_rows",
 ]
 
@@ -54,6 +65,14 @@ _OUTCOME_TARGET = {
 
 class LookAlreadyRecorded(RecordError):
     """A look already has its finding (another run wrote it first)."""
+
+
+class AlreadyAnnotated(RecordError):
+    """A `once` metadata append found the finding already annotated (checked under the lock)."""
+
+
+class AlreadySuperseded(RecordError):
+    """The finding already has a superseded_by or rechecked_by row (checked under the lock)."""
 
 
 def findings_path(store_path: str | Path) -> Path:
@@ -140,6 +159,7 @@ def append_finding(path: Path, row: dict[str, object]) -> dict[str, object]:
     """
     if row["kind"] not in KINDS or row["target"] not in TARGETS or row["engine"] not in ENGINES:
         raise RecordError("a finding needs a known kind, target and engine")
+    _validate_metadata(row)
 
     def one_per_look(rows: list[dict[str, object]]) -> None:
         done = {str(i) for r in rows if r["row"] == "finding" for i in r["look_ids"]}  # type: ignore[attr-defined]
@@ -151,19 +171,165 @@ def append_finding(path: Path, row: dict[str, object]) -> dict[str, object]:
 
 
 def derive_status(rows: list[dict[str, object]], finding_id: str) -> str:
-    """null, lead, screen or retired, from the rows alone. Retired is final."""
+    """null, lead, screen, retired, suspect or superseded, from the rows alone.
+
+    Rows apply in register order (the latest wins), except that `superseded` is final and
+    a retire or promote cannot clear `suspect`. A `data_flaw` on any of the finding's
+    inputs (its latest metadata) marks it suspect.
+    """
     found = [r for r in rows if r["row"] == "finding" and r["id"] == finding_id]
     if not found:
         raise RecordError(f"no finding {finding_id}")
     status = "null" if found[0]["kind"] == "null" else "lead"
+    raw_inputs = metadata_for(rows, finding_id).get("inputs", [])
+    inputs = set(str(x) for x in raw_inputs) if isinstance(raw_inputs, list) else set()
     for r in rows:
-        if r["row"] != "status" or r["finding_id"] != finding_id or status == "retired":
+        if r["row"] == "data_flaw" and r.get("input") in inputs and status != "superseded":
+            status = "suspect"
+        if r["row"] != "status" or r.get("finding_id") != finding_id:
             continue
-        if r["event"] == "retire" and status != "null":
+        event = r["event"]
+        if event in ("superseded_by", "rechecked_by"):
+            status = "superseded"
+        elif event == "suspect" and status != "superseded":
+            status = "suspect"
+        elif event == "retire" and status not in ("suspect", "superseded"):
             status = "retired"
-        elif r["event"] == "promote" and status == "lead":
+        elif event == "promote" and status == "lead":
             status = "screen"
     return status
+
+
+def _validate_metadata(row: dict[str, object]) -> None:
+    topics = row.get("topics", [])
+    if not isinstance(topics, list) or any(
+        t not in sum(DISCOVERY_DOMAINS.values(), ()) for t in topics
+    ):
+        raise RecordError("unknown discovery topic")
+    if row.get("method") is not None and row["method"] not in DISCOVERY_METHODS:
+        raise RecordError("unknown discovery method")
+    inputs = row.get("inputs", [])
+    if not isinstance(inputs, list) or any(
+        not isinstance(i, str) or len(i.split(".")) != 3 or not all(i.split(".")) for i in inputs
+    ):
+        raise RecordError("inputs must be source.table.column")
+    values = row.get("value", {})
+    if not isinstance(values, dict) or any(
+        k not in DISCOVERY_VALUE_DIMENSIONS or v not in ("established", "failed", "untested")
+        for k, v in values.items()
+    ):
+        raise RecordError("invalid discovery value dimension")
+    if row.get("market_state") is not None and not row.get("market_state_known_at"):
+        raise RecordError("market_state needs a point-in-time known_at")
+    if row.get("market_state_known_at"):
+        try:
+            state_at = datetime.fromisoformat(str(row["market_state_known_at"]))
+            finding_at = (
+                datetime.fromisoformat(str(row["known_at"])) if row.get("known_at") else None
+            )
+        except ValueError:
+            raise RecordError("invalid market state known_at") from None
+        if state_at.tzinfo is None or state_at.utcoffset() is None:
+            raise RecordError("market state known_at must be tz-aware")
+        if finding_at is not None and state_at > finding_at:
+            raise RecordError("market state cannot be known after the finding")
+    informs = row.get("informs", [])
+    if not isinstance(informs, list) or any(
+        not isinstance(i, str) or not i.startswith(("f-", "q-")) for i in informs
+    ):
+        raise RecordError("informs must name finding or open-question ids")
+    explanations = row.get("explanations", [])
+    if not isinstance(explanations, list) or any(
+        not isinstance(e, dict)
+        or not e.get("distinguishing_test")
+        or e.get("status", "untested") not in ("untested", "supported", "ruled out")
+        for e in explanations
+    ):
+        raise RecordError("each explanation needs a distinguishing test and status")
+
+
+def metadata_for(rows: list[dict[str, object]], finding_id: str) -> dict[str, object]:
+    """Latest append-only metadata overlay for one finding."""
+    found = next((r for r in rows if r.get("row") == "finding" and r.get("id") == finding_id), None)
+    if found is None:
+        raise RecordError(f"no finding {finding_id}")
+    result = dict(found)
+    for row in rows:
+        if row.get("row") == "metadata" and row.get("finding_id") == finding_id:
+            fields = row["fields"]
+            if isinstance(fields, dict):
+                result.update(fields)
+    return result
+
+
+def append_metadata(
+    path: Path,
+    finding_id: str,
+    fields: dict[str, object],
+    known_at: datetime,
+    *,
+    once: bool = False,
+) -> dict[str, object]:
+    """Append metadata for a historical finding without changing its hash.
+
+    With `once`, a finding that already has a metadata row is refused with
+    `AlreadyAnnotated`, tested under the append's lock so two backfills cannot both write.
+    """
+    allowed = {
+        "topics",
+        "informs",
+        "method",
+        "inputs",
+        "population",
+        "market_state",
+        "market_state_known_at",
+        "value",
+        "explanatory_note",
+        "explanations",
+        "strength",
+        "uncertain",
+    }
+    if not fields or set(fields) - allowed:
+        raise RecordError("metadata may update discovery annotations only")
+    _validate_metadata({**fields, "known_at": _utc(known_at)})
+
+    def check(rows: list[dict[str, object]]) -> None:
+        metadata_for(rows, finding_id)
+        if once and any(
+            r.get("row") == "metadata" and r.get("finding_id") == finding_id for r in rows
+        ):
+            raise AlreadyAnnotated(f"{finding_id} already has metadata")
+
+    return _append(
+        path,
+        {"row": "metadata", "finding_id": finding_id, "fields": fields, "known_at": _utc(known_at)},
+        check,
+    )
+
+
+def append_data_flaw(
+    path: Path, input_name: str, reason: str, known_at: datetime
+) -> dict[str, object]:
+    """Flag every finding that used a flawed source.table.column."""
+    _validate_metadata({"inputs": [input_name]})
+    if not reason.strip():
+        raise RecordError("data flaw needs a reason")
+    return _append(
+        path,
+        {"row": "data_flaw", "input": input_name, "reason": reason, "known_at": _utc(known_at)},
+    )
+
+
+def replacement_of(rows: list[dict[str, object]], finding_id: str) -> str | None:
+    """The finding that superseded or rechecked `finding_id`, if any."""
+    for r in rows:
+        if (
+            r.get("row") == "status"
+            and r.get("finding_id") == finding_id
+            and r.get("event") in ("superseded_by", "rechecked_by")
+        ):
+            return str(r["replacement"])
+    return None
 
 
 def append_status(
@@ -173,20 +339,44 @@ def append_status(
     reason: str,
     known_at: datetime,
     promotion: PromotionRule | None = None,
+    replacement: str | None = None,
 ) -> dict[str, object]:
-    """Append a `promote` (lead to screen) or `retire` event; an invalid move is refused.
+    """Append a status event; an invalid move is refused.
+
+    `promote` (lead to screen) and `retire` as before. `suspect` flags one finding;
+    `superseded_by` / `rechecked_by` name a later, current `replacement` finding and are
+    final (a second one is refused with `AlreadySuperseded`).
 
     A `promote` needs the `promotion` rule (from config) and the finding must clear it
     (`check_promotion`: same-date |t| and independent events at every horizon, the same
     sign in a majority of eras); it is the only bar on the way to a paper screen.
     """
-    if event not in ("promote", "retire") or not reason.strip():
-        raise RecordError("a status event is promote or retire, with a reason")
+    if (
+        event not in ("promote", "retire", "suspect", "superseded_by", "rechecked_by")
+        or not reason.strip()
+    ):
+        raise RecordError("unknown status event or empty reason")
+    if (event in ("superseded_by", "rechecked_by")) != (replacement is not None):
+        raise RecordError("supersession needs a replacement finding")
 
     def check(rows: list[dict[str, object]]) -> None:
         # every test reads the rows under the append's lock, so two runs cannot both pass
         now = derive_status(rows, finding_id)
         found = next(r for r in rows if r.get("id") == finding_id)
+        if event in ("suspect", "superseded_by", "rechecked_by"):
+            if now == "superseded":
+                raise AlreadySuperseded(f"{finding_id} is already superseded")
+            if replacement is not None:
+                if replacement == finding_id:
+                    raise RecordError("a finding cannot replace itself")
+                ids = [str(r["id"]) for r in rows if r.get("row") == "finding"]
+                if replacement not in ids:
+                    raise RecordError(f"no finding {replacement}")
+                if ids.index(replacement) <= ids.index(finding_id):
+                    raise RecordError("a replacement must be a later finding than it replaces")
+                if derive_status(rows, replacement) == "superseded":
+                    raise RecordError(f"{replacement} is itself superseded")
+            return
         if event == "promote" and found["engine"] != "explore":
             raise RecordError(
                 "a campaign finding cannot be promoted: it did not pass the code's rule"
@@ -210,6 +400,7 @@ def append_status(
             "event": event,
             "reason": reason,
             "known_at": _utc(known_at),
+            **({"replacement": replacement} if replacement is not None else {}),
         },
         check,
     )
@@ -342,6 +533,15 @@ def record_campaign(
     looks_in_question: int,
     looks_total: int,
     data_gaps: list[str] | None = None,
+    topics: list[str] | None = None,
+    informs: list[str] | None = None,
+    method: str | None = None,
+    inputs: list[str] | None = None,
+    population: str | None = None,
+    market_state: str | None = None,
+    market_state_known_at: datetime | None = None,
+    value: dict[str, str] | None = None,
+    question_resolution: str | None = None,
 ) -> dict[str, object]:
     """Enter an outside campaign's aggregates, with its folder and the hash of its LOOKLOG.
 
@@ -349,6 +549,8 @@ def record_campaign(
     refused. Nothing but these aggregates is stored.
     """
     _check_campaign(window, n_events, n_independent, era_signs, looks_in_question, looks_total)
+    if question_resolution not in (None, "resolved", "open"):
+        raise RecordError("question resolution must be resolved or open")
     folder = folder.resolve()
     log = folder / "LOOKLOG.txt"
     if not log.is_file():
@@ -358,6 +560,7 @@ def record_campaign(
         {
             "known_at": _utc(known_at),
             "question_id": question_id,
+            "question_resolution": question_resolution,
             "look_ids": [],
             "kind": kind,
             "target": target,
@@ -383,6 +586,14 @@ def record_campaign(
             "looks_total": looks_total,
             "reason": "",
             "supersedes": None,
+            "topics": topics or [],
+            "informs": informs or [],
+            "method": method,
+            "inputs": inputs or [],
+            "population": population,
+            "market_state": market_state,
+            "market_state_known_at": _utc(market_state_known_at) if market_state_known_at else None,
+            "value": value or {},
         },
     )
 
@@ -392,8 +603,11 @@ def format_findings(rows: list[dict[str, object]]) -> str:
     found = [r for r in rows if r["row"] == "finding"]
     out = [f"{len(found)} finding(s); chain verified"]
     for r in found:
+        status = derive_status(rows, str(r["id"]))
+        if status == "superseded":
+            status = f"superseded(by {replacement_of(rows, str(r['id']))})"
         out.append(
-            f"{r['id']}  {r['known_at']}  {derive_status(rows, str(r['id']))}  "
+            f"{r['id']}  {r['known_at']}  {status}  "
             f"{r['kind']}  target={r['target']}  {r['engine']}  "
             f"looks {r['looks_in_question']} of {r['looks_total']}"
             + (
