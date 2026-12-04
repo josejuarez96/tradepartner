@@ -1081,6 +1081,7 @@ def test_hypotheses_families_default() -> None:
         "filing_delay",
         "spinoff",
         "irrx",
+        "external",
     ]
 
 
@@ -1567,6 +1568,7 @@ def test_family_parents_derives_without_oracle_at_today_s_values() -> None:
         "filing_delay": None,
         "spinoff": None,
         "irrx": None,
+        "external": None,
     }
 
 
@@ -1576,11 +1578,12 @@ def test_family_signal_sections_derives_without_oracle_at_today_s_values() -> No
         "profitability": "profitability",
         "combined": "combined",
         "irrx": "irrx",
+        "external": "external",
     }
 
 
 def test_engine_families_derives_at_today_s_value() -> None:
-    assert ENGINE_FAMILIES == ("momentum", "oracle", "profitability", "combined")
+    assert ENGINE_FAMILIES == ("momentum", "oracle", "profitability", "combined", "external")
 
 
 def test_paper_families_derives_at_today_s_value() -> None:
