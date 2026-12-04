@@ -473,7 +473,7 @@ def test_an_empty_map_leaves_the_existing_names_output_unchanged() -> None:
 def test_statement_cache_key_is_unchanged_with_an_empty_map(tmp_path: Path) -> None:
     import hashlib
 
-    settings = _settings(tmp_path)
+    settings = _settings(tmp_path, statement_fact_units={})
     source = _adapter(settings, EdgarRouter())
     edgar = settings.edgar
     old = hashlib.sha256(json.dumps([edgar.statement_tags, edgar.statement_units]).encode())
@@ -1415,3 +1415,105 @@ def test_stale_statement_caches_count_only_while_the_switch_is_on(
     else:
         source.facts(CIK, [SHARES])
     assert source._stale_fact_caches() == (1 if enabled else 0)
+
+
+# --- operating income, cash, capex and debt (#3792) -------------------------------
+
+FACT_UNITS = Settings(_env_file=None).edgar.statement_fact_units
+INGESTED = datetime(2026, 8, 2, tzinfo=UTC)
+
+
+def parse_defaults(data: dict[str, Any]) -> StatementFactsParse:
+    """`parse` with the default per-name units (EPS reads `USD/shares`)."""
+    return parse_statement_facts(data, TAGS, FORMS, UNITS, ACCEPTANCE, FACT_UNITS)
+
+
+def test_operating_income_cash_capex_and_debt_are_stored_at_acceptance() -> None:
+    """The four statement concepts #3792 found absent store rows, each under its
+    own name, and `known_at` is the filing's acceptance, never its `filed` date."""
+    result = parse_defaults(
+        payload(
+            {
+                "OperatingIncomeLoss": [entry(K2020, FY2020, 55)],
+                "CashAndCashEquivalentsAtCarryingValue": [entry(K2020, "2020-12-31", 70)],
+                "PaymentsToAcquirePropertyPlantAndEquipment": [entry(K2020, FY2020, 12)],
+            }
+        )
+    )
+    rows = {r.fact_name: r for r in result.records}
+    assert {n: r.value for n, r in rows.items()} == {
+        "operating_income": 55.0,
+        "cash": 70.0,
+        "capex": 12.0,
+    }
+    assert {r.accepted_at for r in rows.values()} == {ACCEPTANCE[K2020].accepted_at}
+    assert rows["cash"].period_start is None  # an instant
+    assert rows["operating_income"].period_start == date(2020, 1, 1)
+    assert rows["operating_income"].xbrl_tag == "us-gaap:OperatingIncomeLoss"
+
+
+def test_a_different_concept_alone_stores_no_row_in_the_name() -> None:
+    """`Cash` (excludes equivalents), `PaymentsToAcquireProductiveAssets` (broader)
+    and pre-tax income are not aliases: none writes `cash`, `capex` or
+    `operating_income`. `ProceedsFromIssuanceOfLongTermDebt` alone is a
+    `debt_issued_long_term` row and no `debt_issued` row."""
+    result = parse_defaults(
+        payload(
+            {
+                "Cash": [entry(K2020, "2020-12-31", 1)],
+                "PaymentsToAcquireProductiveAssets": [entry(K2020, FY2020, 2)],
+                "IncomeLossFromContinuingOperationsBeforeIncomeTaxes": [entry(K2020, FY2020, 3)],
+                "ProceedsFromIssuanceOfLongTermDebt": [entry(K2020, FY2020, 4)],
+            }
+        )
+    )
+    assert {r.fact_name: r.value for r in result.records} == {"debt_issued_long_term": 4.0}
+
+
+def test_debt_balances_map_to_their_own_tags_and_the_mixed_tag_stores_nothing() -> None:
+    """#3808: `LongTermDebtNoncurrent` is `long_term_debt`, `LongTermDebtCurrent`
+    is `long_term_debt_current` (instants); the mixed `LongTermDebt` alone is no row."""
+    both = parse_defaults(
+        payload(
+            {
+                "LongTermDebtNoncurrent": [entry(K2020, "2020-12-31", 700)],
+                "LongTermDebtCurrent": [entry(K2020, "2020-12-31", 50)],
+            }
+        )
+    )
+    assert {r.fact_name: r.value for r in both.records} == {
+        "long_term_debt": 700.0,
+        "long_term_debt_current": 50.0,
+    }
+    assert all(r.period_start is None for r in both.records)
+    mixed = parse_defaults(payload({"LongTermDebt": [entry(K2020, "2020-12-31", 750)]}))
+    assert mixed.records == ()
+
+
+def test_eps_reads_usd_per_share_in_precedence_order() -> None:
+    data = payload({"EarningsPerShareBasic": [entry(K2020, FY2020, 1.5)]}, unit="USD/shares")
+    assert {r.fact_name: r.value for r in parse_defaults(data).records} == {"eps_basic": 1.5}
+    # plain USD is not EPS's unit: skipped and counted, no row
+    wrong = parse_defaults(payload({"EarningsPerShareBasic": [entry(K2020, FY2020, 1.5)]}))
+    assert wrong.records == () and wrong.non_unit == 1
+    assert parse_defaults(payload({"Revenues": [entry(K2020, FY2020, 9)]})).records[
+        0
+    ].fact_name == ("revenue")
+
+
+def test_new_name_rows_have_known_at_the_acceptance_and_no_unstamped_row_is_written() -> None:
+    """No look-ahead: the store row's `known_at` is the acceptance instant. An
+    accession with no stamp is held, so no row is written for it at all."""
+    accepted = ACCEPTANCE[K2020].accepted_at
+    data = payload(
+        {
+            "OperatingIncomeLoss": [
+                entry(K2020, FY2020, 55, filed="2021-03-15"),  # `filed` is later than acceptance
+                entry(NO_RECORD, FY2019, 40, filed="2022-01-01"),
+            ]
+        }
+    )
+    records = parse_defaults(data).records
+    rows, _ = statement_fact_rows(records, {}, set(), ingested_at=INGESTED)
+    assert [(r["fact_name"], r["known_at"]) for r in rows] == [("operating_income", accepted)]
+    assert all(r["known_at"] <= INGESTED for r in rows)

@@ -1,0 +1,39 @@
+# STARTING SCREEN, NOT A FINDING.
+# Nothing in the repo says this screen predicts anything. It exists to give the control book
+# and the analyst-vs-screen comparison (#3784) a mechanical list to start from. It becomes
+# a finding only if a pre-registered look passes; until then its forward record is the test.
+#
+#   uv run tradepartner discovery screen docs/research/screens/decline-63-seed.toml
+#
+# The same file runs as an explore question (`explore run`), which is how a screen's list on
+# a date is checked against the event set. It carries the keys `explore run` requires.
+question_id = "decline-63-seed"
+expected_sign = "-"
+proposer = "seed screen (#3801)"
+name = "starting screen: liquid common stock down more than 20% over 63 sessions"
+
+[screen]
+id = "decline-63-seed"
+top_n = 20            # the control book takes this many, in rank order
+
+[screen.rank]
+by = "dollar_volume"  # the most liquid first: a neutral rank, not a bet on the deepest fall
+order = "highest"
+
+[universe]
+min_price = 5
+min_median_dollar_volume = 5_000_000
+common_only = true
+
+[[event]]
+condition = "return"
+n = 63
+threshold = -0.2
+side = "below"
+
+[comparison]
+kind = "all_other"
+
+[outcome]
+kind = "excess_spy"
+horizons = [20]

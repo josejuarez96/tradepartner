@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -134,10 +135,15 @@ def test_a_404_for_the_document_is_skipped_and_recorded(tmp_path: Path) -> None:
     assert source.failed_filings == 1
 
 
-def test_a_500_still_fails_the_chunk(tmp_path: Path) -> None:
+def test_a_persistent_502_is_skipped_and_recorded_not_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 5xx still failing after `edgar.retry_max_attempts` is a per-document
+    failure like a 404 (#3814), not a failed chunk."""
+    monkeypatch.setattr("tradepartner.adapters.edgar_raw.time.sleep", lambda _s: None)
     settings = _settings(tmp_path)
     router = _router()
-    router.add("https://www.sec.gov/Archives/edgar/data/320193/000032019326000100/boom.htm", 500)
+    router.add("https://www.sec.gov/Archives/edgar/data/320193/000032019326000100/boom.htm", 502)
     source = EdgarFilingSource(settings, client=router.client(), clock=lambda: INSIDE_LAG)
     source._filing_index_ran = True
     _seed_stamps(
@@ -149,8 +155,33 @@ def test_a_500_still_fails_the_chunk(tmp_path: Path) -> None:
             )
         },
     )
+    assert source.cover_pages(APPLE) == []
+    assert source.failed_filings == 1
+    assert source._pending_failures[APPLE_ACCESSION][0] == "HTTPStatusError"
+
+
+def test_persistent_5xx_on_many_documents_still_trips_the_failure_share(tmp_path: Path) -> None:
+    source = _bare_source(tmp_path)
+    for n in range(5):
+        source._guarded(f"000032019326-000{n:03d}", "10-K", _raise_status(502))
+    with pytest.raises(FilingFailuresError, match="per-document"):
+        source.check_failures()
+
+
+def _raise_status(code: int) -> Callable[[], None]:
+    def _fn() -> None:
+        request = httpx.Request("GET", "https://www.sec.gov/x")
+        raise httpx.HTTPStatusError(
+            "boom", request=request, response=httpx.Response(code, request=request)
+        )
+
+    return _fn
+
+
+def test_a_non_5xx_non_404_status_still_propagates(tmp_path: Path) -> None:
+    source = _bare_source(tmp_path)
     with pytest.raises(httpx.HTTPStatusError):
-        source.cover_pages(APPLE)
+        source._guarded(APPLE_ACCESSION, "10-K", _raise_status(403))
 
 
 # --- record_failures(): Eastern-day counting, idempotency, resets ----------
@@ -667,7 +698,9 @@ def test_ingest_session_halts_when_check_failures_raises(tmp_path: Path) -> None
         Settings(
             _env_file=None,
             store={"path": str(tmp_path / "store.duckdb"), "lock_retry_seconds": 1},
-            edgar=settings.edgar.model_dump(exclude={"requests_per_second"}),
+            # #3550: a filing rule fences by default; this test is the refusal (fence off).
+            edgar=settings.edgar.model_dump(exclude={"requests_per_second"})
+            | {"fence_failed_filings": False},
             sec_edgar_user_agent=settings.sec_edgar_user_agent,
         )
     )
@@ -832,3 +865,142 @@ def test_an_accession_that_now_succeeds_is_pruned(tmp_path: Path) -> None:
     source.record_failures()
     entries = json.loads(path.read_text())["entries"]
     assert APPLE_ACCESSION not in entries and "OTHER" in entries
+
+
+# --- #3550: the reasons `check_failures` raises, split by who may excuse them ---
+
+
+def _fsn_failures(source: EdgarFilingSource) -> None:
+    source._save_fsn_manifest(
+        "2025_10",
+        {
+            "version": FSN_VERSION,
+            "period": "2025_10",
+            "content_hash": "x",
+            "validators": {},
+            "accessions_extracted": [],
+            "accessions_served": [f"served-{n}" for n in range(5)],
+            "incomplete_listings": 0,
+            "accessions_failed": [
+                {"accession": f"failed-{n}", "error_class": "ValueError", "base_form": "10-K"}
+                for n in range(5)
+            ],
+            "committed": False,
+        },
+    )
+
+
+def _filename_failures(source: EdgarFilingSource) -> None:
+    source._filename_ciks_asked = {f"{n:010d}" for n in range(4)}
+    source.filename_fetch_failed_ciks = {f"{n:010d}": "503" for n in range(4)}
+
+
+def _per_document_failures(source: EdgarFilingSource) -> None:
+    names = [f"000032019326-000{n:03d}" for n in range(5)]
+    source._pending_failures = {name: ("ValueError", "10-K", "x") for name in names}
+    source._per_document_attempted = set(names)
+
+
+def _cross_day_failures(source: EdgarFilingSource) -> None:
+    source._failed_filings_cache = {
+        f"a-{n}": {
+            "error_class": "ValueError",
+            "base_form": "10-Q",
+            "message_hash": "h",
+            "count": 1,
+            "last_counted_day": "2026-06-01",
+            "accepted": False,
+        }
+        for n in range(5)
+    }
+
+
+@pytest.mark.parametrize(
+    ("drive", "outage", "match"),
+    [
+        (_filename_failures, True, "filename fetch incomplete"),
+        (_fsn_failures, True, "FSN extraction"),
+        (_per_document_failures, False, "per-document"),
+        (_cross_day_failures, False, "ValueError/10-Q: 5 accessions across days"),
+    ],
+)
+def test_outage_and_filing_reasons_partition_what_check_failures_raises(
+    tmp_path: Path, drive: object, outage: bool, match: str
+) -> None:
+    source = _bare_source(tmp_path)
+    drive(source)  # type: ignore[operator]
+    own, other = (
+        (source.outage_reasons(), source.filing_reasons())
+        if outage
+        else (source.filing_reasons(), source.outage_reasons())
+    )
+    assert any(match in reason for reason in own)
+    assert other == []
+    with pytest.raises(FilingFailuresError) as raised:
+        source.check_failures()
+    assert all(reason in str(raised.value) for reason in own)
+
+
+def test_no_reasons_when_nothing_fails(tmp_path: Path) -> None:
+    source = _bare_source(tmp_path)
+    assert source.outage_reasons() == [] and source.filing_reasons() == []
+    source.check_failures()
+
+
+def test_a_persistent_5xx_is_recorded_but_never_quarantined(tmp_path: Path) -> None:
+    """#3814: an SEC 5xx is asked again every run, however many days it fails."""
+    source = _bare_source(tmp_path)
+    source._guarded(APPLE_ACCESSION, "10-K", _raise_status(502))
+    source._write_failure_store()
+    store = source._failure_store()
+    assert store[APPLE_ACCESSION]["kind"] == "transient"
+    store[APPLE_ACCESSION]["count"] = 99
+    assert not source._is_quarantined(APPLE_ACCESSION)
+
+
+def test_widespread_5xx_is_an_outage_no_fence_excuses(tmp_path: Path) -> None:
+    """#3814 review: when the failure share fires on persistent document 5xx,
+    `outage_reasons` (never fenceable) names it, not only `filing_reasons`."""
+    source = _bare_source(tmp_path)
+    for n in range(5):
+        source._guarded(f"000032019326-000{n:03d}", "10-K", _raise_status(502))
+    assert any("5xx" in reason for reason in source.outage_reasons())
+
+
+def test_isolated_5xx_stays_a_fenceable_document_failure(tmp_path: Path) -> None:
+    source = _bare_source(tmp_path)
+    for n in range(5):
+        source._per_document_attempted.add(f"000032019326-100{n:03d}")  # healthy fetches
+    for n in range(100):
+        source._per_document_attempted.add(f"000032019326-200{n:03d}")
+    source._guarded("000032019326-000001", "10-K", _raise_status(502))
+    assert source.outage_reasons() == []
+
+
+def test_a_stored_pre_floor_failure_is_retired_and_not_counted(tmp_path: Path) -> None:
+    """#3814 review: a stored failure for an accession now skipped as
+    pre-floor neither feeds the cross-day pair rule nor survives a write."""
+    source = _bare_source(tmp_path)
+    old = [f"000055555{n:02d}-08-000001" for n in range(6)]
+    source._save_failed_filings(
+        {
+            a: {
+                "error_class": "ValueError",
+                "base_form": "25",
+                "message_hash": "h",
+                "message": "m",
+                "count": 3,
+                "last_counted_day": "2026-12-01",
+                "accepted": False,
+                "kind": "fetch",
+            }
+            for a in old
+        }
+    )
+    source._failed_filings_cache = None
+    assert source.filing_reasons()  # the stale entries alone fail the run today
+    source._pre_floor_accessions.update(old)
+    assert source.filing_reasons() == []
+    source._write_failure_store()
+    assert source._failure_store() == {}
+    assert json.loads(source._failed_filings_path().read_text())["entries"] == {}
