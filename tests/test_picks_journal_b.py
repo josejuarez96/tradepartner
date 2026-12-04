@@ -484,3 +484,85 @@ def test_resolution_rows_land_with_a_tampered_journal(settings: Settings, tmp_pa
 
     rows = lg.resolutions(_dir(settings))
     assert [r["status"] for r in rows] == ["resolved"]
+
+
+def test_non_finite_closes_and_ratios_never_reach_the_rows() -> None:
+    nan = float("nan")
+    days = [date(2026, 12, 7), date(2026, 12, 8), date(2026, 12, 9)]
+    p = journal_risk.trade_path(
+        50.0, days, {days[0]: nan, days[1]: 55.0, days[2]: 60.0}, None, "long"
+    )
+    assert p is not None and p.n_closes == 2 and math.isfinite(p.mae) and math.isfinite(p.mfe)
+    assert journal_risk.trade_path(nan, days, {days[1]: 55.0}, None, "long") is None
+    assert journal_risk.trade_path(50.0, days, {d: nan for d in days}, None, "long") is None
+    inf = float("inf")
+    assert journal_risk.daily_returns({days[0]: 1.0, days[1]: inf}) == {}
+    assert journal_risk.daily_returns({days[0]: 1.0, days[1]: nan}) == {}
+    assert journal_risk.daily_returns({days[0]: 10.0, days[1]: 5.0}, {days[1]: nan}) == {
+        days[1]: pytest.approx(-0.5)
+    }
+
+
+def _real_run(settings: Settings, tmp_path: Path) -> tuple[int, str, list[str]]:
+    f = tmp_path / "list.txt"
+    f.write_text(listing("AAA,0.05,x"))
+    broker = FakeBroker(
+        clock=lambda: NOW, price_of=lambda s: 50.0, auto_fill=False,
+        assets=FakeBroker.active_assets("AAA"), paper=True,
+    )  # fmt: skip
+    app = cli.make_app(settings=lambda: settings, clock=lambda: NOW, broker=lambda s, c, b: broker)
+    r = CliRunner().invoke(app, ["picks", "run", "--file", str(f), "--no-dry-run"])
+    return r.exit_code, r.output, sorted(o.client_order_id for o in broker.open_orders())
+
+
+def test_the_risk_row_is_written_after_the_orders_and_a_failure_never_stops_them(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _wavy_store(settings, ["AAA"])
+    calls: list[int] = []
+    real = journal_cmd.note_list_risk
+
+    def spy(*a: object, **k: object) -> bool:
+        calls.append(len(FakeBroker.__dict__))  # reached
+        return real(*a, **k)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(journal_cmd, "note_list_risk", spy)
+    code, _, orders = _real_run(settings, tmp_path)
+    assert code == 0 and orders and calls and _risk_row(settings)
+
+
+def test_a_failing_risk_step_or_a_failed_import_still_sends_the_orders(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    _wavy_store(settings, ["AAA"])
+    clean = _real_run(settings, tmp_path)
+    assert clean[0] == 0 and clean[2]
+    for how in ("raise", "import"):
+        other = _elsewhere(settings, f"{how}.duckdb")
+        _wavy_store(other, ["AAA"])
+        if how == "raise":
+
+            def boom(*a: object, **k: object) -> bool:
+                raise RuntimeError("risk step failed")
+
+            monkeypatch.setattr(journal_cmd, "note_list_risk", boom)
+        else:
+            monkeypatch.undo()
+            monkeypatch.setitem(sys.modules, "tradepartner.picks.journal_cmd", None)
+        code, out, orders = _real_run(other, tmp_path)
+        assert code == 0, out
+        assert orders == clean[2]
+        assert "journal risk row was not recorded" in out
+        assert not [r for r in journal.rows(_dir(other)) if r["row"] == journal_risk.RISK]
+
+
+def test_a_bad_journal_config_prints_one_warning_and_the_run_goes_on(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _wavy_store(settings, ["AAA"])
+    monkeypatch.setenv("JOURNAL_MIN_OBS", "9999")
+    code, out, orders = _real_run(settings, tmp_path)
+    assert code == 0 and orders
+    assert out.count("journal risk row was not recorded") == 1 and "JOURNAL_MIN_OBS" in out

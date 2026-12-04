@@ -619,37 +619,51 @@ def _run(
     if not dry_run:
         # written before any order goes, so no outcome can be observed first
         record_run(s, cfg, picks, text, now, placed, write=True, out=out, aged=frozenset(aged))
-        from tradepartner.picks.journal_cmd import note_list_risk
-
-        note_list_risk(s, cfg, picks, now)
         journal.note_plan(
             directory, cfg.book, now, list_date=picks.list_date, session=session,
             picks=[(p.ticker, p.weight) for p in picks.picks], cuts=picks.cuts,
             closes=[(o.request.symbol, o.note) for o in orders if o.note in ("sell", "cover")],
             aged=aged,
         )  # fmt: skip
-    sent_lines = send_orders(
-        b,
-        orders,
-        directory,
-        now,
-        cfg.book_id,
-        dry_run=dry_run,
-        positions=positions,
-        max_orders=risk.max_orders_per_run,
-        quantity_decimals=s.alpaca.quantity_decimals or 0,
-        allow_short=prof.allow_short,
-        clock=clock,
-        stop_at=opens_at,
-        book=cfg.book,
-        run_id=None if dry_run else run_id,
-    )
+    try:
+        sent_lines = send_orders(
+            b,
+            orders,
+            directory,
+            now,
+            cfg.book_id,
+            dry_run=dry_run,
+            positions=positions,
+            max_orders=risk.max_orders_per_run,
+            quantity_decimals=s.alpaca.quantity_decimals or 0,
+            allow_short=prof.allow_short,
+            clock=clock,
+            stop_at=opens_at,
+            book=cfg.book,
+            run_id=None if dry_run else run_id,
+        )
+    finally:
+        if not dry_run:  # after the orders, never before: a record must not delay or stop them
+            _journal_risk(s, cfg, picks, now, out)
     for line in sent_lines:
         out(line)
     if not dry_run:
         record.note_equity(directory, now, account.equity)
     if not orders:
         out("  nothing to do")
+
+
+def _journal_risk(
+    s: Settings, cfg: PicksConfig, picks: PickList, now: datetime, out: Callable[[str], None]
+) -> None:
+    """Record the list's risk in the management journal (#3870) after its orders went. Never
+    raises (an import failure included): a failure is one warning line."""
+    try:
+        from tradepartner.picks.journal_cmd import note_list_risk
+
+        note_list_risk(s, cfg, picks, now, out)
+    except Exception as err:
+        out(f"  warning: the journal risk row was not recorded ({type(err).__name__})")
 
 
 @dataclass(frozen=True)

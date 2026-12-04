@@ -37,7 +37,8 @@ def _data() -> note.NoteData:
                 "drawdown 3.1% against SPY 2.0%",
                 "switch open, reconcile ok 2026-12-04T21:00:00+00:00",
                 "Return on invested capital, 2026-11-02 to 2026-12-04 (22 snapshot intervals, "
-                "average gross $9,000): book +1.50% (P&L $+135), SPY on the same capital "
+                "average capital $9,000, the larger of each interval's opening and closing "
+                "gross): book +1.50% (P&L $+135), SPY on the same capital "
                 "+0.90% ($+81), difference +0.60%. Price return, from the journal's own "
                 "snapshots; a short window is a gauge, not evidence.",
             ),

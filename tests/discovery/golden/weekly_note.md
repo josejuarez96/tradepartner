@@ -6,7 +6,7 @@ How to read the numbers: excess is how much a pick beat what it was compared wit
 
 ## Books against SPY
 - Account return as scored (lists simulated at the open, after costs, equity over start cash): slow: +1.2% vs SPY +0.8% since 2026-11-02, 5 lists, beats 61 of 100 random lists
-  - Return on invested capital, 2026-11-02 to 2026-12-04 (22 snapshot intervals, average gross $9,000): book +1.50% (P&L $+135), SPY on the same capital +0.90% ($+81), difference +0.60%. Price return, from the journal's own snapshots; a short window is a gauge, not evidence.
+  - Return on invested capital, 2026-11-02 to 2026-12-04 (22 snapshot intervals, average capital $9,000, the larger of each interval's opening and closing gross): book +1.50% (P&L $+135), SPY on the same capital +0.90% ($+81), difference +0.60%. Price return, from the journal's own snapshots; a short window is a gauge, not evidence.
   - drawdown 3.1% against SPY 2.0%
   - Switch: switch open, reconcile ok 2026-12-04T21:00:00+00:00
 

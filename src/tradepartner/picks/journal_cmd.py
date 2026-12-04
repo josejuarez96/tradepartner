@@ -11,6 +11,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import duckdb
+from pydantic import ValidationError
 
 from tradepartner.calendar import all_sessions, last_completed_session, session_close
 from tradepartner.config import Settings
@@ -141,12 +142,19 @@ def snapshot_step(s: Settings, clock: Callable[[], datetime], book: str) -> str:
         raise RuntimeError(f"{book}: journal: {err}") from None
 
 
-def note_list_risk(s: Settings, cfg: PicksConfig, picks: PickList, now: datetime) -> bool:
+def note_list_risk(
+    s: Settings,
+    cfg: PicksConfig,
+    picks: PickList,
+    now: datetime,
+    out: Callable[[str], None] | None = None,
+) -> bool:
     """Record the risk of a stored list at decision time (`risk_at_list`, keyed per book and
     list date, so a rerun adds nothing): each name's forecast daily volatility and the book's
     equal-weight versus risk split. Reads only bars known by `now` (the run's time) and
     sessions up to the list date. Never raises: a missing store or a thin history is a
-    skipped name or no row, never a stopped run."""
+    skipped name or no row, never a stopped run. A failure (a bad `JOURNAL_*` value, an
+    unreadable store) is one warning line to `out`, never silent."""
     try:
         jcfg = JournalConfig()
         weights = {p.ticker: p.weight for p in picks.picks if p.weight != 0}
@@ -174,5 +182,16 @@ def note_list_risk(s: Settings, cfg: PicksConfig, picks: PickList, now: datetime
             f"risk:{cfg.book}:{picks.list_date}",
             {"list_date": picks.list_date.isoformat(), **body},
         )
-    except Exception:  # records only
+    except Exception as err:  # records only
+        if out is not None:
+            if isinstance(err, ValidationError):  # a bad JOURNAL_* value: name the fields
+                reason = "; ".join(
+                    ("JOURNAL_" + str(e["loc"][0]).upper()) if e["loc"] else str(e["msg"])[:100]
+                    for e in err.errors()
+                )
+            else:
+                reason = (str(err).splitlines() or [""])[0][:160]
+            out(
+                f"  warning: the journal risk row was not recorded ({type(err).__name__}: {reason})"
+            )
         return False

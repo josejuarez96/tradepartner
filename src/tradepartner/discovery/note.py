@@ -516,7 +516,8 @@ def invested_line(r: InvestedReturn) -> str:
     """The return on invested capital beside SPY held on the same capital."""
     return (
         f"Return on invested capital, {r.first} to {r.last} ({r.intervals} snapshot intervals, "
-        f"average gross ${r.avg_gross:,.0f}): book {r.book_return:+.2%} (P&L ${r.pnl:+,.0f}), "
+        f"average capital ${r.avg_gross:,.0f}, the larger of each interval's opening and "
+        f"closing gross): book {r.book_return:+.2%} (P&L ${r.pnl:+,.0f}), "
         f"SPY on the same capital {r.spy_return:+.2%} (${r.spy_pnl:+,.0f}), difference "
         f"{r.book_return - r.spy_return:+.2%}. Price return, from the book's own fills "
         "in the journal's snapshots; "

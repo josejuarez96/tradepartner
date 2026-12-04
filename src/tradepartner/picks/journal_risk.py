@@ -46,20 +46,25 @@ class JournalConfig(BaseSettings):
         return self
 
 
+def _ok(x: float) -> bool:
+    """A usable price: finite and positive."""
+    return math.isfinite(x) and x > 0
+
+
 def daily_returns(
     closes: Mapping[date, float], splits: Mapping[date, float] | None = None
 ) -> dict[date, float]:
     """Close-to-close returns keyed by the later session, split-adjusted: a split with an
     ex-date in (earlier, later] multiplies the later close by its ratio (new shares per old).
-    A non-positive close or ratio skips that return."""
+    A non-finite or non-positive close or ratio skips that return."""
     out: dict[date, float] = {}
     days = sorted(closes)
     for a, b in pairwise(days):
         factor = 1.0
         for ex, ratio in (splits or {}).items():
-            if a < ex <= b and ratio > 0:
+            if a < ex <= b and _ok(ratio):
                 factor *= ratio
-        if closes[a] > 0 and closes[b] > 0:
+        if _ok(closes[a]) and _ok(closes[b]):
             out[b] = closes[b] * factor / closes[a] - 1.0
     return out
 
@@ -227,17 +232,17 @@ def trade_path(
     first session it happened on. `realized_vol` is the population standard deviation of the
     split-adjusted close-to-close returns over the window (at least two needed). None when
     the entry price or every close is missing."""
-    if entry_open <= 0 or not days:
+    if not _ok(entry_open) or not days:
         return None
     sign = -1.0 if direction == "short" else 1.0
     moves: list[tuple[date, float]] = []
     for d in days:
         c = closes.get(d)
-        if c is None or c <= 0:
+        if c is None or not _ok(c):
             continue
         factor = 1.0
         for ex, ratio in (splits or {}).items():
-            if days[0] < ex <= d and ratio > 0:
+            if days[0] < ex <= d and _ok(ratio):
                 factor *= ratio
         moves.append((d, sign * (c * factor / entry_open - 1.0)))
     if not moves:
@@ -322,7 +327,7 @@ def invested_return(
     for (a, ea, ga), (b, eb, gb) in pairwise(usable):
         ca, cb = spy_closes.get(a), spy_closes.get(b)
         cap = max(ga, gb)
-        if ca is None or cb is None or ca <= 0 or cap <= 0:
+        if ca is None or cb is None or not _ok(ca) or not _ok(cb) or cap <= 0:
             continue
         pnl += eb - ea
         spy += cap * (cb / ca - 1.0)
