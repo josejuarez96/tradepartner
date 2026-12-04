@@ -411,6 +411,12 @@ class EdgarConfig(BaseModel):
     # so the total stays at or under `requests_per_second`; the answer and the
     # cache are the one-at-a-time fetch's (1 is that path, no thread started).
     filename_fetch_workers: int = Field(default=4, ge=1, le=8)
+    # #3931: how many CIKs' stamp fetches (the submissions payload and the
+    # first SGML anchor header) are in flight at once. As above, every request
+    # goes through the one process-wide limiter and its rate-limit block, and
+    # the answer, the counts and the cache are the one-at-a-time path's (1 is
+    # that path: no thread started).
+    stamp_fetch_workers: int = Field(default=4, ge=1, le=8)
     # #2932: a CIK whose filing-name fetch still fails after the retries (a
     # 5xx, a timeout, a connection error) gets no filename answer this run and
     # nothing cached for the failed filing, and the run goes on; past this
