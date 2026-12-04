@@ -341,6 +341,8 @@ def test_execution_rows_that_could_not_be_recorded_fail_the_nightly_step(
     at = datetime(2026, 12, 9, 22, tzinfo=UTC)
     with pytest.raises(RuntimeError, match="execution rows not recorded \\(IOException"):
         journal_cmd.snapshot_step(settings, lambda: at, BOOK)
+    # the snapshot was written before the step failed: a rerun finds it
+    assert "already written" in journal_cmd.write_snapshot(settings, BOOK, at)[1]
 
 
 @pytest.mark.parametrize(

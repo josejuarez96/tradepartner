@@ -145,3 +145,36 @@ def test_health_check_exits_1_naming_the_operations_rules(tmp_path: Path) -> Non
     assert result.exit_code == 1
     assert "open_alerts, nightly_not_ok, pick_switch_engaged" in result.output, result.output
     assert "pick book slow: kill switch ENGAGED (manual)" in result.output
+
+
+def test_an_alert_known_only_after_t_is_not_open_at_t(tmp_path: Path) -> None:
+    from tradepartner.store import journal
+    from tradepartner.store.journal import AlertRow
+
+    s = _settings(tmp_path)
+    at = NOW - timedelta(hours=1)
+    with duckdb.connect(s.store.path) as conn:
+        journal.append(
+            conn,
+            AlertRow(
+                run_id=None,
+                session=SESSION,
+                kind="pick_guard",
+                message="late",
+                at=at,
+                book_id="picksfast",
+                known_at=NOW + timedelta(minutes=5),
+                ingested_at=NOW + timedelta(minutes=5),
+            ),
+        )
+    assert _check(s).failures == ()
+    assert _check(s, NOW + timedelta(minutes=10)).failures == (ops_health.OPEN_ALERTS,)
+
+
+def test_data_only_keeps_the_operations_rules_out_of_the_exit_code(tmp_path: Path) -> None:
+    s = _settings(tmp_path)
+    _alert(s, "pick_guard", NOW - timedelta(hours=1))
+    app = cli.make_app(settings=lambda: s, clock=lambda: NOW)
+    result = CliRunner().invoke(app, ["health", "--check", "--data-only"])
+    assert "open_alerts" not in result.output.split("health check failed:")[-1].splitlines()[0]
+    assert "open alerts: 1" in result.output

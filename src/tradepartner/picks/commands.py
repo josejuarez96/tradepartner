@@ -457,20 +457,12 @@ def _liquidate(
         reconcile.note_sent(directory, book, r, now)
         record.note_opened(directory, cfg.book_id, r.symbol, now)
 
-    guard.notify(
-        s,
-        book,
-        now,
-        f"pick book {book}: liquidating {len(requests)} order(s): "
-        + "; ".join(
-            f"{r.side.value} {r.symbol} {r.quantity} [{r.client_order_id}]" for r in requests
-        ),
-    )
     for r in requests:
         journal.note(
             directory, book, journal.LIQUIDATION, now,
             f"liq:{r.client_order_id}", symbol=r.symbol, side=r.side.value, quantity=r.quantity,
         )  # fmt: skip
+    outcome = "not sent (the run failed)"
     try:
         submit_supplied_orders(
             b,
@@ -481,8 +473,20 @@ def _liquidate(
             before_submit=remember,
             allow_short=True,  # only closes are sent: sell_to_close and buy_to_close
         )
+        outcome = "sent"
     except SuppliedOrderError as err:
+        outcome = f"refused ({err})"
         raise Refused(f"refused: {err}") from None
+    finally:  # after the orders, so an alert never delays them (#3940)
+        guard.notify(
+            s,
+            book,
+            now,
+            f"pick book {book}: liquidation {outcome}, {len(requests)} order(s): "
+            + "; ".join(
+                f"{r.side.value} {r.symbol} {r.quantity} [{r.client_order_id}]" for r in requests
+            ),
+        )
 
 
 ATTEMPT_CAP = 20

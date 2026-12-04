@@ -335,7 +335,9 @@ def test_reviewed_reason_is_one_bounded_line() -> None:
     assert "\n" not in row["reason"] and len(row["reason"]) <= 300
 
 
-def _run_failing(tmp_path: Path, alert_rc: int = 0) -> tuple[int, list[str]]:
+def _run_failing(
+    tmp_path: Path, alert_rc: int = 0, model: str | None = "m"
+) -> tuple[int, list[str]]:
     """Run the real script with fake `claude`, `git` and `uv`; `uv run tradepartner picks pack
     --help` fails, so the run stops early with exit 1. Returns (exit code, uv calls)."""
     fake = tmp_path / "bin"
@@ -355,7 +357,11 @@ def _run_failing(tmp_path: Path, alert_rc: int = 0) -> tuple[int, list[str]]:
         capture_output=True,
         text=True,
         cwd=tmp_path,
-        env={"PATH": f"{fake}:/usr/bin:/bin", "DESK_MODEL": "m", "HOME": str(tmp_path)},
+        env={
+            "PATH": f"{fake}:/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            **({"DESK_MODEL": model} if model else {}),
+        },
     )
     return out.returncode, log.read_text().splitlines() if log.exists() else []
 
@@ -379,3 +385,8 @@ def test_the_archive_trap_alerts_too() -> None:
     text = SCRIPT.read_text()
     body = text[text.index("seal_archive() {") : text.index("trap seal_archive EXIT")]
     assert 'alert_failed "$rc"\n  exit "$rc"' in body
+
+
+def test_a_scheduled_run_without_desk_model_alerts_too(tmp_path: Path) -> None:
+    code, calls = _run_failing(tmp_path, model=None)
+    assert code == 1 and any(c.startswith("run tradepartner discovery alert desk") for c in calls)

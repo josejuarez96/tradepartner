@@ -18,8 +18,9 @@ run plans only a full liquidation (`liquidation_orders`): sell every long, cover
 
 **Alerts (#3940).** `append(..., alert_to=settings)` raises a `pick_guard` alert after an
 `engage`, `stop`, `resume` or `liq_capped` row is written (`notify`), and `_liquidate` calls
-`notify` for the orders a real run is about to send. The row is always written first and the
-alert never raises: a store or channel failure is a log line, never a blocked guard action.
+`notify` for a real run's liquidation orders once they were sent or refused. The row is
+always written first and the alert never raises: a store or channel failure is a log line,
+never a blocked guard action.
 """
 
 from __future__ import annotations

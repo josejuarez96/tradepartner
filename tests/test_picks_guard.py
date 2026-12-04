@@ -1054,7 +1054,7 @@ def test_a_hard_loss_alerts_the_engage_and_the_liquidation_but_a_dry_run_only_th
     assert len(messages) == 1 and "ENGAGED (hard_loss)" in messages[0]  # the row is real
     assert d.run()[0] == 0
     messages = [m for _, _, m in _guard_alerts(settings)]
-    assert len(messages) == 2 and "liquidating 1 order(s): sell AAA 10.0" in messages[1]
+    assert len(messages) == 2 and "liquidation sent, 1 order(s): sell AAA 10.0" in messages[1]
 
 
 def test_an_alert_failure_never_blocks_a_stop_or_the_liquidation(
@@ -1091,3 +1091,21 @@ def test_a_missing_or_unmigrated_store_still_delivers_through_the_other_channels
     bare = Settings(_env_file=None, store={"path": str(tmp_path / "bare.duckdb")})
     line = guard.notify(bare, "slow", NOW, "m")
     assert line.startswith("delivered without the store (store write failed:"), line
+
+
+def test_the_liquidation_alert_comes_after_the_orders_are_sent(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="150000")
+    hold(d, "AAA", 10.0)
+    seen: list[tuple[str, int]] = []
+    real = guard.notify
+
+    def spy(s: Settings, book: str, at: datetime, message: str) -> str:
+        seen.append((message, len(d.broker.open_orders())))
+        return real(s, book, at, message)
+
+    monkeypatch.setattr(guard, "notify", spy)
+    assert d.run()[0] == 0
+    liq = [(m, n) for m, n in seen if "liquidation" in m]
+    assert len(liq) == 1 and liq[0][1] == 1 and "liquidation sent" in liq[0][0]

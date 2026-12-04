@@ -4181,7 +4181,18 @@ def make_app(
     @app.command()
     def health(
         check: Annotated[
-            bool, typer.Option(help="exit non-zero if any integrity rule fails")
+            bool, typer.Option(help="exit non-zero if any integrity or operations rule fails")
+        ] = False,
+        data_only: Annotated[
+            bool,
+            typer.Option(
+                "--data-only",
+                help=(
+                    "with --check, gate on the data rules only (a data sitting's gate); the "
+                    "operations rules (open_alerts, nightly_not_ok, pick_switch_engaged) "
+                    "are still printed"
+                ),
+            ),
         ] = False,
         jumps_before: Annotated[
             str | None,
@@ -4284,7 +4295,7 @@ def make_app(
             warnings += 1
             typer.echo(f"warning: {disk_warning}", err=True)
         if check:
-            failed = (*report.check_failures, *ops.failures)
+            failed = (*report.check_failures, *(() if data_only else ops.failures))
             failures = len(failed)
             if failures:
                 typer.echo(f"health check failed: {', '.join(failed)}", err=True)
