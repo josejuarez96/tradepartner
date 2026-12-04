@@ -13,8 +13,6 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
-import duckdb
-
 from tradepartner.adapters.broker import Broker, OrderRequest, PositionIntent, Side
 from tradepartner.calendar import last_completed_session, next_session, session_open
 from tradepartner.config import Settings
@@ -24,6 +22,7 @@ from tradepartner.picks.commands import (
     _known,
     guarded_run,
     picks_dir,
+    read_store,
     send_orders,
     stated_exits,
 )
@@ -85,7 +84,7 @@ def _manage(
         raise Refused(f"refused: no store at {s.store.path}")
     lists = [x for x in _known(record.stored_lists(directory), now) if x.list_date <= last_close]
     positions = {sym: p.quantity for sym, p in b.positions().items() if p.quantity != 0}
-    with duckdb.connect(s.store.path, read_only=True) as conn:
+    with read_store(s) as conn:
         window_open = open_window(conn, cfg.book_id) is not None
         due = stated_exits(conn, lists, last_close, now) if lists else {}
     problems = account_guard(

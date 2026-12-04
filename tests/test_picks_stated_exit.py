@@ -391,3 +391,25 @@ def test_manage_after_picks_run_in_one_session_sends_one_order_per_name(
     assert code == 0 and "already sent" in out, out
     sells = [o for o in f.broker.open_orders() if o.symbol == "AAA" and o.side is Side.SELL]
     assert len(sells) == 1
+
+
+def test_manage_reads_the_store_while_another_process_holds_the_write_lock(
+    settings: Settings, tmp_path: Path
+) -> None:
+    """#3943: the stated-exit reads go through `read_store`, so they wait for the holder and
+    refuse as a busy store (no traceback, no kill switch) rather than crash on the lock."""
+    from test_picks_store_busy import release, store_locked, waiting
+
+    s = waiting(settings, 1)
+    f = Fast(s, tmp_path)
+    f.hold("AAA", 10.0)
+    f.stored(plist(date(2026, 12, 3), ("AAA", 0.05, NTSK)))
+    _set_close(s, FRI, 32.5, datetime(2026, 12, 4, 21, 45, tzinfo=UTC))
+    with store_locked(s.store.path) as proc:
+        code, out = f.invoke("manage", "--book", "fast", "--no-dry-run")
+        assert code == 1 and "the store is busy" in out, out
+        assert "Traceback" not in out and "IO Error" not in out
+        assert f.orders() == {}
+        release(proc)
+    code, out = f.invoke("manage", "--book", "fast", "--no-dry-run")
+    assert code == 0 and "sent sell AAA" in out, out

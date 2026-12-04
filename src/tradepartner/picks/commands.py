@@ -628,7 +628,7 @@ def _run(
     prior = _known(
         [x for x in record.stored_lists(directory) if x.list_date < picks.list_date], now
     )
-    with duckdb.connect(s.store.path, read_only=True) as conn:
+    with read_store(s) as conn:
         due = stated_exits(conn, [*prior, picks], picks.list_date, now)
     # a name past its stated hold or at its sell condition is closed like an aged one (#3941)
     aged = aged_out(prior, picks, session, prof.max_hold_sessions) | set(due)
