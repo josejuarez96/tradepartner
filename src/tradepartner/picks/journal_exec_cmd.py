@@ -163,7 +163,9 @@ def _shortfall_body(
     if listing is None or listing.known_at is None:
         return None, "no list stored before the order", True
     if order.quantity is None and order.notional is None:
-        return None, "requested size not recorded at send", True
+        # not permanent: `reconcile` may still store the broker's order size (retried until the
+        # window ends, then recorded unmeasured)
+        return None, "requested size not recorded at send", False
     sym = order.symbol
     decided = load_series(conn, [sym], listing.list_date, listing.known_at)
     decision = _ok(decided.closes.get(sym, {}).get(listing.list_date))
