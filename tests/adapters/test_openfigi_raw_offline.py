@@ -7,6 +7,7 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
+from tradepartner.adapters import openfigi_raw
 from tradepartner.adapters.openfigi_raw import map_tickers
 from tradepartner.config import OpenfigiConfig
 
@@ -151,3 +152,23 @@ def test_the_key_comes_only_from_the_argument(monkeypatch: pytest.MonkeyPatch) -
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:
         map_tickers(["VZ"], OpenfigiConfig(enabled=True), client=client)
         map_tickers(["VZ"], OpenfigiConfig(enabled=True), api_key=SecretStr("  "), client=client)
+
+
+def test_owned_client_ignores_environment_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3999: a proxy in the process environment cannot reroute keyed requests."""
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:1")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    seen: list[dict[str, object]] = []
+    real = httpx.Client
+    stub = httpx.MockTransport(lambda _: httpx.Response(200, json=[{}]))
+
+    def build(**kwargs: object) -> httpx.Client:
+        seen.append(kwargs)
+        return real(**kwargs, transport=stub)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(openfigi_raw.httpx, "Client", build)
+    map_tickers(["VZ"], OpenfigiConfig(enabled=True), api_key=SecretStr("synthetic-key"))
+    assert len(seen) == 1
+    assert seen[0].get("trust_env") is False

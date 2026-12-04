@@ -304,6 +304,26 @@ def test_owned_client_uses_configured_timeout(monkeypatch: pytest.MonkeyPatch) -
     assert seen == [77.0]
 
 
+def test_owned_client_ignores_environment_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3999: a proxy in the process environment cannot reroute keyed requests."""
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:1")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    seen: list[dict[str, object]] = []
+    real = httpx.Client
+    stub = httpx.MockTransport(lambda _: _ok([]))
+
+    def build(**kwargs: object) -> httpx.Client:
+        seen.append(kwargs)
+        return real(**kwargs, transport=stub)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(fred_raw.httpx, "Client", build)
+    observations("DTB3", date(2020, 1, 1), date(2020, 1, 1), settings=_settings())
+    assert len(seen) == 1
+    assert seen[0].get("trust_env") is False
+
+
 def test_vintage_windows_are_consecutive_and_end_open() -> None:
     assert fred_raw._vintage_windows(date(2020, 1, 1), 10, date(2020, 1, 25)) == [
         (date(2020, 1, 1), date(2020, 1, 10)),
