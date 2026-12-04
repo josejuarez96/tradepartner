@@ -4606,3 +4606,65 @@ def test_stored_per_cik_reads_take_a_fixed_number_of_queries(tmp_path: Path, cik
     source.filing_index()
     assert issuers > ciks // 2
     assert counting.queries <= 10, counting.queries  # was 337 (50 CIKs), 3,280 (500)
+
+
+def _first_known_calls(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+    real = stored_index.first_known
+
+    def spy(conn: Any, t: datetime, **kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return real(conn, t, **kwargs)
+
+    monkeypatch.setattr(stored_index, "first_known", spy)
+    return calls
+
+
+def test_preload_first_known_reads_every_asked_cik_in_one_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fetch pass preloads the master's CIKs: the stamps of non-issuer and
+    unknown CIKs equal the per-CIK reads, with no single-CIK scan, and a row
+    known after `now` is never seen."""
+    settings = edgar_settings(tmp_path)
+    conn, names = _stored_index_fixture(60)
+    late = f"{9999:010d}"
+    stored_index.insert_listings(
+        conn,
+        [
+            stored_index.Listing(
+                late,
+                f"{late}-26-000001",
+                "10-K",
+                "Late",
+                date(2026, 9, 5),
+                CLOCK + timedelta(days=1),  # accepted, so known, after the clock
+                date(2026, 9, 5),
+                True,
+                0,
+            )
+        ],
+        CLOCK + timedelta(days=1),  # known after the clock
+    )
+    asked = [*names, late, f"{1234:010d}"]  # a CIK with no rows, one known too late
+    alone = EdgarFilingSource(settings, clock=lambda: CLOCK)
+    alone.use_index(conn, touched_ciks=frozenset())  # every CIK read by itself
+    expected = [alone._index_for_cik(cik, first=True) for cik in asked]
+
+    calls = _first_known_calls(monkeypatch)
+    source = EdgarFilingSource(settings, clock=lambda: CLOCK)
+    source.use_index(conn)
+    source.preload_first_known(asked)
+    assert [source._index_for_cik(cik, first=True) for cik in asked] == expected
+    assert any(not source._is_issuer_cik(cik) for cik in names)  # non-issuers are in it
+    assert [c for c in calls if "cik" in c] == []
+    assert source._stored.loaded >= set(asked)
+    assert source._index_for_cik(late, first=True) == []  # no look-ahead
+    assert source._index_for_cik(f"{1234:010d}", first=True) == []
+
+
+def test_preload_first_known_without_an_index_is_a_noop(tmp_path: Path) -> None:
+    source = EdgarFilingSource(edgar_settings(tmp_path), clock=lambda: CLOCK)
+    source._index_checked = True
+    source.preload_first_known(["0000000001"])
+    assert source._stored.loaded == set()
