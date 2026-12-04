@@ -1114,6 +1114,19 @@ def test_real_git_c_quoted_touched_path_makes_the_review_stale(
     assert quoted == '"scripts/a\\"b.py"'  # git C-quotes a `"` even with quotePath=false
     runner = ready_pr.ShellRunner(tmp_path)
     assert ready_pr.own_changes_since(runner, "main", reviewed_sha, [quoted]) == [quoted]
+    unresolved = '"scripts/a\\"gone.py"'
+    assert ready_pr.own_changes_since(runner, "main", reviewed_sha, [unresolved]) == [unresolved]
+
+
+def test_c_unquote_reads_git_c_quoted_names() -> None:
+    """#3885: git's C-quoting, decoded by escapes only, so UTF-8 bytes survive."""
+    assert ready_pr._c_unquote("plain/a.py") == "plain/a.py"
+    assert ready_pr._c_unquote('"scripts/a\\"b.py"') == 'scripts/a"b.py'
+    assert ready_pr._c_unquote('"docs/café\\"x.md"') == 'docs/café"x.md'
+    assert ready_pr._c_unquote('"a\\tb\\n"') == "a\tb\n"
+    assert ready_pr._c_unquote('"a\\t\\001\\101"') == "a\t\x01A"
+    assert ready_pr._c_unquote('"a\\ooo\\101"') == '"a\\ooo\\101"'  # no `\o`: not git's
+    assert ready_pr._c_unquote('"half"') == "half"  # git only quotes a name needing it
 
 
 def test_main_merged_after_review_does_not_make_the_review_stale() -> None:

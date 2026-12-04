@@ -1289,14 +1289,15 @@ def own_changes_since(
     Paths no reviewer gates (docs/plans, changelog.d) are dropped by ``required_reviews``.
     A ``touched`` path git C-quotes in ``--name-only`` output (a ``"``, ``\\``, tab or newline
     in the name) is unquoted here first; the raw ``-z`` name could not match it otherwise,
-    and the unquoted path counts as changed, to fail closed (#3885).
+    and the path counts as changed even when it no longer matches, to fail closed (#3885).
     """
     out: list[str] = []
-    paths = r.git("diff", "--no-renames", "--name-only", "-z", f"{sha}..{head}").split("\0")
-    changed = set(paths)
+    changed = set(r.git("diff", "--no-renames", "--name-only", "-z", f"{sha}..{head}").split("\0"))
     for path in touched:
-        raw = path[1:-1].encode().decode("unicode_escape") if path.startswith('"') else path
+        raw = _c_unquote(path)
         if raw not in changed:
+            if path.startswith('"'):
+                out.append(path)
             continue
         if r.git("ls-tree", sha, "--", raw) == r.git("ls-tree", head, "--", raw):
             continue
@@ -1305,6 +1306,36 @@ def own_changes_since(
         elif _own_patch(r, main_ref, sha, raw) != _own_patch(r, main_ref, head, raw):
             out.append(path)
     return out
+
+
+_C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+def _c_unquote(path: str) -> str:
+    """The raw name of a path git C-quotes in ``--name-only`` output, else ``path`` (#3885).
+
+    git wraps a name holding a ``"``, ``\\``, tab, newline or a byte >= 0x80 in ``"`` and
+    escapes ``"``, ``\\``, ``\\a\\b\\t\\n\\v\\f\\r`` and every other non-printable byte as
+    ``\\ooo`` octal, leaving valid UTF-8 bytes as they are; so only escapes are decoded,
+    never the bytes themselves.
+    """
+    if not path.startswith('"') or not path.endswith('"'):
+        return path
+    src, out, i = path[1:-1], bytearray(), 0
+    while i < len(src):
+        ch = src[i]
+        if ch != "\\" or i + 1 == len(src):
+            out += ch.encode()
+            i += 1
+        elif src[i + 1] in _C_ESCAPES:
+            out.append(_C_ESCAPES[src[i + 1]])
+            i += 2
+        elif src[i + 1] in "01234567" and len(src) >= i + 4:
+            out.append(int(src[i + 1 : i + 4], 8))
+            i += 4
+        else:
+            return path
+    return out.decode("utf-8", "surrogateescape")
 
 
 def review_covers_head(
