@@ -503,6 +503,9 @@ def test_non_finite_closes_and_ratios_never_reach_the_rows() -> None:
     }
 
 
+BROKERS: list[FakeBroker] = []
+
+
 def _real_run(settings: Settings, tmp_path: Path) -> tuple[int, str, list[str]]:
     f = tmp_path / "list.txt"
     f.write_text(listing("AAA,0.05,x"))
@@ -510,6 +513,7 @@ def _real_run(settings: Settings, tmp_path: Path) -> tuple[int, str, list[str]]:
         clock=lambda: NOW, price_of=lambda s: 50.0, auto_fill=False,
         assets=FakeBroker.active_assets("AAA"), paper=True,
     )  # fmt: skip
+    BROKERS[:] = [broker]
     app = cli.make_app(settings=lambda: settings, clock=lambda: NOW, broker=lambda s, c, b: broker)
     r = CliRunner().invoke(app, ["picks", "run", "--file", str(f), "--no-dry-run"])
     return r.exit_code, r.output, sorted(o.client_order_id for o in broker.open_orders())
@@ -523,12 +527,13 @@ def test_the_risk_row_is_written_after_the_orders_and_a_failure_never_stops_them
     real = journal_cmd.note_list_risk
 
     def spy(*a: object, **k: object) -> bool:
-        calls.append(len(FakeBroker.__dict__))  # reached
+        calls.append(len(BROKERS[0].open_orders()))  # orders already at the broker
         return real(*a, **k)  # type: ignore[arg-type]
 
     monkeypatch.setattr(journal_cmd, "note_list_risk", spy)
     code, _, orders = _real_run(settings, tmp_path)
-    assert code == 0 and orders and calls and _risk_row(settings)
+    assert code == 0 and orders and _risk_row(settings)
+    assert calls == [len(orders)]  # the risk step ran after the orders were sent
 
 
 def test_a_failing_risk_step_or_a_failed_import_still_sends_the_orders(
@@ -566,3 +571,26 @@ def test_a_bad_journal_config_prints_one_warning_and_the_run_goes_on(
     code, out, orders = _real_run(settings, tmp_path)
     assert code == 0 and orders
     assert out.count("journal risk row was not recorded") == 1 and "JOURNAL_MIN_OBS" in out
+
+
+def test_a_failing_send_raises_its_own_error_and_still_records_the_risk(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tradepartner.picks import commands
+
+    _wavy_store(settings, ["AAA"])
+
+    def refuse(*a: object, **k: object) -> list[str]:
+        raise commands.Refused("refused: send exploded")
+
+    monkeypatch.setattr(commands, "send_orders", refuse)
+    code, out, orders = _real_run(settings, tmp_path)
+    assert code != 0 and "send exploded" in out and orders == []
+    assert _risk_row(settings)["list_date"] == "2026-12-04"  # the stored list keeps its risk
+
+
+def test_nan_equity_or_marks_make_a_snapshot_unusable() -> None:
+    d = [date(2026, 12, 1) + timedelta(days=i) for i in range(3)]
+    nan = float("nan")
+    snaps = [_snap(d[0], 10_000.0, 10, 50.0), _snap(d[1], nan, 10, 50.0), _snap(d[2], 1.0, 10, nan)]
+    assert journal_risk.invested_return(snaps, {x: 1.0 for x in d}) is None

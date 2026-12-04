@@ -310,12 +310,16 @@ def invested_return(
     for s in sorted(snapshots, key=lambda r: str(r["session"])):
         eq = s.get("equity")
         positions = s.get("positions")
-        if not isinstance(eq, int | float) or not isinstance(positions, list):
+        if not isinstance(eq, int | float) or not math.isfinite(eq):
+            continue
+        if not isinstance(positions, list):
             continue
         gross, ok = 0.0, True
         for p in positions:
             sh, mk = p.get("shares"), p.get("mark")
-            if not isinstance(sh, int | float) or not isinstance(mk, int | float):
+            if not (isinstance(sh, int | float) and isinstance(mk, int | float)) or not (
+                math.isfinite(sh) and math.isfinite(mk)
+            ):
                 ok = False
                 break
             gross += abs(sh * mk)
