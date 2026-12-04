@@ -365,6 +365,16 @@ def delistings_as_of(
     return _latest_as_of(conn, "delistings", _DELISTING_KEY, _validate_t(t), security_ids)
 
 
+def form25_episode_rows_known_at(conn: duckdb.DuckDBPyConnection, t: datetime) -> int:
+    """Count of raw Form 25 `delistings` rows with `known_at <= t`."""
+    return int(
+        conn.execute(
+            "SELECT count(*) FROM delistings WHERE form IN ('25', '25-NSE') AND known_at <= ?",
+            [_validate_t(t)],
+        ).fetchall()[0][0]
+    )
+
+
 def delistings_with_reasons_as_of(
     conn: duckdb.DuckDBPyConnection,
     t: datetime,

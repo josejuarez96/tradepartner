@@ -5419,7 +5419,33 @@ def test_the_delisting_reason_rule_is_an_integrity_rule_and_the_fixture_block_is
     assert block.unknown.height == 8  # every fixture episode has no reason row
     assert block.conflicted.is_empty() and block.missing_consideration.is_empty()
     assert block.unmatched_items == {"1.03": 0, "2.01": 0, "3.01": 0}
+    assert block.lines()[0] == (
+        "delisting reasons: EMPTY (8 episodes, 0 reason rows): failure-return policies will refuse"
+    )
+
+
+def test_empty_reasons_line_is_absent_without_delistings(
+    fixture_store: duckdb.DuckDBPyConnection, settings: Settings
+) -> None:
+    fixture_store.execute("DELETE FROM delistings")
+    block = health_report(fixture_store, T_END, settings).delisting_reasons
+    assert block is not None
     assert block.lines()[0] == "delisting reasons: none"
+
+
+def test_future_reason_row_does_not_hide_empty_reasons_line(
+    fixture_store: duckdb.DuckDBPyConnection, settings: Settings
+) -> None:
+    insert_row(
+        fixture_store,
+        "delisting_reasons",
+        _reason_row("SEC_TRANSFER", _TRANSFER_FILED, "bankruptcy", T_END + timedelta(days=1)),
+    )
+    block = health_report(fixture_store, T_END, settings).delisting_reasons
+    assert block is not None
+    assert block.lines()[0] == (
+        "delisting reasons: EMPTY (8 episodes, 0 reason rows): failure-return policies will refuse"
+    )
 
 
 def test_reasons_are_counted_by_reason_and_source_with_unknown_and_conflicted_episodes(
