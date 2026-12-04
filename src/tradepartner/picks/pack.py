@@ -130,12 +130,14 @@ class Holding:
     last_price: float | None
     reason: str
     short: bool = False
+    #: the entry price is the raw recorded fill, not the adjusted open: no return is computed
+    entry_from_fill: bool = False
 
     @property
     def ret(self) -> float | None:
         """Return since entry on the basis the caller passes (adjusted, dividends in); a
         short earns the negative of the price move. None while either price is missing."""
-        if not self.entry_price or self.last_price is None:
+        if self.entry_from_fill or not self.entry_price or self.last_price is None:
             return None
         move = self.last_price / self.entry_price - 1
         return -move if self.short else move
@@ -174,12 +176,14 @@ def holdings(
         entry = entry_session[since]
         price = opens.get(pick.ticker, {}).get(entry)
         last = _on_or_before(closes.get(pick.ticker, {}), as_of)
+        from_fill = False
         if not price:
             price = (fill_cost or {}).get(pick.ticker)
+            from_fill = price is not None
         out.append(
             Holding(
                 pick.ticker, entry, price or None, last[1] if last else None,
-                pick.reason, pick.weight < 0,
+                pick.reason, pick.weight < 0, from_fill,
             )
         )  # fmt: skip
     return out

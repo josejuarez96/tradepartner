@@ -335,7 +335,7 @@ def _fill_costs(directory: Path, book: str, t: datetime) -> dict[str, float]:
     try:
         sent = {x.client_order_id: x.symbol for x in reconcile.sent_orders(directory, book)}
         fills = journal.fill_rows(reconcile.recorded_fills(directory, book, t), sent)
-    except (OSError, ValueError, KeyError, record.RecordError):
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, record.RecordError):
         return {}
     return {sym: h.avg_cost for sym, h in journal.holdings(fills, None, t.date()).items()}
 

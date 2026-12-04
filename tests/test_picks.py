@@ -1990,7 +1990,8 @@ def test_a_missing_entry_bar_falls_back_to_the_recorded_fill() -> None:
         date(2026, 12, 8),
         fill_cost={"NTSK": 10.0},
     )
-    assert h[0].entry_price == 10.0 and h[0].ret == pytest.approx(0.2)
+    # the fill is a raw price and the close adjusted: show the fill, compute no return
+    assert h[0].entry_price == 10.0 and h[0].ret is None
 
 
 def test_pack_holdings_keep_a_name_with_no_bars_in_the_store(
