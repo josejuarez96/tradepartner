@@ -497,6 +497,49 @@ def test_a_resumed_run_catches_a_held_split_stored_after_its_ex_date(
     assert checked >= 2
 
 
+def test_late_action_keeps_stored_history_even_when_full_recompute_differs(
+    settings: Settings,
+) -> None:
+    """The join after a late split is recomputed, but old recorded rows stay frozen."""
+    assert shadow_cmd._run.__doc__ is not None
+    assert "earlier stored rows remain frozen" in shadow_cmd._run.__doc__
+    _store(settings)
+    d = _lists(settings)
+    shadow_cmd.run_book(settings, BOOK, EARLY)
+    frozen = {v: _rows(d, v) for v in shadow.VARIANTS}
+    known = datetime(2026, 11, 20, 21, tzinfo=UTC)
+    _execute(
+        settings,
+        "INSERT INTO corporate_actions (security_id, action_type, ex_date, ratio_or_amount, "
+        "known_at, ingested_at, source, provenance) "
+        "VALUES ('AAA', 'split', '2026-11-17', 2, ?, ?, 'x', 'action')",
+        known,
+        known,
+    )
+    shadow_cmd.run_book(settings, BOOK, AT)
+    assert all(_rows(d, v)[: len(frozen[v])] == frozen[v] for v in shadow.VARIANTS)
+    other = Settings(
+        _env_file=None,
+        store={"path": str(Path(settings.store.path).parent / "full-late" / "full.duckdb")},
+    )
+    Path(other.store.path).parent.mkdir()
+    _store(other)
+    d2 = _lists(other)
+    _execute(
+        other,
+        "INSERT INTO corporate_actions (security_id, action_type, ex_date, ratio_or_amount, "
+        "known_at, ingested_at, source, provenance) "
+        "VALUES ('AAA', 'split', '2026-11-17', 2, ?, ?, 'x', 'action')",
+        known,
+        known,
+    )
+    shadow_cmd.run_book(other, BOOK, AT)
+    assert any(
+        _substantive(_rows(d, v)[: len(frozen[v])]) != _substantive(_rows(d2, v)[: len(frozen[v])])
+        for v in shadow.VARIANTS
+    )
+
+
 def test_a_split_stored_late_is_still_applied_to_the_shares(settings: Settings) -> None:
     _store(settings)
     d = _lists(settings)
@@ -734,6 +777,72 @@ def test_the_alert_threshold_comes_from_config(
             for d in nights
         )
     assert sent == 1  # N = 2 from the environment, not the default 3
+
+
+def test_shadow_uses_passed_config_and_structured_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = _fail_store(tmp_path)
+    cfg = nt.DiscoveryConfig(shadow_max_consecutive_failures=1)
+    sent: list[str] = []
+    monkeypatch.setattr(nt, "alert_failure", lambda s, clock, step, text: sent.append(step) or True)
+    monkeypatch.setattr(
+        shadow_cmd, "run_book", lambda *a, **k: f"{BOOK}: valid output: shadow skipped"
+    )
+    assert "shadow skipped" in nt._shadow_step(s, lambda: AT, BOOK, cfg)
+    assert not sent
+    monkeypatch.setattr(shadow_cmd, "run_book", lambda *a, **k: (_ for _ in ()).throw(ValueError()))
+    nt._shadow_step(s, lambda: AT, BOOK, cfg)
+    assert sent == [f"shadow {BOOK}"]
+
+
+def test_streak_write_failure_after_alert_does_not_repeat_next_night(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = _fail_store(tmp_path)
+    cfg = nt.DiscoveryConfig(shadow_max_consecutive_failures=1)
+    sent: list[str] = []
+    write = nt._write_streak
+
+    def flaky_write(s: Settings, counts: dict[str, dict[str, object]]) -> None:
+        if sent:
+            raise OSError("disk full")
+        write(s, counts)
+
+    monkeypatch.setattr(nt, "_write_streak", flaky_write)
+    monkeypatch.setattr(nt, "alert_failure", lambda s, clock, step, text: sent.append(step) or True)
+    for night in (AT, AT + timedelta(days=1)):
+        nt._note_shadow(s, lambda night=night: night, BOOK, False, "broken", cfg)
+    assert sent == [f"shadow {BOOK}"]
+
+
+def test_shadow_alert_write_retries_on_next_night_after_no_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = _fail_store(tmp_path)
+    cfg = nt.DiscoveryConfig(shadow_max_consecutive_failures=1)
+    outcomes = iter([False, True])
+    delivered: list[bool] = []
+
+    def alert(s: Settings, clock: object, step: str, text: str) -> bool:
+        result = next(outcomes)
+        delivered.append(result)
+        return result
+
+    monkeypatch.setattr(nt, "alert_failure", alert)
+    nt._note_shadow(s, lambda: AT, BOOK, False, "broken", cfg)
+    nt._note_shadow(s, lambda: AT + timedelta(days=1), BOOK, False, "broken", cfg)
+    assert delivered == [False, True]
+    assert json.loads(nt._shadow_streak_path(s).read_text())[BOOK]["alerted"] is True
+
+
+def test_hand_edited_negative_streak_is_clamped(tmp_path: Path) -> None:
+    s = _fail_store(tmp_path)
+    path = nt._shadow_streak_path(s)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({BOOK: {"count": -20, "session": "2026-12-03"}}))
+    nt._note_shadow(s, lambda: AT, BOOK, False, "broken")
+    assert json.loads(path.read_text())[BOOK]["count"] == 2
 
 
 def test_resume_marks_a_reentered_name_at_its_entry_open_not_an_old_close(tmp_path: Path) -> None:

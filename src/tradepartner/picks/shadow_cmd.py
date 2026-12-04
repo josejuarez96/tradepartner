@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from functools import partial
 from pathlib import Path
@@ -360,6 +361,10 @@ def run_book(s: Settings, book: str, at: datetime, *, report: bool = False) -> s
 def _run(
     s: Settings, cfg: PicksConfig, book: str, directory: Path, at: datetime, report: bool
 ) -> str:
+    """Score each variant through `at`. A late split or dividend triggers recomputation
+    from the first session, but earlier stored rows remain frozen. Rows after the join
+    match a full recompute; the complete recorded history can differ from one.
+    """
     lists, late = _known_lists(directory, at)
     note = f" ({late} list(s) stored after their entry open left out)" if late else ""
     if not lists:
@@ -419,9 +424,24 @@ def _run(
     return "\n".join(lines)
 
 
+@dataclass(frozen=True)
+class ShadowNightlyResult:
+    detail: str
+    ok: bool
+
+
+def nightly_step_result(
+    s: Settings, clock: Callable[[], datetime], book: str
+) -> ShadowNightlyResult:
+    """Best-effort record step with a structured outcome for the nightly streak."""
+    try:
+        return ShadowNightlyResult(run_book(s, book, clock()), True)
+    except Exception as exc:
+        return ShadowNightlyResult(
+            f"{book}: shadow skipped ({type(exc).__name__}: {str(exc)[:120]})", False
+        )
+
+
 def nightly_step(s: Settings, clock: Callable[[], datetime], book: str) -> str:
     """Best-effort record step: shadow trouble is one line, never a failed nightly."""
-    try:
-        return run_book(s, book, clock())
-    except Exception as exc:
-        return f"{book}: shadow skipped ({type(exc).__name__}: {str(exc)[:120]})"
+    return nightly_step_result(s, clock, book).detail

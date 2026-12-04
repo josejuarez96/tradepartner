@@ -114,14 +114,43 @@ def test_all_steps_ok_pings_the_plain_url(tmp_path: Path, pings: list[str]) -> N
     assert pings == [URL]
 
 
-def test_an_unwritable_alert_does_not_stop_the_run(tmp_path: Path, pings: list[str]) -> None:
+def test_an_unwritable_alert_uses_fallback_and_does_not_stop_the_run(
+    tmp_path: Path, pings: list[str]
+) -> None:
     s = _hb(tmp_path)  # no store file with a journal: the alert cannot be journaled
     ran: list[str] = []
     steps = [("x", _boom), ("y", lambda: ran.append("y") or "ok")]
     out: list[str] = []
     res = nt.nightly(s, lambda: NOW, out.append, steps=steps)
     assert ran == ["y"] and not res[0].ok
-    assert any("could not be written" in line for line in out)
+    assert not any("could not be written" in line for line in out)
+
+
+def test_alert_write_retries_after_delivery_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = _hb(tmp_path)
+    outcomes = iter(["not delivered (busy)", "stored"])
+    calls: list[tuple[str, int]] = []
+
+    def fake_raise(*args: object, **kwargs: Any) -> str:
+        calls.append((str(kwargs["book_id"]), int(kwargs["store_wait_seconds"])))
+        return next(outcomes)
+
+    monkeypatch.setattr(nt, "raise_alert", fake_raise)
+    assert not nt.alert_failure(s, lambda: NOW, "resolve slow", "broken")
+    assert nt.alert_failure(s, lambda: NOW, "resolve slow", "broken")
+    assert calls == [(nt._alert_token("resolve slow"), 30)] * 2
+
+
+def test_busy_store_uses_other_alert_channel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = _hb(tmp_path)
+    monkeypatch.setattr(
+        nt, "raise_alert", lambda *a, **k: "delivered without the store (busy) via macos"
+    )
+    assert nt.alert_failure(s, lambda: NOW, "resolve slow", "broken")
 
 
 def test_the_default_steps_run_on_an_empty_store_and_back_up(tmp_path: Path) -> None:
