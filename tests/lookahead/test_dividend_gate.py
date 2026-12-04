@@ -10,19 +10,26 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from datetime import UTC, date, datetime
+from typing import Any
 
 import duckdb
+import numpy as np
 import polars as pl
 import pytest
 
 from lookahead.harness import TruncatedStore, probe_timestamps
+from tradepartner.calendar import session_close
+from tradepartner.config import Settings
+from tradepartner.explore.engine import _price_windows
 from tradepartner.store import schema
 from tradepartner.store.asof import (
     UNEXPLAINED_DUPLICATE,
+    _adjustment_events_as_of,
     adjusted_prices_as_of,
     dropped_dividends_as_of,
 )
 from tradepartner.store.db import configure_connection, insert_row
+from tradepartner.store.dividend_reviews import DUPLICATE, ReviewedGroup
 
 SID = "SEC_DUP_LATE"
 SESSIONS = [date(2021, 1, d) for d in (4, 5, 6, 7, 8, 11, 12, 13, 14, 15)]
@@ -108,3 +115,85 @@ def test_a_second_record_known_later_gates_only_from_its_known_at(
     assert close_before_ex(after) == pytest.approx(100.0)
     reasons = dropped_dividends_as_of(store, after, dividend_reviews=())["reason"].to_list()
     assert reasons == [UNEXPLAINED_DUPLICATE, UNEXPLAINED_DUPLICATE]
+
+
+def _event_windows(
+    store: duckdb.DuckDBPyConnection,
+    t: datetime,
+    reviews: tuple[ReviewedGroup, ...] = (),
+) -> np.ndarray[Any, Any]:
+    """The explore engine's event-vintage close windows (lags 0..5) read at `t`."""
+    panel = pl.DataFrame(
+        {
+            "security_id": [SID] * len(SESSIONS),
+            "session": SESSIONS,
+            "cl": [session_close(day) for day in SESSIONS],
+        }
+    ).with_row_index("rid")
+    raw = panel.select("security_id", "session").with_columns(pl.lit(100.0).alias("close"))
+    actions = _adjustment_events_as_of(store, t, Settings(_env_file=None), dividend_reviews=reviews)
+    return _price_windows(panel, raw, actions).for_security(SID, 5)
+
+
+def test_a_later_duplicate_does_not_change_an_earlier_event_flag(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    """#3871: the explore gate is the one known at each event's close, not at the read
+    limit. The events closed before the second record was known read the same windows
+    at a later read limit as at a read limit before it arrived; later events are gated."""
+    before = datetime(2021, 1, 12, 22, tzinfo=UTC)
+    after = datetime(2021, 1, 15, 22, tzinfo=UTC)
+    early, late = _event_windows(store, before), _event_windows(store, after)
+    known_by = [i for i, day in enumerate(SESSIONS) if session_close(day) < SECOND_KNOWN]
+    np.testing.assert_array_equal(late[:, known_by], early[:, known_by])
+    # Jan 12's lag-2 close (Jan 8, before the ex-date) carries the single dividend.
+    assert late[2, SESSIONS.index(date(2021, 1, 12))] == pytest.approx(99.0)
+    # From Jan 13's close both records are known: the unexplained pair applies neither.
+    assert late[2, SESSIONS.index(date(2021, 1, 13))] == pytest.approx(100.0)
+
+
+def _jan8_seen_from(windows: np.ndarray[Any, Any]) -> dict[date, float]:
+    """The Jan 8 close (the last before the ex-date) as each event from Jan 12 reads it."""
+    base = SESSIONS.index(date(2021, 1, 8))
+    return {day: float(windows[i - base, i]) for i, day in enumerate(SESSIONS) if i > base + 1}
+
+
+def test_the_gate_lifts_when_the_duplicate_is_cancelled(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    """A cancel of the second record re-applies the first from the cancel's known
+    time on, and leaves the gated events in between gated."""
+    cancel_known = datetime(2021, 1, 14, 22, tzinfo=UTC)
+    insert_row(
+        store,
+        "corporate_actions",
+        {
+            "security_id": SID,
+            "action_type": "dividend",
+            "ex_date": EX,
+            "ratio_or_amount": 1.0,
+            "source_action_id": "b",
+            "cancelled": True,
+            "known_at": cancel_known,
+            "ingested_at": cancel_known,
+            "source": "test",
+            "provenance": "action",
+        },
+    )
+    late = _event_windows(store, datetime(2021, 1, 15, 22, tzinfo=UTC))
+    assert _jan8_seen_from(late) == {
+        date(2021, 1, 12): pytest.approx(99.0),
+        date(2021, 1, 13): pytest.approx(100.0),
+        date(2021, 1, 14): pytest.approx(100.0),
+        date(2021, 1, 15): pytest.approx(99.0),
+    }
+
+
+def test_a_reviewed_duplicate_applies_once_at_every_event(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    """A listed duplicate whose retract id arrives later is `repaired` before it and
+    `pending` after: the payment applies once at every event either side."""
+    reviews = (ReviewedGroup(SID, EX, 1.0, DUPLICATE, "b", "DUP", "test"),)
+    late = _event_windows(store, datetime(2021, 1, 15, 22, tzinfo=UTC), reviews)
+    assert list(_jan8_seen_from(late).values()) == pytest.approx([99.0] * 4)

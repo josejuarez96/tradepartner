@@ -284,6 +284,7 @@ import polars as pl
 from tradepartner.calendar import all_sessions
 from tradepartner.config import Settings, get_settings, parse_accepted_jump
 from tradepartner.store.dividend_reviews import (
+    EqualAmountGroup,
     ReviewedGroup,
     equal_amount_groups,
     reviewed_groups,
@@ -2298,6 +2299,14 @@ def _dividend_gate(
     later cannot gate the first before then. `t` must already be validated;
     call it before `_chains_registered` (it registers the chains itself)."""
     groups = equal_amount_groups(live_actions_as_of(conn, t, security_ids), reviewed)
+    return pl.DataFrame(_gate_rows(groups), schema=_DIVIDEND_GATE_SCHEMA, orient="row")
+
+
+def _gate_rows(
+    groups: Iterable[EqualAmountGroup],
+) -> list[tuple[str, str, date, float, str]]:
+    """`_dividend_gate`'s rows for classed `groups`: a `pending` group's retract id
+    is `skip`, every identity of a `violation` group `unexplained_duplicate`."""
     rows: list[tuple[str, str, date, float, str]] = []
     for group in groups:
         if group.group_class == "pending" and group.reviewed is not None:
@@ -2314,7 +2323,7 @@ def _dividend_gate(
                 )
                 for identity in group.identities
             )
-    return pl.DataFrame(rows, schema=_DIVIDEND_GATE_SCHEMA, orient="row")
+    return rows
 
 
 @contextmanager
@@ -2345,30 +2354,130 @@ def _adjustment_events_as_of(
 
     This shares the adjusted reader's dividend exclusions and chain mapping. A
     caller can apply a factor only after both its ex-date and known time.
+
+    With `dividend_reviews` the reviewed-list gate (#3015) is the one known at
+    each moment, not at `t` (#3871): `_gate_history` adds a revision with a null
+    factor from the instant a dividend is gated and one with its factor back if
+    the gate lifts, so an equal-amount duplicate known later never unapplies an
+    earlier event's dividend.
     """
     t = _validate_t(t)
-    gate = _dividend_gate(conn, t, None, dividend_reviews) if dividend_reviews is not None else None
-    with (
-        _chains_registered(conn, t) as chains,
-        _dividend_gate_registered(conn, gate) as gated,
-    ):
+    with _chains_registered(conn, t) as chains:
         ctes, params = _adjusted_params(
             t,
             None,
             settings,
             include_dividends=True,
             chains=chains,
-            gated=gated,
             all_revisions=True,
         )
         with _sessions_registered(conn, include_dividends=True):
-            return conn.execute(
+            frame = conn.execute(
                 f"WITH {ctes} SELECT security_id, action_type, source_action_id, "
-                "ex_date, known_at, cancelled, _own, factor "
+                "ex_date, known_at, cancelled, _own, factor, ratio_or_amount "
                 "FROM event_factor "
                 "ORDER BY security_id, ex_date, known_at",
                 params,
             ).pl()
+    if dividend_reviews is not None:
+        frame = _gate_history(frame, dividend_reviews)
+    return frame.drop("ratio_or_amount")
+
+
+def _gate_history(frame: pl.DataFrame, reviewed: Sequence[ReviewedGroup]) -> pl.DataFrame:
+    """`frame` (every action revision, `_adjustment_events_as_of`'s read) with the
+    reviewed-list gate applied as known at each instant (#3871).
+
+    The gate's inputs change only when a dividend revision of the security becomes
+    known, so at each such `known_at` it re-classes the dividends live then (per
+    identity the latest revision, the security's own before an inherited one, not
+    cancelled) with `equal_amount_groups`, exactly as `_dividend_gate` does at one
+    `t`. Only a security with two identities on one `(ex_date, amount)` in any
+    revision, or one on the reviewed list, can be gated; the others pass unchanged.
+    Each own/inherited revision run of a gated security's dividend is rewritten as
+    a revision per instant its gate state changes, with a null factor while gated,
+    so a reader that applies the latest revision known at an event applies the
+    gate known then. Chains stay mapped as of the read limit, as in the read."""
+    dividends = frame.filter(pl.col("action_type") == "dividend")
+    if dividends.is_empty():
+        return frame
+    paired = (
+        dividends.group_by("security_id", "ex_date", "ratio_or_amount")
+        .agg(pl.col("source_action_id").n_unique().alias("n"))
+        .filter(pl.col("n") > 1)["security_id"]
+    )
+    listed = {group.security_id for group in reviewed}
+    candidates = set(paired.to_list()) | (listed & set(dividends["security_id"].to_list()))
+    if not candidates:
+        return frame
+    affected = dividends.filter(pl.col("security_id").is_in(sorted(candidates)))
+    rewritten = [
+        _security_gate_history(part, [g for g in reviewed if g.security_id == sid])
+        for (sid,), part in affected.partition_by("security_id", as_dict=True).items()
+    ]
+    kept = frame.filter(
+        ~((pl.col("action_type") == "dividend") & pl.col("security_id").is_in(sorted(candidates)))
+    )
+    return pl.concat([kept, *rewritten]).sort("security_id", "ex_date", "known_at")
+
+
+def _identity(row: Mapping[str, Any]) -> tuple[str, str, date | None]:
+    """An action revision's identity (#108); the ex-date stands in for an empty id."""
+    said = str(row["source_action_id"] or "")
+    return (str(row["security_id"]), said, None if said else row["ex_date"])
+
+
+def _security_gate_history(part: pl.DataFrame, reviewed: Sequence[ReviewedGroup]) -> pl.DataFrame:
+    """One security's dividend revisions rewritten under its gate history."""
+    rows = part.to_dicts()
+    instants = sorted({row["known_at"] for row in rows})
+    gated_at: list[set[tuple[str, date, float]]] = []
+    for instant in instants:
+        latest: dict[tuple[str, str, date | None], dict[str, Any]] = {}
+        for row in rows:
+            if row["known_at"] > instant:
+                continue
+            key = _identity(row)
+            best = latest.get(key)
+            if best is None or (row["_own"], -row["known_at"].timestamp()) < (
+                best["_own"],
+                -best["known_at"].timestamp(),
+            ):
+                latest[key] = row
+        live = pl.DataFrame(
+            [row for row in latest.values() if not row["cancelled"]],
+            schema=part.schema,
+            orient="row",
+        )
+        gated_at.append(
+            {
+                (said, ex, amount)
+                for _sid, said, ex, amount, _g in _gate_rows(equal_amount_groups(live, reviewed))
+            }
+        )
+    out: list[dict[str, Any]] = []
+    runs: dict[tuple[tuple[str, str, date | None], bool], list[dict[str, Any]]] = {}
+    for row in rows:
+        runs.setdefault((_identity(row), row["_own"] != 0), []).append(row)
+    for run in runs.values():
+        run.sort(key=lambda r: r["known_at"])
+        last: tuple[int, bool] | None = None
+        for instant, gated in zip(instants, gated_at, strict=True):
+            current = [i for i, r in enumerate(run) if r["known_at"] <= instant]
+            if not current:
+                continue
+            idx = current[-1]
+            row = run[idx]
+            blocked = (
+                not row["cancelled"]
+                and row["factor"] is not None
+                and (str(row["source_action_id"]), row["ex_date"], row["ratio_or_amount"]) in gated
+            )
+            if (idx, blocked) == last:
+                continue
+            last = (idx, blocked)
+            out.append({**row, "known_at": instant, "factor": None if blocked else row["factor"]})
+    return pl.DataFrame(out, schema=part.schema, orient="row")
 
 
 def adjusted_prices_as_of(
