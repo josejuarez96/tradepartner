@@ -113,6 +113,22 @@ def _sources(root: Path, sources: Sequence[str], dest: Path) -> list[Path]:
     return sorted(found)
 
 
+def _mirror_sources(root: Path, sources: Sequence[str], dest: Path) -> list[Path]:
+    found: set[Path] = set()
+    dest_real = dest.resolve()
+    for name in sources:
+        p = root / name
+        if p.is_dir() and (p.resolve() == dest_real or p.resolve() in dest_real.parents):
+            raise ValueError(f"source {name!r} contains the backup folder {dest}")
+        if p.is_dir():
+            found.update(
+                f
+                for f in p.rglob("*")
+                if f.is_file() and f.suffix not in (".partial", ".lock", ".tmp")
+            )
+    return sorted(found)
+
+
 def read_manifest(dest: Path) -> dict[str, dict[str, object]]:
     """The manifest's file table (empty when there is none yet)."""
     path = dest / MANIFEST
@@ -129,19 +145,27 @@ def backup_records(
     *,
     now: datetime,
     lock_timeout: float = LOCK_TIMEOUT_SECONDS,
+    mirror: Sequence[str] = (),
 ) -> RecordsBackup:
     """Mirror the `*.jsonl` files under `sources` (relative to `root`) into `dest`.
+
+    `mirror` names folders whose files of every type are copied whole (the desk's sealed
+    archives, final pick files, journals and drafts, which are not append-only ledgers): a
+    changed file is replaced by its new bytes, and a file that later vanishes keeps its copy.
 
     Holds the destination lock for the whole pass; raises OSError when it stays held past
     `lock_timeout` seconds."""
     if now.tzinfo is None:
         raise ValueError("now must be tz-aware")
     found = _sources(root, sources, dest)
+    mirrored = [p for p in _mirror_sources(root, mirror, dest) if p not in set(found)]
     with _locked(dest, lock_timeout):
-        return _backup_locked(root, found, dest, now)
+        return _backup_locked(root, found, dest, now, mirrored)
 
 
-def _backup_locked(root: Path, found: list[Path], dest: Path, now: datetime) -> RecordsBackup:
+def _backup_locked(
+    root: Path, found: list[Path], dest: Path, now: datetime, mirrored: list[Path] | None = None
+) -> RecordsBackup:
     previous = read_manifest(dest)
     table: dict[str, dict[str, object]] = {}
     copied: list[str] = []
@@ -164,7 +188,22 @@ def _backup_locked(root: Path, found: list[Path], dest: Path, now: datetime) -> 
         else:
             refused.append(f"{rel}: source is not an append of its backup (kept the copy)")
             table[rel] = {"bytes": len(old), "sha256": _digest(old)}
+    for src in mirrored or []:
+        rel = src.relative_to(root).as_posix()
+        seen.add(rel)
+        data = src.read_bytes()
+        target = dest / "files" / rel
+        old = target.read_bytes() if target.is_file() else None
+        if old != data:
+            _write_atomic(target, data)
+            copied.append(rel)
+        else:
+            unchanged += 1
+        table[rel] = {"bytes": len(data), "sha256": _digest(data), "mirror": True}
     for rel in sorted(set(previous) - seen):
+        if previous[rel].get("mirror"):
+            table[rel] = previous[rel]  # a mirrored file that vanished keeps its copy
+            continue
         refused.append(f"{rel}: source file is gone (kept the copy)")
         table[rel] = previous[rel]
     manifest_written = False

@@ -182,6 +182,17 @@ def record_sources(s: Settings, dcfg: DiscoveryConfig) -> list[str]:
     return list(dict.fromkeys(sources))
 
 
+def desk_sources() -> list[str]:
+    """The desk's folders, relative to the store folder: `<checkout>/data/picks/<book>`
+    (drafts, final pick files, journals, sealed archives), a second home beside the code's
+    own `data/picks` records (two locations; unifying them is a separate owner decision)."""
+    out: list[str] = []
+    for name in PicksConfig().books:
+        sub = PicksConfig().select(name).profile.subdir
+        out.append(f"picks/{sub}".rstrip("/"))
+    return list(dict.fromkeys(out))
+
+
 def backup_dir(s: Settings, dcfg: DiscoveryConfig) -> Path:
     """The backup folder (absolute as given, else beside the store)."""
     p = Path(dcfg.backup_dir)
@@ -190,8 +201,9 @@ def backup_dir(s: Settings, dcfg: DiscoveryConfig) -> Path:
 
 def _backup_step(s: Settings, clock: Callable[[], datetime], dcfg: DiscoveryConfig) -> str:
     result = records_backup.backup_records(
-        store_folder(s), record_sources(s, dcfg), backup_dir(s, dcfg), now=clock()
-    )
+        store_folder(s), record_sources(s, dcfg), backup_dir(s, dcfg), now=clock(),
+        mirror=desk_sources(),
+    )  # fmt: skip
     if not result.ok:
         raise RuntimeError("; ".join(result.refused))
     return f"{result.files} file(s) held, {len(result.copied)} copied now"

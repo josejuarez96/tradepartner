@@ -120,3 +120,18 @@ def test_a_source_that_contains_the_backup_is_refused(tmp_path: Path) -> None:
         rb.backup_records(root, ["."], root / "backups" / "records", now=NOW)
     with pytest.raises(ValueError, match="backup"):
         rb.backup_records(root, ["discovery"], root / "discovery" / "bak", now=NOW)
+
+
+def test_mirror_copies_every_file_type_replaces_changes_and_keeps_vanished(tmp_path: Path) -> None:
+    root, dest = _tree(tmp_path)
+    (root / "picks" / "fast").mkdir(parents=True)
+    f = root / "picks" / "fast" / "final.csv"
+    f.write_text("a\n")
+    res = rb.backup_records(root, SOURCES, dest, now=NOW, mirror=["picks"])
+    assert "picks/fast/final.csv" in res.copied and res.ok
+    f.write_text("b\n")
+    rb.backup_records(root, SOURCES, dest, now=NOW, mirror=["picks"])
+    assert (dest / "files/picks/fast/final.csv").read_text() == "b\n"
+    f.unlink()
+    res = rb.backup_records(root, SOURCES, dest, now=NOW, mirror=["picks"])
+    assert res.ok and (dest / "files/picks/fast/final.csv").read_text() == "b\n"
