@@ -17,7 +17,7 @@ from tradepartner.calendar import all_sessions, session_close
 from tradepartner.cli import make_app
 from tradepartner.config import Settings
 from tradepartner.explore import stats
-from tradepartner.explore.conditions import CONDITIONS, Ctx
+from tradepartner.explore.conditions import CONDITIONS, Ctx, fundamental_yoy_asof
 from tradepartner.explore.engine import Result, Row, run_question
 from tradepartner.explore.log import Plan, append_plan, append_result, log_path, read_log
 from tradepartner.explore.passrule import (
@@ -280,6 +280,7 @@ def test_fundamental_known_after_the_event_day_never_triggers() -> None:
         return {
             "security_id": "SEC_A",
             "fact_name": "revenue",
+            "period_start": end - timedelta(days=days),
             "period_end": end,
             "period_days": days,
             "value": value,
@@ -305,6 +306,64 @@ def test_fundamental_known_after_the_event_day_never_triggers() -> None:
     vals = flag.to_list()
     assert vals[9] is None  # not yet reported: unknown, never true
     assert all(v is True for v in vals[10:])  # +30% year over year from its known_at on
+
+
+def test_fundamental_q2_growth_uses_discrete_quarters() -> None:
+    rows = []
+    for year, q1, h1 in ((2018, 10.0, 30.0), (2019, 20.0, 50.0)):
+        for end, value in ((date(year, 3, 31), q1), (date(year, 6, 30), h1)):
+            start = date(year, 1, 1)
+            rows.append(
+                {
+                    "security_id": "SEC_A",
+                    "fact_name": "revenue",
+                    "period_start": start,
+                    "period_end": end,
+                    "period_days": (end - start).days,
+                    "value": value,
+                    "known_at": datetime(year, 8, 1, tzinfo=UTC),
+                }
+            )
+    base = _ctx(facts=pl.DataFrame(rows))
+    event = pl.DataFrame(
+        {"rid": [0], "security_id": ["SEC_A"], "cl": [datetime(2019, 9, 1, tzinfo=UTC)]}
+    )
+    ctx = Ctx(event, base.cal, base.spy_id, base.ciks, base.f4, base.facts)
+    got = fundamental_yoy_asof(ctx, "revenue", "quarter", 400)
+    assert got["g"][0] == pytest.approx(0.5)  # Q2: (50 - 20) / (30 - 10) - 1
+
+
+def test_fundamental_q4_growth_is_annual_less_nine_months_once_both_are_known() -> None:
+    k_2019 = datetime(2020, 2, 20, tzinfo=UTC)  # the 2019 10-K
+    rows = []
+    for year, m9, fy, known_fy in (
+        (2018, 60.0, 100.0, datetime(2019, 2, 20, tzinfo=UTC)),
+        (2019, 70.0, 130.0, k_2019),
+    ):
+        for end, value, known in (
+            (date(year, 9, 30), m9, datetime(year, 11, 1, tzinfo=UTC)),
+            (date(year, 12, 31), fy, known_fy),
+        ):
+            start = date(year, 1, 1)
+            rows.append(
+                {
+                    "security_id": "SEC_A",
+                    "fact_name": "revenue",
+                    "period_start": start,
+                    "period_end": end,
+                    "period_days": (end - start).days,
+                    "value": value,
+                    "known_at": known,
+                }
+            )
+    base = _ctx(facts=pl.DataFrame(rows))
+    cl = [datetime(2020, 2, 19, tzinfo=UTC), k_2019]
+    event = pl.DataFrame({"rid": [0, 1], "security_id": ["SEC_A"] * 2, "cl": cl})
+    ctx = Ctx(event, base.cal, base.spy_id, base.ciks, base.f4, base.facts)
+    got = fundamental_yoy_asof(ctx, "revenue", "quarter", 400)
+    assert got["g"][0] is None  # the day before the 10-K: Q4 2019 unknown, Q3 not derivable
+    assert got["g"][1] == pytest.approx(0.5)  # Q4: (130 - 70) / (100 - 60) - 1
+    assert got["ka"][1] == k_2019
 
 
 def test_insider_conditions_say_so_when_form4_reads_are_off(
@@ -507,6 +566,7 @@ def test_a_loss_report_replaces_the_earlier_growth_signal() -> None:
         return {
             "security_id": "SEC_A",
             "fact_name": "income",
+            "period_start": end - timedelta(days=90),
             "period_end": end,
             "period_days": 90,
             "value": value,

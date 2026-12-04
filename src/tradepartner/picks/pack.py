@@ -1,5 +1,5 @@
 """Pure calculations for `picks pack`: trailing returns, distance from the 52-week high,
-the latest fundamentals, recent corporate actions, the book's holdings and the summary text.
+the fundamentals' column layout, recent corporate actions, the book's holdings and the summary text.
 No I/O; the store is read at the edge (`pack_cmd.py`) through the as-of readers."""
 
 from __future__ import annotations
@@ -20,6 +20,14 @@ BASE_SLACK_DAYS = 5
 HIGH_DAYS = 365
 #: The statement facts the pack asks for; any the store lacks is reported, not invented.
 FACTS: tuple[str, ...] = ("revenue", "net_income", "total_assets", "total_equity", "gross_profit")
+#: The bases each fact is printed on (#3914): flows as the latest discrete quarter, the
+#: latest trailing twelve months and the latest reported year; balance-sheet values as
+#: the latest instant. Each is its own column group `<fact>_<basis><suffix>`.
+FACT_BASES: dict[str, tuple[str, ...]] = {
+    n: ("instant",) if n in ("total_assets", "total_equity") else ("quarter", "ttm", "annual")
+    for n in FACTS
+}
+FACT_SUFFIXES: tuple[str, ...] = ("", "_period_end", "_period_days", "_known_at", "_reason")
 
 
 def _on_or_before(series: Mapping[date, float], day: date) -> tuple[date, float] | None:
@@ -48,30 +56,6 @@ def distance_from_high(series: Mapping[date, float], as_of: date) -> float | Non
     if not window:
         return None
     return window[max(window)] / max(window.values()) - 1
-
-
-@dataclass(frozen=True)
-class Fact:
-    """One stored statement fact."""
-
-    name: str
-    value: float
-    period_end: date
-    period_days: int
-    form: str
-    known_at: datetime
-
-
-def latest_facts(facts: Sequence[Fact], at: datetime) -> dict[str, Fact]:
-    """Per fact name the latest period known at `at` (the longest period on a tie)."""
-    best: dict[str, Fact] = {}
-    for f in facts:
-        if f.known_at > at:
-            continue
-        cur = best.get(f.name)
-        if cur is None or (f.period_end, f.period_days) > (cur.period_end, cur.period_days):
-            best[f.name] = f
-    return best
 
 
 def recent_actions(actions: Sequence[tuple[str, date, float]], as_of: date, days: int = 90) -> str:
@@ -309,11 +293,15 @@ def summary(
         "",
         "Built only from rows the store knew at the end of that day (no look-ahead).",
         "",
-        "Statement figures are as reported. `_period_days` is the period length (about 91 = one"
-        " quarter, about 182 = six months, about 273 = nine months, about 365 = a year)."
-        " Year-to-date figures are not quarterly; compare like with like. For balance-sheet"
-        " items (instants such as total_assets) it is printed as the store has it; 0 or blank"
-        " means no span, not a length.",
+        "Statement figures are like for like, never a mix of period lengths. `<fact>_quarter`"
+        " is the latest discrete fiscal quarter (a reported three-month figure, or a"
+        " year-to-date figure less the earlier one of the same fiscal year: Q4 = year less"
+        " nine months). `<fact>_ttm` is the sum of the latest four abutting quarters."
+        " `<fact>_annual` is the latest reported fiscal year. `<fact>_instant` is the latest"
+        " balance-sheet value. Each has `_period_end`, `_period_days` (end minus start: about"
+        " 90 a quarter, about 364 a year, 0 an instant) and `_known_at` (the latest filing"
+        " it uses). A blank figure with a `_reason` could not be derived from what was"
+        " known; nothing is estimated. All blank: the store has no such figure.",
         "",
         "## Data age",
         f"- latest price session: {price_session}",

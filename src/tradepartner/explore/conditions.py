@@ -13,9 +13,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from datetime import datetime
+from typing import Any, Protocol, cast
 
 import polars as pl
+
+from tradepartner.store.statement_derivation import ReportedFact, derive_statement_facts
 
 _REQ: Any = object()  # marks a required parameter
 
@@ -193,9 +196,49 @@ def _insider(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
     return out
 
 
+def _discrete_quarters(facts: pl.DataFrame, fact: str, at: datetime | None) -> pl.DataFrame:
+    """`security_id, period_end, value, known_at` of each known discrete quarter of `fact`
+    (#3914: reported three-month figures, and year-to-date figures less the earlier one
+    of the same fiscal year), derived from the facts known by `at`.
+
+    Each quarter carries the latest `known_at` of its inputs, so the as-of join below
+    never sees it before all of them were known. Quarters that cannot be derived are
+    left out, as an unreported quarter was before.
+    """
+    rows: dict[str, list[Any]] = {"security_id": [], "period_end": [], "value": [], "known_at": []}
+    if at is not None:
+        own = facts.filter(pl.col("fact_name") == fact)
+        for (sid,), part in own.partition_by("security_id", as_dict=True).items():
+            reported = [
+                ReportedFact(fact, r[0], r[1], r[2], r[3], r[4])
+                for r in part.select(
+                    "value", "period_start", "period_end", "period_days", "known_at"
+                ).iter_rows()
+            ]
+            for q in derive_statement_facts(reported, at):
+                if q.basis == "quarter" and q.value is not None:
+                    rows["security_id"].append(sid)
+                    rows["period_end"].append(q.period_end)
+                    rows["value"].append(q.value)
+                    rows["known_at"].append(q.known_at)
+    return pl.DataFrame(
+        rows,
+        schema={
+            "security_id": facts.schema["security_id"],
+            "period_end": pl.Date,
+            "value": pl.Float64,
+            "known_at": facts.schema["known_at"],
+        },
+    )
+
+
 def fundamental_yoy_asof(ctx: Ctx, fact: str, period: str, max_age_days: int) -> pl.DataFrame:
     """Year-over-year change of a stored fact from the latest report known by each row's
     close, as `rid, g, ka` in `ctx.p` row order (`ka`: that report's `known_at`, UTC).
+
+    `period` "quarter" compares discrete fiscal quarters (#3914), "year" reported annual
+    figures (350-380 days). Quarters are derived once from the facts known by the panel's
+    last close; each carries its inputs' latest `known_at`, which the join below respects.
 
     `g` and `ka` are null when no report is known by then, the report is older than
     `max_age_days`, or either side of the ratio is not positive.
@@ -203,12 +246,13 @@ def fundamental_yoy_asof(ctx: Ctx, fact: str, period: str, max_age_days: int) ->
     facts = ctx.facts
     if facts is None:
         raise ValueError("statement facts were not loaded")
-    lo, hi = (80, 100) if period == "quarter" else (350, 380)
-    v = facts.filter(
-        (pl.col("fact_name") == fact) & pl.col("period_days").is_between(lo, hi)
-    ).select(
-        "security_id", "period_end", "value", "known_at"
-    )  # non-positive reports stay: the latest report must win even when growth is undefined
+    if period == "quarter":
+        v = _discrete_quarters(facts, fact, cast("datetime | None", ctx.p["cl"].max()))
+    else:
+        v = facts.filter(
+            (pl.col("fact_name") == fact) & pl.col("period_days").is_between(350, 380)
+        ).select("security_id", "period_end", "value", "known_at")
+    # non-positive reports stay: the latest report must win even when growth is undefined
     prev = v.select(
         "security_id",
         (pl.col("period_end") + pl.duration(days=365)).alias("period_end"),
