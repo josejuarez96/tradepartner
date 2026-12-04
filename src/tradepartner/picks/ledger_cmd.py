@@ -20,9 +20,11 @@ from tradepartner.execution.lock import LockHeld, run_lock
 from tradepartner.picks import journal, journal_exec, journal_risk
 from tradepartner.picks import ledger as lg
 from tradepartner.picks.commands import (
+    StoreBusy,
     eligible_rows,
     load_series,
     picks_dir,
+    read_store,
     resolve_ids,
     stated_exits,
 )
@@ -442,11 +444,16 @@ def record_run(
     file carries) as predictions. Rows already stored are skipped, so a rerun adds nothing.
     With `write` False only the count is printed (dry run)."""
     lcfg = lg.LedgerConfig()
-    with duckdb.connect(s.store.path, read_only=True) as conn:
-        rows, problems = build_rows(
-            conn, picks, book=cfg.book, cfg=cfg, lcfg=lcfg, known_at=now,
-            run_id=picks.run_id or run_id_of(text), orders=orders, aged=aged,
-        )  # fmt: skip
+    try:
+        with read_store(s) as conn:
+            rows, problems = build_rows(
+                conn, picks, book=cfg.book, cfg=cfg, lcfg=lcfg, known_at=now,
+                run_id=picks.run_id or run_id_of(text), orders=orders, aged=aged,
+            )  # fmt: skip
+    except StoreBusy as err:
+        if not write:
+            raise  # before the list is stored: refused, no switch
+        raise Refused(*err.lines) from None  # after it: a failed run, as before
     if not problems:
         problems = _append_rows(
             picks_dir(s, cfg),

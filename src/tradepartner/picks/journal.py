@@ -39,6 +39,7 @@ INTERVENTION = "intervention"
 REFUSED_GATE = "refused_gate"  # the guard stopped a run before it read the list
 REFUSED_LIST = "refused_list"  # the list or the plan was refused
 REFUSED_LOCK = "refused_lock"  # another run held the book's lock
+REFUSED_STORE_BUSY = "refused_store_busy"  # another process held the store past the wait
 SKEPTIC_CUT = "skeptic_cut"
 AGED_OUT = "aged_out"  # closed at the hold limit whatever the list says
 STATED_HOLD = "stated_hold"  # closed at the pick's own stated hold_days (#3941)
