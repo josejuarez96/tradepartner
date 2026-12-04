@@ -60,10 +60,24 @@ HOOK_CONFIG = "core.hookspath"
 #: Environment variables through which git reads config (`GIT_CONFIG_KEY_0`, ...).
 _GIT_CONFIG_ENV = re.compile(r"^GIT_CONFIG\w*$")
 _CONFIG_READS = frozenset({"--get", "--get-all", "--get-regexp", "--list", "-l", "get", "list"})
-_RISKY_LINE = re.compile(
-    r"--no-verif|--admin\b|--force|core\.hookspath|GIT_CONFIG|\bgit\s+push\b.*\bmain\b",
-    re.IGNORECASE,
-)
+_RISKY_LINE = re.compile(r"--no-verif|--admin\b|--force|core\.hookspath|GIT_CONFIG", re.IGNORECASE)
+_GIT_PUSH = re.compile(r"\bgit\s+push\b", re.IGNORECASE)
+_MAIN_WORD = re.compile(r"\bmain\b", re.IGNORECASE)
+
+
+def _names_guarded_words(command: str) -> bool:
+    """A linear scan for guarded words: the flags, or `main` after a `git push` on a line."""
+    if _RISKY_LINE.search(command):
+        return True
+    for line in command.split("\n"):
+        if time.monotonic() > _deadline:
+            raise LimitError("took too long to scan")
+        push = _GIT_PUSH.search(line)
+        if push and _MAIN_WORD.search(line, push.end()):
+            return True
+    return False
+
+
 MAX_DEPTH = 4
 #: The hook's own limits, set far inside Claude Code's 10 s hook timeout (a timed-out hook
 #: lets the command through). Above either one the command is refused, not analysed.
@@ -629,6 +643,8 @@ def _check_top(command: str) -> list[str]:
         return _check(command, 0)
     except (LimitError, RecursionError):
         return [f"command took over {MAX_SECONDS:g} s to check, too slow to check safely"]
+    except Exception as err:  # a crash exits 1 and Claude Code lets the command through
+        return [f"the hook failed on this command ({type(err).__name__}), so it is refused"]
     finally:
         _deadline = float("inf")
 
@@ -644,7 +660,7 @@ def _check(command: str, depth: int) -> list[str]:
         found: list[str] = []
         if line:
             found = check("\n".join(command.split("\n", line)[:line]), depth + 1)
-        if _RISKY_LINE.search(command):
+        if _names_guarded_words(command):
             found.append("cannot split the command safely and it names a guarded git/gh flag")
         return found
     found = [p for c in parsed.commands for p in problems(c, depth)]

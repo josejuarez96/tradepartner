@@ -197,6 +197,26 @@ def test_a_parse_failure_costs_linear_time_not_quadratic(opener: str, lines: int
     assert seconds < 1.0, seconds
 
 
+def test_a_near_cap_command_of_repeated_pushes_stays_fast() -> None:
+    """The fallback's risky-word scan must be linear too (safety review of #3951)."""
+    command = (
+        "git push " * 10_000 + "git push --no-verify origin feat\n" + 'echo "x $(' + "y" * 5_000
+    )
+    assert len(command) < hook.MAX_CHARS
+    found, seconds = _timed(command)
+    assert found
+    assert seconds < 1.0, seconds
+
+
+def test_an_unexpected_crash_is_a_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(command: str, depth: int) -> list[str]:
+        raise KeyError("x")
+
+    monkeypatch.setattr(hook, "_check", boom)
+    found = hook.check("echo hi")
+    assert found and "KeyError" in found[0]
+
+
 def test_a_command_over_the_cap_is_refused_quickly() -> None:
     """30,000 lines is past MAX_CHARS: deny without analysing, fail closed."""
     found, seconds = _timed("echo hi\n" * 30_000)
