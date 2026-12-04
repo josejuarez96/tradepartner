@@ -757,6 +757,7 @@ def _row(**kw: object) -> Row:
         "same_date_dates": 200,
         "clusters": 30,
         "era_diffs": (0.01, 0.02, 0.005),
+        "same_date_clusters": 30,
     }
     return Row(**{**base, **kw})  # type: ignore[arg-type]
 
@@ -768,7 +769,9 @@ PROMO = PromotionRule.from_config(Settings(_env_file=None).explore)
 def test_a_look_is_labelled_never_passed_or_failed() -> None:
     clear = read_look([_row()], RULE)  # diff 0.01, se 0.002: the 90% interval leaves zero
     assert clear.label == INTERESTING
-    assert clear.intervals[0]["low"] == pytest.approx(0.01 - 1.6449 * (0.01 / 3.5), abs=1e-5)
+    # t(29) at 95%: 1.6991, not the normal 1.6449 (#3891)
+    assert clear.intervals[0]["low"] == pytest.approx(0.01 - 1.6991 * (0.01 / 3.5), abs=1e-5)
+    assert clear.intervals[0]["clusters"] == 30
     assert clear.intervals[0]["level"] == 0.90
     assert (
         read_look([_row(same_date_diff=0.001, same_date_se=0.00286)], RULE).label == NOTHING
@@ -837,6 +840,7 @@ def _finding(**kw: object) -> dict[str, object]:
         "same_date_effect": 0.01,
         "era_signs": [1, 1, -1],
         "by_horizon": [{"horizon": 5, "independent": 150, "same_date_t": 2.1}],
+        "intervals": [{"horizon": 5, "clusters": 30}, {"horizon": 20, "clusters": 30}],
     }
     return {**base, **kw}
 
@@ -1446,3 +1450,33 @@ def test_the_other_policy_that_cannot_value_an_exit_says_so_in_notes_and_stays_v
     assert "cannot value every exit" in text  # the caveat is printed, not hidden
     assert "  under severe_v1: mean" in text  # and the other policy's table line too
     assert "comparison under severe_v1: mean" in text
+
+
+def _split_with_volume(
+    conn: duckdb.DuckDBPyConnection, sid: str, ex: int, known: int, volume_after: int
+) -> None:
+    """A 2-for-1 split of `sid` on `S[ex]` known at `S[known]`'s close: raw closes from the
+    ex-date halve (the adjusted series is unchanged) and raw volume becomes `volume_after`."""
+    conn.execute(
+        "UPDATE prices_daily SET open = open / 2, high = high / 2, low = low / 2, "
+        "close = close / 2, volume = ? WHERE security_id = ? AND session >= ?",
+        [volume_after, sid, S[ex]],
+    )
+    at = session_close(S[known])
+    conn.execute(
+        "INSERT INTO corporate_actions (security_id, action_type, ex_date, ratio_or_amount, "
+        "source_action_id, cancelled, known_at, ingested_at, source, provenance) "
+        "VALUES (?, 'split', ?, 2.0, ?, FALSE, ?, ?, 'test', 'action')",
+        [sid, S[ex], f"split-{sid}", at, at],
+    )
+
+
+def test_rel_volume_is_read_on_the_split_basis_through_a_run(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    """#3869: B splits 2-for-1 on S[80] (known at S[70]) and its raw volume doubles, the
+    same trading on the new share basis: no rel_volume event. Raw volume read 2 (S[80])
+    and 1.67 (S[81]) against 1.5."""
+    _split_with_volume(store, "SEC_B", 80, 70, 2_000_000)
+    vol = '[[event]]\ncondition = "rel_volume"\nn = 5\nmultiple = 1.5\n'
+    assert _run(store, _q(vol)).rows[0].events == 0

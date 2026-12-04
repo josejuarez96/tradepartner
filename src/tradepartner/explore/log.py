@@ -40,6 +40,7 @@ def _headline(r: Row) -> dict[str, object]:
         "t": r.t,
         "same_date_diff": r.same_date_diff,
         "same_date_t": r.same_date_t,
+        "same_date_clusters": r.same_date_clusters,
         "era_diffs": list(r.era_diffs),
         # #3831: the same look's headline under the other delisting policy (one look, both)
         "other_policy": r.other_policy,
@@ -255,6 +256,7 @@ def format_result(
             lines.append(
                 f"  {float(span['level']) * 100:.0f}% interval (cluster-robust) "  # type: ignore[arg-type]
                 f"{fmt(span['low'])} .. {fmt(span['high'])}"  # type: ignore[arg-type]
+                f"  (t({r.same_date_clusters - 1}), {r.same_date_clusters} clusters)"
             )
         if r.same_date_diff is not None:
             lines.append(

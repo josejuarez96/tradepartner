@@ -144,8 +144,14 @@ def _fingerprint(
     return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
 
 
-def _price_features(p: pl.DataFrame, spy_id: str | None) -> pl.DataFrame:
-    """`rid` and the price features of every panel row, from bars up to that row's day."""
+def _price_features(
+    p: pl.DataFrame, spy_id: str | None, rel_volume: pl.Series | None = None
+) -> pl.DataFrame:
+    """`rid` and the price features of every panel row, from bars up to that row's day.
+
+    `rel_volume`, one value per row of `p` in `p`'s order, is the engine's event-vintage
+    ratio (volume on the split basis known at each row's close, #3869); without it the
+    ratio is read from `p`'s raw volume."""
 
     def over(e: pl.Expr) -> pl.Expr:
         return e.over("security_id")
@@ -160,7 +166,11 @@ def _price_features(p: pl.DataFrame, spy_id: str | None) -> pl.DataFrame:
         *((c / over(c.shift(n)) - 1).alias(f"r{n}") for n in PRICE_RETURN_BARS),
         over(lr.rolling_std(63, min_samples=63)).alias("vol63"),
         (c / over(c.rolling_max(252, min_samples=252)) - 1).alias("draw252"),
-        (vol / over(vol.rolling_mean(20, min_samples=20).shift(1))).alias("rel_volume"),
+        (
+            pl.lit(rel_volume)
+            if rel_volume is not None
+            else vol / over(vol.rolling_mean(20, min_samples=20).shift(1))
+        ).alias("rel_volume"),
         pl.when(pl.col("rclose") > 0).then(pl.col("rclose").log()).alias("log_price"),
         pl.when(pl.col("dv20") > 0).then(pl.col("dv20").log()).alias("log_dollar_volume"),
     )
@@ -400,7 +410,7 @@ def build_frame(
         cut,
         release,
         outcomes=True,
-        extra_needs=frozenset({"f4", "facts"}),
+        extra_needs=frozenset({"f4", "facts", "rel_volume"}),
         revise_classes=True,
     )
     p, cal, spy_id, ctx = ld.p, ld.cal, ld.spy_id, ld.ctx
@@ -423,8 +433,11 @@ def build_frame(
     if d.is_empty():
         raise QuestionError("the spec selects no events before the read limit")
 
+    assert ctx.price_windows is not None  # `rel_volume` in extra_needs builds them
     feats = _price_features(
-        p.select("rid", "security_id", "si", "close", "rclose", "volume", "dv20"), spy_id
+        p.select("rid", "security_id", "si", "close", "rclose", "volume", "dv20"),
+        spy_id,
+        ctx.price_windows.rel_volume(20),
     )
     base = d.select(
         "rid",
@@ -591,7 +604,7 @@ def _notes(
         )
     notes.append(
         "price features count a name's own bars, not sessions (a halted day makes r5 or vol63 "
-        "span more sessions); rel_volume uses raw volume"
+        "span more sessions); rel_volume reads volume on the split basis known at each event"
     )
     notes.append(
         "prices are read as of the end of the window, not as of each event day: a bar revised "

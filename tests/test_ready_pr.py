@@ -235,6 +235,13 @@ def test_dashboard_child_process_modules_require_their_reviews() -> None:
     assert ready_pr.required_reviews(["src/tradepartner/dashboard/home_page.py"]) == set()
 
 
+def test_moved_home_view_keeps_the_safety_review() -> None:
+    # home_view was safety-reviewed under execution/; the move keeps that (#3659, #3727)
+    assert ready_pr.required_reviews(["src/tradepartner/dashboard/home_view.py"]) == {
+        "safety-reviewer"
+    }
+
+
 def test_every_review_prefix_exists_on_the_tree_unless_planned() -> None:
     # a rename must not silently disable the gate (#357: exec/ vs execution/)
     for prefix in (*ready_pr.QUANT_PREFIXES, *ready_pr.SAFETY_PREFIXES):
@@ -1065,7 +1072,7 @@ def test_real_git_non_ascii_path_makes_review_stale(
     git("add", path)
     git("commit", "-m", "changed")
     runner = ready_pr.ShellRunner(tmp_path)
-    assert ready_pr._own_changes_since(runner, "main", reviewed_sha, [path]) == [path]
+    assert ready_pr.own_changes_since(runner, "main", reviewed_sha, [path]) == [path]
 
 
 def test_main_merged_after_review_does_not_make_the_review_stale() -> None:
