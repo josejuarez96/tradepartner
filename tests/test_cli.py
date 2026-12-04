@@ -254,6 +254,27 @@ def test_all_backfill_appends_fred_run(
         ).fetchone() == (1,)
 
 
+def test_all_backfill_failed_sec_forms_chunk_does_not_skip_fred(
+    monkeypatch: pytest.MonkeyPatch, secrets_set: Settings
+) -> None:
+    """The final sec_forms chunk never gates FRED (#3949)."""
+    done = _ok("edgar", "alpaca")
+    failed = IngestResult((*done.runs, SourceRun("sec_forms", "failed", 0, "c", "boom")))
+    _patched(monkeypatch, "backfill", failed)
+    rates = FixtureRateSource([RateObservation("DTB3", date(2020, 6, 29), 0.1, date(2020, 6, 30))])
+    result = _invoke(
+        secrets_set,
+        ["ingest", "--backfill", "--since", "2020-06-29"],
+        rate_source=lambda _settings: rates,
+        clock=lambda: datetime(2020, 7, 3, 22, tzinfo=UTC),
+    )
+    assert result.exit_code == 1, result.output
+    with duckdb.connect(str(secrets_set.store.path), read_only=True) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM ingestion_runs WHERE source='fred'"
+        ).fetchone() == (1,)
+
+
 class _Recorder:
     """Stands in for `ingest_session`/`backfill`, recording its arguments."""
 
@@ -274,6 +295,54 @@ def _patched(monkeypatch: pytest.MonkeyPatch, name: str, result: IngestResult) -
     recorder = _Recorder(result)
     monkeypatch.setattr(cli, name, recorder)
     return recorder
+
+
+@pytest.fixture(autouse=True)
+def _no_dns_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A scheduled ingest waits on real DNS (#3551); tests never do."""
+    monkeypatch.setattr(cli, "wait_for_hosts", lambda *_a, **_k: None)
+
+
+def test_scheduled_ingest_waits_for_network_before_sources(
+    monkeypatch: pytest.MonkeyPatch, secrets_set: Settings
+) -> None:
+    order: list[str] = []
+
+    def wait(hosts: Sequence[str], **kwargs: Any) -> str | None:
+        order.append("wait")
+        assert list(hosts) == secrets_set.ingest.network_wait_hosts
+        assert kwargs["max_wait_seconds"] == secrets_set.ingest.network_wait_seconds
+        return None
+
+    def session(_settings: Settings, **_kwargs: Any) -> IngestResult:
+        order.append("ingest_session")
+        return _ok("edgar", "alpaca")
+
+    monkeypatch.setattr(cli, "wait_for_hosts", wait)
+    monkeypatch.setattr(cli, "ingest_session", session)
+    result = _invoke(secrets_set, ["ingest"])
+    assert result.exit_code == 0, result.output
+    assert order == ["wait", "ingest_session"]
+
+
+def test_scheduled_ingest_runs_anyway_after_a_network_timeout(
+    monkeypatch: pytest.MonkeyPatch, secrets_set: Settings
+) -> None:
+    monkeypatch.setattr(cli, "wait_for_hosts", lambda *_a, **_k: "network not ready: x")
+    session = _patched(monkeypatch, "ingest_session", _ok("edgar", "alpaca"))
+    result = _invoke(secrets_set, ["ingest"])
+    assert result.exit_code == 0, result.output
+    assert "network not ready: x" in result.output
+    assert len(session.calls) == 1
+
+
+def test_a_non_scheduled_ingest_makes_no_network_wait(
+    monkeypatch: pytest.MonkeyPatch, secrets_set: Settings
+) -> None:
+    monkeypatch.setattr(cli, "wait_for_hosts", lambda *_a, **_k: pytest.fail("waited"))
+    _patched(monkeypatch, "ingest_session", _ok("edgar"))
+    result = _invoke(secrets_set, ["ingest", "--source", "edgar"])
+    assert result.exit_code == 0, result.output
 
 
 @pytest.fixture
@@ -1780,9 +1849,11 @@ def test_dashboard_launches_streamlit_on_the_app_bound_to_localhost(tmp_path: Pa
     app_path = Path(argv[4])
     assert app_path.name == "app.py" and app_path.parent.name == "dashboard"
     assert app_path.is_file()
-    flags = dict(zip(argv[5::2], argv[6::2], strict=True))
-    assert flags["--server.address"] == "localhost"
-    assert flags["--browser.gatherUsageStats"] == "false"
+    pairs = list(zip(argv[5::2], argv[6::2], strict=True))
+    assert dict(pairs)["--server.address"] == "localhost"
+    assert dict(pairs)["--browser.gatherUsageStats"] == "false"
+    assert [v for k, v in pairs if k == "--server.allowedHosts"] == ["localhost", "127.0.0.1"]
+    assert ("--client.showErrorDetails", "none") in pairs
 
 
 def test_dashboard_exit_code_is_streamlits(tmp_path: Path) -> None:

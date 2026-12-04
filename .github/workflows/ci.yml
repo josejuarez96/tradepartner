@@ -1,12 +1,17 @@
 name: CI
 
 # A draft PR runs `checks-fast` only (#1192): the pytest shards run on a non-draft PR, on
-# a draft that carries the `ci:full` label, and on every push to main or `train/**`.
-# `scripts/ready_pr.py` adds `ci:full` to a draft once its pushed head shows on the PR, so
-# that head gets the full run as a `pull_request` run (the only kind a PR's checks, and the `protect-main` ruleset's
+# a draft that carries the `ci:run` (or `ci:full`) label, and on every push to main or
+# `train/**`. What a PR's shards run is scripts/ready_pr.py's `ci_scope` (#3795): only the
+# test files its diff maps to, plus the whole-tree static checks, in one job; the full suite
+# in 10 shards when the diff touches a core path (`CORE_PATHS` there), when the mapping is
+# unclear, or when the PR carries the `ci:full` label. Pushes to main and `train/**` always
+# run the full suite, so a red main from a miss is fixed forward (git-workflow).
+# `scripts/ready_pr.py` adds `ci:run` to a draft once its pushed head shows on the PR, so
+# that head gets its run as a `pull_request` run (the only kind a PR's checks, and the `protect-main` ruleset's
 # required `checks`, are read from; a `workflow_dispatch` run on the branch does not show on
 # the PR), and marks the PR ready only once it is green. `labeled` runs CI only for
-# the `ci:full` label (#1753); `unlabeled` is not a trigger (removing a label starts no
+# the `ci:run` or `ci:full` label (#1753); `unlabeled` is not a trigger (removing a label starts no
 # run, and could not cancel the head's full run): adding any other label starts a run whose jobs are all
 # skipped but `claims` (a skipped required check reads as a pass) (GitHub cannot filter a trigger by label), in its own concurrency group so it
 # can never cancel a real run; `ready_for_review` is deliberately not a trigger: marking ready after that green
@@ -27,10 +32,10 @@ on:
 # red newest run is bisected by re-running CI on the burst's earlier commits (such a re-run
 # joins `ci-main` too, so start it when no merge is landing). `train/**`
 # keeps one group per commit, so every train batch gets a completed run (merge-train spec req 4).
-# A label event other than `ci:full` gets a group of its own (its run id) and never cancels (#1753).
+# A label event other than `ci:run` or `ci:full` gets a group of its own (its run id) and never cancels (#1753).
 concurrency:
-  group: ci-${{ (github.event.action == 'labeled' && github.event.label.name != 'ci:full') && format('noise-{0}', github.run_id) || (github.ref == 'refs/heads/main' && 'main' || (startsWith(github.ref, 'refs/heads/train/') && github.sha || github.ref)) }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/train/') && !(github.event.action == 'labeled' && github.event.label.name != 'ci:full') }}
+  group: ci-${{ (github.event.action == 'labeled' && github.event.label.name != 'ci:full' && github.event.label.name != 'ci:run') && format('noise-{0}', github.run_id) || (github.ref == 'refs/heads/main' && 'main' || (startsWith(github.ref, 'refs/heads/train/') && github.sha || github.ref)) }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/train/') && !(github.event.action == 'labeled' && github.event.label.name != 'ci:full' && github.event.label.name != 'ci:run') }}
 
 # Pytest shard count (#1112): tests/conftest.py's `pytest_collection_modifyitems` buckets
 # test FILES (not individual tests, so a file's module/session fixtures build once per
@@ -54,8 +59,10 @@ jobs:
   # The "are tests needed" decision, split out of checks-fast (#1753) so the pytest shards
   # start with lint/mypy instead of after them: python3 and git only, no uv sync, ~15 s.
   scope:
-    if: ${{ !(github.event.action == 'labeled' && github.event.label.name != 'ci:full') }}
+    if: ${{ !(github.event.action == 'labeled' && github.event.label.name != 'ci:full' && github.event.label.name != 'ci:run') }}
     runs-on: ubuntu-latest
+    # #3649: every job is time-boxed, so a hung step fails here, not at GitHub's 6 hours.
+    timeout-minutes: 10
     # Read-only, as checks-fast: `pull-requests` and `checks` (read) let main's tested-tree
     # lookup find the merged PR and its head's check runs (#1192).
     permissions:
@@ -65,8 +72,14 @@ jobs:
     outputs:
       tests-needed: ${{ steps.scope.outputs.needed }}
       dashboard-tests: ${{ steps.scope.outputs.dashboard }}
+      # #3795: `shards` is the pytest matrix (JSON), `shard-count` PYTEST_SHARD_COUNT and
+      # `test-args` the files to run ("" = the whole suite). A PR whose diff maps to test
+      # files runs them in one shard; everything else keeps the 10-shard full suite.
+      shards: ${{ steps.scope.outputs.shards }}
+      shard-count: ${{ steps.scope.outputs.shard_count }}
+      test-args: ${{ steps.scope.outputs.test_args }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           fetch-depth: 0
       # A PR that touches no code, tests, scripts, deps or CI skips pytest (same rule as
@@ -84,9 +97,13 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
           GH_TOKEN: ${{ github.token }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          FORCE_FULL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:full') }}
         run: |
           needed=yes
           dashboard=yes
+          shards='[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]'
+          shard_count=10
+          test_args=
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             files=$(git -c core.quotePath=false diff --no-renames --name-only "origin/$BASE_REF...HEAD")
             if [ -n "$files" ]; then
@@ -111,13 +128,39 @@ jobs:
               echo "Main: running the full suite."
             fi
           fi
+          # A PR runs only the tests its diff maps to (#3795): `ready_pr.py --ci-scope` prints
+          # `files` and one pytest argument per line, or `full`/`none`. The full suite stays
+          # for the `ci:full` label, an empty diff, a core path, an unmapped file, a failed
+          # mapping, and anything this step does not recognise (fail closed). Pushes to main
+          # and `train/**` never get here: they always run the full suite.
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ "$needed" = "yes" ] \
+              && [ "$FORCE_FULL" != "true" ] && [ -n "$files" ]; then
+            if mapped=$(printf '%s\n' "$files" | python3 scripts/ready_pr.py --ci-scope) \
+                && [ "$(printf '%s\n' "$mapped" | head -n 1 | cut -d' ' -f1)" = "files" ]; then
+              n=$(printf '%s\n' "$mapped" | head -n 1 | cut -d' ' -f2)
+              test_args=$(printf '%s\n' "$mapped" | tail -n +2 | tr '\n' ' ')
+              if [ -n "$test_args" ] && [ "$n" -ge 1 ] 2>/dev/null && [ "$n" -le 10 ]; then
+                shard_count=$n
+                shards=$(python3 -c "import json,sys; print(json.dumps(list(range(int(sys.argv[1])))))" "$n")
+                echo "PR: running only the tests this diff maps to, in $n shard(s): $test_args"
+              else
+                test_args=
+              fi
+            else
+              echo "PR: full suite (core path, unmapped file, ci:full label or mapping failed)."
+            fi
+          fi
           echo "Tests needed: $needed; tests/dashboard: $dashboard"
           echo "needed=$needed" >> "$GITHUB_OUTPUT"
+          echo "shards=$shards" >> "$GITHUB_OUTPUT"
+          echo "shard_count=$shard_count" >> "$GITHUB_OUTPUT"
+          echo "test_args=$test_args" >> "$GITHUB_OUTPUT"
           echo "dashboard=$dashboard" >> "$GITHUB_OUTPUT"
 
   checks-fast:
-    if: ${{ !(github.event.action == 'labeled' && github.event.label.name != 'ci:full') }}
+    if: ${{ !(github.event.action == 'labeled' && github.event.label.name != 'ci:full' && github.event.label.name != 'ci:run') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     # Read-only: a `train/**` push runs batch code with the repository's token, and this job
     # only reads (merge-train spec, CI amendment; req 1 (0) is the first line of defence).
     # `pull-requests` and `checks` (read) let main's tested-tree lookup find the merged PR
@@ -127,18 +170,56 @@ jobs:
       pull-requests: read
       checks: read
     steps:
-      - uses: actions/checkout@v4
+      # Full history: the secret scan below reads the commit range, not the tree (#3619).
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          fetch-depth: 0
       # uv cache keyed on uv.lock (a changed lock misses it). Only main saves it: a `train/**`
       # or PR run only restores, so a batch's code cannot poison main's cache (#582).
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
           save-cache: ${{ github.ref == 'refs/heads/main' }}
       - name: Install
         run: uv sync --locked
+      # #3619: every commit the run brings in is scanned, so a key added in one commit of a
+      # PR and removed in a later one is still caught. A PR scans its range over the base, a
+      # `train/**` push its range over main, a push to main the full history. The binary is
+      # pinned by version and SHA-256 (a changed download fails the step), kept in
+      # $RUNNER_TEMP and never run from the checkout. `--redact` keeps finding text out of
+      # the log. `--diff-merges=first-parent` gives each merge commit its diff against its
+      # first parent, so a key typed while resolving a conflict is scanned too.
+      # gitleaks exits 1 on a finding, which fails the job. No expression is
+      # interpolated into the script: event values arrive through `env:`.
+      - name: Secret scan (gitleaks, commit range)
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          tarball=gitleaks_8.21.2_linux_x64.tar.gz
+          mkdir -p "$RUNNER_TEMP/gitleaks-bin"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$RUNNER_TEMP/$tarball" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/$tarball"
+          (cd "$RUNNER_TEMP" && echo "5bc41815076e6ed6ef8fbecc9d9b75bcae31f39029ceb55da08086315316e3ba  $tarball" | sha256sum -c -)
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP/gitleaks-bin" gitleaks
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            "$RUNNER_TEMP/gitleaks-bin"/gitleaks git --redact --no-banner --log-opts="--diff-merges=first-parent origin/${BASE_REF}..HEAD" .
+          elif [ "$EVENT_NAME" = "push" ] && [ "$REF" = "refs/heads/main" ]; then
+            "$RUNNER_TEMP/gitleaks-bin"/gitleaks git --redact --no-banner --log-opts="--diff-merges=first-parent HEAD" .
+          elif [ "$EVENT_NAME" = "push" ]; then
+            "$RUNNER_TEMP/gitleaks-bin"/gitleaks git --redact --no-banner --log-opts="--diff-merges=first-parent origin/main..HEAD" .
+          else
+            echo "Secret scan: no commit range is defined for event '$EVENT_NAME'" >&2
+            exit 1
+          fi
+      # `gitleaks` is skipped here: the hook scans staged changes only, which a CI checkout
+      # never has, and the step above replaces it in CI (#3619).
       - name: Hygiene (pre-commit hooks)
-        run: SKIP=no-commit-to-branch,ruff-check,ruff-format uv run pre-commit run --all-files
+        run: SKIP=no-commit-to-branch,gitleaks,ruff-check,ruff-format uv run pre-commit run --all-files
       - name: Fragments (STATUS/CHANGELOG entries are well-formed files)
         run: python3 scripts/fragments.py check
       - name: Lint
@@ -148,11 +229,15 @@ jobs:
       - name: Types
         run: uv run mypy
 
-  # Skipped when no tests are needed, and on a draft PR without `ci:full` (#1192): `checks`
+  # Skipped when no tests are needed, and on a draft PR without `ci:run`/`ci:full` (#1192): `checks`
   # below then takes a name the ruleset does not require, so such a run never reports it.
   pytest-shard:
     needs: scope
-    if: needs.scope.outputs.tests-needed != 'no' && !(github.event.pull_request.draft == true && !contains(github.event.pull_request.labels.*.name, 'ci:full'))
+    if: needs.scope.outputs.tests-needed != 'no' && !(github.event.pull_request.draft == true && !contains(github.event.pull_request.labels.*.name, 'ci:run') && !contains(github.event.pull_request.labels.*.name, 'ci:full'))
+    # A targeted run is named `pytest-targeted (i)`, never `pytest-shard (i)`: main's tested-tree
+    # lookup (scripts/ci_tested_tree.py) counts only `pytest-shard (0..9)` as a full pass, so a
+    # PR head that ran a subset never lets main skip the full suite (#3795).
+    name: ${{ needs.scope.outputs.test-args != '' && format('pytest-targeted ({0})', matrix.shard) || format('pytest-shard ({0})', matrix.shard) }}
     runs-on: ubuntu-latest
     # #2967: a hung shard fails here, not at GitHub's 6-h limit. Shards run ~10-22 min;
     # pytest-timeout (pyproject) fails one stuck test first, naming it, at 20 min.
@@ -162,12 +247,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        shard: ${{ fromJSON(needs.scope.outputs.shards) }}
     env:
       PYTEST_SHARD_INDEX: ${{ matrix.shard }}
+      PYTEST_SHARD_COUNT: ${{ needs.scope.outputs.shard-count }}
+      TEST_ARGS: ${{ needs.scope.outputs.test-args }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
@@ -180,40 +267,43 @@ jobs:
       # then packs the remaining files across all shards. The Book page's kill-action test
       # (it guards the `paper kill` path) lives in tests/execution, so it always runs.
       - name: Tests (this shard)
-        run: uv run pytest -n auto --dist worksteal --durations=0 --durations-min=1.0 ${{ needs.scope.outputs.dashboard-tests == 'no' && '--ignore=tests/dashboard' || '' }}
+        run: |
+          read -ra targets <<< "$TEST_ARGS"
+          uv run pytest -n auto --dist worksteal --durations=0 --durations-min=1.0 ${{ needs.scope.outputs.dashboard-tests == 'no' && '--ignore=tests/dashboard' || '' }} "${targets[@]}"
 
   # Required check name every piece of merge tooling reads literally: the `protect-main`
   # ruleset, scripts/ready_pr.py's `checks_state`, and scripts/merge_train.py's
   # `_REQUIRED_CHECKS`. It must stay named exactly `checks` and must succeed if and only if
   # checks-fast and (when tests ran) every pytest shard succeeded. On a draft PR without
-  # `ci:full` that needs tests no shard runs (#1192), so the job takes another name there:
+  # `ci:run`/`ci:full` that needs tests no shard runs (#1192), so the job takes another name there:
   # the required `checks` is never reported for that run, and it stays missing (merge
   # blocked, ready_pr waiting) until a full run reports it. The job always runs rather than
   # being skipped there, since a skipped job reports success.
   checks:
-    name: ${{ (github.event.action == 'labeled' && github.event.label.name != 'ci:full') && 'checks (label event, no run)' || ((github.event.pull_request.draft == true && !contains(github.event.pull_request.labels.*.name, 'ci:full') && needs.scope.outputs.tests-needed != 'no') && 'checks (draft, no shards)' || 'checks') }}
+    name: ${{ (github.event.action == 'labeled' && github.event.label.name != 'ci:full' && github.event.label.name != 'ci:run') && 'checks (label event, no run)' || ((github.event.pull_request.draft == true && !contains(github.event.pull_request.labels.*.name, 'ci:run') && !contains(github.event.pull_request.labels.*.name, 'ci:full') && needs.scope.outputs.tests-needed != 'no') && 'checks (draft, no shards)' || 'checks') }}
     needs: [scope, checks-fast, pytest-shard]
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
     steps:
       - name: Verify checks-fast and every pytest shard passed
         run: |
-          if [ "${{ (github.event.action == 'labeled' && github.event.label.name != 'ci:full') }}" = "true" ]; then
-            echo "Label event other than ci:full: no run (#1753); the head's real checks stand."
+          if [ "${{ (github.event.action == 'labeled' && github.event.label.name != 'ci:full' && github.event.label.name != 'ci:run') }}" = "true" ]; then
+            echo "Label event other than ci:run or ci:full: no run (#1753); the head's real checks stand."
             exit 0
           fi
           echo "scope: ${{ needs.scope.result }}"
           echo "checks-fast: ${{ needs.checks-fast.result }}"
-          echo "pytest-shard: ${{ needs.pytest-shard.result }} (tests-needed: ${{ needs.scope.outputs.tests-needed }}, draft without ci:full: ${{ github.event.pull_request.draft == true && !contains(github.event.pull_request.labels.*.name, 'ci:full') }})"
+          echo "pytest-shard: ${{ needs.pytest-shard.result }} (tests-needed: ${{ needs.scope.outputs.tests-needed }}, draft without ci:run/ci:full: ${{ github.event.pull_request.draft == true && !contains(github.event.pull_request.labels.*.name, 'ci:run') && !contains(github.event.pull_request.labels.*.name, 'ci:full') }})"
           if [ "${{ needs.scope.result }}" != "success" ] || [ "${{ needs.checks-fast.result }}" != "success" ]; then
             echo "scope or checks-fast did not succeed" >&2
             exit 1
           fi
-          if [ "${{ github.event.pull_request.draft == true && !contains(github.event.pull_request.labels.*.name, 'ci:full') && needs.scope.outputs.tests-needed != 'no' }}" = "true" ]; then
+          if [ "${{ github.event.pull_request.draft == true && !contains(github.event.pull_request.labels.*.name, 'ci:run') && !contains(github.event.pull_request.labels.*.name, 'ci:full') && needs.scope.outputs.tests-needed != 'no' }}" = "true" ]; then
             # Draft: reported as `checks (draft, no shards)`, never as the required `checks`.
-            echo "Draft PR: no pytest shard ran. ready_pr adds ci:full for the full run before it marks the PR ready."
+            echo "Draft PR: no pytest shard ran. ready_pr adds ci:run for the run before it marks the PR ready."
             exit 0
           fi
           if [ "${{ needs.scope.outputs.tests-needed }}" = "no" ]; then
@@ -236,6 +326,7 @@ jobs:
     # stand in for a real failure on the same head (safety-reviewer, #1753).
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
@@ -243,6 +334,6 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: One team and one open PR per plan task
         run: python3 scripts/team.py check-claims --pr ${{ github.event.pull_request.number }}
