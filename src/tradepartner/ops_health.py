@@ -59,7 +59,7 @@ def open_alerts(
     rows = conn.execute(
         'SELECT alert_id, kind, book_id, "at", message FROM alerts '
         'WHERE "at" > ? AND "at" <= ? AND known_at <= ? '
-        "AND NOT list_contains(?, kind) ORDER BY alert_id",
+        "AND kind NOT IN (SELECT unnest(?::VARCHAR[])) ORDER BY alert_id",
         [t - timedelta(days=days), t, t, list(s.health.open_alert_ignore_kinds)],
     ).fetchall()
     return [
