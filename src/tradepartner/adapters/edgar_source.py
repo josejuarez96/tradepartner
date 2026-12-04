@@ -2242,13 +2242,19 @@ class EdgarFilingSource(FilingSource):
         anchors: frozenset[str] | None,
         submissions: Future[Any],
         header: Future[Any],
+        skip: threading.Event,
     ) -> None:
         """#3931, on a worker: `cik`'s submissions payload into `submissions`
         and its first anchor header into `header`, raw (nothing counted,
         cached or recorded). Nothing is sent while SEC's rate-limit block is
-        set (`_FetchDeferred`, asked again inline in order)."""
-        if not submissions.set_running_or_notify_cancel():
-            header.cancel()
+        set (`_FetchDeferred`, asked again inline in order), nor once the main
+        thread has finished `cik` (`skip`): both slots then hold
+        `_NOT_PREFETCHED`. The slots are never cancelled; each always resolves."""
+        submissions.set_running_or_notify_cancel()
+        header.set_running_or_notify_cancel()
+        if skip.is_set():
+            submissions.set_result(_NOT_PREFETCHED)
+            header.set_result(_NOT_PREFETCHED)
             return
         try:
             if edgar_raw.rate_limit_blocked():
@@ -2256,19 +2262,16 @@ class EdgarFilingSource(FilingSource):
             payload = edgar_raw.submissions(cik, settings=self._settings, client=self._client)
         except BaseException as error:  # handed to the main thread, raised in order there
             submissions.set_exception(error)
-            if header.set_running_or_notify_cancel():
-                header.set_result(_NOT_PREFETCHED)
+            header.set_result(_NOT_PREFETCHED)
             return
         submissions.set_result(payload)
-        if not header.set_running_or_notify_cancel():
-            return
         try:
             anchor = (
                 None if anchors is None or payload is None else self._stamp_anchor(payload, anchors)
             )
         except BaseException:  # never leave the slot running: the main thread asks inline
             anchor = None
-        if anchor is None:
+        if anchor is None or skip.is_set():
             header.set_result(_NOT_PREFETCHED)
             return
         try:
@@ -6040,6 +6043,9 @@ class _StampPrefetch:
         self._window = source._settings.edgar.stamp_fetch_workers * 4
         self._pool: ThreadPoolExecutor | None = None
         self._closed = False
+        # Per launched CIK: set once the main thread is done with it, so a job
+        # not yet sent sends nothing (its slots resolve to `_NOT_PREFETCHED`).
+        self._skip: dict[str, threading.Event] = {}
 
     def reach(self, cik: str) -> None:
         """The main thread is at `cik`: keep the next planned CIKs in flight."""
@@ -6065,26 +6071,37 @@ class _StampPrefetch:
             header: Future[Any] = Future()
             source._stamp_prefetch[("submissions", cik)] = submissions
             source._stamp_prefetch[("header", cik)] = header
-            work.append((contextvars.copy_context(), cik, anchors, submissions, header))
+            skip = self._skip[cik] = threading.Event()
+            work.append((contextvars.copy_context(), cik, anchors, submissions, header, skip))
 
         def run(
-            job: tuple[contextvars.Context, str, frozenset[str] | None, Future[Any], Future[Any]],
+            job: tuple[
+                contextvars.Context,
+                str,
+                frozenset[str] | None,
+                Future[Any],
+                Future[Any],
+                threading.Event,
+            ],
         ) -> None:
-            context, cik, anchors, submissions, header = job
-            context.run(source._prefetch_stamp_job, cik, anchors, submissions, header)
+            context, cik, anchors, submissions, header, skip = job
+            context.run(source._prefetch_stamp_job, cik, anchors, submissions, header, skip)
 
         # `map` queues every job now (the boundary test refuses `.submit`).
         self._pool.map(run, work)
 
     def done(self, cik: str) -> None:
-        """`cik` is stamped: drop its prefetches the main thread did not take."""
+        """`cik` is stamped: drop its prefetches the main thread did not take. A
+        job not yet sent is told to send nothing; one still in flight (it may
+        be waiting SEC's block out) is kept as an orphan every pool wait covers."""
+        if (skip := self._skip.pop(cik, None)) is not None:
+            skip.set()
         for key in (("submissions", cik), ("header", cik)):
             future = self._source._stamp_prefetch.pop(key, None)
             if future is None:
                 continue
             if not future.done():
-                if not future.cancel():  # running: its request may still wait a block out
-                    self._source._stamp_orphans.append(future)
+                self._source._stamp_orphans.append(future)
                 continue
             if (
                 not future.cancelled()
@@ -6099,15 +6116,15 @@ class _StampPrefetch:
         if self._closed:
             return
         self._closed = True
+        for skip in self._skip.values():
+            skip.set()  # a job still queued sends nothing
         if self._pool is not None:
             self._pool.shutdown(wait=True, cancel_futures=True)
         self._source._stamp_pool_open = False
         self._source._stamp_orphans.clear()
         for cik, _ in self._plan[: self._launched]:
             for key in (("submissions", cik), ("header", cik)):
-                future = self._source._stamp_prefetch.pop(key, None)
-                if future is not None and not future.done():
-                    future.cancel()
+                self._source._stamp_prefetch.pop(key, None)
 
 
 def _twelve_b_table_read(buffer: bytes) -> bool:
