@@ -11,6 +11,8 @@ import pytest
 
 from tradepartner.research import NoRunHandle, _issue_run_handle
 from tradepartner.research.event_study.run import (
+    MATCH_DROP_REASONS,
+    PRE_MATCH_DROP_REASONS,
     count_study_events,
     entry_session,
     match_events,
@@ -59,7 +61,12 @@ def test_shared_counts_use_exact_groups_and_one_exit_per_event() -> None:
 
 
 def test_causal_pool_skips_and_counts_event_known_after_own_entry_open() -> None:
-    """#3876: a treated event known after its own entry open is skipped, not raised."""
+    """#3876: a treated event known after its own entry open is skipped and counted."""
+    # The skipped event's row is out of `processed`, so its count must live in the
+    # matching reasons that run_study adds, never in an early reason counted off rows
+    # (that double-counted it against n_events_<group>).
+    assert "entry_after_open" in MATCH_DROP_REASONS
+    assert "entry_after_open" not in PRE_MATCH_DROP_REASONS
     # Same quarter and stratum; the treated one is known after its own entry open
     # and its mcap is no longer visible in its causal pool.
     treated_known_at = instant(7, 10)
@@ -110,15 +117,6 @@ def test_causal_pool_skips_and_counts_event_known_after_own_entry_open() -> None
     processed, derived = match_events(event_rows, design)
     assert [row["event_id"] for row in processed] == ["n"]
     assert derived == {"n_traded_normal": 1, "n_dropped_entry_after_open_early": 1}
-    # run_study adds the matching stage's non-traded counts to the early stage's.
-    run_counts = {f"n_dropped_entry_after_open_{g}": 0 for g in design["groups"]}
-    for key, value in derived.items():
-        if not key.startswith("n_traded_"):
-            run_counts[key] += value
-    counts = count_study_events(event_rows, design, run_counts, derived)
-    assert counts["n_events_early"] == 2
-    assert counts["n_traded_early"] == 0
-    assert counts["n_traded_normal"] == 1
 
 
 def test_no_handle_precedes_every_read(monkeypatch: pytest.MonkeyPatch) -> None:

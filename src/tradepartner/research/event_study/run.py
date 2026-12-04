@@ -34,7 +34,6 @@ from tradepartner.research.event_study.summary import evaluate_kill, summarise
 
 ET = ZoneInfo("America/New_York")
 PRE_MATCH_DROP_REASONS = (
-    "entry_after_open",
     "no_entry_bar",
     "horizon",
     "price_floor",
@@ -42,7 +41,7 @@ PRE_MATCH_DROP_REASONS = (
     "no_mcap",
     "no_beta",
 )
-MATCH_DROP_REASONS = ("small_size_group", "no_peers")
+MATCH_DROP_REASONS = ("entry_after_open", "small_size_group", "no_peers")
 
 
 @dataclass(frozen=True)
