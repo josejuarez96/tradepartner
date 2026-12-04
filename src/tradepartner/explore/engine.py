@@ -43,7 +43,7 @@ from tradepartner.backtest.delisting_value import (
 )
 from tradepartner.calendar import all_sessions, last_completed_session, session_close
 from tradepartner.config import Settings
-from tradepartner.config_backtest import DELISTING_POLICIES
+from tradepartner.config_backtest import DELISTING_POLICIES, DelistingFailureReturn
 from tradepartner.explore import stats
 from tradepartner.explore.conditions import CONDITIONS, Ctx
 from tradepartner.explore.spec import Condition, Question, QuestionError
@@ -102,6 +102,19 @@ class Row:
     same_date_se: float | None = None
     # clusters G behind `same_date_se`: intervals and promotion read t(G - 1) (#3891)
     same_date_clusters: int = 0
+    # #3831: the same look's headline under the OTHER delisting policy (None only when the
+    # configured policy is `none`, or when the other policy could not value an exit); the
+    # event count is unchanged, only the valued exits differ
+    other_policy: str | None = None
+    mean_event_other: float | None = None
+    median_event_other: float | None = None
+    mean_comparison_other: float | None = None
+    median_comparison_other: float | None = None
+    # the difference and its t computed under the other policy (None without a comparison)
+    diff_other: float | None = None
+    t_other: float | None = None
+    same_date_diff_other: float | None = None
+    same_date_t_other: float | None = None
 
 
 @dataclass(frozen=True)
@@ -113,6 +126,10 @@ class Result:
     last_session: date
     window: tuple[date | None, date]
     notes: list[str] = field(default_factory=list)
+    # #3831: the other delisting policy this look also reports, and its own notes (its
+    # counts and refusals); a look is one plan and one result, this is part of it
+    other_policy: str | None = None
+    other_policy_notes: list[str] = field(default_factory=list)
 
 
 def read_limit(conn: duckdb.DuckDBPyConnection, fence: date | None = None) -> tuple[date, str]:
@@ -379,9 +396,22 @@ class _ExitValues:
     event. A name whose evidence arrives only after the limit is not delisted here and
     keeps its last close. Counts every valuation."""
 
-    def __init__(self, reads: _StopReads, settings: Settings) -> None:
+    def __init__(
+        self,
+        reads: _StopReads,
+        settings: Settings,
+        policy: DelistingFailureReturn | None = None,
+        *,
+        last_close_unshocked: bool = False,
+        notes: list[str] | None = None,
+    ) -> None:
+        # #3856: the other-policy caveat keeps the last close where its policy refuses
+        self.last_close_unshocked = last_close_unshocked
+        self.notes = notes if notes is not None else []
         self.reads = reads
-        self.policy = settings.explore.delisting_failure_return
+        self.policy: DelistingFailureReturn = (
+            policy if policy is not None else settings.explore.delisting_failure_return
+        )
         self.terms = DELISTING_POLICIES[self.policy]
         self.counts: dict[str, int] = defaultdict(int)
         self._memo: dict[str, float] = {}
@@ -395,8 +425,11 @@ class _ExitValues:
 
     def factor(self, sid: str) -> float:
         """The factor on `sid`'s last close for an exit after its last bar."""
-        if sid in self._memo:
-            return self._memo[sid]
+        if sid not in self._memo:
+            self._memo[sid] = self._factor(sid)  # one valuation per name: the counts add up
+        return self._memo[sid]
+
+    def _factor(self, sid: str) -> float:
         listing = self.reads.ended[sid]
         reasons = _latest_by(
             self.reads.reasons.get(sid, []),
@@ -426,6 +459,11 @@ class _ExitValues:
                 self.counts,
             )
         except ValueError as err:
+            if self.last_close_unshocked:
+                self._memo[sid] = 1.0
+                if not any(sid in note for note in self.notes):
+                    self.notes.append(f"{sid} keeps its last close under {self.policy}: {err}")
+                return 1.0
             raise QuestionError(str(err)) from err
         out = delisting_exit_factor(valuation, float(self._rclose[sid]))
         self._memo[sid] = out
@@ -456,13 +494,12 @@ def valued_outcome(
             .unique()
         )
         if used.height:
-            fac = pl.DataFrame(
-                [
-                    {"security_id": sid, "factor": values.factor(sid)}
-                    for sid in sorted(used["security_id"].to_list())
-                ],
-                schema={"security_id": pl.Utf8, "factor": pl.Float64},
-            )
+            factors = []
+            for sid in sorted(used["security_id"].to_list()):
+                # `factor` is called here, not inside the DataFrame build, so a value its
+                # policy cannot read is a per-name refusal (`last_close_unshocked` sees it)
+                factors.append({"security_id": sid, "factor": values.factor(sid)})
+            fac = pl.DataFrame(factors, schema={"security_id": pl.Utf8, "factor": pl.Float64})
             y = _outcome(p, max_si, h, kind, spy_id, stops, fac)
     return y
 
@@ -919,33 +956,84 @@ def run_question(
     )
 
     stops = _stops_frame(stop_reads)
+    primary = settings.explore.delisting_failure_return
+
+    def _rows_for(values: _ExitValues) -> list[Row]:
+        """Every horizon's row with the exits valued under `values`' policy (the
+        configured one, or the look's other one); the event set never moves."""
+        out: list[Row] = []
+        for h in q.horizons:
+            y = valued_outcome(d, p, max_si, h, q.outcome, spy_id, stops, values, settings)
+            if cost_bp and q.outcome != "vol_change":
+                y = y.with_columns(pl.col("y") - cost_bp / 1e4)  # round trip, every row alike
+            dh = d.join(y, on="rid").drop_nulls("y")
+            if q.comparison_kind == "same_date_fail":
+                # comparison dates are those of the events that kept an outcome at this horizon
+                event_days = dh.filter(pl.col("ev"))["si"].unique().to_list()
+                dh = dh.filter(pl.col("ev") | pl.col("si").is_in(event_days))
+            # clusters are blocks of max(horizon, one month) sessions, so windows that overlap
+            # in time fall in the same or adjacent blocks rather than in unrelated ones
+            dh = dh.with_columns((pl.col("si") // max(h, BLOCK_MIN)).cast(pl.Utf8).alias("blk"))
+            if q.outcome == "excess_comparison":
+                m = dh.filter(pl.col("cmp")).group_by("si").agg(pl.col("y").mean().alias("m"))
+                dh = dh.join(m, on="si").with_columns((pl.col("y") - pl.col("m")).alias("y"))
+            row = _row(dh, h, q.comparison_kind is not None, settings.explore.eras)
+            ev_h = dh.filter(pl.col("ev"))
+            row = replace(
+                row,
+                delisted=int(ev_h["dl"].sum()),
+                stopped_no_record=int(ev_h["nr"].sum()),
+                comparison_delisted=int(dh.filter(pl.col("cmp"))["dl"].sum()),
+                unclassified=unclassified.join(y.drop_nulls("y"), on="rid").height,
+            )
+            out.append(row)
+        return out
+
     values = _ExitValues(stop_reads, settings)
-    rows: list[Row] = []
-    for h in q.horizons:
-        y = valued_outcome(d, p, max_si, h, q.outcome, spy_id, stops, values, settings)
-        if cost_bp and q.outcome != "vol_change":
-            y = y.with_columns(pl.col("y") - cost_bp / 1e4)  # round trip, every row alike
-        dh = d.join(y, on="rid").drop_nulls("y")
-        if q.comparison_kind == "same_date_fail":
-            # comparison dates are those of the events that kept an outcome at this horizon
-            event_days = dh.filter(pl.col("ev"))["si"].unique().to_list()
-            dh = dh.filter(pl.col("ev") | pl.col("si").is_in(event_days))
-        # clusters are blocks of max(horizon, one month) sessions, so windows that overlap
-        # in time fall in the same or adjacent blocks rather than in unrelated ones
-        dh = dh.with_columns((pl.col("si") // max(h, BLOCK_MIN)).cast(pl.Utf8).alias("blk"))
-        if q.outcome == "excess_comparison":
-            m = dh.filter(pl.col("cmp")).group_by("si").agg(pl.col("y").mean().alias("m"))
-            dh = dh.join(m, on="si").with_columns((pl.col("y") - pl.col("m")).alias("y"))
-        row = _row(dh, h, q.comparison_kind is not None, settings.explore.eras)
-        ev_h = dh.filter(pl.col("ev"))
-        row = replace(
-            row,
-            delisted=int(ev_h["dl"].sum()),
-            stopped_no_record=int(ev_h["nr"].sum()),
-            comparison_delisted=int(dh.filter(pl.col("cmp"))["dl"].sum()),
-            unclassified=unclassified.join(y.drop_nulls("y"), on="rid").height,
+    rows = _rows_for(values)
+    # #3831: a forward-return look is also valued under the other frozen delisting policy
+    # (failure_v1 and severe_v1). It is part of the SAME look, not a second one: no extra
+    # plan row, and the event set and the pass still use the configured policy above.
+    other = _other_delisting_policy(primary)
+    other_notes: list[str] = []
+    other_rows: list[Row] | None = None
+    if other is not None and q.outcome != "vol_change":
+        other_values = _ExitValues(stop_reads, settings, other)
+        try:
+            other_rows = _rows_for(other_values)
+        except QuestionError as err:
+            # #3856: the other policy is a caveat, never a refusal. An exit it cannot value
+            # keeps its last close there and (with the value of 8 it starts from) the
+            # displayed mean is a chance measure, so the line saying so is kept with the
+            # caveat's own lines.
+            other_notes = [
+                f"the other delisting policy ({other}) cannot value every exit; an exit it "
+                f"cannot value keeps its last close under it: {err}"
+            ]
+            other_values = _ExitValues(
+                stop_reads, settings, other, last_close_unshocked=True, notes=other_notes
+            )
+            other_rows = _rows_for(other_values)
+        rows = [
+            replace(
+                r,
+                other_policy=other,
+                mean_event_other=o.mean_event,
+                median_event_other=o.median_event,
+                # #3856: a policy can move the comparison while the events stand, so
+                # the other policy's comparison comes from its own `other_rows`
+                mean_comparison_other=o.mean_comparison,
+                median_comparison_other=o.median_comparison,
+                diff_other=o.diff,
+                t_other=o.t,
+                same_date_diff_other=o.same_date_diff,
+                same_date_t_other=o.same_date_t,
+            )
+            for r, o in zip(rows, other_rows, strict=True)
+        ]
+        other_notes = other_notes + _other_policy_notes(
+            other_rows, other, dict(other_values.counts)
         )
-        rows.append(row)
     notes = []
     notes.append(f"{edge[1]} {edge[0]} sets the limit; reads stop at the close of {cut}")
     notes.append(
@@ -954,7 +1042,8 @@ def run_question(
         f"{late_count} event flags use late bar corrections "
         f"(more than {settings.explore.late_bar_grace_sessions} sessions after the bar)."
     )
-    notes += _exit_notes(rows, settings.explore.delisting_failure_return, dict(values.counts))
+    notes += _exit_notes(rows, primary, dict(values.counts))
+    notes += other_notes  # the other policy's caveat lines (and any exit it could not value)
     if revisions is not None:
         notes.append(
             "events with no classification known at the event close are not common stock and "
@@ -970,6 +1059,8 @@ def run_question(
         cut,
         (p["session"].min(), cut),  # type: ignore[arg-type]
         notes,
+        other,
+        other_notes,
     )
 
 
@@ -1018,6 +1109,57 @@ def _exit_notes(rows: list[Row], policy: str, counts: dict[str, int]) -> list[st
             "delisting valuation: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
         )
     return out
+
+
+def _other_delisting_policy(policy: DelistingFailureReturn) -> DelistingFailureReturn | None:
+    """The other of the two frozen forward-return policies a look also reports (#3831).
+
+    `none` is the last-close convention, not one of the pair, so it has no other."""
+    if policy == "failure_v1":
+        return "severe_v1"
+    if policy == "severe_v1":
+        return "failure_v1"
+    return None
+
+
+def _bp(x: float | None) -> str:
+    return "n/a" if x is None or x != x else f"{x * 1e4:+.1f}bp"
+
+
+def _t(x: float | None) -> str:
+    return "n/a" if x is None or x != x else f"{x:.2f}"
+
+
+def _other_policy_notes(rows: list[Row], policy: str, counts: dict[str, int]) -> list[str]:
+    """The caveat lines for the same look valued under the other delisting policy (#3831).
+
+    The comparison and the difference are listed too: with `all_other` a comparison name
+    can delist after the last event finished, so the policy moves them while the event
+    mean stands still; hiding them would hide the only thing the policy changed."""
+    heads = "; ".join(_other_policy_head(r) for r in rows)
+    out = [
+        f"the same look valued under the other delisting policy ({policy}), as a caveat "
+        f"(same units as the table): {heads}; the events, the counts above and the pass use "
+        "the configured policy"
+    ]
+    if counts:
+        out.append(
+            f"the other policy ({policy}) delisting valuation: "
+            + ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
+        )
+    return out
+
+
+def _other_policy_head(r: Row) -> str:
+    """One horizon's line under the other policy: the event, the comparison and the diff."""
+    if r.comparison_n:
+        out = (
+            f"h{r.horizon} event mean {_bp(r.mean_event)} comparison mean "
+            f"{_bp(r.mean_comparison)} difference {_bp(r.diff)} t {_t(r.t)}"
+        )
+    else:
+        out = f"h{r.horizon} mean {_bp(r.mean_event)}"
+    return f"{out} same-date difference {_bp(r.same_date_diff)} t {_t(r.same_date_t)}"
 
 
 def _row(
