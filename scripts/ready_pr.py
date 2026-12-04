@@ -1272,7 +1272,7 @@ def _own_patch(r: Runner, main_ref: str, ref: str, path: str) -> list[str]:
     return [HUNK_RE.sub("@@ @@", ln) for ln in out.splitlines() if not ln.startswith("index ")]
 
 
-def _own_changes_since(
+def own_changes_since(
     r: Runner, main_ref: str, sha: str, touched: Sequence[str], head: str = "HEAD"
 ) -> list[str]:
     """PR-owned paths whose own change differs between the reviewed ``sha`` and ``HEAD``.
@@ -1317,7 +1317,7 @@ def review_covers_head(
         if (
             not sha
             or not r.git_ok("merge-base", "--is-ancestor", sha, head)
-            or agent in required_reviews(_own_changes_since(r, main_ref, sha, touched, head))
+            or agent in required_reviews(own_changes_since(r, main_ref, sha, touched, head))
         ):
             stale.append(agent)
     return stale

@@ -1065,7 +1065,7 @@ def test_real_git_non_ascii_path_makes_review_stale(
     git("add", path)
     git("commit", "-m", "changed")
     runner = ready_pr.ShellRunner(tmp_path)
-    assert ready_pr._own_changes_since(runner, "main", reviewed_sha, [path]) == [path]
+    assert ready_pr.own_changes_since(runner, "main", reviewed_sha, [path]) == [path]
 
 
 def test_main_merged_after_review_does_not_make_the_review_stale() -> None:
