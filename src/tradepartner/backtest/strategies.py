@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
+from functools import lru_cache
+from hashlib import sha256
+from math import isfinite
+from pathlib import Path
 from typing import cast
 
 import polars as pl
@@ -28,6 +32,7 @@ class SignalResult:
     scores: dict[str, float]
     exclusions: Mapping[str, tuple[str, ...]]
     counts: Mapping[str, int]
+    targets: Mapping[str, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -50,7 +55,139 @@ class _CombinedRead:
     sics: Mapping[str, int | None]
 
 
-_Read = _MomentumRead | _ProfitabilityRead | _CombinedRead
+#: One validated selections row: (known_at UTC, security_id, ticker, side, value).
+_ExternalRow = tuple[datetime, str | None, str | None, str, float]
+
+
+@dataclass(frozen=True)
+class _ExternalRead:
+    """The selection list in force at `t`: the rows of the latest `known_at <= t`."""
+
+    stamp: datetime | None
+    rows: tuple[_ExternalRow, ...]
+    resolved: Mapping[str, str]
+    weighted: bool
+
+
+_Read = _MomentumRead | _ProfitabilityRead | _CombinedRead | _ExternalRead
+
+
+@lru_cache(maxsize=16)
+def _external_rows(path: str, digest: str, row_count: int) -> tuple[tuple[_ExternalRow, ...], bool]:
+    """Load and validate a frozen selections file once per content identity.
+
+    Each distinct `known_at` is one complete selection list (a snapshot): the list in
+    force at `t` is the rows of the latest `known_at <= t`, so a name leaves the book
+    when a later list omits it. Raises `ValueError` for a changed file, a wrong row
+    count, a missing column, a naive or missing `known_at`, an unknown side, a non-finite
+    value, a negative weight, a row naming neither or both of `security_id` and `ticker`,
+    or one identifier listed twice in the same list."""
+    source = Path(path)
+    data = source.read_bytes()
+    actual = sha256(data).hexdigest()
+    if digest and actual != digest:
+        raise ValueError(f"external selections SHA-256 changed: {path}")
+    if source.suffix.lower() == ".csv":
+        frame = pl.read_csv(source, try_parse_dates=True)
+    elif source.suffix.lower() == ".parquet":
+        frame = pl.read_parquet(source)
+    else:
+        raise ValueError("external selections must be CSV or parquet")
+    if row_count and frame.height != row_count:
+        raise ValueError(f"external selections row count changed: {path}")
+    columns = set(frame.columns)
+    if not {"known_at", "side"} <= columns or (
+        "security_id" not in columns and "ticker" not in columns
+    ):
+        raise ValueError("external selections require known_at, security_id or ticker, and side")
+    if ("weight" in columns) == ("score" in columns):
+        raise ValueError("external selections require exactly one of weight or score")
+    value_col = "weight" if "weight" in columns else "score"
+    out: list[_ExternalRow] = []
+    seen: set[tuple[datetime, str, str]] = set()
+    for row in frame.iter_rows(named=True):
+        stamp = row["known_at"]
+        if not isinstance(stamp, datetime) or stamp.tzinfo is None:
+            raise ValueError("external known_at must be a timezone-aware datetime")
+        stamp = stamp.astimezone(UTC)
+        side = str(row["side"]).lower()
+        if side not in ("long", "short"):
+            raise ValueError(f"external side must be long or short: {side}")
+        raw_value = row[value_col]
+        if raw_value is None:
+            raise ValueError(f"external {value_col} is missing")
+        value = float(raw_value)
+        if not isfinite(value) or (value < 0 if value_col == "weight" else False):
+            raise ValueError("external weight or score must be finite; weights must be nonnegative")
+        sid = str(row["security_id"]) if row.get("security_id") else None
+        ticker = str(row["ticker"]) if row.get("ticker") else None
+        if (sid is None) == (ticker is None):
+            raise ValueError("each external row needs exactly one of security_id or ticker")
+        key = (stamp, "security_id" if sid else "ticker", sid or ticker or "")
+        if key in seen:
+            raise ValueError(f"external selections list {key[2]} twice at {stamp.isoformat()}")
+        seen.add(key)
+        out.append((stamp, sid, ticker, side, value))
+    return tuple(out), value_col == "weight"
+
+
+def _external_read(
+    provider: DataProvider, params: Settings, session: date, t: datetime, members: Sequence[str]
+) -> _Read:
+    """The list in force at `t` (rows of the latest `known_at <= t`), its tickers
+    resolved to security ids as of that list's own `known_at`, never `t`."""
+    cfg = params.external
+    if not cfg.path or not cfg.sha256 or not cfg.row_count:
+        raise ValueError("external selections require a frozen path, sha256 and row_count")
+    if sha256(Path(cfg.path).read_bytes()).hexdigest() != cfg.sha256:
+        raise ValueError("external selections file changed since registration")
+    all_rows, weighted = _external_rows(cfg.path, cfg.sha256, cfg.row_count)
+    known = [row[0] for row in all_rows if row[0] <= t]
+    if not known:
+        return _ExternalRead(None, (), {}, weighted)
+    stamp = max(known)
+    rows = tuple(row for row in all_rows if row[0] == stamp)
+    tickers = sorted({row[2] for row in rows if row[2] is not None})
+    resolved = dict(provider.resolve_tickers(stamp, tickers)) if tickers else {}
+    return _ExternalRead(stamp, rows, resolved, weighted)
+
+
+def _external_signal(
+    readings: _Read, params: Settings, session: date, t: datetime, members: Sequence[str]
+) -> SignalResult:
+    """Signed scores (and, for a weight file, signed target weights) of the list in force
+    at `t`, kept to universe `members`. An unresolved ticker and a name outside the
+    universe are declared exclusions, never guessed or silently dropped."""
+    read = cast(_ExternalRead, readings)
+    if not read.weighted and params.portfolio.side == "long_short":
+        # A signed book ranks scores into legs, so a low-scored `long` row could be
+        # shorted: a signed external book must give its weights.
+        raise ValueError("an external score file runs long_only; a long_short book needs weights")
+    allowed = set(members)
+    selected: dict[str, tuple[str, float]] = {}
+    unresolved: set[str] = set()
+    outside: set[str] = set()
+    for _, direct, ticker, side, value in read.rows:
+        sid = direct or read.resolved.get(ticker or "")
+        if sid is None:
+            if ticker is not None:
+                unresolved.add(ticker)
+            continue
+        if sid not in allowed:
+            outside.add(sid)
+            continue
+        if sid in selected:
+            raise ValueError(f"external selections name {sid} twice in one list")
+        selected[sid] = (side, value)
+    if not read.weighted and any(side == "short" for side, _ in selected.values()):
+        raise ValueError("external short rows require weights and portfolio.side = 'long_short'")
+    signed = {sid: value * (1 if side == "long" else -1) for sid, (side, value) in selected.items()}
+    return SignalResult(
+        signed,
+        {"not_in_universe": tuple(sorted(outside)), "unresolved_ticker": tuple(sorted(unresolved))},
+        {"n_unresolved_tickers": len(unresolved), "n_outside_universe": len(outside)},
+        dict(signed) if read.weighted else None,
+    )
 
 
 _Reader = Callable[[DataProvider, Settings, date, datetime, Sequence[str]], _Read]
@@ -256,6 +393,7 @@ def _combined_signal(
 # `count_names` and `section` derive from `config.FAMILIES` (ADR 0014 point 2, T128), so
 # `Plan.exclusions` and `Plan.counts` carry exactly the names each family declares.
 _FAMILY_IO: Mapping[HypothesisFamily, tuple[tuple[str, ...], _Reader, _Signal]] = {
+    "external": (("selections", "resolve_tickers"), _external_read, _external_signal),
     "momentum": (("adjusted_prices",), _momentum_read, _momentum_signal),
     "oracle": (("adjusted_prices",), _oracle_read, _momentum_signal),
     "profitability": (("statement_facts", "sics"), _profitability_read, _profitability_signal),
