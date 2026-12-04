@@ -7,8 +7,8 @@ order, `edgar` then `alpaca` (the price side fetches the names the master
 lists, read from the store as last committed), and every source runs whatever
 an earlier one did (#2180, bar a locked store): a failed EDGAR chunk leaves the master as the last
 good run wrote it, so the price side still ingests, and the run exits non-zero
-if any source was not `ok`. Rates and the assets snapshot still wait for all
-`ok`.
+if any source was not `ok`. Rates run whatever an earlier source did, bar a
+locked store; the assets snapshot still waits for all `ok`.
 
 **One atomic chunk per source.** Each source is fetched before its write
 transaction: EDGAR with no store connection open (a recording pass), the
@@ -326,6 +326,7 @@ from tradepartner.adapters.form4_route import (
 from tradepartner.adapters.openfigi import FigiType, parse_mapping
 from tradepartner.adapters.openfigi_raw import map_tickers
 from tradepartner.adapters.prices import (
+    ActionsReport,
     ActionType,
     Bar,
     CorporateAction,
@@ -349,6 +350,12 @@ from tradepartner.calendar import (
 from tradepartner.config import Settings, clean_message
 from tradepartner.diskfloor import ingest_floor_refusal
 from tradepartner.gap import stale_listings_at
+from tradepartner.ingest_status import FAILED as FAILED
+from tradepartner.ingest_status import LOCKED as LOCKED
+from tradepartner.ingest_status import MODE as MODE
+from tradepartner.ingest_status import OK as OK
+from tradepartner.ingest_status import PRICE_SOURCE as PRICE_SOURCE
+from tradepartner.ingest_status import STALE as STALE
 from tradepartner.store import filing_index as stored_index
 from tradepartner.store import raw_archive
 from tradepartner.store.asof import ASSETS_SOURCE, _validate_t
@@ -430,16 +437,11 @@ def show_ingest_progress() -> None:
     _LOGGER.propagate = False
 
 
-OK, STALE, FAILED, LOCKED = "ok", "stale", "failed", "locked"
 ACTIONS_FILLED = "filled"
 ACTIONS_MODE = "actions"  # the actions backfill's run rows (#1676)
 #: The run rows of `tradepartner action-retract` (#2092): a cancel stamped at
 #: such a run's `started_at` is the owner's, and `_add_actions` keeps it.
 ACTION_RETRACT_MODE = "action_retract"
-MODE = "session"
-#: The price side's `ingestion_runs.source`. Its `MODE` runs alone count as
-#: the paper run's fresh prices (staleness and the clock floor, #1440 Q3).
-PRICE_SOURCE = "alpaca"
 SOURCES: tuple[str, ...] = ("edgar", PRICE_SOURCE, "fred")
 OPENFIGI_SOURCE = "openfigi"  # explicit only: never add to SOURCES / all
 #: The `openfigi_types` columns compared against the previous observation, in
@@ -907,7 +909,8 @@ def ingest_session(
     Under `all` the snapshot runs **last**, after every other source has
     committed `ok`, and only while `borrow.enabled` is on and `assets` is
     given (the CLI always gives it): off, no request is made and nothing is
-    written for it.
+    written for it. Under `all` rates run whatever an earlier source did, bar
+    a locked store (#3552).
     `statement_backfill` (#2826, T365) runs only `statement_backfill_session`;
     it needs the edgar source and no other rebuild or restamp flag."""
     if statement_backfill:
@@ -1081,7 +1084,7 @@ def ingest_session(
     if (
         source == "all"
         and rates is not None
-        and all(run.status == OK for run in runs)
+        and all(run.status != LOCKED for run in runs)
         and rates_seeded(settings)
     ):
         runs.extend(ingest_rates(settings, rates, clock=clock, dry_run=dry_run).runs)
@@ -1583,6 +1586,12 @@ class _Recorded(FilingSource):
         self.filename_incomplete_ciks: set[str] = set()
         self.limited_ciks: frozenset[str] | None = None
         self.benchmark_tickers: frozenset[str] = frozenset()
+        #: #3550: the filing-rule reasons a fenced run committed past, and the CIKs
+        #: fenced with the accessions behind them (both empty when nothing is fenced).
+        self.fenced_reasons: tuple[str, ...] = ()
+        self.fenced: frozenset[str] = frozenset()
+        self.fenced_accessions = 0
+        self.fenced_unmapped = 0
 
     def _ask(self, method: str, *args: Any) -> Any:
         key = (method, *(tuple(a) if isinstance(a, list) else a for a in args))
@@ -1728,6 +1737,7 @@ def _unjudged_ciks(filings: FilingSource) -> Unjudged:
     unmapped = int(getattr(source, "_fsn_extraction_failures_this_run", 0))
     # #2932: a CIK failed closed on a filename fetch has no answer to judge.
     fetch_failed = set(getattr(source, "filename_fetch_failed_ciks", ()))
+    fetch_failed |= set(getattr(source, "item_failed_ciks", ()))  # #3822
     if not accessions:
         return Unjudged(frozenset(fetch_failed), unmapped)
     by_accession = {entry.accession: entry.cik for entry in filings.filing_index(None)}
@@ -1771,7 +1781,14 @@ def _prefetch(recorded: _Recorded, settings: Settings, *, dry_run: bool) -> None
         release = getattr(_unwrap(recorded), "release_index", None)
         if callable(release):
             release()
-    _check_source_failures(_unwrap(recorded), dry_run=dry_run)
+    fenced = _check_source_failures(
+        _unwrap(recorded), dry_run=dry_run, fence=settings.edgar.fence_failed_filings
+    )
+    if fenced:
+        recorded.fenced_reasons = fenced
+        # This run's failed accessions only: an earlier day's stored failures
+        # keep their CIKs' rows as stored already (#3550).
+        recorded.fenced, recorded.fenced_accessions, recorded.fenced_unmapped = _fence_set(recorded)
     recorded.frozen = True
 
 
@@ -2119,14 +2136,57 @@ def _index_state(
     )
 
 
-def _quarter_last_modified(path: Path) -> datetime:
-    """Read the validator bound to a cached quarterly file."""
+def _quarter_last_modified(path: Path) -> datetime | None:
+    """The `Last-Modified` a cached quarterly file's sidecar validates it with,
+    or `None` when the sidecar is absent, unreadable, or it does not bind to
+    `path` by size and mtime: #3908, an unknown validator, so the caller
+    refetches rather than crash or treat the file as fresh."""
     from email.utils import parsedate_to_datetime
 
-    sidecar = path.with_name(f"{path.name}.validators.json")
-    payload = json.loads(sidecar.read_text())
-    stamp = parsedate_to_datetime(payload["last_modified"])
-    return ensure_tz_aware_utc(stamp, field_name="quarter Last-Modified")
+    from tradepartner.adapters import edgar_raw
+
+    try:
+        stat = path.stat()
+        sidecar = json.loads(edgar_raw._validators_path(path).read_text())
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None
+    if (
+        not isinstance(sidecar, dict)
+        or sidecar.get("size") != stat.st_size
+        or sidecar.get("mtime_ns") != stat.st_mtime_ns
+        or not isinstance(sidecar.get("last_modified"), str)
+    ):
+        return None
+    try:
+        stamp = parsedate_to_datetime(sidecar["last_modified"])
+    except (TypeError, ValueError):
+        return None
+    if stamp.utcoffset() is None:
+        return None
+    return stamp.astimezone(UTC)
+
+
+def _quarter_validator(
+    settings: Settings, source: Any, quarter: tuple[int, int], path: Path
+) -> tuple[datetime, bool]:
+    """`path`'s `Last-Modified` and whether a refetch replaced its body, refetching
+    through the same conditional GET the fetch path uses when its cache carries
+    no usable sidecar (#3908) and re-reading the body when that fetch changed it
+    (no stored sidecar means no stored cursor, so the quarter must be read)."""
+    from tradepartner.adapters import edgar_raw
+
+    modified = _quarter_last_modified(path) if path.is_file() else None
+    if modified is not None:
+        return modified, False
+    # No usable sidecar sends no validator, so this requests the whole file
+    # again and writes a fresh sidecar beside it.
+    path, changed = edgar_raw.cached_quarterly_index(
+        quarter[0], quarter[1], settings=settings, client=source._client
+    )
+    modified = _quarter_last_modified(path)
+    if modified is None:
+        raise ValueError(f"quarterly index {path.name} is cached without a usable validator")
+    return modified, changed
 
 
 def _daily_cursor(file: Any) -> Any:
@@ -2209,7 +2269,11 @@ def _propose_index(
         for year, number in quarters:
             if quarter_filter is not None and (year, number) > quarter_filter:
                 continue
-            if source._settled((year, number), now):
+            # #3908: one clock decides "settled" for a pass, the source's start
+            # (equal to `now` for a nightly), so a quarter that settles while a
+            # rebuild runs takes no cache-only path here that the walk and the
+            # adapter would instead read with daily files (or none).
+            if source._settled_before_restart((year, number)):
                 # #2864: a quarter that settled since the last ok index run (a
                 # key-off gap) still owes its daily files, which a nightly
                 # run would have read before the quarter settled.
@@ -2230,6 +2294,10 @@ def _propose_index(
                     year, number, settings=settings, client=source._client
                 )
                 modified = _quarter_last_modified(path)
+                if modified is None:
+                    raise ValueError(
+                        f"quarterly index {path.name} is cached without a usable validator"
+                    )
                 listed = quarterly_listed_on(modified)
                 settled_days[(year, number)] = listed
                 if changed or quarter_filter is not None:
@@ -2264,8 +2332,8 @@ def _propose_index(
                 if q in quarterly:
                     continue
                 path = Path(settings.edgar.cache_dir) / "index" / f"{q[0]}-QTR{q[1]}.idx.gz"
+                modified, _changed = _quarter_validator(settings, source, q, path)
                 body = gzip.decompress(path.read_bytes())
-                modified = _quarter_last_modified(path)
                 listed = quarterly_listed_on(modified)
                 quarterly[q] = body.decode("utf-8"), listed
                 quarterly_files.append(
@@ -2277,14 +2345,30 @@ def _propose_index(
                     )
                 )
         # A new issuer's walk may read an older settled cache without a GET.
-        # Supply its listing date even when this run did not reconcile it.
+        # Supply its listing date even when this run did not reconcile it. A
+        # quarter still open when the source started is never one a chunk
+        # refetches, so a rebuild's later clock cannot put it out of `now`'s range.
         for year, number in _index_quarters(settings.edgar.index_first_year, now):
             quarter = (year, number)
-            if quarter in settled_days or not source._settled(quarter, now):
+            if quarter in settled_days or not source._settled_before_restart(quarter):
                 continue
             path = Path(settings.edgar.cache_dir) / "index" / f"{year}-QTR{number}.idx.gz"
             if path.is_file():
-                settled_days[quarter] = quarterly_listed_on(_quarter_last_modified(path))
+                modified, changed = _quarter_validator(settings, source, quarter, path)
+                settled_days[quarter] = quarterly_listed_on(modified)
+                if changed and quarter not in quarterly:
+                    # A body the refetch replaced was never reconciled: read it
+                    # now rather than let a stored-looking cursor skip it.
+                    body = gzip.decompress(path.read_bytes())
+                    quarterly[quarter] = body.decode("utf-8"), settled_days[quarter]
+                    quarterly_files.append(
+                        (
+                            f"full-index/{year}/QTR{number}/form.idx",
+                            modified,
+                            len(body),
+                            hashlib.sha256(body).hexdigest(),
+                        )
+                    )
     candidate_accessions: frozenset[str] | None = None
     candidate_ciks: frozenset[str] = frozenset()
     if isinstance(source, EdgarFilingSource):
@@ -2380,11 +2464,20 @@ def _propose_index(
                 if not first <= quarter <= last or quarter not in settled_days:
                     continue
                 path = Path(settings.edgar.cache_dir) / "index" / f"{year}-QTR{number}.idx.gz"
+                # This walk runs after the proposal, and every quarter in
+                # `settled_days` was validated above in this run, so a missing
+                # sidecar here cannot happen; fail closed, never refetch (a
+                # refetch now would date the quarter without proposing its rows).
+                modified = _quarter_last_modified(path)
+                if modified is None:
+                    raise ValueError(
+                        f"quarterly index {path.name} is cached without a usable validator"
+                    )
                 body = gzip.decompress(path.read_bytes())
                 read_files.append(
                     (
                         f"full-index/{year}/QTR{number}/form.idx",
-                        _quarter_last_modified(path),
+                        modified,
                         len(body),
                         hashlib.sha256(body).hexdigest(),
                     )
@@ -2654,7 +2747,7 @@ def _index_touch_state(
     failures = {
         accession: [
             accession[:10],
-            entry.get("kind") != "collision"
+            entry.get("kind") not in ("collision", "transient")
             and int(entry.get("count", 0)) >= settings.edgar.max_filing_failures,
             bool(entry.get("accepted", False)),
         ]
@@ -2959,17 +3052,23 @@ def _rotation_report(
 
     if not batch.rotation or batch.rotation_recorded is None:
         return "incremental_drift: 0"
+    # #3822: a rotation CIK whose own fetch failed was rebuilt from missing
+    # inputs; comparing it would report an outage as drift.
+    skipped = set(getattr(_unwrap(batch.rotation_recorded), "item_failed_ciks", ()))
+    rotation = batch.rotation - skipped
+    if not rotation:
+        return "incremental_drift: 0"
     earlier = tuple(
         entry
         for entry in stored_snapshot_history(conn, now)
-        if entry.cik in batch.rotation or entry.ticker in settings.benchmarks
+        if entry.cik in rotation or entry.ticker in settings.benchmarks
     )
     master, delistings, classes, facts, _unmatched = _build_filings(
         batch.rotation_recorded,
         settings,
         now,
         earlier_fetches=earlier,
-        renames=stored_rename_changes(conn, now, batch.rotation),
+        renames=stored_rename_changes(conn, now, rotation),
     )
     products: dict[str, Sequence[Row]] = {
         "securities": master.securities,
@@ -2983,9 +3082,9 @@ def _rotation_report(
     for table, rows in products.items():
         for row in rows:
             cik = security_cik(row["security_id"])
-            if cik in batch.rotation:
+            if cik in rotation:
                 rebuilt.setdefault(cik, {}).setdefault(table, []).append(row)
-        ciks = sorted(batch.rotation)
+        ciks = sorted(rotation)
         for start in range(0, len(ciks), 500):
             chunk = ciks[start : start + 500]
             marks = ", ".join("?" for _ in chunk)
@@ -3074,13 +3173,14 @@ def _touch_after_build(
     out = dict(touch_cursor)
     incomplete = set(recorded_incomplete)
     incomplete.update(getattr(source, "filename_incomplete_ciks", ()))
+    incomplete.update(getattr(source, "item_failed_ciks", ()))  # #3822: asked again next run
     out["filename_incomplete"] = sorted(incomplete)
     failure_store = getattr(source, "_failure_store", None)
     if callable(failure_store):
         out["failures"] = {
             accession: [
                 accession[:10],
-                entry.get("kind") != "collision"
+                entry.get("kind") not in ("collision", "transient")
                 and int(entry.get("count", 0)) >= settings.edgar.max_filing_failures,
                 bool(entry.get("accepted", False)),
             ]
@@ -3528,24 +3628,57 @@ def statement_backfill_session(
     return IngestResult((final,))
 
 
-def _check_source_failures(source: object, *, dry_run: bool) -> None:
+def _fence_set(recorded: _Recorded) -> tuple[frozenset[str], int, int]:
+    """The CIKs to fence, how many accessions failed this run, and how many of
+    those map to no CIK (#3550). Only this run's pending failures and filename
+    fetch failures count: a quarantined failure of an earlier day (accepted or
+    not) already keeps its CIK's rows as stored and must not freeze them again."""
+    source = _unwrap(recorded)
+    pending: Mapping[str, Any] = getattr(source, "_pending_failures", {})
+    fetch_failed = set(getattr(source, "filename_fetch_failed_ciks", ()))
+    fetch_failed |= set(getattr(source, "item_failed_ciks", ()))  # #3822
+    # A combined filing is listed under several issuer CIKs: every one is fenced.
+    by_accession: dict[str, set[str]] = defaultdict(set)
+    for entry in recorded.filing_index(None) if pending else ():
+        by_accession[entry.accession].add(entry.cik)
+    mapped = {cik for a in pending for cik in by_accession.get(a, ())}
+    unmapped = sum(1 for a in pending if a not in by_accession)
+    return frozenset(mapped | fetch_failed), len(pending), unmapped
+
+
+def _check_source_failures(source: object, *, dry_run: bool, fence: bool) -> tuple[str, ...]:
     """T11h's failure check on `source` (`check_failures`, when it has one), before
-    the lock; on a failed non-dry check, `record_failed_check` first (see `_prefetch`)."""
+    the lock; on a failed non-dry check, `record_failed_check` first (see `_prefetch`).
+
+    With `fence` on and a source that splits its reasons (`outage_reasons`,
+    `filing_reasons`, #3550): an outage reason still fails the run, as does
+    any other failure of the check; filing-rule reasons alone do not raise,
+    they are returned for the caller to fence the failed filings' CIKs, and
+    `record_failed_check` is not called (`record_failures` runs after the
+    commit, as on any ok run). Returns `()` when nothing is fenced."""
     check_failures = getattr(source, "check_failures", None)
-    if check_failures is not None:
-        try:
-            check_failures()
-        except Exception as check_error:
-            record = getattr(source, "record_failed_check", None)
-            if record is not None and not dry_run:
-                try:
-                    record()
-                except Exception as record_error:
-                    raise RuntimeError(
-                        f"{check_error}; recording the failures also failed: "
-                        f"{type(record_error).__name__}: {record_error}"
-                    ) from record_error
-            raise
+    if check_failures is None:
+        return ()
+    outage = getattr(source, "outage_reasons", None)
+    filing = getattr(source, "filing_reasons", None)
+    if fence and callable(outage) and callable(filing) and not outage():
+        reasons = tuple(filing())
+        if reasons:
+            return reasons
+    try:
+        check_failures()
+    except Exception as check_error:
+        record = getattr(source, "record_failed_check", None)
+        if record is not None and not dry_run:
+            try:
+                record()
+            except Exception as record_error:
+                raise RuntimeError(
+                    f"{check_error}; recording the failures also failed: "
+                    f"{type(record_error).__name__}: {record_error}"
+                ) from record_error
+        raise
+    return ()
 
 
 def _fetch_and_gate(recorded: _Recorded, settings: Settings) -> None:
@@ -3560,7 +3693,7 @@ def _fetch_and_gate(recorded: _Recorded, settings: Settings) -> None:
     def gate(stopped_by: BaseException | None = None) -> None:
         if validation is not None:
             counted = {label: getattr(source, attribute, 0) for attribute, label in _EMPTY_COUNTS}
-            validation.raise_if_any(settings, counted, stopped_by=stopped_by)
+            validation.raise_if_any(settings, counted, stopped_by=stopped_by, fenced=True)
 
     try:
         _build_filings(recorded, settings, _FETCH_PASS, fetch=True)
@@ -4738,7 +4871,7 @@ def ingest_sec_forms(
         if _SEC_13D_FORMS & frozenset(settings.events.sec_forms):
             held.extend(filings.sec_forms_13d(subjects))
         gate()
-        _check_source_failures(filings, dry_run=False)
+        _check_source_failures(filings, dry_run=False, fence=False)
 
     def work(conn: duckdb.DuckDBPyConnection, run_id: str) -> tuple[int, str]:
         subjects = frozenset(
@@ -4822,8 +4955,20 @@ def _ingest_filings(
         renames=stored_rename_changes(conn, now, touched_ciks),
     )
     record_snapshot_sightings(conn, recorded.companies_snapshot(), now, master.listings)
+    # #3550: the CIKs of this run's failed filings, fenced by `_prefetch`: their
+    # stored rows stay as stored and nothing new is written for them. Decided before
+    # the repair below, so a restamp cannot move a fenced CIK's stamps either.
+    fence_pass = filings if isinstance(filings, _Recorded) else recorded
+    fenced = fence_pass.fenced
     restamped = ""
     if restamp is not None:
+        if fenced:
+            # A repair that skipped a fenced CIK would leave it on its old stamps and
+            # the next run would write its rows beside them (#1382): refuse instead.
+            raise ValueError(
+                f"restamp refused: {len(fenced)} CIKs are fenced by failing filings "
+                f"({'; '.join(fence_pass.fenced_reasons)}); repair on a night nothing is fenced"
+            )
         # The moves are an ingest of their own, one tick before the day's
         # rows: at `now` itself a moved fact accession would be part of this
         # run's ingest (`facts_as_of`'s latest-ingest rule), so a revision of
@@ -4845,6 +4990,10 @@ def _ingest_filings(
         }
     else:
         skipped = frozenset()
+    if fenced:
+        skipped = frozenset(skipped) | {
+            row["security_id"] for row in master.securities if row["cik"] in fenced
+        }
     rebuilt = ""
     unjudged_ciks = _unjudged_ciks(recorded).ciks
     if rebuild_classifications:
@@ -4873,7 +5022,7 @@ def _ingest_filings(
     statements = ""
     if settings.edgar.statement_facts_enabled:
         tally = _write_statement_facts(
-            conn, recorded, _issuer_ciks(master), now, rebuild=rebuild_statement_facts
+            conn, recorded, _issuer_ciks(master, fenced), now, rebuild=rebuild_statement_facts
         )
         added += tally.added
         statements = tally.message(_unwrap(filings))
@@ -4884,7 +5033,7 @@ def _ingest_filings(
         event_tally = _write_filing_events(
             conn,
             recorded,
-            _issuer_ciks(master),
+            _issuer_ciks(master, fenced),
             now,
             frozenset(settings.edgar.event_forms),
             rebuild=rebuild_filing_events,
@@ -4901,8 +5050,11 @@ def _ingest_filings(
             form4_provenance = _Form4Provenance.start(
                 settings, run_id=run_id, writer="edgar", mode="backfill"
             )
-        subjects = frozenset(
-            cik for (cik,) in conn.execute("SELECT DISTINCT cik FROM securities").fetchall()
+        subjects = (
+            frozenset(
+                cik for (cik,) in conn.execute("SELECT DISTINCT cik FROM securities").fetchall()
+            )
+            - fenced
         )
         prefetch_subjects = (
             filings.sec_forms_subjects
@@ -4935,7 +5087,8 @@ def _ingest_filings(
         found, _ = split_kept(complete, keep, derived)
     record_underived(conn, run_id, now, found)
     message = (
-        f"{len(master.securities)} securities{_provenance_clause(form4_provenance)}; "
+        f"{len(master.securities)} securities{_provenance_clause(form4_provenance)}"
+        f"{_fence_clause(fence_pass)}; "
         f"unmatched: {len(master.unmatched_snapshot)} "
         f"snapshot, {len(delistings.unmatched)} delistings, {len(unmatched)} facts"
         f"{statements}{events}{sec_forms}{rebuilt}{restamped}{_source_counts(filings)}"
@@ -4944,6 +5097,21 @@ def _ingest_filings(
         f"missing benchmarks: {', '.join(master.missing_benchmarks) or 'none'}"
     )
     return added, message
+
+
+def _fence_clause(recorded: _Recorded) -> str:
+    """The #3550 clause of the EDGAR run row: `"; edgar_fenced: N ciks, M accessions
+    (reasons)"`, empty when nothing was fenced. It sits right after the securities
+    count, ahead of the long clauses, so `ingest.max_message_chars` cannot cut it."""
+    if not recorded.fenced_reasons:
+        return ""
+    n = recorded.fenced_unmapped
+    unmapped = f"; {n} unmapped accessions" if n else ""
+    return (
+        f"; edgar_fenced: {len(recorded.fenced)} ciks, {recorded.fenced_accessions} accessions "
+        f"({'; '.join(recorded.fenced_reasons)}"
+        f"{unmapped})"
+    )
 
 
 def _rename_clause(master: MasterBuild) -> str:
@@ -5115,6 +5283,7 @@ def _source_counts(filings: FilingSource) -> str:
         ("cover_exchange_axis_mismatch", "cover exchange-axis mismatches"),
         ("fsn_missing", "FSN missing"),  # T11d: older cover-form accessions not in FSN
         ("pre_xml_delistings", "pre-XML delistings"),
+        ("pre_floor_delistings", "pre-floor delistings"),  # #3814
         ("unread_html_delistings", "unread HTML delistings"),  # #3084
         ("unstamped_delistings", "unstamped delistings"),  # T11f
         ("failed_filings", "failed filings"),  # T11h: the failure policy
@@ -5127,6 +5296,8 @@ def _source_counts(filings: FilingSource) -> str:
         ("submissions_api_empty", "empty API submissions"),
         ("stamp_check_mismatched_ciks", "CIKs stamped from SGML"),  # #1494
         ("stamps_from_sgml", "stamps from SGML"),
+        ("stamps_reused", "stamps reused across CIKs"),  # #3911
+        ("stamp_reuse_conflicts", "stamps refetched on a CIK conflict"),
         ("stamps_sgml_unread", "stamps unread in SGML"),
         ("stamps_api_fallback", "stamps from API fallback"),  # #1686
         ("stamp_fallback_ciks", "CIKs on API fallback"),
@@ -5223,9 +5394,16 @@ def _listing_pages(
     return out
 
 
-def _issuer_ciks(master: MasterBuild) -> list[str]:
-    """The issuer CIKs the facts and statement facts are asked for, sorted."""
-    return sorted({row["cik"] for row in master.securities if not row["benchmark"]})
+def _issuer_ciks(master: MasterBuild, fenced: Container[str] = frozenset()) -> list[str]:
+    """The issuer CIKs the facts and statement facts are asked for, sorted,
+    without the `fenced` ones (#3550)."""
+    return sorted(
+        {
+            row["cik"]
+            for row in master.securities
+            if not row["benchmark"] and row["cik"] not in fenced
+        }
+    )
 
 
 # --- The store restamp from a stamps-repair manifest (#1382, plan T166b) ---
@@ -6762,7 +6940,7 @@ class _PriceFetch:
     actions: tuple[CorporateAction, ...]
     symbol_changes: tuple[SymbolChange, ...]
     mergers: tuple[Merger, ...]
-    merger_report: Any
+    merger_report: ActionsReport | None
     action_window: tuple[date, date]
     covered: tuple[date, date]
     ingested_at: datetime
@@ -6888,7 +7066,7 @@ def _fetch_prices(
     # processes its record and so is absent from `every`. Identity makes the
     # overlap with earlier runs add nothing.
     mergers = prices.mergers(session - lag, session)
-    merger_report = getattr(prices, "last_actions_report", None)
+    merger_report = prices.last_actions_report
     merger_summary = prices.resolution_summary()
     have = {bar.security_id for bar in bars if bar.session == session}
     try:
@@ -8005,7 +8183,7 @@ def _add_mergers(
     return added
 
 
-def _count_merger_report(stats: dict[str, int], report: Any) -> None:
+def _count_merger_report(stats: dict[str, int], report: ActionsReport | None) -> None:
     """Add the merger parse's own counts (refused, unresolved, same-company,
     ambiguous stamps) to the run's `stats`; `report` is the source's
     `ActionsParse`, `None` when the source keeps none."""

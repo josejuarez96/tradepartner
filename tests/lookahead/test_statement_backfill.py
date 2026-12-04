@@ -47,6 +47,7 @@ from tradepartner import ingest as ingest_module
 from tradepartner.adapters.edgar_source import EdgarFilingSource
 from tradepartner.adapters.filings import StatementFactRecord
 from tradepartner.config import Settings
+from tradepartner.config_edgar import PRE_2826_STATEMENT_FACTS
 from tradepartner.health import statement_counts
 from tradepartner.ingest import IngestResult, ingest_session
 from tradepartner.store.asof import statement_facts_as_of
@@ -246,6 +247,8 @@ def pre_backfill(tmp_path_factory: pytest.TempPathFactory) -> _Pre:
     world = _world()
     root = tmp_path_factory.mktemp("pre-backfill")
     settings = _two_store_settings(root, "store", 2026)
+    eight = {n: settings.edgar.statement_tags[n] for n in PRE_2826_STATEMENT_FACTS}
+    settings = _with(settings, statement_tags=eight, statement_fact_units={})  # before #3792
     nights = [SEED + timedelta(days=n) for n in range((LAST_NIGHT - SEED).days + 1)]
     for number, night in enumerate(nights):
         result, _ = _run(settings, world, _night(night), rebuild=number == 0)

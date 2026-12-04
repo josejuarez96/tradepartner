@@ -18,6 +18,7 @@ from typing import get_args
 import pytest
 from pydantic import BaseModel, ValidationError
 
+from tradepartner import config
 from tradepartner.config import (
     _DEFAULT_SWEEPABLE_KEYS,
     ALLOWED_AXIS_PREFIXES,
@@ -63,12 +64,14 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
     Every variable `Settings` reads is cleared, found from its fields, so a new
     key or a nested one such as `STORE__PATH` is covered without a list edit (#360).
+    `TRADEPARTNER_ENV_FILE` is kept: `tests/conftest.py` points it at a missing
+    file so a bare `Settings()` never reads the real `.env` (#3623).
     """
     fields = {name.upper() for name in Settings.model_fields}
     nested = tuple(f"{name}__" for name in fields)
     for key in list(os.environ):
         upper = key.upper()
-        if upper in fields or upper.startswith(nested) or upper == "TRADEPARTNER_ENV_FILE":
+        if upper in fields or upper.startswith(nested):
             monkeypatch.delenv(key)
 
 
@@ -100,6 +103,7 @@ def test_store_defaults() -> None:
     assert s.store.lock_retry_seconds == 60
     assert s.store.pre_migration_backups_to_keep == 2
     assert s.store.backup_disk_margin_bytes == 1_000_000_000
+    assert s.store.orphan_backup_min_age_hours == 24
 
 
 def test_pre_migration_backup_config_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -111,6 +115,8 @@ def test_pre_migration_backup_config_bounds(monkeypatch: pytest.MonkeyPatch) -> 
         Settings(_env_file=None, store={"pre_migration_backups_to_keep": 0})
     with pytest.raises(ValidationError):
         Settings(_env_file=None, store={"backup_disk_margin_bytes": -1})
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, store={"orphan_backup_min_age_hours": 0})
 
 
 def test_calendar_defaults() -> None:
@@ -293,7 +299,8 @@ def test_edgar_statement_facts_defaults() -> None:
     defaults, in its precedence order; T78 (#1127) turned the switch on."""
     s = Settings(_env_file=None)
     assert s.edgar.statement_facts_enabled is True
-    assert s.edgar.statement_tags == {
+    tags = s.edgar.statement_tags
+    base = {
         "revenue": [
             "us-gaap:Revenues",
             "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
@@ -318,6 +325,7 @@ def test_edgar_statement_facts_defaults() -> None:
         "net_interest_income": ["us-gaap:InterestIncomeExpenseNet"],
         "noninterest_income": ["us-gaap:NoninterestIncome"],
     }
+    assert {name: tags[name] for name in base} == base
     assert s.edgar.statement_forms == ["10-K", "10-Q", "10-K/A", "10-Q/A", "10-KT", "10-QT"]
     assert s.edgar.statement_units == ["USD"]
 
@@ -448,13 +456,13 @@ def test_edgar_statement_tag_must_be_taxonomy_qualified(tag: str) -> None:
         Settings(_env_file=None, edgar={"statement_tags": {"revenue": [tag]}})
 
 
-def test_edgar_statement_fact_units_default_is_empty_and_checked() -> None:
-    """#2826: empty by default; a key must name a fact in `statement_tags`."""
-    assert Settings(_env_file=None).edgar.statement_fact_units == {}
+def test_edgar_statement_fact_units_default_is_eps_and_checked() -> None:
+    """#2826: a key must name a fact in `statement_tags`; #3792: EPS by default."""
+    assert set(Settings(_env_file=None).edgar.statement_fact_units) == {"eps_basic", "eps_diluted"}
     ok = Settings(_env_file=None, edgar={"statement_fact_units": {"revenue": ["USD", "EUR"]}})
     assert ok.edgar.statement_fact_units == {"revenue": ["USD", "EUR"]}
     with pytest.raises(ValidationError, match="not in statement_tags"):
-        Settings(_env_file=None, edgar={"statement_fact_units": {"eps_basic": ["USD/shares"]}})
+        Settings(_env_file=None, edgar={"statement_fact_units": {"nonexistent": ["USD/shares"]}})
     with pytest.raises(ValidationError):
         Settings(_env_file=None, edgar={"statement_fact_units": {"revenue": []}})
 
@@ -462,8 +470,33 @@ def test_edgar_statement_fact_units_default_is_empty_and_checked() -> None:
 def test_pre_2826_statement_facts_are_the_default_names() -> None:
     from tradepartner.config_edgar import PRE_2826_STATEMENT_FACTS
 
-    assert set(PRE_2826_STATEMENT_FACTS) == set(Settings(_env_file=None).edgar.statement_tags)
+    assert set(PRE_2826_STATEMENT_FACTS) < set(Settings(_env_file=None).edgar.statement_tags)
     assert len(PRE_2826_STATEMENT_FACTS) == 8
+
+
+def test_statement_tags_hold_the_frozen_and_debt_concepts() -> None:
+    """#3792: operating income, cash, capex and the debt names are stored names,
+    each one tag the concept itself; EPS reads `USD/shares`."""
+    edgar = Settings(_env_file=None).edgar
+    tags = edgar.statement_tags
+    assert tags["operating_income"] == ["us-gaap:OperatingIncomeLoss"]
+    assert tags["cash"] == ["us-gaap:CashAndCashEquivalentsAtCarryingValue"]
+    assert tags["capex"] == ["us-gaap:PaymentsToAcquirePropertyPlantAndEquipment"]
+    # debt balances (#3808, owner 2026-12-03): the two named tags, never the mixed one
+    assert tags["long_term_debt"] == ["us-gaap:LongTermDebtNoncurrent"]
+    assert tags["long_term_debt_current"] == ["us-gaap:LongTermDebtCurrent"]
+    assert "us-gaap:LongTermDebt" not in [t for ts in tags.values() for t in ts]
+    assert not {"debt_current", "short_term_borrowings", "long_term_debt_noncurrent"} & set(tags)
+    # a broader or narrower concept is never an alias (spec, "The names")
+    assert tags["depreciation"] == ["us-gaap:DepreciationDepletionAndAmortization"]
+    assert tags["depreciation_nonproduction"] == ["us-gaap:DepreciationAndAmortization"]
+    assert tags["eps_basic"][0] == "us-gaap:EarningsPerShareBasic"
+    assert edgar.statement_fact_units == {
+        "eps_basic": ["USD/shares"],
+        "eps_diluted": ["USD/shares"],
+    }
+    flat = [tag for name in tags for tag in tags[name] if name not in ("eps_basic", "eps_diluted")]
+    assert len(flat) == len(set(flat)), "one tag feeds one name"
 
 
 def test_edgar_statement_keys_override() -> None:
@@ -480,6 +513,7 @@ def test_edgar_statement_keys_override() -> None:
     assert s.edgar.statement_tags == {"revenue": ["ifrs-full:Revenue"]}
     assert s.edgar.statement_forms == ["10-K"]
     assert s.edgar.statement_units == ["USD", "EUR"]
+    assert s.edgar.statement_fact_units == {}  # the default EPS units follow the tags
 
 
 @pytest.mark.parametrize(
@@ -1003,15 +1037,23 @@ def test_env_file_anchored_to_project_root_not_cwd(
     """A decoy `.env` in an unrelated CWD (e.g. `$HOME` for a launchd job)
     must never be picked up.
     """
-    decoy = tmp_path / ".env"
-    decoy.write_text("ALPACA_API_KEY=decoy-should-not-load\n")
-    monkeypatch.chdir(tmp_path)
+    decoy_cwd = tmp_path / "home"
+    decoy_cwd.mkdir()
+    (decoy_cwd / ".env").write_text("ALPACA_API_KEY=decoy-should-not-load\n")
+    # A stand-in project root, so the default path is exercised without the real `.env`:
+    # the override that tests/conftest.py sets is removed here, and `config.__file__`
+    # points under tmp_path, so the tripwire there never sees the real file (#3623).
+    root = tmp_path / "project"
+    (root / "src" / "tradepartner").mkdir(parents=True)
+    (root / ".env").write_text("ALPACA_API_KEY=project-root-key\n")
+    monkeypatch.setattr(config, "__file__", str(root / "src" / "tradepartner" / "config.py"))
+    monkeypatch.delenv("TRADEPARTNER_ENV_FILE")
+    monkeypatch.chdir(decoy_cwd)
 
     settings = Settings()
 
-    assert settings.alpaca_api_key is None or (
-        settings.alpaca_api_key.get_secret_value() != "decoy-should-not-load"
-    )
+    assert settings.alpaca_api_key is not None
+    assert settings.alpaca_api_key.get_secret_value() == "project-root-key"
 
 
 def test_env_file_override_via_tradepartner_env_file(
@@ -1946,6 +1988,14 @@ def test_quantity_decimals_matches_the_recorded_paper_fills() -> None:
         if f["activity_type"] == "FILL"
     ]
     assert max(places) == _settings().alpaca.quantity_decimals
+
+
+def test_alpaca_data_request_timeout_default_and_bounds() -> None:
+    """#3622: the market-data clients' per-request timeout defaults to 30 s and is positive."""
+    assert _settings().alpaca.data_request_timeout_seconds == pytest.approx(30.0)
+    for bad in (0, -1.0):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, alpaca={"data_request_timeout_seconds": bad})
 
 
 def test_alpaca_broker_facts_may_still_be_unset() -> None:
@@ -3004,6 +3054,21 @@ def test_openfigi_defaults_are_disabled_and_bounded() -> None:
     assert OpenfigiConfig(jobs_per_request=100).limits(keyed=False)[2] == 5
 
 
+def test_paper_run_lock_retry_defaults_and_bounds() -> None:
+    """#3640: the run lock is retried for 0.25 s every 0.05 s by default; a zero wait
+    is allowed (refuse at once), a zero poll is not, and neither key is frozen."""
+    paper = Settings(_env_file=None).paper
+    assert paper.run_lock_retry_seconds == pytest.approx(0.25)
+    assert paper.run_lock_poll_seconds == pytest.approx(0.05)
+    zero = Settings(_env_file=None, paper={"run_lock_retry_seconds": 0})
+    assert zero.paper.run_lock_retry_seconds == 0
+    for bad in ({"run_lock_retry_seconds": -0.1}, {"run_lock_poll_seconds": 0}):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, paper=bad)
+    assert "run_lock_retry_seconds" not in FROZEN_PAPER_KEYS
+    assert "run_lock_poll_seconds" not in FROZEN_PAPER_KEYS
+
+
 def test_the_free_disk_floor_is_a_run_time_key_that_cannot_be_negative() -> None:
     """#1758: `paper.min_free_disk_gb` defaults above zero, 0 turns it off, a
     negative value is refused, and it is not frozen at `paper start`."""
@@ -4005,3 +4070,148 @@ def test_env_example_names_irrx_keys() -> None:
     text = env_example.read_text(encoding="utf-8")
     for name in Settings.model_fields["irrx"].annotation.model_fields:  # type: ignore[union-attr]
         assert f"IRRX__{name.upper()}=" in text, name
+
+
+# --- #3589: env names that misspell a nested setting are refused ---------------------
+
+
+def _env_file(tmp_path: Path, text: str) -> Path:
+    path = tmp_path / "t.env"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+# #3790: only `ALPACA_PAPER` or an unknown section warns; other settings are refused.
+
+
+def test_single_underscore_spelling_of_a_risk_key_is_refused(tmp_path: Path) -> None:
+    path = _env_file(tmp_path, "RISK_MAX_GROSS_EXPOSURE=0.4\n")
+    with pytest.raises(ValueError) as exc:
+        Settings(_env_file=path)
+    message = str(exc.value)
+    assert "RISK_MAX_GROSS_EXPOSURE" in message
+    assert "RISK__MAX_GROSS_EXPOSURE" in message
+    assert "0.4" not in message
+
+
+def test_single_underscore_spelling_of_an_alpaca_key_warns(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = _env_file(tmp_path, "ALPACA_PAPER=0.4\n")
+    with caplog.at_level("WARNING"):
+        Settings(_env_file=path)
+    assert "ALPACA_PAPER" in caplog.text
+    assert "ALPACA__PAPER" in caplog.text
+    assert "0.4" not in caplog.text
+
+
+def test_alpaca_paper_leftover_loads_and_warns_without_the_value(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = _env_file(tmp_path, "ALPACA_PAPER=sekrit-x\n")
+    with caplog.at_level("WARNING"):
+        settings = Settings(_env_file=path)
+    assert settings.alpaca.paper is True
+    assert "ALPACA_PAPER" in caplog.text
+    assert "sekrit-x" not in caplog.text
+
+
+def test_store_misspelling_is_still_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError) as exc:
+        Settings(_env_file=_env_file(tmp_path, "STORE_PATH=/x/secret\n"))
+    assert "STORE_PATH" in str(exc.value)
+    assert "STORE__PATH" in str(exc.value)
+    assert "/x/secret" not in str(exc.value)
+
+
+def test_unknown_section_in_a_dotenv_key_warns(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = _env_file(tmp_path, "FOO__BAR=0.3\n")
+    with caplog.at_level("WARNING"):
+        Settings(_env_file=path)
+    assert "FOO__BAR" in caplog.text
+    assert "0.3" not in caplog.text
+
+
+def test_misspelt_key_in_process_environment_warns(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("ALPACA_PAPER", "0.4")
+    with caplog.at_level("WARNING"):
+        Settings(_env_file=None)
+    assert "ALPACA__PAPER" in caplog.text
+    assert "0.4" not in caplog.text
+
+
+def test_misspelt_store_key_in_process_environment_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STORE_PATH", "/x/secret")
+    with pytest.raises(ValueError) as exc:
+        Settings(_env_file=None)
+    assert "STORE__PATH" in str(exc.value)
+    assert "/x/secret" not in str(exc.value)
+
+
+def test_a_refused_store_name_is_named_alongside_warned_ones(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = _env_file(tmp_path, "ALPACA_PAPER=0.4\nSTORE_PATH=/x/secret\n")
+    with caplog.at_level("WARNING"), pytest.raises(ValueError) as exc:
+        Settings(_env_file=path)
+    assert "STORE__PATH" in str(exc.value)
+    assert "/x/secret" not in str(exc.value)
+    assert "ALPACA_PAPER" in caplog.text
+
+
+def test_legitimate_names_that_are_not_settings_fields_still_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _env_file(
+        tmp_path,
+        "ANTHROPIC_API_KEY=k\nALPACA_SANDBOX_API_KEY=k\nALPACA_SANDBOX_API_SECRET=s\n"
+        "TRADEPARTNER_INVOKED_BY=scheduler\nALPACA_PAPER_BOOKS__DAILY__API_KEY=k\n"
+        "ALPACA_PAPER_BOOKS__DAILY__API_SECRET=s\n",
+    )
+    monkeypatch.setenv("__CF_USER_TEXT_ENCODING", "0x1F5:0x0:0x0")
+    assert Settings(_env_file=path).alpaca_paper_books["daily"] is not None
+
+
+def test_env_example_loads_cleanly_with_every_line_uncommented(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[1]
+    lines = []
+    for raw in (root / ".env.example").read_text(encoding="utf-8").splitlines():
+        body = raw.lstrip("# ").strip()
+        name = body.split("=", 1)[0]
+        if "=" in body and name and name == name.upper() and " " not in name:
+            lines.append(body)
+    assert any(line.startswith("STORE__") for line in lines)
+    # The example's sample values need not all be valid settings; the rule under test
+    # is only that no name in it is refused as misspelt.
+    Settings._validate_no_misspelt_env_keys(_env_file(tmp_path, "\n".join(lines) + "\n"))
+
+
+def test_a_pasted_secret_line_without_equals_is_never_echoed(tmp_path: Path) -> None:
+    path = _env_file(tmp_path, "sk-live__abc123secret\nSTORE_PATH=/x\n")
+    with pytest.raises(ValueError) as exc:
+        Settings(_env_file=path)
+    assert "STORE_PATH" in str(exc.value)
+    assert "SECRET" not in str(exc.value).upper()
+    Settings(_env_file=_env_file(tmp_path, "sk-live__abc123secret\n"))
+
+
+def test_misspelt_alpaca_feed_name_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError) as exc:
+        Settings(_env_file=_env_file(tmp_path, "ALPACA_HISTORICAL_FEED=sip\n"))
+    assert "ALPACA_HISTORICAL_FEED" in str(exc.value)
+    assert "sip" not in str(exc.value)
+
+
+def test_misspelt_cost_and_fill_names_are_refused(tmp_path: Path) -> None:
+    """quant-auditor on #3791: a misspelt result-changing setting must not default."""
+    for name in ("COSTS_PER_SIDE_BPS", "EXECUTION_FILL_PRICE"):
+        with pytest.raises(ValueError) as exc:
+            Settings(_env_file=_env_file(tmp_path, f"{name}=7\n"))
+        assert name in str(exc.value)
+        assert "=7" not in str(exc.value)
