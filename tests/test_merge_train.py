@@ -1799,6 +1799,30 @@ def test_shell_runner_merge_pr_treats_a_timeout_as_failed_not_success(
     assert captured["timeout"] is not None
 
 
+def test_shell_runner_merge_pr_never_uses_the_admin_bypass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3321: the train merges through the ruleset like anyone else: squash, pinned to the
+    head it tested, and never `--admin` (the bypass is the owner's alone)."""
+    runner = mt.ShellRunner(tmp_path)
+    captured: list[list[str]] = []
+
+    class _Result:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):  # type: ignore[no-untyped-def]
+        captured.append(list(cmd))
+        return _Result()
+
+    monkeypatch.setattr(mt.subprocess, "run", fake_run)
+    assert runner.merge_pr(5, "abc123").outcome == "merged"
+    (cmd,) = captured
+    assert cmd[:3] == ["gh", "pr", "merge"] and "--match-head-commit" in cmd
+    assert not any(arg.startswith("--admin") for arg in cmd)
+
+
 def test_shell_runner_merge_pr_treats_a_conflict_as_non_retryable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
