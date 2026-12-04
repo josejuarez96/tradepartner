@@ -118,6 +118,23 @@ def note(
         return False
 
 
+def note_record(
+    directory: Path,
+    row: str,
+    book: str,
+    at: datetime,
+    key: str | None,
+    fields: Mapping[str, object],
+) -> bool:
+    """Append a row of another type (`risk_at_list`, `trade_path`) with a dedupe key; never
+    raises. True when a row was appended."""
+    try:
+        body: dict[str, object] = {"row": row, "book": book, "known_at": _utc(at), **fields}
+        return append_row(directory, body, key) is not None
+    except Exception:  # records only
+        return False
+
+
 def clip(lines: Iterable[str]) -> list[str]:
     """Refusal lines bounded in count and length (a refusal can name every ticker)."""
     out = [str(x)[:MAX_LINE_CHARS] for x in list(lines)[:MAX_LINES]]
