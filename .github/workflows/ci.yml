@@ -61,6 +61,8 @@ jobs:
   scope:
     if: ${{ !(github.event.action == 'labeled' && github.event.label.name != 'ci:full' && github.event.label.name != 'ci:run') }}
     runs-on: ubuntu-latest
+    # #3649: every job is time-boxed, so a hung step fails here, not at GitHub's 6 hours.
+    timeout-minutes: 10
     # Read-only, as checks-fast: `pull-requests` and `checks` (read) let main's tested-tree
     # lookup find the merged PR and its head's check runs (#1192).
     permissions:
@@ -77,7 +79,7 @@ jobs:
       shard-count: ${{ steps.scope.outputs.shard_count }}
       test-args: ${{ steps.scope.outputs.test_args }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           fetch-depth: 0
       # A PR that touches no code, tests, scripts, deps or CI skips pytest (same rule as
@@ -158,6 +160,7 @@ jobs:
   checks-fast:
     if: ${{ !(github.event.action == 'labeled' && github.event.label.name != 'ci:full' && github.event.label.name != 'ci:run') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     # Read-only: a `train/**` push runs batch code with the repository's token, and this job
     # only reads (merge-train spec, CI amendment; req 1 (0) is the first line of defence).
     # `pull-requests` and `checks` (read) let main's tested-tree lookup find the merged PR
@@ -168,12 +171,12 @@ jobs:
       checks: read
     steps:
       # Full history: the secret scan below reads the commit range, not the tree (#3619).
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           fetch-depth: 0
       # uv cache keyed on uv.lock (a changed lock misses it). Only main saves it: a `train/**`
       # or PR run only restores, so a batch's code cannot poison main's cache (#582).
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
@@ -248,8 +251,8 @@ jobs:
       PYTEST_SHARD_COUNT: ${{ needs.scope.outputs.shard-count }}
       TEST_ARGS: ${{ needs.scope.outputs.test-args }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
@@ -279,6 +282,7 @@ jobs:
     needs: [scope, checks-fast, pytest-shard]
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
     steps:
@@ -320,6 +324,7 @@ jobs:
     # stand in for a real failure on the same head (safety-reviewer, #1753).
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
@@ -327,6 +332,6 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: One team and one open PR per plan task
         run: python3 scripts/team.py check-claims --pr ${{ github.event.pull_request.number }}

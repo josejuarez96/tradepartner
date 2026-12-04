@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import os
 import platform
 import random
@@ -487,3 +488,42 @@ def test_the_secret_scan_fails_closed_on_a_checksum_mismatch(tmp_path: Path) -> 
     )
     assert done.returncode != 0
     assert not (tmp_path / "gitleaks-bin" / "gitleaks").exists(), name
+
+
+# --- #3649: every job time-boxed, every action pinned by commit ----------------------
+
+
+def _job_names() -> list[str]:
+    text = CI.read_text()
+    jobs = text[text.index("\njobs:\n") :]
+    return re.findall(r"^  ([a-z][a-z-]*):$", jobs, flags=re.M)
+
+
+def test_every_job_has_a_timeout() -> None:
+    """#3649: a hung step fails at the job's own limit, not at GitHub's 6 hours, which would
+    hold a runner and stall the merge train."""
+    names = _job_names()
+    assert names == ["scope", "checks-fast", "pytest-shard", "checks", "claims"], names
+    text = CI.read_text()
+    bodies = {
+        name: text[text.index(f"\n  {name}:\n") : text.index(f"\n  {nxt}:\n")]
+        for name, nxt in itertools.pairwise(names)
+    }
+    bodies[names[-1]] = text[text.index(f"\n  {names[-1]}:\n") :]
+    missing = [
+        name
+        for name, body in bodies.items()
+        if not re.search(r"^    timeout-minutes: \d+$", body, re.M)
+    ]
+    assert not missing, missing
+
+
+def test_every_action_is_pinned_by_commit_sha() -> None:
+    """#3649: a moved or hijacked tag cannot change what CI runs; the comment names the
+    release the SHA was read from (`git ls-remote --tags`), so a bump stays readable."""
+    for workflow in CI.parent.glob("*.y*ml"):
+        uses = re.findall(r"^\s*-?\s*uses:\s*(\S+)(.*)$", workflow.read_text(), flags=re.M)
+        assert uses, workflow
+        for ref, rest in uses:
+            assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", ref), (workflow.name, ref)
+            assert re.fullmatch(r"\s+# v\d+\.\d+\.\d+", rest), (workflow.name, ref, rest)
