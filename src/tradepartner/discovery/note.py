@@ -290,6 +290,15 @@ class ManagementView:
     median_mae: float | None
     median_mfe: float | None
     median_vol: float | None
+    #: implementation shortfall (#3887): clean measured orders, the rest (unmeasured, or left
+    #: out of the medians: an older list, a dividend in the window), and the median
+    #: overnight, execution and missed-exposure parts in basis points; the account measured
+    shortfalls: int = 0
+    unmeasured: int = 0
+    shortfall_bps: tuple[float | None, float | None, float | None] = (None, None, None)
+    account: str = ""
+    #: exits by class (stated_condition, aged_out, ...), to date
+    exits: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -510,6 +519,40 @@ def management_lines(d: NoteData, cfg: NoteConfig) -> list[str]:
             )
         else:
             out.append("- Interventions: none recorded.")
+        out += _execution_lines(m, cfg)
+    return out
+
+
+def _bps(x: float | None) -> str:
+    return "n/a" if x is None else f"{x:+.1f} bp"
+
+
+def _execution_lines(m: ManagementView, cfg: NoteConfig) -> list[str]:
+    """Implementation shortfall and how exits happened (#3887), behind the display floor."""
+    out: list[str] = []
+    paper = (
+        " Paper fills: no impact, queue or price improvement modelled."
+        if (m.account == "paper")
+        else ""
+    )
+    unmeasured = f", {m.unmeasured} unmeasured or left out" if m.unmeasured else ""
+    if m.shortfalls < cfg.min_group_n:
+        if m.shortfalls or m.unmeasured:
+            out.append(
+                f"- Implementation shortfall to date: held back (n={m.shortfalls}{unmeasured}; "
+                f"under the display floor of {cfg.min_group_n})."
+            )
+    else:
+        o, e, x = m.shortfall_bps
+        out.append(
+            f"- Implementation shortfall to date, median per order (n={m.shortfalls}{unmeasured}), "
+            f"positive is a cost: overnight delay {_bps(o)}, execution {_bps(e)}, missed "
+            f"exposure {_bps(x)} of the intended size at the decision close.{paper}"
+        )
+    if m.exits:
+        out.append(
+            "- Exits to date by class: " + ", ".join(f"{_tok(k)} {n}" for k, n in m.exits) + "."
+        )
     return out
 
 

@@ -38,6 +38,9 @@ class JournalConfig(BaseSettings):
     min_obs: int = Field(default=20, ge=2)
     #: calendar days of bars read before the list date to find `vol_window` returns
     lookback_days: int = Field(default=150, ge=30)
+    #: sessions after an order's deadline during which a missing input (a bar not yet
+    #: ingested) is retried; after that the order's shortfall row says `unmeasured` (#3887)
+    exec_retry_sessions: int = Field(default=5, ge=1, le=60)
 
     @model_validator(mode="after")
     def _min_obs_fits(self) -> JournalConfig:

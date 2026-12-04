@@ -22,7 +22,7 @@ from tradepartner.config import Settings
 from tradepartner.dashboard import desk_data
 from tradepartner.discovery import attribution as at
 from tradepartner.discovery import attribution_cmd, nightly, note, records
-from tradepartner.picks import journal, journal_risk
+from tradepartner.picks import journal, journal_exec, journal_risk
 from tradepartner.picks import ledger as lg
 from tradepartner.picks.commands import load_series, picks_dir
 from tradepartner.picks.record import RecordError
@@ -164,10 +164,25 @@ def read_management(
         c[1] += 1
         c[0] += datetime.fromisoformat(str(r["known_at"])) > since
 
-    def med(key: str) -> float | None:
-        xs = [float(str(r[key])) for r in paths if r.get(key) is not None]
+    def med(key: str, of: list[dict[str, object]] = paths) -> float | None:
+        xs = [float(str(r[key])) for r in of if r.get(key) is not None]
         return median(xs) if xs else None
 
+    falls = [r for r in rows if r["row"] == journal_exec.SHORTFALL]
+    # medians over clean rows only: measured against the list for that session, with no
+    # dividend ex in the window (prices are not dividend-adjusted)
+    measured = [r for r in falls if r.get("status") == "measured"]
+    clean = [
+        r
+        for r in measured
+        if r.get("decision_relation") == "the list for this session"
+        and not r.get("dividend_in_window")
+    ]
+    exits: dict[str, int] = {}
+    for r in rows:
+        if r["row"] == journal_exec.EXIT:
+            k = str(r.get("exit_kind"))
+            exits[k] = exits.get(k, 0) + 1
     return note.ManagementView(
         book,
         _risk_view(risks[-1]) if risks else None,
@@ -177,6 +192,15 @@ def read_management(
         med("mae"),
         med("mfe"),
         med("realized_daily_vol"),
+        shortfalls=len(clean),
+        unmeasured=len(falls) - len(clean),
+        shortfall_bps=(
+            med("overnight_delay_bps", clean),
+            med("execution_bps", clean),
+            med("missed_exposure_bps", clean),
+        ),
+        account=str(measured[-1].get("account", "")) if measured else "",
+        exits=tuple(sorted(exits.items())),
     )
 
 
