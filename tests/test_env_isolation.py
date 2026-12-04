@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import NO_ENV_FILE, REAL_ENV_FILE
+from conftest import NO_ENV_FILE, REAL_ENV_FILE, names_the_real_env_file
 
 from tradepartner import config
 from tradepartner.config import Settings, get_settings
@@ -24,9 +24,10 @@ _PLANTED = "/planted/leak.duckdb"
 _TESTS_DIR = Path(__file__).resolve().parent
 
 # Test files allowed to remove the override, as paths relative to `tests/`.
-# Empty: `monkeypatch.setenv` to a file the test wrote itself is the way to
-# read an env file in a test.
-_MAY_REMOVE_THE_OVERRIDE: frozenset[str] = frozenset()
+# `monkeypatch.setenv` to a file the test wrote itself is the way to read an
+# env file in a test. test_config.py removes it once, to test the default path,
+# with `config.__file__` pointed at a stand-in root under tmp_path.
+_MAY_REMOVE_THE_OVERRIDE: frozenset[str] = frozenset({"test_config.py"})
 
 # Built from two halves so this file does not match its own scan.
 _VARIABLE = "TRADEPARTNER_" + "ENV_FILE"
@@ -144,3 +145,50 @@ def test_the_tripwire_is_not_swallowed_by_except_exception() -> None:
     except pytest.fail.Exception:
         pass
     assert not caught
+
+
+def test_a_symlink_or_hard_link_to_the_env_file_is_still_the_env_file(tmp_path: Path) -> None:
+    real = tmp_path / "root" / ".env"
+    real.parent.mkdir()
+    real.write_text("X=1\n")
+    sym = tmp_path / "elsewhere.env"
+    sym.symlink_to(real)
+    hard = tmp_path / "hard.env"
+    os.link(real, hard)
+    other = tmp_path / "other.env"
+    other.write_text("X=1\n")
+    assert names_the_real_env_file(real, real)
+    assert names_the_real_env_file(sym, real)
+    assert names_the_real_env_file(hard, real)
+    assert not names_the_real_env_file(other, real)
+    assert not names_the_real_env_file(tmp_path / "missing.env", real)
+    # the project `.env` behind a symlink resolves through it
+    link_to_project = tmp_path / "project-link.env"
+    link_to_project.symlink_to(REAL_ENV_FILE)
+    assert names_the_real_env_file(link_to_project)
+
+
+def _child_override(env: dict[str, str]) -> str:
+    child = subprocess.run(
+        [sys.executable, "-c", f"import os; print(os.environ.get('{_VARIABLE}', ''))"],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+    )
+    return child.stdout.strip()
+
+
+def test_a_child_started_with_an_env_that_drops_the_override_gets_it_back() -> None:
+    # `book_actions.kill` and the lab spawn build exactly such an env on purpose.
+    env = {k: v for k, v in os.environ.items() if k != _VARIABLE}
+    assert _child_override(env) == str(NO_ENV_FILE)
+
+
+def test_a_child_env_naming_the_project_env_file_is_redirected() -> None:
+    assert _child_override({**os.environ, _VARIABLE: str(REAL_ENV_FILE)}) == str(NO_ENV_FILE)
+
+
+def test_a_child_env_naming_a_test_file_is_kept(tmp_path: Path) -> None:
+    own = tmp_path / "own.env"
+    assert _child_override({**os.environ, _VARIABLE: str(own)}) == str(own)

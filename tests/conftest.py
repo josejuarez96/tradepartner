@@ -38,7 +38,8 @@
   `TRADEPARTNER_ENV_FILE` at a path that does not exist as soon as it is
   imported, and the fixture fails the run if a test leaks a change to it.
   `REAL_ENV_FILE` is a tripwire: any pydantic-settings read of the project
-  `.env`, by any route, fails the test that asked for it.
+  `.env`, by any route, fails the test that asked for it; a child process
+  started with an explicit `env` gets the override put back.
 """
 
 from __future__ import annotations
@@ -50,6 +51,7 @@ import hashlib
 import os
 import re
 import socket
+import subprocess
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -77,21 +79,36 @@ os.environ["TRADEPARTNER_ENV_FILE"] = str(NO_ENV_FILE)
 # explicitly, and a test can delete the override with a computed key. Every `.env` read in
 # pydantic-settings goes through `DotEnvSettingsSource._read_env_files`, so a test that even asks
 # for this path fails, whether or not the file exists (CI has none, the owner's laptop does).
+# Network tests (`RUN_NETWORK_TESTS=1`) therefore get keys only from the shell, never `.env`.
 REAL_ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 _read_env_files = DotEnvSettingsSource._read_env_files
 
 
-def _env_files_named(env_file: object) -> list[Path]:
+def names_the_real_env_file(candidate: str | os.PathLike[str], real: Path | None = None) -> bool:
+    """Whether `candidate` is the project `.env` (`real`, default `REAL_ENV_FILE`) by
+    its spelled path, its resolved path (symlinks), or the same file on disk (hard
+    links, a different-case name on a case-insensitive volume) (#3623)."""
+    real = REAL_ENV_FILE if real is None else real
+    path = Path(candidate).expanduser()
+    if path.absolute() == real or path.resolve() == real.resolve():
+        return True
+    try:
+        return os.path.samefile(path, real)
+    except OSError:  # either file is missing: no shared inode to compare
+        return False
+
+
+def _env_files_named(env_file: object) -> list[str | os.PathLike[str]]:
     if env_file is None:
         return []
     if isinstance(env_file, (str, os.PathLike)):
-        return [Path(env_file)]
-    return [Path(item) for item in env_file]  # type: ignore[attr-defined]
+        return [env_file]
+    return list(env_file)  # type: ignore[call-overload]
 
 
 def _guarded_read_env_files(self: DotEnvSettingsSource) -> Any:
     for path in _env_files_named(self.env_file):
-        if path.expanduser().resolve() == REAL_ENV_FILE:
+        if names_the_real_env_file(path):
             pytest.fail(
                 f"a test asked pydantic-settings to read the real {REAL_ENV_FILE} (#3623); "
                 "write a stand-in under tmp_path and point TRADEPARTNER_ENV_FILE or "
@@ -102,6 +119,43 @@ def _guarded_read_env_files(self: DotEnvSettingsSource) -> Any:
 
 
 DotEnvSettingsSource._read_env_files = _guarded_read_env_files  # type: ignore[method-assign]
+
+# A child process does not load this conftest, so the tripwire does not reach it, and code such
+# as `book_actions.kill` and the lab spawn build the child's `env` without the override on
+# purpose. A child started with an explicit `env` that lacks the override, or names the project
+# `.env` in it, gets `NO_ENV_FILE` put back. A child with no `env` inherits `os.environ`, which
+# already holds it.
+_popen_init = subprocess.Popen.__init__
+_POPEN_ENV_POSITION = 10  # Popen(args, bufsize, executable, stdin, stdout, stderr,
+#                           preexec_fn, close_fds, shell, cwd, env, ...)
+
+
+def guard_child_env(env: Any) -> Any:
+    """`env` with `TRADEPARTNER_ENV_FILE` pointing at `NO_ENV_FILE` unless it already
+    names a file other than the project `.env`; `None` (inherit) is returned as is."""
+    if env is None:
+        return None
+    named = env.get("TRADEPARTNER_ENV_FILE")
+    if named and not names_the_real_env_file(named):
+        return env
+    guarded = dict(env)
+    guarded["TRADEPARTNER_ENV_FILE"] = str(NO_ENV_FILE)
+    return guarded
+
+
+def _guarded_popen_init(self: Any, *args: Any, **kwargs: Any) -> None:
+    if len(args) > _POPEN_ENV_POSITION:
+        args = (
+            *args[:_POPEN_ENV_POSITION],
+            guard_child_env(args[_POPEN_ENV_POSITION]),
+            *args[_POPEN_ENV_POSITION + 1 :],
+        )
+    elif "env" in kwargs:
+        kwargs["env"] = guard_child_env(kwargs["env"])
+    _popen_init(self, *args, **kwargs)
+
+
+subprocess.Popen.__init__ = _guarded_popen_init  # type: ignore[method-assign]
 
 _FIXTURES_UNIVERSE_DIR = Path(__file__).parent / "fixtures" / "universe"
 _FIXTURES_CHAINS_DIR = _FIXTURES_UNIVERSE_DIR / "chains"

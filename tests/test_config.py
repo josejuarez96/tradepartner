@@ -18,6 +18,7 @@ from typing import get_args
 import pytest
 from pydantic import BaseModel, ValidationError
 
+from tradepartner import config
 from tradepartner.config import (
     _DEFAULT_SWEEPABLE_KEYS,
     ALLOWED_AXIS_PREFIXES,
@@ -1008,15 +1009,23 @@ def test_env_file_anchored_to_project_root_not_cwd(
     """A decoy `.env` in an unrelated CWD (e.g. `$HOME` for a launchd job)
     must never be picked up.
     """
-    decoy = tmp_path / ".env"
-    decoy.write_text("ALPACA_API_KEY=decoy-should-not-load\n")
-    monkeypatch.chdir(tmp_path)
+    decoy_cwd = tmp_path / "home"
+    decoy_cwd.mkdir()
+    (decoy_cwd / ".env").write_text("ALPACA_API_KEY=decoy-should-not-load\n")
+    # A stand-in project root, so the default path is exercised without the real `.env`:
+    # the override that tests/conftest.py sets is removed here, and `config.__file__`
+    # points under tmp_path, so the tripwire there never sees the real file (#3623).
+    root = tmp_path / "project"
+    (root / "src" / "tradepartner").mkdir(parents=True)
+    (root / ".env").write_text("ALPACA_API_KEY=project-root-key\n")
+    monkeypatch.setattr(config, "__file__", str(root / "src" / "tradepartner" / "config.py"))
+    monkeypatch.delenv("TRADEPARTNER_ENV_FILE")
+    monkeypatch.chdir(decoy_cwd)
 
     settings = Settings()
 
-    assert settings.alpaca_api_key is None or (
-        settings.alpaca_api_key.get_secret_value() != "decoy-should-not-load"
-    )
+    assert settings.alpaca_api_key is not None
+    assert settings.alpaca_api_key.get_secret_value() == "project-root-key"
 
 
 def test_env_file_override_via_tradepartner_env_file(
