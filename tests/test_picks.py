@@ -1953,3 +1953,58 @@ def test_pack_prints_period_days_beside_each_figure(settings: Settings, tmp_path
     assert row["revenue_period_days"] == "90" and row["net_income_period_days"] == "272"
     assert row["total_assets_period_days"] == "0" and row["total_equity_period_days"] == ""
     assert "`_period_days` is the period length" in out.with_suffix(".md").read_text()
+
+
+def test_a_held_name_without_bars_still_appears_in_the_pack_holdings() -> None:
+    from tradepartner.picks.pack import holdings, summary
+
+    lists = [lst(FRI, ("AAA", 0.05), ("NTSK", 0.05))]
+    h = holdings(
+        lists,
+        {FRI: MON},
+        {"AAA": {MON: 10.0}},
+        {"AAA": {MON: 10.0}},
+        date(2026, 12, 8),
+    )
+    assert {x.ticker for x in h} == {"AAA", "NTSK"}
+    ntsk = next(x for x in h if x.ticker == "NTSK")
+    assert ntsk.entry_price is None and ntsk.last_price is None and ntsk.ret is None
+    md = summary(
+        as_of=date(2026, 12, 8), n_universe=1, price_session=None, edgar_known_at=None,
+        facts_known_at=None, coverage={}, missing_facts=[], held=h, sources=[], tbill=None,
+        book="fast", events="", screens="",
+    )  # fmt: skip
+    row = next(x for x in md.splitlines() if x.startswith("| NTSK"))
+    assert row.count("price not yet available") == 3
+    assert "\nnone\n" not in md
+
+
+def test_a_missing_entry_bar_falls_back_to_the_recorded_fill() -> None:
+    from tradepartner.picks.pack import holdings
+
+    h = holdings(
+        [lst(FRI, ("NTSK", 0.05))],
+        {FRI: MON},
+        {},
+        {"NTSK": {MON: 12.0}},
+        date(2026, 12, 8),
+        fill_cost={"NTSK": 10.0},
+    )
+    assert h[0].entry_price == 10.0 and h[0].ret == pytest.approx(0.2)
+
+
+def test_pack_holdings_keep_a_name_with_no_bars_in_the_store(
+    settings: Settings, tmp_path: Path
+) -> None:
+    import duckdb
+
+    from tradepartner.picks import pack_cmd
+
+    _store_with_bars(settings, ["AAA"], days=36)
+    cfg = PicksConfig(data_dir="picks")
+    record.store_list(tmp_path / "picks", parse_pick_file(listing("ZZZ,0.05,x")), NOW, 26)
+    with duckdb.connect(settings.store.path, read_only=True) as conn:
+        held = pack_cmd._holdings(
+            conn, settings, cfg, date(2026, 12, 11), datetime(2026, 12, 12, tzinfo=UTC)
+        )
+    assert [(x.ticker, x.entry_price, x.last_price) for x in held] == [("ZZZ", None, None)]

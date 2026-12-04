@@ -126,15 +126,17 @@ class Holding:
 
     ticker: str
     entry_date: date
-    entry_price: float
-    last_price: float
+    entry_price: float | None
+    last_price: float | None
     reason: str
     short: bool = False
 
     @property
-    def ret(self) -> float:
+    def ret(self) -> float | None:
         """Return since entry on the basis the caller passes (adjusted, dividends in); a
-        short earns the negative of the price move."""
+        short earns the negative of the price move. None while either price is missing."""
+        if not self.entry_price or self.last_price is None:
+            return None
         move = self.last_price / self.entry_price - 1
         return -move if self.short else move
 
@@ -146,11 +148,14 @@ def holdings(
     closes: Mapping[str, Mapping[date, float]],
     as_of: date,
     max_hold: int | None = None,
+    fill_cost: Mapping[str, float] | None = None,
 ) -> list[Holding]:
     """The latest list's names that are entered by `as_of` and not past the holding limit:
     entry date is the first session of the unbroken run of lists holding the name on the same
     side, entry price its open then, last price the last close on or before `as_of`; the
-    reason is the latest list's."""
+    reason is the latest list's. A held name is never dropped for want of bars: a missing
+    entry open falls back to `fill_cost` (the book's recorded average fill) and a price still
+    missing stays None, which the summary prints as "price not yet available"."""
     done = [x for x in lists if entry_session[x.list_date] <= as_of]
     if not done:
         return []
@@ -169,8 +174,14 @@ def holdings(
         entry = entry_session[since]
         price = opens.get(pick.ticker, {}).get(entry)
         last = _on_or_before(closes.get(pick.ticker, {}), as_of)
-        if price and last:
-            out.append(Holding(pick.ticker, entry, price, last[1], pick.reason, pick.weight < 0))
+        if not price:
+            price = (fill_cost or {}).get(pick.ticker)
+        out.append(
+            Holding(
+                pick.ticker, entry, price or None, last[1] if last else None,
+                pick.reason, pick.weight < 0,
+            )
+        )  # fmt: skip
     return out
 
 
@@ -339,9 +350,12 @@ def summary(
             "| ticker | side | entry date | entry price | last | return | reason |",
             "|---|---|---|---|---|---|---|",
         ]
+        na = "price not yet available"
         lines += [
             f"| {h.ticker} | {'short' if h.short else 'long'} | {h.entry_date} "
-            f"| {h.entry_price:.2f} | {h.last_price:.2f} | {h.ret:+.1%} | {h.reason} |"
+            f"| {na if h.entry_price is None else f'{h.entry_price:.2f}'} "
+            f"| {na if h.last_price is None else f'{h.last_price:.2f}'} "
+            f"| {na if h.ret is None else f'{h.ret:+.1%}'} | {h.reason} |"
             for h in held
         ]
     else:
