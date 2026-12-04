@@ -112,14 +112,14 @@ With the environment variable `BEFORE_COPY=<a backup copy path>` set for one cal
   df -h
   uv run tradepartner store backup
   uv run tradepartner health --coverage
-  uv run tradepartner health --check
+  uv run tradepartner health --check --data-only
   ```
 
   Save the **printed copy path and any printed log-copy path** as `<baseline-copy>` and `<baseline-wal-copy>`. Check the manifest and record the paths, sizes and hashes. The baseline contains the two ended windows; restoring it will restore that ended state. Paste starting coverage, health, closure method, stop/reconciliation ids, broker positions or residues, and baseline path on T197's PR. **Close once here; restart once after all the steps.**
 
   In the rehearsal, `store backup` took 7 s, `health --coverage` 47 s and `health --check` 19 s on the pinned checkout.
 - [ ] With scheduled jobs stopped for the sitting, expect `store_stale` in health. Record its value; do not confuse it with a new integrity failure.
-- [ ] **Open health item.** Check #3474 before the sitting and record the owner's initial decision on #1682 about proceeding while its three non-dividend failures remain. After step 9 and every step run after it (6, 7, 8, then 10–17), run `health_rows <step number>` from the shell function above, even when the step writes nothing. On a skipped step (6, 7, 8, 10, 11, 14 or 15), run `uv run tradepartner health --check` and `health_rows <step number>` before moving on, since its apply block will not run. It saves a `COUNT` line for each of the three rules plus every violation row as `health-rows-<step number>.txt`; stop if it fails or the file lacks three count lines. Show the file to the owner. Step 9 establishes the first approved file: the owner posts its full lines and `shasum -a 256 ~/tradepartner-probes/sitting-inputs/health-rows-9.txt` on #1682, then the operator copies it to `health-rows-accepted-9.txt` in the same folder. For each later step, compare its saved file with the **previous step in run order** (9, 6, 7, 8, 10 through 17) approved file using `diff -u <(sort ~/tradepartner-probes/sitting-inputs/health-rows-accepted-<previous>.txt) <(sort ~/tradepartner-probes/sitting-inputs/health-rows-<current>.txt)`. Show added or removed lines to the owner; each step gets a fresh go or stop decision on #1682. On go, post the current file’s hash and copy it to `health-rows-accepted-<current>.txt` for the next step. A multi-day sitting can change health rows through time alone, even when a step writes nothing; read and approve those diffs too. At restart, compare `health-rows-final.txt` with the last approved step file the same way. The helper refuses to overwrite an existing file; on any rerun after a restore, use a fresh suffix such as `health_rows 9-rerun1`; the next step compares with that latest approved rerun file. Do not treat a rehearsal failure as a pass.
+- [ ] **Open health item.** Check #3474 before the sitting and record the owner's initial decision on #1682 about proceeding while its three non-dividend failures remain. After step 9 and every step run after it (6, 7, 8, then 10–17), run `health_rows <step number>` from the shell function above, even when the step writes nothing. On a skipped step (6, 7, 8, 10, 11, 14 or 15), run `uv run tradepartner health --check --data-only` and `health_rows <step number>` before moving on, since its apply block will not run. It saves a `COUNT` line for each of the three rules plus every violation row as `health-rows-<step number>.txt`; stop if it fails or the file lacks three count lines. Show the file to the owner. Step 9 establishes the first approved file: the owner posts its full lines and `shasum -a 256 ~/tradepartner-probes/sitting-inputs/health-rows-9.txt` on #1682, then the operator copies it to `health-rows-accepted-9.txt` in the same folder. For each later step, compare its saved file with the **previous step in run order** (9, 6, 7, 8, 10 through 17) approved file using `diff -u <(sort ~/tradepartner-probes/sitting-inputs/health-rows-accepted-<previous>.txt) <(sort ~/tradepartner-probes/sitting-inputs/health-rows-<current>.txt)`. Show added or removed lines to the owner; each step gets a fresh go or stop decision on #1682. On go, post the current file’s hash and copy it to `health-rows-accepted-<current>.txt` for the next step. A multi-day sitting can change health rows through time alone, even when a step writes nothing; read and approve those diffs too. At restart, compare `health-rows-final.txt` with the last approved step file the same way. The helper refuses to overwrite an existing file; on any rerun after a restore, use a fresh suffix such as `health_rows 9-rerun1`; the next step compares with that latest approved rerun file. Do not treat a rehearsal failure as a pass.
 - [ ] **Owner answers needed before step 1 (each is a stop met mid-sitting otherwise, #3245).** Record each on #1682: (1) how the refreshed `store/dividend_reviews.csv` (post-step-9 ids; step 13 stops on a stale entry such as APA's) reaches the checkout, given that nothing merged later is pulled mid-sitting, and the "no `pending` line remains after step 13" expectation depends on it; (2) the margin over 87 allowed for `new` split rows in step 13; (3) the links to the owner's `--allow-traded` decisions for COP, GTX and GPOR's successor (step 9 checks each). The owner approves the rebuilt id lists at steps 6 and 14. Without (1) the sitting is expected to halt at step 13. Confirm `test -f ~/tradepartner-probes/sitting-inputs/final-s9-restate-stop.md` succeeds and that the file describes the 24 accepted rows from the #1682 decision; stop if that comparison evidence is absent.
 - [ ] **Baseline health failures.** The baseline store already fails `health --check`. In the rehearsal it exited 1 with `health check failed: duplicate_dividends`. The integrity block showed `duplicate_dividends: FAIL (2 rows)` and the warning `1 listed duplicate dividend keys are pending repair`; no other rule failed. The real store gave this, measured read-only on 2026-11-09 at the pinned 1fe51c9f with the snippet below:
   - **The violation (the FAIL's 2 rows): FCX, `0000831259`, ex-date 2026-10-15, 0.075**, with two identities (`c7a92302-…`, `e490e9c7-…`, both known 2026-10-14T20:00Z). This is #2972's open key. FCX's 2026-10-15 dividend is stored three times: a 0.15 combined record, plus the 0.075 base and the 0.075 variable. The 0.15 record is a different key, outside this one; the two 0.075 records are the two identities here. No reviewed-list row covers the key on origin/main, and a list row needs exactly two identities on the key. No step of this sheet repairs it, and none can be added mid-sitting. **The owner records a decision on #2972 before step 1: accept the key as a known residue for this sitting, with its repair after the sitting.** Without that decision, stop before step 1.
@@ -179,7 +179,7 @@ Purpose: retract only the reviewed never-true master rows (lever B): `delete-mas
   uv run tradepartner delete-master-rows --manifest ~/tradepartner-probes/sitting-inputs/manifest-restate-1682.csv --release restate-1682 --dry-run
   uv run tradepartner delete-master-rows --manifest ~/tradepartner-probes/sitting-inputs/manifest-restate-1682.csv --release restate-1682
   uv run tradepartner ingest --source edgar --dry-run
-  uv run tradepartner health --check
+  uv run tradepartner health --check --data-only
   uv run tradepartner health --coverage
   uv run tradepartner decision data-release close --name restate-1682 --from <earliest-touched-session> --to <last-touched-session> --reason "#1682 delete-only; list touched sessions and affected sweeps"
   ```
@@ -220,7 +220,7 @@ Purpose: retract reviewed duplicate dividends through the safe ex-date bound (`r
   uv run tradepartner decision data-release open --name dupdiv-1613 --backup <dupdiv-copy> --reason "#1613 reviewed dividend duplicates"
   uv run tradepartner repair-dividends --release dupdiv-1613 --to <bound> --dry-run
   uv run tradepartner repair-dividends --release dupdiv-1613 --to <bound> --expect-action-rows <dry-run-row-count>
-  uv run tradepartner health --check
+  uv run tradepartner health --check --data-only
   uv run tradepartner decision data-release close --name dupdiv-1613 --from 2019-09-27 --to <bound> --reason "#1613 retracted rows, deferred keys and sweep decision"
   ```
 
@@ -241,7 +241,7 @@ Purpose: apply the already repaired cache's manifest to stored filing stamps. Th
   uv run tradepartner decision data-release open --name restamp-1382a3 --backup <a3-copy> --reason "#1382 a3 manifest and passing precheck hash"
   uv run tradepartner ingest --source edgar --restamp-from <a3-manifest.csv> --restamp-window-earlier-ok <a3-release-dir>/precheck.restamp-1382a3.json --rebuild-statement-facts --dry-run
   uv run tradepartner ingest --source edgar --restamp-from <a3-manifest.csv> --restamp-window-earlier-ok <a3-release-dir>/precheck.restamp-1382a3.json --rebuild-statement-facts
-  uv run tradepartner health --check
+  uv run tradepartner health --check --data-only
   uv run tradepartner decision data-release close --name restamp-1382a3 --from <earliest-touched-session> --to <last-touched-session> --reason "#1382 a3 changed instants, trial notes and #1974 decision"
   ```
 
@@ -259,7 +259,7 @@ Purpose: load FRED DTB3 history, then land the already reviewed default flip. It
   uv run tradepartner store backup
   uv run tradepartner ingest --source fred --backfill --since 2016-01-04 --dry-run
   uv run tradepartner ingest --source fred --backfill --since 2016-01-04
-  uv run tradepartner health --check
+  uv run tradepartner health --check --data-only
   ```
 
 - [ ] Save the printed path as `<dtb3-copy>` before the dry run. Check five H.15 observation dates (2016-01-04, 2020-03-16, 2022-03-11, 2024-01-02, latest stored); `rates_as_of` at the 2022-03-15 close must return 2022-03-11. Run PR #2084's read-only hypotheses SQL for non-default risk-free keys; expect **no rows**. Stop on revisions, missing/unexpected rates, a nonempty SQL result or failed health. Follow **Restore and gaps** using `<dtb3-copy>` if preserving approved earlier releases, or `<baseline-copy>` for a full unwind; keep jobs stopped and record which release state remains. Paste dry-run and run-row counts, latest observation/vintage, five source checks, as-of check, SQL and health on PR #2084 before its owner merges the flip.
@@ -581,7 +581,7 @@ Purpose: flip the two EDGAR switches, bump both cache versions, rederive rows, r
 
   ```bash
   uv run tradepartner health
-  uv run tradepartner health --check
+  uv run tradepartner health --check --data-only
   health_rows 9
   ```
 
@@ -658,14 +658,14 @@ Purpose: fetch the bars of the class ids that #3090's rule leads from their comp
   ```
 
   The script writes `ids3053-after9.txt` as one comma-separated line with no count line: each still-listed id as is, and for a retired id only the live id(s) of its CIK with that retired id's ticker in `ids_of_that_cik`. It prints the full line, its unique count, and every retired and dropped id. Do not add another class or the CIK's notes. A retired id whose CIK has no same-ticker live id is dropped and named on #3080. The final rehearsal mapped PG, RSVR and IMAQ to their base ids: 3 retired, 0 dropped. The real store may differ; a different mapping or count is a stop-and-ask for the owner, not proof of bad data. Do not silently drop an id. **The owner approves the printed list and mappings before the dry run** (open question in #3245: #3090's rule may no longer lead from the same ids).
-- [ ] **Dry run first; no release is needed for it.** It lists each id's month-holes and fetches nothing. The final rehearsal still listed 2,082 holes after step 9's fill, but Alpaca served none; use the real dry-run count. If the dry run lists no hole, open no release, paste the output on #3080, then run `uv run tradepartner health --check` and `health_rows 6` for the owner's next go.
+- [ ] **Dry run first; no release is needed for it.** It lists each id's month-holes and fetches nothing. The final rehearsal still listed 2,082 holes after step 9's fill, but Alpaca served none; use the real dry-run count. If the dry run lists no hole, open no release, paste the output on #3080, then run `uv run tradepartner health --check --data-only` and `health_rows 6` for the owner's next go.
 
   ```bash
   uv run tradepartner ingest --source alpaca --backfill --since 2016-01-04 --fill-holes --security "$(cat ~/tradepartner-probes/sitting-inputs/ids3053-after9.txt)" --dry-run
   ```
 
   `--since 2016-01-04` must match the store's backfill runs; hole filling reads only committed months of runs with the same `--since`. If the dry run prints `not fetched, unknown id` for any id, the list is wrong: stop (the old `ids3053.txt` once began with a count line that glued itself to P&G's id and dropped it silently, with exit 0). Holes on an id outside the file cannot appear (`--security` limits it).
-- [ ] **Owner go or skip before opening `classstart-3080`.** Show the dry-run holes and the final rehearsal's zero-bar result on #3080. The owner decides whether to open the release and ask Alpaca again, knowing that an empty apply still needs a close record and stales trials. Record the decision before `store backup` and `data-release open`; on skip, open no release, record the skipped holes, then run `uv run tradepartner health --check` and `health_rows 6` for the owner's next go.
+- [ ] **Owner go or skip before opening `classstart-3080`.** Show the dry-run holes and the final rehearsal's zero-bar result on #3080. The owner decides whether to open the release and ask Alpaca again, knowing that an empty apply still needs a close record and stales trials. Record the decision before `store backup` and `data-release open`; on skip, open no release, record the skipped holes, then run `uv run tradepartner health --check --data-only` and `health_rows 6` for the owner's next go.
 - [ ] If the dry run lists holes, write them under their own release:
 
   ```bash
@@ -673,7 +673,7 @@ Purpose: fetch the bars of the class ids that #3090's rule leads from their comp
   uv run tradepartner decision data-release open --name classstart-3080 --backup <classstart-copy> --reason "#3080 only-class first-span lead, ids rebuilt after step 9"
   date -u +%Y-%m-%dT%H:%M:%SZ   # <apply start>
   uv run tradepartner ingest --source alpaca --backfill --since 2016-01-04 --fill-holes --security "$(cat ~/tradepartner-probes/sitting-inputs/ids3053-after9.txt)"
-  uv run tradepartner health --check
+  uv run tradepartner health --check --data-only
   health_rows 6
   ```
 
@@ -691,14 +691,14 @@ Purpose: fetch the bars of the class ids that #3090's rule leads from their comp
 
 Purpose: fill Bio-Rad class B's holes now that `alpaca.class_symbols` maps `BIOB` to Alpaca's `BIO.B`. It runs after step 9, whose store-wide fill may already have filled BIO.B's months, so this step only writes what is left. Its own release when it writes, so its count is not mixed into rederive-1682's.
 
-- [ ] **Census from the store after step 9.** Run the dry run first; no release is needed for it. The pre-step-9 rehearsal printed `87 holes (security, month) over 1 securities in 87 months; 43 between stored bars; 36 lead gaps` and `BIOb: 2019-08..2026-10 (87 months)`. The 43 between stored bars are the earlier census's months (2019-08 to 2023-02, 2023-04, 2023-08); the rest are months outside the stored bars, up to 2026-10; the earlier census said 45. Check that BIO.B's id `0000012208:class-b-common-stock` still exists first (the query in step 6 with that id); if step 9 re-keyed it, use the new id and stop-and-ask on #3082 if the CIK holds none. If the dry run lists no hole, open no release, paste the output on #3082, then run `uv run tradepartner health --check` and `health_rows 7` for the owner's next go. If it lists holes on more than this one security, or a month outside what step 9 left, stop and ask.
+- [ ] **Census from the store after step 9.** Run the dry run first; no release is needed for it. The pre-step-9 rehearsal printed `87 holes (security, month) over 1 securities in 87 months; 43 between stored bars; 36 lead gaps` and `BIOb: 2019-08..2026-10 (87 months)`. The 43 between stored bars are the earlier census's months (2019-08 to 2023-02, 2023-04, 2023-08); the rest are months outside the stored bars, up to 2026-10; the earlier census said 45. Check that BIO.B's id `0000012208:class-b-common-stock` still exists first (the query in step 6 with that id); if step 9 re-keyed it, use the new id and stop-and-ask on #3082 if the CIK holds none. If the dry run lists no hole, open no release, paste the output on #3082, then run `uv run tradepartner health --check --data-only` and `health_rows 7` for the owner's next go. If it lists holes on more than this one security, or a month outside what step 9 left, stop and ask.
 
   ```bash
   uv run tradepartner ingest --source alpaca --backfill --since 2016-01-04 --fill-holes --security 0000012208:class-b-common-stock --dry-run
   ```
 
   `--since` must be 2016-01-04 (`--since 2019-08-06` finds no holes). The dry run took about 265 s before #3234.
-- [ ] **Owner go or skip before opening `biob-3082`.** Show the dry-run holes on #3082. The owner decides whether to fetch them now, knowing an empty apply still needs a close record and stales trials. Record the decision before the backup and open; on skip, open no release, record the skipped holes, then run `uv run tradepartner health --check` and `health_rows 7` for the owner's next go.
+- [ ] **Owner go or skip before opening `biob-3082`.** Show the dry-run holes on #3082. The owner decides whether to fetch them now, knowing an empty apply still needs a close record and stales trials. Record the decision before the backup and open; on skip, open no release, record the skipped holes, then run `uv run tradepartner health --check --data-only` and `health_rows 7` for the owner's next go.
 - [ ] If it lists holes:
 
   ```bash
@@ -706,7 +706,7 @@ Purpose: fill Bio-Rad class B's holes now that `alpaca.class_symbols` maps `BIOB
   uv run tradepartner decision data-release open --name biob-3082 --backup <biob-copy> --reason "#3082 BIOb listing mapped to BIO.B"
   date -u +%Y-%m-%dT%H:%M:%SZ   # <apply start>
   uv run tradepartner ingest --source alpaca --backfill --since 2016-01-04 --fill-holes --security 0000012208:class-b-common-stock
-  uv run tradepartner health --check
+  uv run tradepartner health --check --data-only
   health_rows 7
   ```
 
@@ -724,7 +724,7 @@ Purpose: fill Bio-Rad class B's holes now that `alpaca.class_symbols` maps `BIOB
 Purpose: add the back-dated new-ticker listing rows that stored `symbol_changes` imply, where no cover page gave one (PKI→RVTY, CHK→EXE). Step 9's full rebuild derives the same rows through `build_master`, so after step 9 this step should find **fewer** rows than the rehearsal's 668, which was counted before it. Its census comes from its own dry run on the store after step 9.
 
 - [ ] Dry run first. Expect an RVTY row (`0000031791`, from 2023-05-16) and an EXE row (`0000895126`, from 2024-10-02), unless step 9 already derived them (then they are absent from the list; check them by query in `listings` instead). The rehearsal's dry run (1 s, before step 9) printed `would add 668 new-ticker listing rows of 1649 name changes; refused: exchange_differs 122, new_ticker_held 29, no_evidence 600, old_ticker_not_current 79`, with RVTY known 2026-11-03T00:44:48Z and EXE 2026-04-28T20:03:56Z. For comparison, step 15's dry run in the re-rehearsal (after step 13's name changes) printed 18 rows of 1709 name changes (`exchange_differs 124, new_ticker_held 29, no_evidence 521, old_ticker_not_current 100`). The four refusal reasons are `no_evidence`, `new_ticker_held`, `exchange_differs` (the evidence is on another exchange) and `old_ticker_not_current` (the class showed another ticker that day). The dry run lists every row and refusal. **Read each row**, and the refusals by reason. A refusal reason not in this list is a stop-and-ask. A row that would give a ticker another security holds is a stop.
-- [ ] Write only what the dry run lists. If it lists no row, open no release, paste the output on #3057, then run `uv run tradepartner health --check` and `health_rows 8` for the owner's next go.
+- [ ] Write only what the dry run lists. If it lists no row, open no release, paste the output on #3057, then run `uv run tradepartner health --check --data-only` and `health_rows 8` for the owner's next go.
 
   ```bash
   uv run tradepartner repair-rename-listings --release rename-listings-3057 --dry-run
@@ -732,7 +732,7 @@ Purpose: add the back-dated new-ticker listing rows that stored `symbol_changes`
   uv run tradepartner store backup
   uv run tradepartner decision data-release open --name rename-listings-3057 --backup <rename-copy> --reason "#3057 new-ticker listing rows from stored symbol changes"
   uv run tradepartner repair-rename-listings --release rename-listings-3057 --expect-rows <dry-run-rows>
-  uv run tradepartner health --check
+  uv run tradepartner health --check --data-only
   ```
 
 - [ ] **Fill the new rows' holes.** A new listing row counts as fetched in its months, so it can open holes that step 9's fill (run before this step) never saw. After the apply, append the `+` ids of the dry run to `~/tradepartner-probes/sitting-inputs/changed-ids.txt`, then run `uv run tradepartner ingest --source alpaca --backfill --since 2016-01-04 --fill-holes --security "<those ids, comma-separated>" --dry-run`. If it lists holes, record `date -u +%Y-%m-%dT%H:%M:%SZ` just before the fill apply, then run the same command without `--dry-run` under this release. Read its written sessions with the query in **Before the first write**, using that start time; include the first and last in `--from`/`--to`. If it lists no holes, say so on the issue. Step 15 uses this same start-time check.
@@ -755,7 +755,7 @@ Purpose: apply what is left of #3064's post-bankruptcy repair after step 9. Step
   ```
 
   **Orphan stop applies here too (#3265):** if this step's `repair-resolution` dry run prints any `ORPHAN` line, do not apply, and never pass `--allow-orphans` without the owner's count posted on #3264 (step 9's orphan stop).
-  Expect no new successor, no retract row and no resolution row, except that VLD's and ADEX's old-id bars may still be listed by `repair-resolution` if step 9 left them. Run `health --check` here too. Record every failing row and the owner's decision under #3474; do not assume this unrehearsed step clears `old_id_bars_after_successor`. The fill dry run still lists the long-standing Alpaca-absent holes (109,051 over 5,462 securities in the re-rehearsal, which had stopped its fill at 2016-08): judge only the holes on the ids step 9 changed, as there (`changed-ids.txt`). GPOR's old id should end at its own last print. WW's 07-07..07-11 bars were not cut in the re-rehearsal (`repair-resolution` never listed WW); read that and ask. If every dry run is empty, open no release, paste the outputs and `spliced_series` on #3056, then run `uv run tradepartner health --check` and `health_rows 10` for the owner's next go. The re-rehearsal's dry runs were empty (EDGAR 29 m, `master-retract` 26 m, `repair-resolution` 37 s, fill 283 s, about 58 m in all).
+  Expect no new successor, no retract row and no resolution row, except that VLD's and ADEX's old-id bars may still be listed by `repair-resolution` if step 9 left them. Run `health --check` here too. Record every failing row and the owner's decision under #3474; do not assume this unrehearsed step clears `old_id_bars_after_successor`. The fill dry run still lists the long-standing Alpaca-absent holes (109,051 over 5,462 securities in the re-rehearsal, which had stopped its fill at 2016-08): judge only the holes on the ids step 9 changed, as there (`changed-ids.txt`). GPOR's old id should end at its own last print. WW's 07-07..07-11 bars were not cut in the re-rehearsal (`repair-resolution` never listed WW); read that and ask. If every dry run is empty, open no release, paste the outputs and `spliced_series` on #3056, then run `uv run tradepartner health --check --data-only` and `health_rows 10` for the owner's next go. The re-rehearsal's dry runs were empty (EDGAR 29 m, `master-retract` 26 m, `repair-resolution` 37 s, fill 283 s, about 58 m in all).
 - [ ] **Residual repair-resolution rows (#3472, #3476).** The #3472 and #3476 code is in the pull, so step 9's `repair-resolution` apply already includes the old-id and sibling-refused rows; step 10's dry run is expected to list none. If it lists rows anyway, follow this step's #3056 splice path: (1) `--allow-orphans` only with the owner's exact orphan count posted on #3264, as in step 9 (never read from memory or from step 9's count); (2) scope the fill to the named ids with `--fill-holes --security "<those ids, comma-separated>"` instead of the store-wide fill; (3) if coverage still fails after the fill, `accept-unreceived --count` only with the owner's exact count posted on #3056. Record the rows and the owner's decisions on #3056.
 - [ ] **accept-unreceived and coverage must agree (#3479, fixed by #3480).** Before the fix, `accept-unreceived` matched without `store.release_move_price_decimals` and could list a different set than coverage (#3477). In steps 9 and 10, compare the `accept-unreceived` listing count with the coverage `NOT RECEIVED` sum; if the counts differ, stop, post both outputs, leave the release open and do not pass `--count`.
 - [ ] Only if a dry run lists rows, repeat step 9's BOOK IDS snapshot with the listed ids added, writing `book-ends-before-10.txt` (step 9's files stay as they are). Then write under its own release. Right after the `master-retract` and `repair-resolution` lines, take `book-ends-after-10.txt` and diff the two. Any diff line on a BOOK ID is a STOP, as in step 9's BOOK CHECK (b), together with BOOK CHECK (a) on this release's `ingested_at`:
@@ -777,7 +777,7 @@ Purpose: apply what is left of #3064's post-bankruptcy repair after step 9. Step
   uv run tradepartner decision data-release accept-unreceived --name splice-3056 | tee ~/tradepartner-probes/sitting-inputs/accept-unreceived-step10.txt  # list residual keys; exits 1 without writing
   awk -F, '/^RETRACTED prices_daily/ && /sessions NOT RECEIVED/ {spans++; for (i=1; i<=NF; i++) if ($i ~ /sessions NOT RECEIVED/) {gsub(/^ +/, "", $i); split($i, a, " "); n+=a[1]}} END {print n+0, "sessions in", spans+0, "spans"}' ~/tradepartner-probes/sitting-inputs/coverage-step10.txt
   uv run tradepartner health
-  uv run tradepartner health --check
+  uv run tradepartner health --check --data-only
   health_rows 10
   ```
 
@@ -798,7 +798,7 @@ Purpose: apply what is left of #3064's post-bankruptcy repair after step 9. Step
 
 ## 11. #3084: `form25-3084` (residual only, #3095)
 
-**Skip this step when step 10 opened no release.** Its two dry runs below are step 10's first two on an unchanged store (nothing wrote between), so repeating them costs about 55 m for nothing. On this skip, run `uv run tradepartner health --check` and `health_rows 11`, get the owner's #1682 go, then continue to step 12.
+**Skip this step when step 10 opened no release.** Its two dry runs below are step 10's first two on an unchanged store (nothing wrote between), so repeating them costs about 55 m for nothing. On this skip, run `uv run tradepartner health --check --data-only` and `health_rows 11`, get the owner's #1682 go, then continue to step 12.
 
 Purpose: apply what is left of #3095's Form 25 repair after step 9. Its EDGAR write and `master-retract` were part of step 9, which ran #3095's BOOK CHECK and STOP.
 
@@ -809,7 +809,7 @@ Purpose: apply what is left of #3095's Form 25 repair after step 9. Its EDGAR wr
   uv run tradepartner master-retract
   ```
 
-  The second EDGAR run reads the HTML Form 25s from the `DELISTING_VERSION` cache and the unread ones from `delisting_html_unread/v1/`, so it fetches none again. Expect no new delistings row and no retract row. If both are empty, open no release, paste the outputs on #3084, then run `uv run tradepartner health --check` and `health_rows 11` for the owner's next go.
+  The second EDGAR run reads the HTML Form 25s from the `DELISTING_VERSION` cache and the unread ones from `delisting_html_unread/v1/`, so it fetches none again. Expect no new delistings row and no retract row. If both are empty, open no release, paste the outputs on #3084, then run `uv run tradepartner health --check --data-only` and `health_rows 11` for the owner's next go.
 - [ ] Only if `master-retract` lists rows: repeat step 9's BOOK IDS snapshot with the listed ids added, writing `book-ends-before-11.txt`. Right after the `master-retract --apply` line, take `book-ends-after-11.txt` and diff the two. Any diff line on a BOOK ID is a STOP, as in step 9's BOOK CHECK (b):
 
   ```bash
@@ -817,7 +817,7 @@ Purpose: apply what is left of #3095's Form 25 repair after step 9. Its EDGAR wr
   uv run tradepartner decision data-release open --name form25-3084 --backup <form25-copy> --reason "#3084 issuer HTML Form 25s, unit/comma class titles, residual after rederive-1682"
   uv run tradepartner master-retract --apply --expect-rows <n> --expect-digest <d> --release form25-3084
   uv run tradepartner health
-  uv run tradepartner health --check
+  uv run tradepartner health --check --data-only
   health_rows 11
   ```
 
@@ -843,7 +843,7 @@ Purpose: retract the 33 spin-offs stored as splits (2016-04-04..2021-11-02), whi
   uv run tradepartner repair-spinoff-splits --release spinoff-3058 --expect-action-rows 33
   uv run tradepartner spinoff-backfill --since 2016-01-04 --through 2020-10-31 --dry-run
   uv run tradepartner spinoff-backfill --since 2016-01-04 --through 2020-10-31 --release spinoff-3058
-  uv run tradepartner health --check
+  uv run tradepartner health --check --data-only
   health_rows 12
   ```
 
@@ -896,7 +896,7 @@ Purpose: store the pre-2020 name changes, then ask Alpaca again for the splits a
   uv run tradepartner refetch-actions --since 2016-01-04 --through <last committed backfill day> --release actions-3054 --skip-collisions   # after the owner's read of the list on #3054 (#3484); add --allow-collision for any judged distinct
   uv run tradepartner repair-dividends --release actions-3054 --dry-run
   uv run tradepartner repair-dividends --release actions-3054 --expect-action-rows <dry-run-row-count>
-  uv run tradepartner health --check
+  uv run tradepartner health --check --data-only
   health_rows 13
   ```
 
@@ -953,11 +953,11 @@ Purpose: tell vendor absence from late processing for the rows step 13 cannot re
   uv run tradepartner store backup
   uv run tradepartner decision data-release open --name actions-3074 --backup <actions3074-copy> --reason "#3074 span refetch, no-rename actions"
   uv run tradepartner refetch-actions --span --since 2016-01-04 --through <last committed backfill day> --release actions-3074 --security "$(cat ~/tradepartner-probes/sitting-inputs/spyacts3074-after9.txt)" --skip-collisions   # only after the owner reads the collisions (#3484)
-  uv run tradepartner health --check
+  uv run tradepartner health --check --data-only
   health_rows 14
   ```
 
-- [ ] If step 14's dry run lists no row, open no release, run `uv run tradepartner health --check` and `health_rows 14`, and get the owner's #1682 go before step 15.
+- [ ] If step 14's dry run lists no row, open no release, run `uv run tradepartner health --check --data-only` and `health_rows 14`, and get the owner's #1682 go before step 15.
 
 - [ ] **Owner health go for step 14.** Review `health-rows-14.txt` under the #3474 rule above and record the #1682 go. **Only if the release was opened**, run coverage and close.
 
@@ -982,13 +982,13 @@ Purpose: add the new-ticker rows implied by the 2016–2020 name changes that st
   uv run tradepartner repair-rename-listings --release rename-listings-3057b --dry-run
   ```
 
-  If it lists no row, open no release, paste the output on #3057, then run `uv run tradepartner health --check` and `health_rows 15` for the owner's next go. If it lists rows, read each one as in step 8, then:
+  If it lists no row, open no release, paste the output on #3057, then run `uv run tradepartner health --check --data-only` and `health_rows 15` for the owner's next go. If it lists rows, read each one as in step 8, then:
 
   ```bash
   uv run tradepartner store backup
   uv run tradepartner decision data-release open --name rename-listings-3057b --backup <rename-b-copy> --reason "#3057 rows from step 13's name changes"
   uv run tradepartner repair-rename-listings --release rename-listings-3057b --expect-rows <dry-run-rows>
-  uv run tradepartner health --check
+  uv run tradepartner health --check --data-only
   ```
 
   After the apply, fill its new rows' holes as in step 8 (**Fill the new rows' holes**). Then run `health_rows 15` and get the owner's #1682 decision. Run `uv run tradepartner decision data-release coverage --name rename-listings-3057b --record`; stop on exit 1. Close with `uv run tradepartner decision data-release close --name rename-listings-3057b --from <earliest-touched-session> --to <last-touched-session> --reason "#3057 residual rows and refusals by reason"`, using the fill's actual span if it wrote bars. Stop rules and restore as in step 8, using `<rename-b-copy>`. The re-rehearsal's dry run printed 18 rows of 1709 name changes (2019-11-06..2020-05-29) and the write added no `non_overlapping_listings` row.
@@ -1103,7 +1103,7 @@ Every value below comes from the record named beside it:
   - One candidate line: `#2689  2026-10-31T19:29:43.089000+00:00  2  incomplete,fail  no`.
   - `FamilyN(trials=1, research=0, exposures=2)`, so profitability N goes from **1 to 3**. Both rows show `posted_before_read` and kill-line hash `7a2b91fb5ce5427548091a5efd3d669d138b05f68103fd1eeb7810b5f91a15d6`.
 
-  Any other figure is a stop. Paste every printed output on #3116: the two exposure ids against launches 2 and 3, the before and after listings, and N. On #3110, note that #3092 was not recorded, and why (above). Citing the ids in the desk-read note and in `docs/research/claims.toml` is a later PR. Run `uv run tradepartner health --check` and `health_rows 16` before the owner's next go.
+  Any other figure is a stop. Paste every printed output on #3116: the two exposure ids against launches 2 and 3, the before and after listings, and N. On #3110, note that #3092 was not recorded, and why (above). Citing the ids in the desk-read note and in `docs/research/claims.toml` is a later PR. Run `uv run tradepartner health --check --data-only` and `health_rows 16` before the owner's next go.
 
 ## 17. Gap sign-off replay (#3117)
 
@@ -1146,11 +1146,11 @@ Purpose: give each book a survivorship-gap sign-off computed on the post-sitting
   ```
 
   Each newest `gap_signoff` trial's `started_at` must be later than that time. Paste both replays (trial id, window, gap figure, threshold) and both decision ids on #3117.
-- [ ] Run `uv run tradepartner health --check` and `health_rows 17` after the replays. Show the saved rows to the owner before the restart decision.
+- [ ] Run `uv run tradepartner health --check --data-only` and `health_rows 17` after the replays. Show the saved rows to the owner before the restart decision.
 
 ## Restart and close
 
-- [ ] Confirm every opened release has an `after` row and run `uv run tradepartner health --check` and `health_rows final`. Require three count lines in the saved file. If health fails, compare every failing row with the owner's recorded decisions, including #3474's still-open `non_overlapping_listings`, `no_bars_after_delisting` and `old_id_bars_after_successor` item and the reviewed dividend keys. Stop restart on any unapproved failure. The owner explicitly decides whether restart can proceed with the accepted failures still present; a release close alone does not grant that approval. A health FAIL also makes `paper shakedown`'s line E.7 ("health integrity rules all pass", `execution/shakedown.py`) report FAIL; record it, do not call it a pass. Confirm, too, that `uv run tradepartner health --coverage` has the reviewed final buckets. Confirm the counts comment for every release is on #1682. List every stale trial. Besides step 17's two gap replays, replay only H1 and a kill-ladder rung-4 survivor, per ADR 0023. Record retract-only affected sweep decisions under [named data releases](data-releases.md); each rerun counts in N.
+- [ ] Confirm every opened release has an `after` row and run `uv run tradepartner health --check --data-only` and `health_rows final`. Require three count lines in the saved file. If health fails, compare every failing row with the owner's recorded decisions, including #3474's still-open `non_overlapping_listings`, `no_bars_after_delisting` and `old_id_bars_after_successor` item and the reviewed dividend keys. Stop restart on any unapproved failure. The owner explicitly decides whether restart can proceed with the accepted failures still present; a release close alone does not grant that approval. A health FAIL also makes `paper shakedown`'s line E.7 ("health integrity rules all pass", `execution/shakedown.py`) report FAIL; record it, do not call it a pass. Confirm, too, that `uv run tradepartner health --coverage` has the reviewed final buckets. Confirm the counts comment for every release is on #1682. List every stale trial. Besides step 17's two gap replays, replay only H1 and a kill-ladder rung-4 survivor, per ADR 0023. Record retract-only affected sweep decisions under [named data releases](data-releases.md); each rerun counts in N.
 - [ ] **Which books restart (orchestrator decision on #3117, 2026-11-06).** H1 is retired by its own rule (TP-12, PR #3123).
   - **Daily** restarts only once step 17's replay of its gap sign-off on the post-sitting store has passed and been signed off.
   - **Main stays closed.** It may restart only if it is first relabelled as an execution shakedown whose results are never read as H1 evidence, and that relabel is recorded on #3117 before `paper start`. Without it, skip main's account check and its `paper start` below.
@@ -1163,7 +1163,7 @@ Purpose: give each book a survivorship-gap sign-off computed on the post-sitting
   # only if main was relabelled as an execution shakedown on #3117:
   uv run tradepartner paper start --book main --hypothesis <saved-main-slug>
   uv run tradepartner paper status --all
-  uv run tradepartner health --check
+  uv run tradepartner health --check --data-only
   ```
 
   A refused start stops restart; leave jobs stopped and follow the [paper scheduling runbook](scheduling.md). Paste old/new window ids, final stop/abandon reconciliations, broker flatness or matched residues, account-id checks, final health and coverage, all release ids, and job restart evidence on the sitting PRs. The new windows start a new span; the earlier T162 pass remains the gate for *this* sitting.
@@ -1190,7 +1190,7 @@ Before opening the restored store, compare the checkpoint manifest's `wal_bytes`
 Then check health (compare a copy taken before step 9 with the recorded baseline; for a later copy, record every failing row and apply the owner's #3474 decision):
 
 ```bash
-uv run tradepartner health --check
+uv run tradepartner health --check --data-only
 ```
 
 Keep all copies. **Restoring a pre-open checkpoint removes that release's `before` row and every later release row or store write.** Do not run `decision data-release close` after restoring: it refuses `no release is open`. Record the rollback and lost release ids on the PR/issue using the saved failed-state copy as evidence. A later attempt uses a fresh release name and, for a3, a fresh precheck. A full unwind uses `<baseline-copy>` and restores both windows to the ended state saved there; it does **not** reopen them. Closing a newly reopened release merely to journal rollback writes an `after` row into `data_vintage` and stales trials, so that is an owner decision, not an automatic recovery step. The general [release runbook](data-releases.md) has the same restore correction.

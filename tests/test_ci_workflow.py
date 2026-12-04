@@ -2,8 +2,18 @@
 
 from __future__ import annotations
 
+import itertools
+import os
+import platform
+import random
 import re
+import shutil
+import string
+import subprocess
+import urllib.request
 from pathlib import Path
+
+import pytest
 
 CI = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
 
@@ -22,7 +32,10 @@ def _concurrency_block() -> dict[str, str]:
 
 
 TRAIN = "startsWith(github.ref, 'refs/heads/train/')"
-NOISE = "(github.event.action == 'labeled' && github.event.label.name != 'ci:full')"
+NOISE = (
+    "(github.event.action == 'labeled' && github.event.label.name != 'ci:full' "
+    "&& github.event.label.name != 'ci:run')"
+)
 MAIN_SHARED = (
     "ci-${{ "
     + NOISE
@@ -46,8 +59,8 @@ def test_main_runs_in_progress_are_never_cancelled() -> None:
 
 
 def test_a_label_event_other_than_ci_full_has_its_own_group_and_never_cancels() -> None:
-    """#1753: a non-`ci:full` label starts a run of skipped jobs; it must sit in a group
-    of its own (its run id) and not cancel, so it can never cancel the head's real run."""
+    """#1753: a label other than `ci:run`/`ci:full` starts a run of skipped jobs; it must sit
+    in a group of its own (its run id) and not cancel, so it never cancels the head's real run."""
     block = _concurrency_block()
     assert "format('noise-{0}', github.run_id)" in block["group"], block
     assert "!" + NOISE in block["cancel-in-progress"], block
@@ -91,7 +104,7 @@ def test_the_checks_job_token_is_read_only() -> None:
 def test_tests_run_in_parallel_inside_each_shard() -> None:
     """#2056: CI shards use xdist worksteal and skip the redundant count pass."""
     shard = _job("pytest-shard", "checks")
-    assert "run: uv run pytest -n auto --dist worksteal --durations=0 --durations-min=1.0" in shard
+    assert "uv run pytest -n auto --dist worksteal --durations=0 --durations-min=1.0" in shard
     assert "Collected count (this shard)" not in shard
     assert "--collect-only" not in shard
 
@@ -118,6 +131,7 @@ def _job(name: str, nxt: str) -> str:
 
 DRAFT = (
     "github.event.pull_request.draft == true && "
+    "!contains(github.event.pull_request.labels.*.name, 'ci:run') && "
     "!contains(github.event.pull_request.labels.*.name, 'ci:full')"
 )
 DRAFT_NEEDING_TESTS = DRAFT + " && needs.scope.outputs.tests-needed != 'no'"
@@ -170,22 +184,57 @@ def test_pytest_shard_matrix_sets_the_index_and_count_env() -> None:
     """Each shard tells `tests/conftest.py`'s bucketing hook which slice it is."""
     text = CI.read_text()
     shard = text[text.index("\n  pytest-shard:\n") : text.index("\n  checks:\n")]
-    assert "matrix:\n        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]" in shard
+    assert "matrix:\n        shard: ${{ fromJSON(needs.scope.outputs.shards) }}" in shard
+    assert "PYTEST_SHARD_COUNT: ${{ needs.scope.outputs.shard-count }}" in shard
     assert "PYTEST_SHARD_INDEX: ${{ matrix.shard }}" in shard
     assert "fail-fast: false" in shard
 
 
 def test_shard_count_matches_the_matrix_length() -> None:
-    """The workflow-level `PYTEST_SHARD_COUNT` and the matrix's shard list must agree, or
-    some shard index would never be requested (or some would be requested but unassigned)."""
+    """The workflow-level `PYTEST_SHARD_COUNT` and the scope's default (full-suite) shard
+    list must agree, or some shard index would never be requested (or some would be
+    requested but unassigned). A targeted PR run overrides both to one shard (#3795)."""
     text = CI.read_text()
-    m = re.search(r"PYTEST_SHARD_COUNT:\s*(\d+)", text)
+    m = re.search(r"^  PYTEST_SHARD_COUNT:\s*(\d+)", text, re.MULTILINE)
     assert m, "no workflow-level PYTEST_SHARD_COUNT"
     count = int(m.group(1))
-    m = re.search(r"shard:\s*\[([^\]]+)\]", text)
-    assert m, "no shard matrix"
-    indices = [int(x) for x in m.group(1).split(",")]
-    assert indices == list(range(count)), indices
+    scope = _scope_step()
+    m = re.search(r"^\s+shards='\[([^\]]+)\]'$", scope, re.MULTILINE)
+    assert m, "no default shard matrix"
+    assert [int(x) for x in m.group(1).split(",")] == list(range(count))
+    assert f"          shard_count={count}\n" in scope
+
+
+def test_only_a_pr_runs_a_targeted_subset_and_the_label_or_a_failed_mapping_runs_it_all() -> None:
+    """#3795: the shards run the mapped test files in one shard only on a `pull_request`
+    event whose tests are needed, with no `ci:full` label and a non-empty diff, and only on
+    the exact first word `files` from `ready_pr.py --ci-scope`. Pushes to main and
+    `train/**` keep the 10-shard full suite; anything else (a core path, a failed mapping)
+    falls through to it."""
+    scope = _scope_step()
+    start = 'if [ "${{ github.event_name }}" = "pull_request" ] && [ "$needed"'
+    gate = scope[scope.index(start) :]
+    gate = gate[: gate.index('echo "Tests needed')]
+    assert '[ "$needed" = "yes" ]' in gate
+    assert '[ "$FORCE_FULL" != "true" ]' in gate
+    force = "FORCE_FULL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:full') }}"
+    assert force in scope
+    assert "python3 scripts/ready_pr.py --ci-scope" in gate
+    assert '= "files" ]' in gate
+    # the shard count is narrowed in this one place (after the `files` word), never on a push
+    assert scope.count("shard_count=$n\n") == 1
+    assert gate.index("shard_count=$n") > gate.index('= "files" ]')
+    assert 'echo "test_args=$test_args" >> "$GITHUB_OUTPUT"' in scope
+
+
+def test_the_shard_runs_the_mapped_files_without_shell_evaluation() -> None:
+    """The file list reaches pytest as an env var split into an array, never as shell text."""
+    text = CI.read_text()
+    shard = text[text.index("\n  pytest-shard:\n") : text.index("\n  checks:\n")]
+    assert "TEST_ARGS: ${{ needs.scope.outputs.test-args }}" in shard
+    assert 'read -ra targets <<< "$TEST_ARGS"' in shard
+    assert '"${targets[@]}"' in shard
+    assert "${{ needs.scope.outputs.test-args }}" not in shard.split("run:")[1]
 
 
 def test_pytest_shard_skips_with_checks_fast_when_no_tests_needed() -> None:
@@ -227,7 +276,7 @@ def test_a_pr_missing_the_dashboard_ignores_tests_dashboard_and_every_push_runs_
     text = CI.read_text()
     shard = text[text.index("\n  pytest-shard:\n") : text.index("\n  checks:\n")]
     assert (
-        "run: uv run pytest -n auto --dist worksteal --durations=0 --durations-min=1.0 "
+        "uv run pytest -n auto --dist worksteal --durations=0 --durations-min=1.0 "
         "${{ needs.scope.outputs.dashboard-tests == 'no' && '--ignore=tests/dashboard' || '' }}"
     ) in shard
     assert text.count("--ignore=") == 1
@@ -240,3 +289,307 @@ def test_the_kill_action_test_still_gates_every_pr() -> None:
     kept = tests / "execution" / "test_book_actions.py"
     assert "from tradepartner.dashboard import book_actions" in kept.read_text()
     assert not (tests / "dashboard" / "test_book_actions.py").exists()
+
+
+def test_a_targeted_run_is_never_named_like_a_full_shard() -> None:
+    """#3795: main's tested-tree lookup reads `pytest-shard (0..9)` as "the full suite passed
+    on this head". A targeted run, even over ten shards, must report under another name, so a
+    subset never lets a push to main skip the full suite."""
+    text = CI.read_text()
+    shard = text[text.index("\n  pytest-shard:\n") : text.index("\n  checks:\n")]
+    assert (
+        "name: ${{ needs.scope.outputs.test-args != '' && "
+        "format('pytest-targeted ({0})', matrix.shard) || "
+        "format('pytest-shard ({0})', matrix.shard) }}"
+    ) in shard
+    assert "pytest-targeted" in Path(CI.parents[2] / "scripts" / "ready_pr.py").read_text()
+
+
+def test_checks_fast_scans_the_commit_range_for_secrets() -> None:
+    """#3619: the pre-commit `gitleaks` hook is `protect --staged`, which scans nothing on
+    a CI checkout (nothing is staged). `checks-fast` runs a pinned, checksum-verified
+    gitleaks over the PR's commit range (and main's full history) instead, redacted."""
+    fast = _job("checks-fast", "pytest-shard")
+    assert "fetch-depth: 0" in fast
+    assert "gitleaks git" in fast
+    assert "--redact" in fast
+    assert "gitleaks_8.21.2_linux_x64.tar.gz" in fast
+    assert "| sha256sum -c -)" in fast
+    assert fast.count('--log-opts="--diff-merges=first-parent ') == 3
+    hygiene = [ln.strip() for ln in fast.splitlines() if "pre-commit run" in ln]
+    assert hygiene == [
+        "run: SKIP=no-commit-to-branch,gitleaks,ruff-check,ruff-format "
+        "uv run pre-commit run --all-files"
+    ], hygiene
+
+
+# --- #3619: the secret-scan step, run for real on a throwaway repo -------------------
+
+# The official checksums for the pinned release (gitleaks_8.21.2_checksums.txt, re-read
+# 2026-12-03). The step itself pins linux_x64; a macOS laptop runs the same script with
+# only the tarball name and checksum swapped for its own platform's.
+_GITLEAKS_TARBALLS = {
+    ("Linux", "x86_64"): (
+        "gitleaks_8.21.2_linux_x64.tar.gz",
+        "5bc41815076e6ed6ef8fbecc9d9b75bcae31f39029ceb55da08086315316e3ba",
+    ),
+    ("Darwin", "arm64"): (
+        "gitleaks_8.21.2_darwin_arm64.tar.gz",
+        "cad3de5dc9a4d5447d967a70a4d49499c557f04db028274cc324f9ff983f6502",
+    ),
+}
+
+
+def _secret_scan_script() -> str:
+    """The `run: |` block of the `Secret scan` step, dedented, for this platform."""
+    fast = _job("checks-fast", "pytest-shard")
+    lines = fast.splitlines()
+    start = next(i for i, ln in enumerate(lines) if "name: Secret scan" in ln)
+    run = next(i for i in range(start, len(lines)) if lines[i].strip() == "run: |")
+    indent = len(lines[run + 1]) - len(lines[run + 1].lstrip())
+    body: list[str] = []
+    for ln in lines[run + 1 :]:
+        if ln.strip() and len(ln) - len(ln.lstrip()) < indent:
+            break
+        body.append(ln[indent:])
+    script = "\n".join(body) + "\n"
+    pinned_name, pinned_sum = _GITLEAKS_TARBALLS[("Linux", "x86_64")]
+    assert pinned_name in script and pinned_sum in script, "the step's pin moved; update both"
+    name, digest = _GITLEAKS_TARBALLS[(platform.system(), platform.machine())]
+    return script.replace(pinned_name, name).replace(pinned_sum, digest)
+
+
+def _fake_token() -> str:
+    """A GitHub-token-shaped string built at run time, as gitleaks' own rule tests build
+    theirs (prefix plus 36 random alphanumerics), so no file in this repo holds one."""
+    rng = random.Random(3619)
+    alphabet = string.ascii_letters + string.digits
+    return "gh" + "p_" + "".join(rng.choice(alphabet) for _ in range(36))
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+
+
+def _commit(repo: Path, name: str, text: str) -> None:
+    (repo / name).write_text(text)
+    _git(repo, "add", name)
+    _git(repo, "commit", "-q", "-m", f"add {name}")
+
+
+def _repo_with_main(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _commit(repo, "README.md", "hello\n")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(repo, "switch", "-q", "-c", "feature")
+    return repo
+
+
+_RELEASE_URL = "https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/"
+
+_SCAN_RUNS_HERE = pytest.mark.skipif(
+    (platform.system(), platform.machine()) not in _GITLEAKS_TARBALLS
+    or shutil.which("sha256sum") is None,
+    reason="needs sha256sum and a platform listed in _GITLEAKS_TARBALLS",
+)
+
+
+@pytest.fixture(scope="session")
+def gitleaks_tarball(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The pinned release tarball for this platform, downloaded once per session (per
+    xdist worker). A download that fails (no network, a GitHub outage or rate limit)
+    skips the scan tests instead of turning a full-suite run red with no code change;
+    the CI step itself still fails closed on a failed download. The bytes are not
+    checked here: the step's own `sha256sum -c -` checks them on every run."""
+    name, _ = _GITLEAKS_TARBALLS[(platform.system(), platform.machine())]
+    target = tmp_path_factory.mktemp("gitleaks-release") / name
+    try:
+        with urllib.request.urlopen(_RELEASE_URL + name, timeout=60) as response:
+            target.write_bytes(response.read())
+    except (OSError, TimeoutError) as exc:  # URLError and HTTPError are OSErrors
+        pytest.skip(f"could not download {name} ({exc}); the scan tests need the release")
+    return target
+
+
+def _offline_curl(bin_dir: Path, tarball: Path) -> None:
+    """A `curl` stand-in that writes the session's cached tarball to `--output`, so the
+    step's script runs as written apart from the download itself."""
+    bin_dir.mkdir(exist_ok=True)
+    curl = bin_dir / "curl"
+    curl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'while [ $# -gt 0 ]; do if [ "$1" = --output ]; then out="$2"; shift; fi; shift; done\n'
+        f'cp "{tarball}" "$out"\n'
+    )
+    curl.chmod(0o755)
+
+
+def _run_scan(
+    repo: Path,
+    tmp_path: Path,
+    tarball: Path,
+    event: str,
+    ref: str,
+    script: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    runner_temp = tmp_path / "runner"
+    runner_temp.mkdir(exist_ok=True)
+    bin_dir = tmp_path / "bin"
+    _offline_curl(bin_dir, tarball)
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "RUNNER_TEMP": str(runner_temp),
+        "EVENT_NAME": event,
+        "BASE_REF": "main",
+        "REF": ref,
+    }
+    return subprocess.run(
+        ["bash", "-c", script if script is not None else _secret_scan_script()],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+
+
+@_SCAN_RUNS_HERE
+def test_the_secret_scan_fails_a_pr_that_adds_then_removes_a_token(
+    tmp_path: Path, gitleaks_tarball: Path
+) -> None:
+    """A token added in one commit and deleted in the next is still in the PR's range:
+    the step exits non-zero, and `--redact` keeps the token out of the log."""
+    repo = _repo_with_main(tmp_path)
+    token = _fake_token()
+    _commit(repo, "settings.py", f'GITHUB_TOKEN = "{token}"\n')
+    _commit(repo, "settings.py", "GITHUB_TOKEN = None\n")
+    done = _run_scan(repo, tmp_path, gitleaks_tarball, "pull_request", "refs/pull/1/merge")
+    log = done.stdout + done.stderr
+    assert done.returncode == 1, log
+    assert "leaks found: 1" in log, log
+    assert token not in log
+
+
+@_SCAN_RUNS_HERE
+def test_the_secret_scan_passes_a_clean_pr_and_scans_main_in_full(
+    tmp_path: Path, gitleaks_tarball: Path
+) -> None:
+    repo = _repo_with_main(tmp_path)
+    _commit(repo, "settings.py", "GITHUB_TOKEN = None\n")
+    clean = _run_scan(repo, tmp_path, gitleaks_tarball, "pull_request", "refs/pull/1/merge")
+    assert clean.returncode == 0, clean.stdout + clean.stderr
+    # main's scan reads main's history only: a token on another fetched branch is not its finding
+    _git(repo, "switch", "-q", "-c", "stray", "main")
+    _commit(repo, "stray.py", f'T = "{_fake_token()}"\n')
+    _git(repo, "switch", "-q", "main")
+    main_only = _run_scan(repo, tmp_path, gitleaks_tarball, "push", "refs/heads/main")
+    assert main_only.returncode == 0, main_only.stdout + main_only.stderr
+    # the same token on main, outside any PR range, is found by main's full-history scan
+    _commit(repo, "old.py", f'T = "{_fake_token()}"\n')
+    on_main = _run_scan(repo, tmp_path, gitleaks_tarball, "push", "refs/heads/main")
+    assert on_main.returncode == 1, on_main.stdout + on_main.stderr
+    # a train push scans its range over main: the main commit is outside it
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(repo, "switch", "-q", "-c", "train/1")
+    _commit(repo, "x.py", "x = 1\n")
+    train = _run_scan(repo, tmp_path, gitleaks_tarball, "push", "refs/heads/train/1")
+    assert train.returncode == 0, train.stdout + train.stderr
+
+
+@_SCAN_RUNS_HERE
+def test_the_secret_scan_fails_closed_on_an_unknown_event(
+    tmp_path: Path, gitleaks_tarball: Path
+) -> None:
+    repo = _repo_with_main(tmp_path)
+    done = _run_scan(repo, tmp_path, gitleaks_tarball, "workflow_dispatch", "refs/heads/feature")
+    assert done.returncode == 1
+    assert "no commit range is defined" in done.stderr
+
+
+@_SCAN_RUNS_HERE
+def test_the_secret_scan_fails_closed_on_a_checksum_mismatch(
+    tmp_path: Path, gitleaks_tarball: Path
+) -> None:
+    repo = _repo_with_main(tmp_path)
+    _commit(repo, "settings.py", "GITHUB_TOKEN = None\n")
+    _, digest = _GITLEAKS_TARBALLS[(platform.system(), platform.machine())]
+    script = _secret_scan_script().replace(digest, "0" * 64)
+    done = _run_scan(repo, tmp_path, gitleaks_tarball, "pull_request", "refs/pull/1/merge", script)
+    assert done.returncode != 0
+    assert not (tmp_path / "runner" / "gitleaks-bin" / "gitleaks").exists()
+
+
+@_SCAN_RUNS_HERE
+def test_the_secret_scan_reads_a_token_typed_while_resolving_a_merge_conflict(
+    tmp_path: Path, gitleaks_tarball: Path
+) -> None:
+    """A merge commit has no patch of its own in a plain `git log -p`, so a key added
+    only in a conflict resolution was invisible; `--diff-merges=first-parent` shows it."""
+    repo = _repo_with_main(tmp_path)
+    _commit(repo, "f.py", "a = 1\n")
+    _git(repo, "switch", "-q", "main")
+    _commit(repo, "f.py", "a = 2\n")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(repo, "switch", "-q", "feature")
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "merge", "-q", "main"],
+        cwd=repo,
+        capture_output=True,
+        check=False,  # the conflict is the point
+    )
+    token = _fake_token()
+    (repo / "f.py").write_text(f'a = 3\nT = "{token}"\n')
+    _git(repo, "add", "f.py")
+    _git(repo, "commit", "-q", "--no-edit")
+    done = _run_scan(repo, tmp_path, gitleaks_tarball, "pull_request", "refs/pull/1/merge")
+    log = done.stdout + done.stderr
+    assert done.returncode == 1, log
+    assert token not in log
+
+
+# --- #3649: every job time-boxed, every action pinned by commit ----------------------
+
+
+def _job_names() -> list[str]:
+    text = CI.read_text()
+    jobs = text[text.index("\njobs:\n") :]
+    return re.findall(r"^  ([A-Za-z_][A-Za-z0-9_-]*):$", jobs, flags=re.M)
+
+
+def test_every_job_has_a_timeout() -> None:
+    """#3649: a hung step fails at the job's own limit, not at GitHub's 6 hours, which would
+    hold a runner and stall the merge train."""
+    names = _job_names()
+    assert names == ["scope", "checks-fast", "pytest-shard", "checks", "claims"], names
+    text = CI.read_text()
+    bodies = {
+        name: text[text.index(f"\n  {name}:\n") : text.index(f"\n  {nxt}:\n")]
+        for name, nxt in itertools.pairwise(names)
+    }
+    bodies[names[-1]] = text[text.index(f"\n  {names[-1]}:\n") :]
+    missing = [
+        name
+        for name, body in bodies.items()
+        if not re.search(r"^    timeout-minutes: \d+$", body, re.M)
+    ]
+    assert not missing, missing
+
+
+def test_every_action_is_pinned_by_commit_sha() -> None:
+    """#3649: a moved or hijacked tag cannot change what CI runs; the comment names the
+    release the SHA was read from (`git ls-remote --tags`), so a bump stays readable."""
+    for workflow in CI.parent.glob("*.y*ml"):
+        uses = re.findall(r"^\s*-?\s*uses:\s*(\S+)(.*)$", workflow.read_text(), flags=re.M)
+        assert uses, workflow
+        for ref, rest in uses:
+            assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", ref), (workflow.name, ref)
+            assert re.fullmatch(r"\s+# v\d+\.\d+\.\d+", rest), (workflow.name, ref, rest)
