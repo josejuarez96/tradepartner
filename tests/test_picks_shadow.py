@@ -15,7 +15,7 @@ from tradepartner import cli
 from tradepartner.calendar import all_sessions
 from tradepartner.config import Settings
 from tradepartner.discovery import nightly as nt
-from tradepartner.picks import commands, record, shadow, shadow_cmd
+from tradepartner.picks import commands, journal_exec, record, shadow, shadow_cmd
 from tradepartner.picks.record import RecordError
 from tradepartner.picks.rules import Pick, PickList, PicksConfig, Refused, parse_pick_file
 from tradepartner.picks.score import Market, Rebalance, simulate
@@ -67,6 +67,25 @@ def test_stated_exit_reads_only_the_previous_close() -> None:
     stated = {r.session: dict(r.weights) for r in plan["stated_exit"]}
     assert days[1] not in stated  # the Dec 3 close cannot move the Dec 3 open
     assert stated[days[2]] == {"BBB": 0.5}  # closed at the next open
+
+
+def test_stated_exit_parses_the_desks_or_at_hold_days_and_exits_on_it() -> None:
+    # #3927's form: the price clause never fires, the `or at hold_days` clause does
+    days = [d for d in all_sessions() if date(2026, 12, 2) <= d <= date(2026, 12, 9)]
+    hold = "facts: x | sell: close below 1, or at hold_days | hold_days: 2"
+    listing = _list(date(2026, 12, 1), Pick("AAA", 1.0, hold))
+    plan = shadow.build_plans([listing], {}, _flat(days, "AAA", price=10.0), days, None)
+    # the condition parses once the pick's own hold is passed, as the real book does
+    condition = journal_exec.parse_condition(
+        journal_exec.sell_text(hold), journal_exec.hold_days(hold)
+    )
+    assert condition.checked and condition.stated_time_exit and condition.sessions == 2
+    stated = {r.session: dict(r.weights) for r in plan["stated_exit"]}
+    entry = days[0]  # Dec 2, the open after the list date
+    assert stated[entry] == {"AAA": 1.0}
+    # Dec 3 close is one session held, Dec 4 close is two: the hold is met at Dec 4's
+    # close, so the exit is the next open (Dec 7, after the weekend), as the journal counts
+    assert plan["stated_exit"][-1] == Rebalance(date(2026, 12, 7), {}, close_only=True)
 
 
 def test_no_look_ahead_a_later_close_never_changes_an_earlier_decision() -> None:
@@ -398,6 +417,44 @@ def test_a_late_revision_never_reaches_the_shadow_books(settings: Settings) -> N
     assert sc.market.closes["AAA"][date(2026, 11, 24)] == 1.0
 
 
+EARLY = datetime(2026, 11, 20, 6, tzinfo=UTC)  # after Nov 19's midnight in New York
+
+
+def _rows(d: Path, variant: str) -> list[dict[str, object]]:
+    return [json.loads(x) for x in shadow_cmd.state_path(d, variant).read_text().splitlines()]
+
+
+def _substantive(rows: list[dict[str, object]]) -> list[tuple[object, ...]]:
+    keys = ("session", "equity", "cash", "positions", "unpriced", "facts_known_by")
+    return [tuple(r[k] for k in keys) for r in rows]
+
+
+def test_a_resumed_run_stores_exactly_the_rows_of_a_full_recompute(settings: Settings) -> None:
+    """Resume from the last stored session and append only the new ones (#3957): a run at
+    Nov 19 then a run at Dec 10 stores the same sessions, equity, cash and positions as one
+    full run at Dec 10 on an identical store."""
+    other = Settings(
+        _env_file=None,
+        store={"path": str(Path(settings.store.path).parent / "full" / "full.duckdb")},
+    )
+    (Path(settings.store.path).parent / "full").mkdir()
+    _store(settings)
+    d = _lists(settings)  # Nov 16 entry: Nov 16..Nov 19 in the early run
+    shadow_cmd.run_book(settings, BOOK, EARLY)
+    early = {v: shadow_cmd.state_path(d, v).read_text() for v in shadow.VARIANTS}
+    shadow_cmd.run_book(settings, BOOK, AT)  # resume: only Nov 20..Dec 10 appended
+    resumed = {v: _rows(d, v) for v in shadow.VARIANTS}
+    for v in shadow.VARIANTS:  # the early rows are untouched by the resumed run
+        assert shadow_cmd.state_path(d, v).read_text().startswith(early[v])
+    _store(other)  # an identical store
+    d2 = _lists(other)
+    shadow_cmd.run_book(other, BOOK, AT)  # a single full run
+    for v in shadow.VARIANTS:
+        full = _rows(d2, v)
+        assert _substantive(resumed[v]) == _substantive(full)
+        assert [r["session"] for r in resumed[v]] == [r["session"] for r in full]
+
+
 def _execute(s: Settings, sql: str, *params: object) -> None:
     with duckdb.connect(s.store.path) as conn:
         conn.execute(sql, list(params))
@@ -464,6 +521,20 @@ def test_a_name_with_no_open_on_its_exit_day_keeps_its_prices(settings: Settings
     assert "AAA" in by_day["2026-11-19"]["positions"]  # could not be sold: kept, as the book
     assert by_day["2026-11-19"]["unpriced"] == ["AAA"]
     assert by_day["2026-11-20"]["unpriced"] == []  # prices still read after its exit day
+
+
+def test_every_held_name_is_priced_every_session_in_every_variant(settings: Settings) -> None:
+    """The fixture prices AAA and BBB on every session (#3950 fix: reads are per session
+    for every name in play, not only on the day a plan names it). A held name that is
+    flagged `unpriced` on a priced session means a session's bars were not read."""
+    _store(settings)
+    d = _lists(settings)
+    shadow_cmd.run_book(settings, BOOK, AT)
+    for v in shadow.VARIANTS:
+        rows = [json.loads(x) for x in shadow_cmd.state_path(d, v).read_text().splitlines()]
+        assert rows, v
+        for r in rows:
+            assert r["unpriced"] == [], (v, r["session"])  # every held name priced
 
 
 def test_report_gives_paired_differences_and_no_best_book(settings: Settings) -> None:
@@ -538,3 +609,59 @@ def test_shadow_trouble_never_fails_the_nightly(
     monkeypatch.setitem(sys.modules, "tradepartner.picks.shadow_cmd", None)  # import fails
     out = nt._shadow_step(settings, lambda: AT, BOOK)
     assert out == f"{BOOK}: shadow skipped (ModuleNotFoundError)"
+
+
+def _fail_store(tmp_path: Path) -> Settings:
+    from tradepartner.store.schema import init_schema
+
+    s = Settings(
+        _env_file=None,
+        store={"path": str(tmp_path / "s.duckdb")},
+        alerts={"channels": ["store", "macos"]},
+    )
+    with duckdb.connect(s.store.path) as conn:
+        init_schema(conn)
+    return s
+
+
+def test_three_straight_shadow_failures_send_one_alert_and_a_success_resets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tradepartner.execution.alerts import Alerter
+    from tradepartner.store.journal import alerts_for
+
+    monkeypatch.setattr(Alerter, "_macos", lambda self, kind, message: None)
+
+    def broken(*args: object, **kwargs: object) -> str:
+        raise ValueError("missing bars")
+
+    monkeypatch.setattr(shadow_cmd, "run_book", broken)
+    s = _fail_store(tmp_path)
+    nights = [datetime(2026, 11, 30, 23, tzinfo=UTC) + timedelta(days=i) for i in range(3)]
+    for night in nights:
+        assert "shadow skipped" in nt._shadow_step(s, lambda night=night: night, BOOK)
+
+    def alerts(*days: datetime) -> int:
+        with duckdb.connect(s.store.path, read_only=True) as conn:
+            return sum(
+                len(
+                    alerts_for(
+                        conn,
+                        kind="run_failed",
+                        session=nt._session_date(d),
+                        book_id=nt._alert_token(f"shadow {BOOK}"),
+                    )
+                )
+                for d in days
+            )
+
+    assert alerts(*nights) == 1  # N = 3 straight failures: exactly one alert
+
+    # a success resets the count; the next streak of three alerts again
+    monkeypatch.setattr(shadow_cmd, "run_book", lambda *a, **k: "fine")
+    nt._shadow_step(s, lambda: nights[2], BOOK)
+    monkeypatch.setattr(shadow_cmd, "run_book", broken)
+    after = [nights[2] + timedelta(days=1 + i) for i in range(3)]
+    for night in after:
+        nt._shadow_step(s, lambda night=night: night, BOOK)
+    assert alerts(*after) == 1 and alerts(*nights) + alerts(*after) == 2

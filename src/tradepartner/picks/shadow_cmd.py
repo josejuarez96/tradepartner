@@ -19,7 +19,7 @@ import duckdb
 
 from tradepartner.calendar import all_sessions, last_completed_session, next_session, session_open
 from tradepartner.config import Settings
-from tradepartner.discovery.records import _append, verified_rows
+from tradepartner.discovery.records import append, verified_rows
 from tradepartner.picks import journal, record, shadow
 from tradepartner.picks.commands import load_series, picks_dir, resolve_ids
 from tradepartner.picks.journal_exec_cmd import session_cutoff
@@ -27,7 +27,7 @@ from tradepartner.picks.journal_risk import RISK
 from tradepartner.picks.reconcile import NEW_YORK
 from tradepartner.picks.record import RecordError
 from tradepartner.picks.rules import PickList, PicksConfig, Refused
-from tradepartner.picks.score import Market, Rebalance, simulate
+from tradepartner.picks.score import Market, Rebalance, ResumedState, simulate
 from tradepartner.store.asof import live_actions_as_of
 
 
@@ -79,7 +79,13 @@ def load_market(
 ) -> tuple[Market, dict[str, dict[date, date]]]:
     """The shadow books' prices for every name from `since`: opens and closes as known by
     each session's end; dividends, splits and delistings as known at `at` (the accounting
-    the real score uses); and, for decisions, the session each split was first known by."""
+    the real score uses); and, for decisions, the session each split was first known by.
+
+    A split is read as of `at` (so a later revision of its ratio reaches the shares' basis),
+    but for an exit decision it counts only from the session by whose end it was known
+    (`split_seen`). A revised split therefore shapes exit decisions only from the revision's
+    own `known_at`: a price clause across it is left unchecked until then, as in the journal.
+    """
     names = sorted(first)
     acct = load_series(conn, names, since, at, resolve_on=dict(first))
     sessions = all_sessions()
@@ -218,11 +224,71 @@ def write_state(
             "unpriced": sorted(t for t in held if day not in market.closes.get(t, {})),
         }
         try:
-            _append(path, row, partial(check, session=day.isoformat()))
+            append(path, row, partial(check, session=day.isoformat()))
             added += 1
         except _AlreadyWritten:
             pass
     return added
+
+
+def _positions(row: Mapping[str, object]) -> dict[str, float]:
+    """The held shares of a stored shadow row (`positions`), a ticker -> quantity map."""
+    held = row.get("positions")
+    if not isinstance(held, dict):
+        return {}
+    return {str(t): float(q) for t, q in held.items() if isinstance(q, int | float)}
+
+
+def resume_state(
+    directory: Path, variant: str, market: Market, days: Sequence[date]
+) -> tuple[date | None, ResumedState | None]:
+    """The holding at the end of the variant's last stored session, to continue from the
+    next session; `(None, None)` when the variant's file is empty, so the run starts fresh.
+
+    The held shares and cash are the last stored row's. Each held name's mark is its latest
+    close on or before that session; a name held with no close since it was entered takes
+    its entry open (the open on the first stored session that holds it), as the full run's
+    mark would be.
+    """
+    path = state_path(directory, variant)
+    if not path.exists():
+        return None, None
+    prior = verified_rows(path)
+    if not prior:
+        return None, None
+    last = max(prior, key=lambda r: str(r.get("session")))
+    through = date.fromisoformat(str(last["session"]))
+    held = _positions(last)
+    marks: dict[str, float] = {}
+    for t in held:
+        closes = [
+            market.closes[t][d] for d in days if d <= through and d in market.closes.get(t, {})
+        ]
+        if closes:
+            marks[t] = closes[-1]
+            continue
+        entered = next(
+            (
+                date.fromisoformat(str(r["session"]))
+                for r in sorted(prior, key=lambda r: str(r.get("session")))
+                if t in _positions(r)
+            ),
+            None,
+        )
+        if entered is not None and entered in market.opens.get(t, {}):
+            marks[t] = market.opens[t][entered]
+    return through, ResumedState(float(last["cash"]), held, marks)  # type: ignore[arg-type]
+
+
+def stored_equity(directory: Path, variant: str) -> dict[date, float]:
+    """The variant's already-stored equity by session, for the report's paired series."""
+    path = state_path(directory, variant)
+    if not path.exists():
+        return {}
+    return {
+        date.fromisoformat(str(r["session"])): float(r["equity"])  # type: ignore[arg-type]
+        for r in verified_rows(path)
+    }
 
 
 def _fmt(x: float | None) -> str:
@@ -288,20 +354,28 @@ def _run(
         f"{book}: shadow books over {len(lists)} list(s){note}, {days[0]} to {days[-1]}, "
         f"{cfg.book_cost_bp:g} bp per traded dollar; risk_at_list for {with_risk} list(s)"
     ]
-    scored = {
-        v: simulate(plans[v], market, days, cfg.start_cash, cfg.book_cost_bp)
-        for v in shadow.VARIANTS
-    }
+    # resume each variant from its last stored session: score and append only the new
+    # sessions (a full run on the remaining days gives the same rows as a full recompute)
+    full: dict[str, dict[date, float]] = {}
     for variant in shadow.VARIANTS:
-        sc = scored[variant]
+        full[variant] = stored_equity(directory, variant)
+        last_day, seed = resume_state(directory, variant, market, days)
+        if last_day is None:
+            sc = simulate(plans[variant], market, days, cfg.start_cash, cfg.book_cost_bp)
+        else:
+            new_days = [d for d in days if d > last_day]
+            sc = simulate(
+                plans[variant], market, new_days, cfg.start_cash, cfg.book_cost_bp, resume=seed
+            )
+        full[variant].update(sc.equity)
         added = write_state(
             directory, variant, book, at, sc.equity, sc.cash_by_day, sc.shares_by_day, market
         )
         line = f"  {variant}: {added} session(s) added"
         if report:
-            line += "; " + _paired("vs real book", real, sc.equity)
+            line += "; " + _paired("vs real book", real, full[variant])
             if variant != "equal":
-                line += "; " + _paired("vs equal control", scored["equal"].equity, sc.equity)
+                line += "; " + _paired("vs equal control", full["equal"], full[variant])
         lines.append(line)
     if report:
         lines.append(

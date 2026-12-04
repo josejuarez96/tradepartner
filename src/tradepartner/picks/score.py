@@ -73,17 +73,31 @@ class Scored:
     shares_by_day: dict[date, dict[str, float]] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class ResumedState:
+    """The holding a `simulate` run continues from at the start of its first day: the cash,
+    the held shares and each held name's last mark (its last close, or its entry price). A
+    resumed run over the remaining `days` yields the same daily rows as the full run would."""
+
+    cash: float
+    shares: Mapping[str, float]
+    last: Mapping[str, float]
+
+
 def simulate(
     plan: Sequence[Rebalance],
     market: Market,
     days: Sequence[date],
     start_cash: float,
     cost_bp: float,
+    *,
+    resume: ResumedState | None = None,
 ) -> Scored:
-    """Hold `plan` over `days` (sorted sessions). See the module docstring."""
-    cash = start_cash
-    shares: dict[str, float] = {}
-    last: dict[str, float] = {}
+    """Hold `plan` over `days` (sorted sessions). See the module docstring. With `resume`,
+    the run starts from that holding at `days[0]`'s open instead of `start_cash` in cash."""
+    cash = resume.cash if resume is not None else start_cash
+    shares: dict[str, float] = dict(resume.shares) if resume is not None else {}
+    last: dict[str, float] = dict(resume.last) if resume is not None else {}
     by_day = {r.session: r for r in plan}
     equity: dict[date, float] = {}
     turnover: list[float] = []
@@ -96,7 +110,7 @@ def simulate(
     cash_by_day: dict[date, float] = {}
     shares_by_day: dict[date, dict[str, float]] = {}
     opens, closes = market.opens, market.closes
-    started = False
+    started = resume is not None  # a resumed run already began, so its first day is scored
     for day in days:
         for t in list(shares):
             ratio = market.splits.get(t, {}).get(day)
