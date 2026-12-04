@@ -312,7 +312,8 @@ def eligibility(
     if pr.owner_ok_changes:
         return (
             f"(k) owner-ok names head {approved[:7]}, and class-B path "
-            f"{pr.owner_ok_changes[0]} changed since: the owner's word does not cover it"
+            f"{pr.owner_ok_changes[0]} changed since (or that head left the PR's history): "
+            "the owner's word does not cover it"
         )
     return None
 
@@ -1611,13 +1612,17 @@ class ShellRunner:
         """The class-B paths whose own change differs between the head the owner's word
         names and `pr.head` (#3320). A main merge, or a change to class-A paths only, keeps
         the approval; an approved head this clone cannot see, or one that is not an
-        ancestor of `pr.head`, voids it for every class-B path (fail closed)."""
+        ancestor of `pr.head`, voids it for every class-B path (fail closed). So does a
+        class-B path git still C-quotes in `--name-only` output (a `"`, `\\`, tab or newline
+        in the name): `own_changes_since` reads raw `-z` names and could not match it."""
         approved = owner_ok_head(bodies)
         class_b = class_b_paths(paths)
         if approved is None or approved == pr.head or not class_b:
             return ()
         git = _RootGit(self)
-        if not git.git_ok("merge-base", "--is-ancestor", approved, pr.head):
+        if any(p.startswith('"') for p in class_b) or not git.git_ok(
+            "merge-base", "--is-ancestor", approved, pr.head
+        ):
             return tuple(class_b)
         changed = ready_pr.own_changes_since(git, "origin/main", approved, paths, pr.head)
         return tuple(p for p in class_b if p in changed)

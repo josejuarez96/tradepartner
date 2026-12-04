@@ -682,8 +682,8 @@ class FakeRunner:
         fields.update(pr_overrides)
         pr = mt.PullRequest(**fields)
         if "owner-ok" in pr.labels and not any(
-            c.body.startswith("owner-ok")
-            for c in comments  # type: ignore[attr-defined]
+            c.body.split("\n", 1)[0] == "owner-ok"  # type: ignore[attr-defined]
+            for c in comments
         ):
             # the owner's word at an earlier head with no class-B change since (#3320)
             comments = (*comments, _approval("f" * 40))
@@ -2470,9 +2470,10 @@ def test_real_git_owner_ok_changes_follow_the_prs_own_class_b_changes(tmp_path: 
     _sh(repo, "init", "-q", "-b", "main")
     _sh(repo, "config", "user.email", "t@example.invalid")
     _sh(repo, "config", "user.name", "t")
-    _commit(repo, {"scripts/team.py": "a\n", "src/x.py": "x\n", "docs/m.md": "m\n"}, "base")
+    lines = "".join(f"line {i}\n" for i in range(12))
+    _commit(repo, {"scripts/team.py": lines, "src/x.py": "x\n", "docs/m.md": "m\n"}, "base")
     _sh(repo, "switch", "-q", "-c", "feat/1-x")
-    approved = _commit(repo, {"scripts/team.py": "a\nb\n", "src/x.py": "x\ny\n"}, "pr")
+    approved = _commit(repo, {"scripts/team.py": lines + "b\n", "src/x.py": "x\ny\n"}, "pr")
     paths = ("scripts/team.py", "src/x.py")
     runner = mt.ShellRunner(repo)
 
@@ -2493,9 +2494,30 @@ def test_real_git_owner_ok_changes_follow_the_prs_own_class_b_changes(tmp_path: 
     _sh(repo, "merge", "-q", "--no-edit", "main")
     merged = _sh(repo, "rev-parse", "HEAD")
     assert changes(merged) == ()
-    class_b = _commit(repo, {"scripts/team.py": "a\nb\nc\n"}, "class B change")
+    _sh(repo, "switch", "-q", "main")
+    _commit(repo, {"scripts/team.py": "top\n" + lines}, "main edits the same class-B file far off")
+    set_origin_main()
+    _sh(repo, "switch", "-q", "feat/1-x")
+    _sh(repo, "merge", "-q", "--no-edit", "main")
+    assert changes(_sh(repo, "rev-parse", "HEAD")) == ()
+    class_b = _commit(repo, {"scripts/team.py": "top\n" + lines + "b\nc\n"}, "class B change")
     assert changes(class_b) == ("scripts/team.py",)
+    _sh(repo, "switch", "-q", "-c", "deletes", approved)
+    _sh(repo, "rm", "-q", "scripts/team.py")
+    _sh(repo, "commit", "-q", "-m", "delete a class-B file")
+    assert changes(_sh(repo, "rev-parse", "HEAD")) == ("scripts/team.py",)
     _sh(repo, "switch", "-q", "-c", "other", "main")
     unrelated = _commit(repo, {"scripts/team.py": "q\n"}, "not a descendant")
     assert changes(unrelated) == ("scripts/team.py",)
     assert changes(approved) == ()
+
+
+def test_a_quoted_class_b_path_voids_an_older_approval(tmp_path: Path) -> None:
+    """#3884 safety review: git C-quotes a name holding `"` even with core.quotePath=false,
+    while `own_changes_since` reads raw `-z` names, so such a path fails closed."""
+    runner = mt.ShellRunner(tmp_path)
+    quoted = '"scripts/a\\"b.py"'
+    pr = _pr(head="c" * 40, labels=("owner-ok",))
+    bodies = ["owner-ok\nhead " + "b" * 40]
+    got = runner._owner_ok_changes(pr, bodies, (quoted, "src/x.py"))  # type: ignore[attr-defined]
+    assert got == (quoted,)
