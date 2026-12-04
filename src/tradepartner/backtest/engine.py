@@ -490,7 +490,7 @@ def _plan(
             scale = params.portfolio.gross_exposure / gross
             targets = {sid: value * scale for sid, value in targets.items()}
     elif params.portfolio.side == "long_short":
-        raw = provider.raw_prices(t, sorted(scores))
+        raw = provider.raw_prices(t, sorted(scores), sessions_from=read)
         closes = {
             sid: close
             for sid, day, close in raw.select("security_id", "session", "close").iter_rows()
@@ -1721,6 +1721,8 @@ def _keyed_call(provider: DataProvider, key: _Key, ids: list[str], bound: date |
         if bound is None:
             return provider.adjusted_prices(t, ids, include_dividends)
         return provider.adjusted_prices(t, ids, include_dividends, sessions_from=bound)
+    if method == "raw_prices":
+        return provider.raw_prices(t, ids, sessions_from=bound)
     if method in ("late_dividends", "late_splits", "late_spin_offs"):
         return cast(Callable[[datetime, datetime, list[str]], object], getattr(provider, method))(
             t, cast(datetime, args[1]), ids
@@ -1866,8 +1868,10 @@ class _SharedReads:
     def marking_prices(self, t: datetime, ids: Sequence[str], sessions_from: date) -> pl.DataFrame:
         return cast(pl.DataFrame, self._read(("marking_prices", t), ids, sessions_from))
 
-    def raw_prices(self, t: datetime, ids: Sequence[str]) -> pl.DataFrame:
-        return cast(pl.DataFrame, self._read(("raw_prices", t), ids))
+    def raw_prices(
+        self, t: datetime, ids: Sequence[str], sessions_from: date | None = None
+    ) -> pl.DataFrame:
+        return cast(pl.DataFrame, self._read(("raw_prices", t), ids, sessions_from))
 
     def listing_ends(self, t: datetime, ids: Sequence[str]) -> pl.DataFrame:
         return cast(pl.DataFrame, self._read(("listing_ends", t), ids))
@@ -1980,8 +1984,10 @@ class _Requests:
     ) -> pl.DataFrame:
         return self._ask(("adjusted_prices", t, include_dividends), ids, sessions_from)
 
-    def raw_prices(self, t: datetime, ids: Sequence[str]) -> pl.DataFrame:
-        return self._ask(("raw_prices", t), ids)
+    def raw_prices(
+        self, t: datetime, ids: Sequence[str], sessions_from: date | None = None
+    ) -> pl.DataFrame:
+        return self._ask(("raw_prices", t), ids, sessions_from)
 
     def listing_ends(self, t: datetime, ids: Sequence[str]) -> pl.DataFrame:
         return self._ask(("listing_ends", t), ids)
@@ -2421,7 +2427,13 @@ def _run_group(
                 for variant, (_, marked, _) in zip(group, own, strict=True)
             ],
         )
-        view.share(("raw_prices", t), [(marked, None) for _, marked, _ in own])
+        view.share(
+            ("raw_prices", t),
+            [
+                (marked, _raw_bound(variant, marking_bounds[variant.trial_id]))
+                for variant, (_, marked, _) in zip(group, own, strict=True)
+            ],
+        )
         view.share(("listing_ends", t), [(ids, None) for ids, _, _ in own])
         view.share(("dropped_dividends", t), [(ids, None) for ids, _, _ in own])
         view.share(("late_dividends", t_prev, t), [(held, None) for _, _, held in own])
@@ -2585,6 +2597,28 @@ def _marking_bound(
     return min(bounds)
 
 
+def _raw_bound(variant: _Variant, marking_bound: date) -> date:
+    """Retain marking bars and the full ADV window through the plan session."""
+    plan = cast(Plan, variant.plan)
+    sessions = all_sessions()
+    end = bisect.bisect_right(sessions, plan.session)
+    start = sessions[max(0, end - variant.settings.costs.adv_sessions)]
+    return min(marking_bound, start)
+
+
+def _decision_bound(variant: _Variant, plan: Plan, marked: Sequence[str]) -> date:
+    """Keep the plan's read session and the last eligible mark for each held name."""
+    names = set(marked)
+    settings = variant.settings
+    read = _read_session(
+        plan.session, settings.strategy.signal_delay_sessions, settings.schedule.rebalance_cadence
+    )
+    return min(
+        [plan.session, read]
+        + [day for book in variant.books for sid, day in book.marked_at.items() if sid in names]
+    )
+
+
 def _variant_step(
     view: _SharedReads,
     variant: _Variant,
@@ -2605,7 +2639,7 @@ def _variant_step(
     t, t_prev = read_time(step_end, cadence), read_time(plan.session, cadence)
     ids, marked, ever_held = (list(part) for part in _marking_ids(variant, benchmarks))
     frame = view.marking_prices(t, marked, marking_bound)
-    raw = view.raw_prices(t, marked)
+    raw = view.raw_prices(t, marked, _raw_bound(variant, marking_bound))
     listings = _ended_listings(view.listing_ends(t, ids), step_end)
     ended = {sid: cast(date | None, row["end_session"]) for sid, row in listings.items()}
     exit_context = _exit_context(view, variant, t, listings)
@@ -2636,9 +2670,10 @@ def _variant_step(
     construction = _construction(params, family)
     decisions: dict[date, pl.DataFrame] | None = None
     if params.portfolio.side == "long_short":
+        decision_bound = _decision_bound(variant, plan, marked)
         decisions = {
             session: view.adjusted_prices(
-                session_close(session), marked, True, sessions_from=marking_bound
+                session_close(session), marked, True, sessions_from=decision_bound
             )
             for session in _sessions(plan.fill_session, step_end)
         }

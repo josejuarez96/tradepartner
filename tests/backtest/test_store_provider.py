@@ -418,6 +418,24 @@ def test_raw_prices_equal_the_as_of_read(store: Store) -> None:
     assert got.filter(split_eve)["close"].item() == 58.39
 
 
+def test_raw_prices_sessions_from_drops_earlier_bars_only(store: Store) -> None:
+    """The lower session bound preserves revisions and the `known_at` cut."""
+    ids = ["SEC_SPLIT_BACKFILLED", "SEC_SPY"]
+    bound = date(2018, 6, 1)
+    before_revision = datetime(2018, 6, 8, 20, 0, tzinfo=UTC)
+    with store.provider() as provider:
+        for t in (before_revision, T_MAR):
+            full = provider.raw_prices(t, ids)
+            bounded = provider.raw_prices(t, ids, sessions_from=bound)
+            assert bounded.equals(full.filter(pl.col("session") >= bound))
+            assert bounded.filter(pl.col("session") < bound).is_empty()
+        before = provider.raw_prices(before_revision, ids, sessions_from=bound)
+        after = provider.raw_prices(T_MAR, ids, sessions_from=bound)
+    bar = (pl.col("security_id") == "SEC_SPLIT_BACKFILLED") & (pl.col("session") == bound)
+    assert before.filter(bar)["close"].item() == 38.45
+    assert after.filter(bar)["close"].item() == 40.37
+
+
 def test_a_zero_volume_bar_is_missing_from_both_frames(store: Store) -> None:
     """#787: a bar whose latest revision has no volume is neither a mark, a fill
     nor a signal anchor; before the revision is known it is an ordinary bar."""
