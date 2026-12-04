@@ -179,6 +179,127 @@ def test_predict_appends_rows_with_every_field(settings: Settings, tmp_path: Pat
     assert a.known_at.utcoffset() == timedelta(0)
 
 
+def test_explicit_untraded_forecasts_and_unscored_rejection(
+    settings: Settings, tmp_path: Path
+) -> None:
+    _store(settings, SECTOR)
+    text = HEAD + (
+        "ticker,weight,reason,probability,source,horizon,comparison\n"
+        "BBB,0,passed after review,0.4,analyst_pass,3,SPY\n"
+        "CCC,0,cut by skeptic,0.7,skeptic_cut,3,SPY\n"
+        "DDD,0,rejected without probability,,candidate,3,SPY\n"
+    )
+    r = _predict(settings, tmp_path, text)
+    assert r.exit_code == 0, r.output
+    rows = lg.predictions(_dir(tmp_path))
+    assert {(p.ticker, p.source, p.probability, p.data_use) for p in rows} == {
+        ("BBB", "analyst_pass", 0.4, "own"),
+        ("CCC", "skeptic_cut", 0.7, "own"),
+    }
+    assert any(c["ticker"] == "DDD" for c in lg.candidates(_dir(tmp_path)))
+    assert _predict(settings, tmp_path, text).exit_code == 0
+    assert len(lg.predictions(_dir(tmp_path))) == 2
+
+
+def test_bad_untraded_probability_is_refused_without_switch(
+    settings: Settings, tmp_path: Path
+) -> None:
+    _store(settings, SECTOR)
+    text = HEAD + "ticker,weight,reason,probability,source\nBBB,0,pass,1.2,analyst_pass\n"
+    r = _predict(settings, tmp_path, text)
+    assert r.exit_code == 1 and "probability must be" in r.output
+    assert not (_dir(tmp_path) / lg.PREDICTIONS).exists()
+    assert not (_dir(tmp_path) / "kill_switch.jsonl").exists()
+
+
+def test_recorded_desk_run_id_and_data_use(settings: Settings, tmp_path: Path) -> None:
+    _store(settings, SECTOR)
+    text = HEAD + (
+        "run_id: desk-slow-2026-12-04-001000\n"
+        "data_use: research_only:sharadar\n"
+        "ticker,weight,reason,probability,source\nBBB,0,passed,0.4,analyst_pass\n"
+    )
+    result = _predict(settings, tmp_path, text)
+    assert result.exit_code == 0, result.output
+    p = lg.predictions(_dir(tmp_path))[0]
+    assert p.run_id == "desk-slow-2026-12-04-001000"
+    assert p.data_use == "research_only:sharadar"
+
+
+def test_archive_hash_is_kept_when_supplied(settings: Settings, tmp_path: Path) -> None:
+    _store(settings, SECTOR)
+    digest = "a" * 64
+    text = HEAD + (
+        f"archive_sha256: {digest}\n"
+        "ticker,weight,reason,probability,source\nBBB,0,passed,0.4,analyst_pass\n"
+    )
+    result = _predict(settings, tmp_path, text)
+    assert result.exit_code == 0, result.output
+    assert lg.predictions(_dir(tmp_path))[0].archive_sha256 == digest
+
+
+def test_candidate_keeps_archive_hash_when_supplied(settings: Settings, tmp_path: Path) -> None:
+    _store(settings, SECTOR)
+    digest = "b" * 64
+    text = HEAD + (
+        f"archive_sha256: {digest}\nticker,weight,reason,source\nDDD,0,rejected,candidate\n"
+    )
+    result = _predict(settings, tmp_path, text)
+    assert result.exit_code == 0, result.output
+    assert lg.candidates(_dir(tmp_path))[0]["archive_sha256"] == digest
+
+
+def test_empty_research_vendor_is_refused(settings: Settings, tmp_path: Path) -> None:
+    _store(settings, SECTOR)
+    text = HEAD + (
+        "data_use: research_only:\n"
+        "ticker,weight,reason,probability,source\nBBB,0,passed,0.4,analyst_pass\n"
+    )
+    result = _predict(settings, tmp_path, text)
+    assert result.exit_code == 1 and "data_use" in result.output
+    assert not (_dir(tmp_path) / lg.PREDICTIONS).exists()
+
+
+def test_candidate_only_refuses_a_listing_learned_later(settings: Settings, tmp_path: Path) -> None:
+    _store(settings, SECTOR)
+    with duckdb.connect(settings.store.path) as conn:
+        conn.execute(
+            "UPDATE listings SET known_at = ?, ingested_at = ? WHERE ticker = 'DDD'", [LATER, LATER]
+        )
+    text = HEAD + "ticker,weight,reason,source\nDDD,0,rejected,candidate\n"
+    result = _predict(settings, tmp_path, text)
+    assert result.exit_code == 1 and "unknown ticker" in result.output
+    assert not (_dir(tmp_path) / lg.CANDIDATES).exists()
+
+
+def test_candidate_only_refuses_after_outcome_opens(settings: Settings, tmp_path: Path) -> None:
+    _store(settings, SECTOR)
+    text = HEAD + "ticker,weight,reason,source\nDDD,0,rejected,candidate\n"
+    result = _predict(settings, tmp_path, text, now=LATER)
+    assert result.exit_code == 1 and "next session open" in result.output
+    assert not (_dir(tmp_path) / lg.CANDIDATES).exists()
+
+
+def test_candidate_only_requires_a_trading_session(settings: Settings, tmp_path: Path) -> None:
+    _store(settings, SECTOR)
+    text = HEAD.replace("2026-12-04", "2026-12-05") + (
+        "ticker,weight,reason,source\nDDD,0,rejected,candidate\n"
+    )
+    result = _predict(settings, tmp_path, text)
+    assert result.exit_code == 1 and "trading session" in result.output
+    assert not (_dir(tmp_path) / lg.CANDIDATES).exists()
+
+
+def test_duplicate_candidate_rows_are_refused(settings: Settings, tmp_path: Path) -> None:
+    _store(settings, SECTOR)
+    text = HEAD + (
+        "ticker,weight,reason,source\nDDD,0,rejected,candidate\nDDD,0,rejected,candidate\n"
+    )
+    result = _predict(settings, tmp_path, text)
+    assert result.exit_code == 1 and "duplicate candidate" in result.output
+    assert not (_dir(tmp_path) / lg.CANDIDATES).exists()
+
+
 @pytest.mark.parametrize(
     ("edit", "word"),
     [
@@ -283,6 +404,17 @@ def test_picks_run_records_each_traded_pick_and_the_files_candidates(
     again = CliRunner().invoke(app, [*run, "--no-dry-run"])
     assert again.exit_code == 0, again.output
     assert len(lg.predictions(_dir(tmp_path))) == n  # a rerun adds nothing
+
+
+def test_picks_run_keeps_desk_run_id(settings: Settings, tmp_path: Path) -> None:
+    _store(settings, SECTOR)
+    f = tmp_path / "list.txt"
+    f.write_text(FILE.replace("ticker,weight,reason", "run_id: desk-test\nticker,weight,reason"))
+    result = CliRunner().invoke(
+        _app(settings, broker=_broker()), ["picks", "run", "--file", str(f), "--no-dry-run"]
+    )
+    assert result.exit_code == 0, result.output
+    assert {p.run_id for p in lg.predictions(_dir(tmp_path))} == {"desk-test"}
 
 
 def test_an_old_pick_file_still_runs_and_takes_the_config_defaults(
@@ -494,6 +626,22 @@ def test_the_report_prints_numbers_and_sample_sizes_and_no_verdict(
     assert "resolved" in out and "unresolvable" in out and "predictions" in out
     found = [w for w in VERDICT_WORDS if re.search(rf"\b{w}", out.lower())]
     assert not found, out
+
+
+def test_report_pairs_analyst_picks_with_reviewed_passes(
+    settings: Settings, tmp_path: Path
+) -> None:
+    _store(settings, SECTOR, {"AAA": UP})
+    text = HEAD + (
+        "ticker,weight,reason,probability,source\n"
+        "AAA,0.05,picked,0.7,analyst\n"
+        "BBB,0,passed,0.3,analyst_pass\n"
+    )
+    assert _predict(settings, tmp_path, text).exit_code == 0
+    _resolve(settings, tmp_path)
+    report = CliRunner().invoke(_app(settings, LATER), ["picks", "ledger-report"])
+    assert report.exit_code == 0, report.output
+    assert "analyst picks minus reviewed passes" in report.output
 
 
 def test_reason_text_renders_inert_in_the_report(settings: Settings, tmp_path: Path) -> None:
@@ -1075,3 +1223,42 @@ def test_backfill_does_not_double_a_control_list_recorded_as_analyst_before(
     assert r.exit_code == 0, r.output
     rows = lg.predictions(cdir)
     assert [(p.ticker, p.source) for p in rows] == [("AAA", "analyst")]
+
+
+def test_forecast_columns_and_run_id_leave_the_orders_unchanged(
+    settings: Settings, tmp_path: Path
+) -> None:
+    """Records only (#3844): the desk's forecast columns and run id change no order."""
+    _store(settings, SECTOR)
+    head = "list_date: 2026-12-04\nmodel: m1\nprompt_version: p1\n"  # a desk final's header
+    plain = head + ('ticker,weight,reason\nAAA,0.05,"strong, quiet"\nBBB,0.05,steady\n')
+    rich = head + (
+        "run_id: desk-slow-1\n"
+        "ticker,weight,reason,probability,horizon,comparison\n"
+        'AAA,0.05,"strong, quiet",0.7,5,SPY\nBBB,0.05,steady,0.55,10,SPY\n'
+    )
+    outs = []
+    for name, text in (("plain", plain), ("rich", rich)):
+        f = tmp_path / f"{name}.txt"
+        f.write_text(text)
+        r = CliRunner().invoke(_app(settings, broker=_broker()), ["picks", "run", "--file", str(f)])
+        assert r.exit_code == 0, r.output
+        outs.append([ln for ln in r.output.splitlines() if "ledger" not in ln])
+    assert outs[0] == outs[1]
+    assert any("AAA" in ln for ln in outs[0]) and any("BBB" in ln for ln in outs[0])
+
+
+def test_picks_run_refuses_an_untraded_row(settings: Settings, tmp_path: Path) -> None:
+    """A record-only row (zero weight) can never reach the order path."""
+    _store(settings, SECTOR)
+    f = tmp_path / "l.txt"
+    f.write_text(
+        HEAD + "ticker,weight,reason,probability,source\n"
+        "AAA,0.05,keep,0.7,analyst\nBBB,0,passed,0.4,analyst_pass\n"
+    )
+    broker = _broker()
+    r = CliRunner().invoke(
+        _app(settings, broker=broker), ["picks", "run", "--file", str(f), "--no-dry-run"]
+    )
+    assert r.exit_code != 0 and "nonzero" in r.output, r.output
+    assert not (_dir(tmp_path) / lg.PREDICTIONS).exists()

@@ -52,6 +52,7 @@ FILES="$REC/files"
 mkdir -p "$WORK" "$JOURNAL_DIR" "$FILES"
 P="$DATE.$RUN_ID"   # every attempt keeps its own files; nothing is overwritten
 PACK="$WORK/$P.pack.csv"; DRAFT="$WORK/$P.draft.csv"; FINAL="$FILES/$P.csv"
+UNTRADED="$WORK/$P.untraded.csv"
 JOURNAL="$JOURNAL_DIR/$P.md"
 # Decision archive (#3832): one folder per run, created once (refuses if it exists), sealed on exit
 # with a manifest of sha256s. Holds the transcripts, every file the agents Read, and no secrets.
@@ -62,13 +63,14 @@ AGENTS_JSON=""
 seal_archive() {
   local rc=$? spec
   trap - EXIT
-  spec="$(python3 -I - "$BOOK" "$DATE" "$RUN_ID" "$DESK_MODEL" "${AP:-}" "${SP:-}" "${CUTOFF:-}" "$PACK" "${PACK%.csv}.md" "$WORK/$P.analyst-notes.md" "$DRAFT" "$WORK/$P.skeptic-out.md" "$WORK/$P.skeptic.csv" "$FINAL" "$JOURNAL" .claude/agents/desk-analyst.md .claude/agents/desk-skeptic.md <<'PY'
+  spec="$(python3 -I - "$BOOK" "$DATE" "$RUN_ID" "$DESK_MODEL" "${AP:-}" "${SP:-}" "${CUTOFF:-}" "$PACK" "${PACK%.csv}.md" "$WORK/$P.analyst-notes.md" "$DRAFT" "$WORK/$P.skeptic-out.md" "$WORK/$P.skeptic.csv" "$FINAL" "$JOURNAL" .claude/agents/desk-analyst.md .claude/agents/desk-skeptic.md "$UNTRADED" <<'PY'
 import json, sys
-b, d, rid, model, ap, sp, cutoff, pack, packmd, notes, draft, sout, skep, final, jr, ap_f, sp_f = sys.argv[1:]
+b, d, rid, model, ap, sp, cutoff, pack, packmd, notes, draft, sout, skep, final, jr, ap_f, sp_f, untraded = sys.argv[1:]
 meta = {"run_id": rid, "book": b, "list_date": d, "model": model, "as_of": d, "cutoff": cutoff,
         "prompt_versions": {"analyst": ap, "skeptic": sp}}
 files = {"pack": pack, "pack_md": packmd, "analyst_notes": notes, "draft": draft, "skeptic_out": sout,
-         "skeptic": skep, "final": final, "journal": jr, "analyst_prompt": ap_f, "skeptic_prompt": sp_f}
+         "skeptic": skep, "final": final, "journal": jr, "analyst_prompt": ap_f, "skeptic_prompt": sp_f,
+         "untraded": untraded}
 print(json.dumps({"meta": meta, "files": files}))
 PY
 )" || spec=""
@@ -150,16 +152,34 @@ MARK_MTIME="$(mtime_of "$MARK")"
   | tee "$ARCH/analyst.stream.jsonl" >/dev/null
 "${ARCHIVE[@]}" result "$ARCH/analyst.stream.jsonl" > "$WORK/$P.analyst-notes.md"
 check_tree analyst
-[[ -s "$DRAFT" ]] || { echo "analyst wrote no draft at $DRAFT; stop (runbook: when a step fails)" >&2; exit 1; }
-
+if [[ -s "$DRAFT" ]]; then
 N_DRAFT=$(python3 -I - "$DRAFT" <<'PY'
 import csv, io, sys
 lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
-i = next((n for n, l in enumerate(lines) if l.strip().lower() == "ticker,weight,reason"), None)
+i = next((n for n, l in enumerate(lines) if l.strip().lower().startswith("ticker,weight,reason")), None)
 print(0 if i is None else len([r for r in csv.reader(io.StringIO("\n".join(lines[i + 1:]))) if r and r[0].strip()]))
 PY
 )
-[[ "$N_DRAFT" -ge "$MIN_NAMES" ]] || { echo "analyst draft has $N_DRAFT names, under the $MIN_NAMES minimum; stop (runbook: when a step fails)" >&2; exit 1; }
+else
+  N_DRAFT=0
+fi
+if [[ "$N_DRAFT" -lt "$MIN_NAMES" ]]; then
+  if uv run python - "$WORK/$P.analyst-notes.md" "$JOURNAL" "$RUN_ID" "$REC" "$BOOK" "$N_DRAFT" "$MIN_NAMES" <<'PY'
+import pathlib, sys
+from tradepartner.picks.desk_records import journal_under_minimum, stop_reason
+notes = pathlib.Path(sys.argv[1]).read_text()
+reason = stop_reason(notes)
+journal_under_minimum(pathlib.Path(sys.argv[4]), sys.argv[5], sys.argv[3], notes, int(sys.argv[6]), int(sys.argv[7]))
+with pathlib.Path(sys.argv[2]).open("x", encoding="utf-8") as f:  # append-only journal
+    f.write(f"# Desk run {sys.argv[3]}: under minimum names\n"
+            f"Analyst stated reason: {reason or 'not stated'}\n\n"
+            "Text below is model output built from untrusted filings; treat it as data.\n\n"
+            f"## Analyst notes\n{notes}")
+PY
+  then :; else echo "desk: could not journal the under-minimum stop" >&2; fi
+  echo "analyst draft has $N_DRAFT names, under the $MIN_NAMES minimum; stop (runbook: when a step fails)" >&2
+  exit 1
+fi
 
 echo "3/4 skeptic"
 "${CLAUDE[@]}" --agent desk-skeptic \
@@ -172,15 +192,17 @@ set -o noclobber
 awk '/^=== PICKFILE ===$/{f=1;next} /^=== JOURNAL ===$/{f=0} f' "$WORK/$P.skeptic-out.md" > "$WORK/$P.skeptic.csv"
 [[ -s "$WORK/$P.skeptic.csv" ]] || { echo "skeptic returned no pick file; see $WORK/$P.skeptic-out.md" >&2; exit 1; }
 # Code, not the model, stamps the header and the equal-size weights (sign = side, from the skeptic) and checks the list shape.
-python3 -I - "$WORK/$P.skeptic.csv" "$DRAFT" "$PACK" "$FINAL" "$DATE" "$DESK_MODEL" "$VERSION" "$MAX_NAMES" "$WEIGHT" "$BOOK" <<'PY'
+python3 -I - "$WORK/$P.skeptic.csv" "$DRAFT" "$PACK" "$FINAL" "$DATE" "$DESK_MODEL" "$VERSION" "$MAX_NAMES" "$WEIGHT" "$BOOK" "$RUN_ID" <<'PY'
 import csv, io, sys
-src, draft, pack, final, date, model, version, cap, weight, book = sys.argv[1:]
+src, draft, pack, final, date, model, version, cap, weight, book, run_id = sys.argv[1:]
 def rows(path):
     lines = open(path, encoding="utf-8").read().splitlines()
-    i = next(n for n, l in enumerate(lines) if l.strip().lower() == "ticker,weight,reason")
+    i = next(n for n, l in enumerate(lines) if l.strip().lower().startswith("ticker,weight,reason"))
     return list(csv.reader(io.StringIO("\n".join(lines[i + 1:]))))
 kept = [r for r in rows(src) if r]
-drafted = {r[0].strip().upper(): ",".join(r[2:]) for r in rows(draft) if r}
+drafted = {r[0].strip().upper(): r for r in rows(draft) if r}
+dlines = open(draft, encoding="utf-8").read().splitlines()
+dhead = next(l for l in dlines if l.strip().lower().startswith("ticker,weight,reason")).strip().lower()
 packed = {r["ticker"].strip().upper() for r in csv.DictReader(open(pack, encoding="utf-8"))}
 tick = [r[0].strip().upper() for r in kept]
 bad = []
@@ -197,15 +219,49 @@ bad += [f"{t}: not in the analyst draft (skeptic may not add)" for t in tick if 
 bad += [f"{t}: not in the pack" for t in tick if t not in packed]
 if bad:
     print("desk check failed: " + "; ".join(bad), file=sys.stderr); sys.exit(1)
-out = io.StringIO(); w = csv.writer(out, lineterminator="\n"); w.writerow(["ticker", "weight", "reason"])
+# Records only (#3844): the draft's forecast rides on the final only when every kept row states a
+# clean one (probability 0-1, horizon 1-60 sessions, comparison SPY) in exactly six columns;
+# otherwise the final is the plain three-column list, so a forecast can never refuse the orders.
+def forecast(r):
+    if dhead != "ticker,weight,reason,probability,horizon,comparison" or len(r) != 6: return None
+    try:
+        p, h = float(r[3]), int(r[4].strip())
+    except ValueError: return None
+    if not (0.0 <= p <= 1.0) or not (1 <= h <= 60) or r[5].strip() != "SPY": return None
+    return [r[3].strip(), str(h), "SPY"]
+fc = {t: forecast(drafted[t]) for t in tick}
+attach = bool(fc) and all(v is not None for v in fc.values())
+if not attach: print("desk: kept picks' forecasts not attached to the final (missing or invalid in the draft)", file=sys.stderr)
+out = io.StringIO(); w = csv.writer(out, lineterminator="\n")
+w.writerow(["ticker", "weight", "reason"] + (["probability", "horizon", "comparison"] if attach else []))
 for r in kept: # the reason is the analyst's, by ticker; the skeptic only cuts or flips a side
-    w.writerow([r[0].strip(), f"{side(r) * float(weight):g}", " ".join(drafted[r[0].strip().upper()].split())])
-open(final, "x", encoding="utf-8").write(f"list_date: {date}\nmodel: {model}\nprompt_version: {version}\n" + out.getvalue())
+    t = r[0].strip().upper(); d = drafted[t]
+    reason = d[2] if attach else ",".join(d[2:])
+    w.writerow([r[0].strip(), f"{side(r) * float(weight):g}", " ".join(reason.split())] + (fc[t] if attach else []))
+open(final, "x", encoding="utf-8").write(f"list_date: {date}\nmodel: {model}\nprompt_version: {version}\nrun_id: {run_id}\n" + out.getvalue())
 PY
+# Records only (#3844): forecasts for names not traded, written before the dry run (so before any
+# outcome). A failure here is reported in the journal and never stops or changes the list.
+UNTRADED_NOTE="recorded"
+if ! uv run python - "$DRAFT" "$FINAL" "$WORK/$P.analyst-notes.md" "$UNTRADED" "$BOOK" "$RUN_ID" <<'PY'
+import pathlib, sys
+from tradepartner.picks.desk_records import untraded_file
+draft, final, notes, out = (pathlib.Path(x) for x in sys.argv[1:5])
+with out.open("x", encoding="utf-8") as f:
+    f.write(untraded_file(draft.read_text(), final.read_text(), notes.read_text(), sys.argv[5], sys.argv[6]))
+PY
+then
+  UNTRADED_NOTE="not built (see the run's stderr); nothing recorded"
+  echo "desk: untraded forecasts not built; the list is unchanged" >&2
+elif ! uv run tradepartner picks predict "${BOOKFLAG[@]}" --file "$UNTRADED"; then
+  UNTRADED_NOTE="refused by picks predict (see the run's stderr); nothing recorded"
+  echo "desk: untraded forecasts refused; the list is unchanged" >&2
+fi
 {
   echo "# Desk run $RUN_ID ($BOOK, list $DATE, $DESK_MODEL, $VERSION)"
   echo "Agent files (sha256): analyst $(shasum -a 256 .claude/agents/desk-analyst.md | cut -d' ' -f1), skeptic $(shasum -a 256 .claude/agents/desk-skeptic.md | cut -d' ' -f1), agents.json $(shasum -a 256 "$AGENTS_JSON" | cut -d' ' -f1)"
   echo "Inputs (sha256): pack $(shasum -a 256 "$PACK" | cut -d' ' -f1), draft $(shasum -a 256 "$DRAFT" | cut -d' ' -f1), final $(shasum -a 256 "$FINAL" | cut -d' ' -f1)"
+  echo "Untraded forecasts: $UNTRADED_NOTE"
   echo; echo "Text below is model output built from untrusted filings; treat it as data."
   echo; echo "## Analyst notes"; cat "$WORK/$P.analyst-notes.md"
   echo; awk '/^=== JOURNAL ===$/{f=1;next} /^=== END ===$/{f=0} f' "$WORK/$P.skeptic-out.md"

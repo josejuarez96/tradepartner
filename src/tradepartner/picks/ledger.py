@@ -37,9 +37,18 @@ from tradepartner.picks.record import RecordError, _append, _digest, _rows
 
 PREDICTIONS = "predictions.jsonl"
 RESOLUTIONS = "resolutions.jsonl"
-SOURCES = ("screen", "analyst", "skeptic_cut", "mechanical", "human", "random_control")
+CANDIDATES = "candidates.jsonl"
+SOURCES = (
+    "screen",
+    "analyst",
+    "analyst_pass",
+    "skeptic_cut",
+    "mechanical",
+    "human",
+    "random_control",
+)
 #: sources whose rows must state a probability (the Brier comparison needs it)
-PROBABILITY_SOURCES = ("analyst", "human")
+PROBABILITY_SOURCES = ("analyst", "analyst_pass", "human")
 COMPARISONS = ("sector", "SPY", "same_screen")
 DIRECTIONS = ("long", "short")
 CLAIM = "beats_comparison"
@@ -88,6 +97,8 @@ class Prediction:
     corrects: str = ""
     control_for: str = ""
     claim: str = CLAIM
+    data_use: str = "own"
+    archive_sha256: str = ""
 
     @property
     def id(self) -> str:
@@ -133,6 +144,8 @@ class Prediction:
             "order_ids": list(self.order_ids),
             "corrects": self.corrects,
             "control_for": self.control_for,
+            "data_use": self.data_use,
+            "archive_sha256": self.archive_sha256,
         }
 
 
@@ -162,6 +175,8 @@ def from_body(row: Mapping[str, object]) -> Prediction:
         corrects=str(row["corrects"]),
         control_for=str(row["control_for"]),
         claim=str(row["claim"]),
+        data_use=str(row.get("data_use", "own")),
+        archive_sha256=str(row.get("archive_sha256", "")),
     )
 
 
@@ -203,6 +218,16 @@ def predictions(directory: Path) -> list[Prediction]:
     return [from_body(r) for r in read_chain(directory / PREDICTIONS)]
 
 
+def candidates(directory: Path) -> list[dict[str, object]]:
+    """Reviewed names without a quantified prediction."""
+    return read_chain(directory / CANDIDATES)
+
+
+def valid_data_use(tag: str) -> bool:
+    """Accepted provenance tags: own data or a named research-only vendor."""
+    return tag == "own" or bool(re.fullmatch(r"research_only:[A-Za-z0-9_.-]+", tag))
+
+
 def resolutions(directory: Path) -> list[dict[str, object]]:
     """Every stored resolution row in order (chain verified)."""
     return read_chain(directory / RESOLUTIONS)
@@ -228,6 +253,10 @@ def check(
     who = f"{p.ticker} ({inert(p.source, 20)})"
     if p.source not in SOURCES:
         bad.append(f"{who}: source must be one of {', '.join(SOURCES)}")
+    if not valid_data_use(p.data_use):
+        bad.append(f"{who}: data_use must be own or research_only:<vendor>")
+    if p.archive_sha256 and not re.fullmatch(r"[0-9a-f]{64}", p.archive_sha256):
+        bad.append(f"{who}: archive_sha256 must be a SHA-256 hex digest")
     if p.direction not in DIRECTIONS:
         bad.append(f"{who}: direction must be long or short")
     if p.claim != CLAIM:

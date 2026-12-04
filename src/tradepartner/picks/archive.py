@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import sys
 from collections.abc import Iterable, Mapping
@@ -31,6 +32,7 @@ _RUN_FILES = (  # (role, key in `files`, archive name)
     ("skeptic_output", "skeptic_out", "skeptic-out.md"),
     ("skeptic_file", "skeptic", "skeptic.csv"),
     ("final", "final", "final.csv"),
+    ("untraded", "untraded", "untraded.csv"),
     ("journal", "journal", "journal.md"),
     ("analyst_prompt", "analyst_prompt", "prompts/desk-analyst.md"),
     ("skeptic_prompt", "skeptic_prompt", "prompts/desk-skeptic.md"),
@@ -76,6 +78,16 @@ def extract_result(transcript: str) -> str:
     if out is None:
         raise ArchiveError("the transcript has no result event")
     return out
+
+
+def result_usage(transcript: str) -> dict[str, Any] | None:
+    """Usage on the final result event, when the agent produced one."""
+    result = next(
+        (ev for ev in reversed(list(_events(transcript))) if ev.get("type") == "result"), None
+    )
+    if result is None:
+        return None
+    return {key: result.get(key) for key in ("total_cost_usd", "duration_ms", "num_turns", "usage")}
 
 
 def read_paths(transcript: str) -> list[str]:
@@ -149,11 +161,14 @@ def build_manifest(
     sealed_at: datetime,
     status: str,
     files: Mapping[str, Mapping[str, Any]],
+    data_use: str = "own",
 ) -> dict[str, Any]:
     """The manifest dict. `files` maps an archive-relative path to its role, sha256 and size
     (sources also carry the path the agent read and which agents read it)."""
     if sealed_at.tzinfo is None:
         raise ArchiveError("sealed_at must be tz-aware")
+    if data_use != "own" and not re.fullmatch(r"research_only:[A-Za-z0-9_.-]+", data_use):
+        raise ArchiveError("data_use must be own or research_only:<vendor>")
     return {
         "run_id": run_id,
         "book": book,
@@ -164,6 +179,8 @@ def build_manifest(
         "as_of": as_of,
         "sealed_at": sealed_at.astimezone(UTC).isoformat(),
         "status": status,
+        "data_use": data_use,
+        "memory_sha256": None,
         "files": {k: dict(v) for k, v in sorted(files.items())},
     }
 
@@ -246,13 +263,18 @@ def seal(
                 "bytes": (run_dir / rel).stat().st_size,
             }
     readers: dict[str, list[str]] = {}
+    agents: dict[str, dict[str, Any]] = {}
     for role, rel in _TRANSCRIPTS:
         t = run_dir / rel
         if not t.is_file():
             continue
         entries[rel] = {"role": role, "sha256": sha256_file(t), "bytes": t.stat().st_size}
         t.chmod(0o444)
-        for p in read_paths(t.read_text(encoding="utf-8", errors="replace")):
+        transcript = t.read_text(encoding="utf-8", errors="replace")
+        usage = result_usage(transcript)
+        if usage is not None:
+            agents[role.split("_")[0]] = usage
+        for p in read_paths(transcript):
             readers.setdefault(p, []).append(role.split("_")[0])
     skipped: list[dict[str, str]] = []
     for original, who in readers.items():
@@ -301,8 +323,16 @@ def seal(
         sealed_at=sealed_at,
         status=status,
         files=entries,
+        data_use=str(meta.get("data_use", "own")),
     )
     manifest["sources_not_copied"] = skipped
+    manifest["agents"] = agents
+    memory_path = meta.get("memory_path")
+    if memory_path is not None:
+        memory = Path(str(memory_path))
+        if not memory.is_file():
+            raise ArchiveError(f"research memory {memory} is missing at seal")
+        manifest["memory_sha256"] = sha256_file(memory)
     with manifest_path.open("x", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2, sort_keys=True)
         f.write("\n")
