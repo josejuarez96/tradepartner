@@ -384,16 +384,18 @@ def test_sealed_run_folders_are_read_only(tmp_path: Path) -> None:
             os.chmod(d, 0o755)
 
 
-def test_read_rules_cover_data_docs_and_a_custom_records_folder(tmp_path: Path) -> None:
+def test_read_rules_cover_run_inputs_docs_and_journals(tmp_path: Path) -> None:
     root = tmp_path / "repo"
     rec = tmp_path / "elsewhere" / "picks"
     rec.mkdir(parents=True)
-    rules = ar.read_rules(root, rec)
+    pack = rec / "drafts" / "today.run.pack.csv"
+    rules = ar.read_rules(root, rec, pack)
     for tool in ("Read", "Grep", "Glob"):
-        assert f"{tool}(/{root}/data/**)" in rules and f"{tool}(/{root}/docs/**)" in rules
-        assert f"{tool}(/{rec.resolve()}/**)" in rules
-    inside = ar.read_rules(root, root / "data" / "picks")
-    assert inside.count("Read(") == 2  # a records folder under data/ adds nothing
+        assert f"{tool}(/{root}/docs/**)" in rules
+        assert f"{tool}(/{rec.resolve()}/journal/**)" in rules
+        assert f"{tool}(/{pack})" in rules
+        assert f"{tool}(/{rec.resolve()}/**)" not in rules
+        assert f"{tool}(/{root}/data/**)" not in rules
 
 
 def test_read_rules_refuse_a_records_folder_that_covers_secrets(tmp_path: Path) -> None:
@@ -401,5 +403,6 @@ def test_read_rules_refuse_a_records_folder_that_covers_secrets(tmp_path: Path) 
     root.mkdir(parents=True)
     for bad in (Path("/"), Path.home(), root, root.parent, Path.home().parent):
         with pytest.raises(ar.ArchiveError):
-            ar.read_rules(root, bad)
-    ar.read_rules(root, tmp_path / "other" / "picks")  # a dedicated folder is fine
+            ar.read_rules(root, bad, bad / "drafts" / "pack.csv")
+    rec = tmp_path / "other" / "picks"
+    ar.read_rules(root, rec, rec / "drafts" / "pack.csv")  # a dedicated folder is fine
