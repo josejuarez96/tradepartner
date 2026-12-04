@@ -394,11 +394,13 @@ def test_manage_after_picks_run_in_one_session_sends_one_order_per_name(
 
 
 def test_manage_reads_the_store_while_another_process_holds_the_write_lock(
-    settings: Settings, tmp_path: Path
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """#3943: the stated-exit reads go through `read_store`, so they wait for the holder and
     refuse as a busy store (no traceback, no kill switch) rather than crash on the lock."""
     from test_picks_store_busy import release, store_locked, waiting
+
+    from tradepartner.picks import commands
 
     s = waiting(settings, 1)
     f = Fast(s, tmp_path)
@@ -406,7 +408,10 @@ def test_manage_reads_the_store_while_another_process_holds_the_write_lock(
     f.stored(plist(date(2026, 12, 3), ("AAA", 0.05, NTSK)))
     _set_close(s, FRI, 32.5, datetime(2026, 12, 4, 21, 45, tzinfo=UTC))
     with store_locked(s.store.path) as proc:
+        # skip the gate (it already reads through read_store) so the run reaches the new read
+        monkeypatch.setattr(commands, "_gate", lambda *a, **k: False)
         code, out = f.invoke("manage", "--book", "fast", "--no-dry-run")
+        monkeypatch.undo()
         assert code == 1 and "the store is busy" in out, out
         assert "Traceback" not in out and "IO Error" not in out
         assert f.orders() == {}
