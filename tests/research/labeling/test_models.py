@@ -308,6 +308,42 @@ def test_one_post_to_systemone_with_the_req_7_body() -> None:
     assert response.raw_request == sent.content.decode("utf-8")
 
 
+@pytest.mark.parametrize("vendor", ["typesafe", "claude"])
+def test_model_client_ignores_environment_proxy_and_uses_injected_transport(
+    monkeypatch: pytest.MonkeyPatch, vendor: str
+) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:1")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    stub = Stub([httpx.Response(204)])
+    transport = httpx.MockTransport(stub)
+    client: models.HttpModelClient | models.ClaudeModelClient
+    if vendor == "typesafe":
+        client = models.HttpModelClient(
+            base_url=BASE,
+            api_key=SecretStr(KEY),
+            timeout_seconds=60.0,
+            max_attempts=1,
+            transport=transport,
+        )
+        url = f"{BASE}/systemone"
+    else:
+        client = models.ClaudeModelClient(
+            config=Settings(_env_file=None).research.claude,
+            api_key=SecretStr(KEY),
+            transport=transport,
+        )
+        url = "https://api.anthropic.com/v1/messages"
+
+    built_client = client._client()
+    assert built_client._trust_env is False
+    assert built_client._mounts == {}
+    assert built_client.post(url).status_code == 204
+    assert [str(request.url) for request in stub.requests] == [url]
+    client.close()
+
+
 def test_a_trailing_slash_on_the_base_url_does_not_double() -> None:
     stub = Stub([_ok()])
     client = models.HttpModelClient(
@@ -715,7 +751,7 @@ def test_inference_paths_lists_every_records_file(tmp_path: Path) -> None:
 
 # T173: Claude comparison arm, all network activity stays on a MockTransport.
 def test_claude_default_and_handle_gate(clean_env: None, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(models.httpx, "Client", lambda **_: pytest.fail("constructed HTTP client"))
+    monkeypatch.setattr(httpx, "Client", lambda **_: pytest.fail("constructed HTTP client"))
     settings = _settings()
     with pytest.raises(NoRunHandle, match="RunHandle required"):
         models.build_claude_client(settings, None)
@@ -808,7 +844,7 @@ def test_claude_request_and_parse(clean_env: None) -> None:
 
 def test_claude_refusal_and_invalid_block(clean_env: None) -> None:
     for stop in ("refusal", "max_tokens"):
-        response_body = {
+        response_body: dict[str, Any] = {
             "model": "claude-sonnet-5-5",
             "stop_reason": stop,
             "content": [],
