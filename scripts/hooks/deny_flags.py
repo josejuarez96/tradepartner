@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import time
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 
@@ -53,19 +54,52 @@ COMMIT_SHORT_VALUE = frozenset("mFCct")
 COMMIT_LONG_VALUE = frozenset(
     {"--message", "--file", "--reuse-message", "--reedit-message", "--template", "--author"}
 )
-PUSH_VALUE = frozenset({"-o", "--push-option", "--repo", "--receive-pack", "--exec"})
+PUSH_VALUE = frozenset({"-o", "--push-option", "--receive-pack", "--exec"})
 #: Config that skips the hooks as surely as --no-verify does.
 HOOK_CONFIG = "core.hookspath"
 #: Environment variables through which git reads config (`GIT_CONFIG_KEY_0`, ...).
 _GIT_CONFIG_ENV = re.compile(r"^GIT_CONFIG\w*$")
 _CONFIG_READS = frozenset({"--get", "--get-all", "--get-regexp", "--list", "-l", "get", "list"})
-_RISKY_LINE = re.compile(
-    r"--no-verif|--admin\b|--force|core\.hookspath|GIT_CONFIG|\bgit\s+push\b.*\bmain\b",
-    re.IGNORECASE,
-)
+_RISKY_LINE = re.compile(r"--no-verif|--admin\b|--force|core\.hookspath|GIT_CONFIG", re.IGNORECASE)
+_GIT_PUSH = re.compile(r"\bgit\s+push\b", re.IGNORECASE)
+_MAIN_WORD = re.compile(r"\bmain\b", re.IGNORECASE)
+
+
+def _names_guarded_words(command: str) -> bool:
+    """A linear scan for guarded words: the flags, or `main` after a `git push` on a line."""
+    if _RISKY_LINE.search(command):
+        return True
+    for line in command.split("\n"):
+        if time.monotonic() > _deadline:
+            raise LimitError("took too long to scan")
+        push = _GIT_PUSH.search(line)
+        if push and _MAIN_WORD.search(line, push.end()):
+            return True
+    return False
+
+
 MAX_DEPTH = 4
+#: The hook's own limits, set far inside Claude Code's 10 s hook timeout (a timed-out hook
+#: lets the command through). Above either one the command is refused, not analysed.
+MAX_CHARS = 100_000
+MAX_SECONDS = 3.0
 _WORD_END = ("", " ", "\t", "\n", ";", "|", "&", ")")
 _HEREDOC_OP = re.compile(r"<<(?P<tabs>-?)[ \t]*(?P<q>['\"]?)(?P<delim>[A-Za-z_][\w]*)(?P=q)")
+
+
+class ParseError(ValueError):
+    """An unbalanced construct; `pos` is where it starts."""
+
+    def __init__(self, message: str, pos: int) -> None:
+        super().__init__(message)
+        self.pos = pos
+
+
+class LimitError(Exception):
+    """The command is too large, or took too long, to analyse."""
+
+
+_deadline = float("inf")
 
 
 # --- a POSIX-shell splitter -------------------------------------------------------------
@@ -139,7 +173,7 @@ class _Splitter:
     def single_quoted(self) -> str:
         end = self.s.find("'", self.i + 1)
         if end < 0:
-            raise ValueError("unterminated single quote")
+            raise ParseError("unterminated single quote", self.i)
         text = self.s[self.i + 1 : end]
         self.i = end + 1
         return text
@@ -174,7 +208,7 @@ class _Splitter:
             if c == "'":
                 k = self.s.find("'", j + 1)
                 if k < 0:
-                    raise ValueError("unterminated quote in $(...)")
+                    raise ParseError("unterminated quote in $(...)", self.i)
                 j = k + 1
                 continue
             if c == "(":
@@ -186,20 +220,21 @@ class _Splitter:
                     self.i = j + 1
                     return body
             j += 1
-        raise ValueError("unterminated $(")
+        raise ParseError("unterminated $(", self.i)
 
     def backtick(self) -> str:
         j = self.i + 1
         while j < len(self.s) and self.s[j] != "`":
             j += 2 if self.s[j] == "\\" else 1
         if j >= len(self.s):
-            raise ValueError("unterminated backtick")
+            raise ParseError("unterminated backtick", self.i)
         body = self.s[self.i + 1 : j]
         self.i = j + 1
         return body
 
     def double_quoted(self) -> str:
         out: list[str] = []
+        start = self.i
         self.i += 1
         while self.i < len(self.s):
             c = self.s[self.i]
@@ -220,7 +255,7 @@ class _Splitter:
             else:
                 out.append(c)
                 self.i += 1
-        raise ValueError("unterminated double quote")
+        raise ParseError("unterminated double quote", start)
 
     def redirect(self) -> None:
         """A redirect operator at `self.i`; a fd number before it (`2>`) goes with it."""
@@ -291,7 +326,11 @@ class _Splitter:
         self.pending = []
 
     def run(self) -> Parsed:
+        steps = 0
         while self.i < len(self.s):
+            steps += 1
+            if steps % 512 == 0 and time.monotonic() > _deadline:
+                raise LimitError("took too long to split")
             c = self.s[self.i]
             if c == "\n":
                 self.end_command()
@@ -363,7 +402,7 @@ def _expansions(text: str) -> list[str]:
 
 
 def parse(command: str) -> Parsed:
-    """The simple commands of a shell line. Raises ValueError on an unbalanced quote."""
+    """The simple commands of a shell line. Raises ParseError on an unbalanced quote."""
     return _Splitter(command).run()
 
 
@@ -474,13 +513,17 @@ def _commit_problems(args: Sequence[str]) -> Iterator[str]:
 
 def _push_problems(args: Sequence[str]) -> Iterator[str]:
     positional: list[str] = []
+    repo_named = False  # `--repo=<remote>` makes every positional a refspec
     i = 0
     while i < len(args):
         arg = args[i]
         if arg == "--":
             positional += args[i + 1 :]
             break
-        if _abbrev(arg, "--no-verify", 6):
+        if _abbrev(arg, "--repo", 5):
+            repo_named = True
+            i += 0 if "=" in arg else 1
+        elif _abbrev(arg, "--no-verify", 6):
             yield "git push --no-verify skips the pre-push guard"
         elif arg.startswith("--force"):
             yield f"git push {arg} rewrites remote history"
@@ -495,7 +538,7 @@ def _push_problems(args: Sequence[str]) -> Iterator[str]:
         elif not arg.startswith("-"):
             positional.append(arg)
         i += 1
-    for refspec in positional[1:]:  # the first is the remote
+    for refspec in positional[0 if repo_named else 1 :]:  # else the first is the remote
         if refspec.startswith("+"):
             yield f"git push {refspec}: a + refspec forces"
         target = refspec.lstrip("+").rsplit(":", 1)[-1]
@@ -585,23 +628,39 @@ def check(command: str, depth: int = 0) -> list[str]:
     """Every refusal for a whole shell line, in order."""
     if depth > MAX_DEPTH:
         return ["commands nested too deeply to check"]
+    if depth == 0:
+        return _check_top(command)
+    return _check(command, depth)
+
+
+def _check_top(command: str) -> list[str]:
+    """The outermost call: refuse what is too large, and anything that runs out of time."""
+    global _deadline
+    if len(command) > MAX_CHARS:
+        return [f"command is over {MAX_CHARS} characters, too large to check safely"]
+    _deadline = time.monotonic() + MAX_SECONDS
+    try:
+        return _check(command, 0)
+    except (LimitError, RecursionError):
+        return [f"command took over {MAX_SECONDS:g} s to check, too slow to check safely"]
+    except Exception as err:  # a crash exits 1 and Claude Code lets the command through
+        return [f"the hook failed on this command ({type(err).__name__}), so it is refused"]
+    finally:
+        _deadline = float("inf")
+
+
+def _check(command: str, depth: int) -> list[str]:
     try:
         parsed = parse(command)
-    except ValueError:
+    except ParseError as err:
         # an unbalanced quote: bash still runs every line before the one it cannot read,
-        # so check the longest leading run of lines that parses, and the rest by its
-        # risky words so a parsing gap never lets a guarded flag through
-        lines = command.split("\n")
+        # so check those lines once, and the rest by its risky words so a parsing gap
+        # never lets a guarded flag through
+        line = command.count("\n", 0, err.pos)
         found: list[str] = []
-        for k in range(len(lines) - 1, 0, -1):
-            head = "\n".join(lines[:k])
-            try:
-                parse(head)
-            except ValueError:
-                continue
-            found = check(head, depth + 1)
-            break
-        if _RISKY_LINE.search(command):
+        if line:
+            found = check("\n".join(command.split("\n", line)[:line]), depth + 1)
+        if _names_guarded_words(command):
             found.append("cannot split the command safely and it names a guarded git/gh flag")
         return found
     found = [p for c in parsed.commands for p in problems(c, depth)]
