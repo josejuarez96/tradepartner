@@ -596,6 +596,7 @@ from tradepartner.picks import ledger_cmd as picks_ledger
 from tradepartner.picks import manage as picks_manage
 from tradepartner.picks import pack_cmd as picks_pack_module
 from tradepartner.picks import shadow_cmd as picks_shadow
+from tradepartner.picks.rules import PicksConfig
 from tradepartner.picks.rules import Refused as PicksRefused
 from tradepartner.repair import (
     HeaderLookup,
@@ -652,6 +653,7 @@ from tradepartner.research import (
     load_dataset,
 )
 from tradepartner.research.event_study.run import run_study
+from tradepartner.research.event_study.stats import thin_window_reason
 from tradepartner.research.experiment import (
     SPLITS,
     ExperimentFileError,
@@ -1826,6 +1828,15 @@ def _experiment_study(settings: Settings, run_id: int, *, real: Settings | None 
         raise _refusal(ValueError(f"run {run_id}: {record.slug} has no [study] table"), settings)
     try:
         n_configurations = _study_configurations(record.slug, design)
+        # Knowable from the frozen dates: refuse before `load_dataset` reads anything (#3679).
+        if design.get("se_method") == "quarter_cluster_t":
+            thin = thin_window_reason(
+                record.window_start,
+                record.window_end,
+                [line.get("entry_start") for line in design.get("kill", ())],
+            )
+            if thin is not None:
+                raise ValueError(f"{record.slug}: {thin}")
     except ValueError as exc:
         raise _refusal(exc, settings) from None
     study = SimpleNamespace(
@@ -8055,10 +8066,16 @@ def make_app(
         """Print each book's headline line and numbers, as the Desk page shows them."""
         s = settings()
         views: list[picks_desk.BookView] = []
+        pending: list[tuple[str, date]] = []
         if Path(s.store.path).exists():
             with open_read_only(s) as conn:
                 views = picks_desk.build_desk(conn, s, clock(), book)
-        for line in picks_desk.summary_lines(views):
+                base = PicksConfig()
+                pending = picks_desk.pending_books(
+                    conn, s, picks_commands.picks_dir(s, base), base.book_id,
+                    [v.book_id for v in views], clock(), book,
+                )  # fmt: skip
+        for line in picks_desk.summary_lines(views, pending):
             typer.echo(line)
 
     @picks_app.command("pack")

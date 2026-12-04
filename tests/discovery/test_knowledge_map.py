@@ -74,6 +74,21 @@ def test_map_uses_statements_and_shows_empty_domains_and_gaps(tmp_path: Path) ->
     assert "Untested" in rendered
 
 
+def test_a_finding_without_topic_metadata_is_listed_as_unmapped(tmp_path: Path) -> None:
+    path = tmp_path / "findings.jsonl"
+    mapped = _finding(path, "Mapped result.", [])
+    bare = records.append_finding(
+        path,
+        {"known_at": NOW.isoformat(), "question_id": "q", "look_ids": [], "kind": "effect",
+         "target": "return", "engine": "campaign", "statement": "No metadata yet."},
+    )["id"]  # fmt: skip
+    rendered = knowledge_map.render(records.verified_rows(path))
+    assert f"Unmapped (no metadata yet): {bare}" in rendered
+    assert mapped not in rendered.split("Unmapped (no metadata yet):")[1]
+    records.append_metadata(path, str(bare), {"topics": ["market_relative"]}, NOW)
+    assert "Unmapped" not in knowledge_map.render(records.verified_rows(path))
+
+
 def test_backfill_is_append_only_and_idempotent(tmp_path: Path) -> None:
     path = tmp_path / "findings.jsonl"
     first = _finding(path, "Historical statement.", [])

@@ -308,6 +308,8 @@ class NoteData:
     now: datetime
     session: date
     books: tuple[BookLine, ...] = ()
+    #: books found whose list has no close since entry yet, as (book id, its list's date)
+    pending_books: tuple[tuple[str, date], ...] = ()
     ledgers: tuple[LedgerView, ...] = ()
     attributions: tuple[AttributionView, ...] = ()
     management: tuple[ManagementView, ...] = ()
@@ -387,8 +389,10 @@ def render(d: NoteData, cfg: NoteConfig) -> str:
             if b.invested:
                 out.append(f"  - {b.invested}")
             out += [f"  - {b.detail}", f"  - Switch: {b.switch}"]
-    else:
+    elif not d.pending_books:
         out.append("- No book scoreboard could be read.")
+    for book, day in d.pending_books:
+        out.append(f"- Book {book}: list {day} started; no close since entry yet")
 
     out += ["", "## Predictions"]
     if not d.ledgers:

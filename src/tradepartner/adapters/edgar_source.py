@@ -1167,6 +1167,20 @@ class EdgarFilingSource(FilingSource):
                 self._load_first_known((wanted | {cik}) - reads.loaded)
         return reads.first_rows.get(cik, [])
 
+    def preload_first_known(self, ciks: Iterable[str]) -> None:
+        """Read the first-known rows of every CIK in `ciks` in one scan.
+
+        The fetch pass asks per CIK, and a CIK outside the stored issuer set
+        would otherwise be read alone, one filtered scan of the whole table
+        each. A CIK with no rows is recorded as loaded and empty. Same
+        `known_at <= now` cut as the per-CIK read; a no-op without a bound
+        index.
+        """
+        self._maybe_use_stored_index()
+        if self._index_conn is None:
+            return
+        self._load_first_known(set(ciks) - self._stored.loaded)
+
     def _load_first_known(self, ciks: AbstractSet[str]) -> None:
         """Read `ciks`' first-known rows into this binding's reads, one scan."""
         assert self._index_conn is not None
