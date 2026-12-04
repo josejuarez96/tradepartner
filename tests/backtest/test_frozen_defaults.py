@@ -25,8 +25,9 @@ SCHEDULE_KEYS = ("schedule.rebalance_cadence", "schedule.signal_anchor")
 IN_SAMPLE_START = date(2019, 11, 29)
 #: The table without T414's fifteen trailing `irrx.*` rows, so the negative-slice pins of
 #: the entries before them keep reading the same rows.
-#: Every entry before the `external` section's five (#3912 item 1), the last block.
-_BEFORE_EXTERNAL = frozen.FROZEN_KEY_DEFAULTS[:-5]
+#: Every entry before the `external` section's five (#3912 item 1) and the three #3961
+#: `portfolio.*` rows after them, the last blocks.
+_BEFORE_EXTERNAL = frozen.FROZEN_KEY_DEFAULTS[:-8]
 _BEFORE_IRRX = _BEFORE_EXTERNAL[:-15]
 
 
@@ -378,6 +379,9 @@ PORTFOLIO_KEYS = (
     "portfolio.net_exposure",
     "portfolio.short_min_price",
     "portfolio.short_cover_weight",
+    "portfolio.max_weight",
+    "portfolio.sizing",
+    "portfolio.vol_lookback_sessions",
 )
 #: T328a's delisting failure-return policy key (#2670), a table entry at version 45.
 DELISTING_POLICY_KEYS = ("backtest.delisting_failure_return",)
@@ -1368,6 +1372,9 @@ def test_portfolio_at_its_defaults_moves_no_canonical_set_or_fingerprint(
         ("portfolio.net_exposure", 0.4),
         ("portfolio.short_min_price", 3.0),
         ("portfolio.short_cover_weight", 0.2),
+        ("portfolio.max_weight", 0.1),
+        ("portfolio.sizing", "inverse_vol"),
+        ("portfolio.vol_lookback_sessions", 20),
     ],
 )
 def test_a_non_default_portfolio_key_is_kept_and_moves_the_fingerprint(
@@ -1381,6 +1388,19 @@ def test_a_non_default_portfolio_key_is_kept_and_moves_the_fingerprint(
     moved = {**params, key: value}
     assert frozen.canonical_frozen_set(moved, "momentum") == {**twin_canonical, key: value}
     assert frozen.fingerprint("momentum", moved, IN_SAMPLE_START) != twin_fingerprint
+
+
+def test_the_three_construction_entries_are_last_and_pinned_by_value() -> None:
+    """#3961's opt-in cap, sizing and volatility lookback: last in the table, at the
+    current schema version, each a post-registration `portfolio.*` key."""
+    assert frozen.is_default(
+        frozen.FROZEN_KEY_DEFAULTS[-3:],
+        (
+            ("portfolio.max_weight", 0.0, 49),
+            ("portfolio.sizing", "equal", 49),
+            ("portfolio.vol_lookback_sessions", 63, 49),
+        ),
+    )
 
 
 # --- the borrow keys (backtest spec amendment #1872, item 6; T221) ---------------------
@@ -1621,10 +1641,10 @@ EXTERNAL_DEFAULTS = (
 )
 
 
-def test_the_five_external_entries_are_last_and_pinned_by_value() -> None:
+def test_the_five_external_entries_precede_the_portfolio_rows_and_pinned_by_value() -> None:
     """#3912 item 1: the `external` section's keys, pinned so a default edit cannot move
     a stored external fingerprint unnoticed."""
-    assert frozen.is_default(frozen.FROZEN_KEY_DEFAULTS[-5:], EXTERNAL_DEFAULTS)
+    assert frozen.is_default(frozen.FROZEN_KEY_DEFAULTS[-8:-3], EXTERNAL_DEFAULTS)
     assert frozen.FAMILY_SIGNAL_SECTIONS["external"] == "external"
     assert not any(k.startswith("external.") for k, _d, _v in _BEFORE_EXTERNAL)
 

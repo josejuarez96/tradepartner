@@ -1405,6 +1405,77 @@ def test_the_delisting_policy_is_part_of_the_look(tmp_path: Path) -> None:
     ]
 
 
+# ---- #3831: every forward-return look also reports its result under the other policy ----
+
+
+def test_every_forward_return_look_also_reports_the_other_policy(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    from tradepartner.explore.log import format_result
+
+    # C's exits after its last bar carry no failure reason (`unknown`): failure_v1 keeps
+    # the last close, severe_v1 shocks it -0.55 on NYSE. The three delisted exits each
+    # move by -0.55 of an entry of 8 (see the neighbouring failure_v1 test).
+    _delist_c(store, None)
+    res = _run(store, _q(BELOW))
+    r = res.rows[0]
+    assert r.delisted == 3 and r.events == 8
+    assert r.mean_event == pytest.approx(1.5 / 8)
+    assert r.other_policy == "severe_v1"
+    assert r.mean_event_other == pytest.approx((1.5 - 0.55 * 3) / 8)
+    text = format_result(res, prior_runs=0, cost_bp=None)
+    assert "severe_v1" in text and "failure shock" in text
+    assert any("severe_v1" in n for n in res.other_policy_notes)
+
+
+def test_the_other_delisting_policy_is_part_of_the_same_look(tmp_path: Path) -> None:
+    db = _file_store(tmp_path)
+    q = tmp_path / "q.toml"
+    q.write_text(REG + _q(BELOW, ALL_OTHER))
+    run_file(q, _settings(path=str(db)), NOW, None)
+    rows = read_log(log_path(db))
+    assert [r["kind"] for r in rows] == ["plan", "result"]  # one look, not two
+    head = rows[1]["headline"][0]  # type: ignore[index]
+    assert head["other_policy"] == "severe_v1"
+    assert "other_policy" in head and "mean_event_other" in head
+
+
+def test_a_comparison_only_policy_change_is_printed(store: duckdb.DuckDBPyConnection) -> None:
+    """C never events but is an `all_other` comparison; its exits end after the last event
+    window, so the other policy moves the comparison (and both differences), and at
+    horizon 2 nothing else in the table: the report must still show it (#3856, Greptile
+    on log.py)."""
+    from tradepartner.explore.log import format_result
+
+    _delist_c(store, "unknown")  # failure_v1 keeps the last close, severe_v1 shocks NYSE -0.55
+    res = _run(store, _q(BELOW, ALL_OTHER, horizons="2, 5"))
+    r2, r5 = res.rows
+    # horizon 2: every event exits on or before C's last bar, so no event is valued, but
+    # C's 2-session exits after it are
+    assert r2.delisted == 0 and r2.events == 8
+    assert r2.mean_event == r2.mean_event_other
+    assert r2.mean_comparison_other is not None and r2.mean_comparison is not None
+    assert r2.mean_comparison_other != r2.mean_comparison
+    assert r2.diff_other is not None and r2.diff_other != r2.diff
+    head2 = (
+        f"h2 event mean {_bp(r2.mean_event)} comparison mean "
+        f"{_bp(r2.mean_comparison_other)} difference {_bp(r2.diff_other)}"
+    )
+    assert any(head2 in n for n in res.other_policy_notes)
+    # horizon 5 shows both: the three event exits and the one comparison exit after the bar
+    assert r5.delisted == 3 and r5.comparison_delisted == 1
+    assert r5.mean_event_other == pytest.approx((1.5 - 0.55 * 3) / 8)
+    assert r5.mean_comparison_other != r5.mean_comparison
+    assert r5.diff_other is not None and r5.diff_other != r5.diff
+    text = format_result(res, prior_runs=0, cost_bp=None)
+    assert "comparison under severe_v1: mean" in text
+    assert f"difference {_bp(r5.diff_other)}  t {r5.t_other:.2f}" in text
+
+
+def _bp(x: float | None) -> str:
+    return "n/a" if x is None or x != x else f"{x * 1e4:+.1f}bp"
+
+
 @pytest.mark.parametrize("known_before", [False, True])
 def test_split_changes_a_flag_only_when_known_by_the_event(
     store: duckdb.DuckDBPyConnection, known_before: bool
@@ -1522,6 +1593,31 @@ def test_deprecated_explore_keys_in_an_env_file_warn_and_are_ignored(
         s = Settings(_env_file=env)
     assert s.explore.promote_min_abs_t == 2.0
     assert "pass_min_abs_t" in caplog.text and "max_looks_per_question" in caplog.text
+
+
+def test_the_other_policy_that_cannot_value_an_exit_says_so_in_notes_and_stays_visible(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    """Configured `failure_v1`, other `severe_v1`: ARCA appears in no version's shock map,
+    so `severe_v1` cannot value C's event exits and keeps their last close. That caveat
+    is never a refusal, the line saying so is printed and logged, and `severe_v1`'s own
+    numbers are shown (#3856, quant-auditor rounds 2 and 3)."""
+    from tradepartner.explore.log import format_result
+
+    store.execute("UPDATE listings SET exchange = 'ARCA' WHERE security_id = 'SEC_C'")
+    _delist_c(store, "unknown", exchange="ARCA")
+    res = run_question(store, _settings(), parse_question(_q(BELOW, ALL_OTHER)), NOW)
+    r = res.rows[0]
+    assert r.other_policy == "severe_v1"
+    assert r.delisted == 3 and r.mean_event == pytest.approx(1.5 / 8)  # failure_v1: no shock
+    assert r.mean_event_other == pytest.approx(1.5 / 8)  # severe_v1: the last close
+    assert any("cannot value every exit" in n and "ARCA" in n for n in res.other_policy_notes), (
+        res.other_policy_notes
+    )
+    text = format_result(res, prior_runs=0, cost_bp=None)
+    assert "cannot value every exit" in text  # the caveat is printed, not hidden
+    assert "  under severe_v1: mean" in text  # and the other policy's table line too
+    assert "comparison under severe_v1: mean" in text
 
 
 def _flags_and_result(
