@@ -24,6 +24,7 @@ from tradepartner.picks.commands import (
     load_series,
     picks_dir,
     resolve_ids,
+    stated_exits,
 )
 from tradepartner.picks.record import RecordError
 from tradepartner.picks.rules import LedgerRefused, PickList, PicksConfig, Refused, aged_out
@@ -99,8 +100,11 @@ def build_rows(
         horizon = getattr(row, "horizon", None)
         if horizon is None:
             # the pick's own stated hold (B13, #3941), within what the ledger can score
+            # it is sold at the open after N completed sessions past entry, so it is held
+            # through N + 1 closes counting the entry session, as `lg.exit_session` counts
             stated = journal_exec.hold_days(reason)
-            horizon = stated if stated is not None and stated <= lcfg.max_horizon_sessions else None
+            if stated is not None and stated + 1 <= lcfg.max_horizon_sessions:
+                horizon = stated + 1
         horizon = picks.horizon if horizon is None else horizon
         comparison = getattr(row, "comparison", None) or picks.comparison
         if orders is not None:
@@ -390,6 +394,9 @@ def predict_backfill(
             if at <= o.at < opens:
                 orders.setdefault(o.symbol, []).append(o.client_order_id)
         with duckdb.connect(s.store.path, read_only=True) as conn:
+            # what that run closed on the picks' own terms, as known then (#3941)
+            known = [x for x in lists[: i + 1] if x.known_at is None or x.known_at <= at]
+            aged |= frozenset(stated_exits(conn, known, lst.list_date, at))
             rows, bad = build_rows(
                 conn, lst, book=cfg.book, cfg=cfg, lcfg=lcfg, known_at=at,
                 run_id=f"stored-{cfg.book}-{lst.list_date}", orders=orders, aged=aged,

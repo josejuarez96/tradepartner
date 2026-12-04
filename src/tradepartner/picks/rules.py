@@ -542,14 +542,22 @@ def aged_out(
     return out
 
 
-def effective_targets(lists: Sequence[PickList], max_hold: int | None) -> list[dict[str, float]]:
+def effective_targets(
+    lists: Sequence[PickList],
+    max_hold: int | None,
+    stated: Sequence[set[str]] | None = None,
+) -> list[dict[str, float]]:
     """The weights each list actually holds, as `plan_orders` would act on them: a name past
     its holding limit is dropped, and a name that changes sign is closed that session (it
-    opens on the other side on a later list). The score uses this so it matches the orders."""
+    opens on the other side on a later list). `stated`, one set per list, drops the names
+    that list's run closed on their own stated hold or sell condition (#3941). The score
+    uses this so it matches the orders."""
     out: list[dict[str, float]] = []
     for i, current in enumerate(lists):
         session = next_session(current.list_date)
         drop = aged_out(lists[:i], current, session, max_hold)
+        if stated is not None:
+            drop |= stated[i]
         before = out[-1] if out else {}
         out.append(
             {

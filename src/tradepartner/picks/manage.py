@@ -52,6 +52,12 @@ def manage_book(
     """Close (or with dry_run only print) the held names of `book` that are due on their own
     terms, under the same guard as `picks run`."""
 
+    now = clock()
+    session = next_session(last_completed_session(now))
+    if now >= session_open(session):
+        # a late scheduled run is a plain refusal before the guard: it never stops the book
+        raise Refused(f"refused: session {session} has opened; exits go before the open")
+
     def body(b: Broker, cfg: PicksConfig, run_id: str) -> None:
         _manage(dry_run, settings(), clock, b, out, cfg, run_id)
 

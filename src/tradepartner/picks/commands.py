@@ -560,9 +560,11 @@ def _run(
     facts = {
         t: Facts(assets.get(t), raw[t][1], raw[t][0], raw[t][2], borrow.get(t)) for t in tickers
     }
-    prior = [x for x in record.stored_lists(directory) if x.list_date < picks.list_date]
+    prior = _known(
+        [x for x in record.stored_lists(directory) if x.list_date < picks.list_date], now
+    )
     with duckdb.connect(s.store.path, read_only=True) as conn:
-        due = stated_exits(conn, [*_known(prior, now), picks], picks.list_date, now)
+        due = stated_exits(conn, [*prior, picks], picks.list_date, now)
     # a name past its stated hold or at its sell condition is closed like an aged one (#3941)
     aged = aged_out(prior, picks, session, prof.max_hold_sessions) | set(due)
     problems += validate(
@@ -715,7 +717,11 @@ def prepare_scoring(
     prof = cfg.profile
     plan = [
         Rebalance(next_session(x.list_date), w)
-        for x, w in zip(lists, effective_targets(lists, prof.max_hold_sessions), strict=True)
+        for x, w in zip(
+            lists,
+            effective_targets(lists, prof.max_hold_sessions, stated_drops(conn, lists, now)),
+            strict=True,
+        )
     ]
     names = {t for rb in plan for t in rb.weights} | set(cfg.benchmarks)
     market = load_series(conn, sorted(names), plan[0].session, now, resolve_on=first_sessions(plan))
@@ -1075,6 +1081,19 @@ def stated_exits(
     names = sorted({p.ticker for p in lists[-1].picks if p.weight != 0})
     market = load_series(conn, names, previous_session(min(starts)), now)
     return stated_exit.due_exits(lists, last_close, market.closes, market.splits)
+
+
+def stated_drops(
+    conn: duckdb.DuckDBPyConnection, lists: list[PickList], now: datetime
+) -> list[set[str]]:
+    """Per stored list, the names `picks run` closed on their own stated terms when it ran
+    that list: judged as known at the list's own time (`now` for one with no time), so the
+    score drops what the orders dropped. Mid-cycle `picks manage` exits are not included."""
+    out: list[set[str]] = []
+    for i, x in enumerate(lists):
+        at = x.known_at or now
+        out.append(set(stated_exits(conn, _known(lists[: i + 1], at), x.list_date, at)))
+    return out
 
 
 def _held_prices(
