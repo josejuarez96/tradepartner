@@ -42,6 +42,8 @@ _RUN_ID = re.compile(r"[A-Za-z0-9_.\-]{1,64}")
 _QUERY_MAX = 200
 _EXHIBIT = re.compile(r"99\.\d+", re.I)
 _EXHIBIT_TYPE = re.compile(r"EX-99\.\d+", re.I)
+_IXBRL_BADGE = re.compile(r"\s+iXBRL\s*$", re.I)
+_MAX_INDEX_ROWS = 200
 
 
 class ResearchToolError(Exception):
@@ -295,11 +297,19 @@ def _filing_documents(
         if len(cells) < 5 or cells[0][0].lower() in ("seq", "sequence"):
             continue
         description, filename, kind, size = (cells[i][0] for i in (1, 2, 3, 4))
+        filename = _IXBRL_BADGE.sub("", filename)
         href = cells[2][1]
         if not filename or href is None:
             continue
         parsed = urlsplit(href)
-        safe_href = (
+        viewer = (
+            not parsed.scheme
+            and not parsed.netloc
+            and parsed.path == "/ix"
+            and not parsed.fragment
+            and parsed.query in (f"doc={folder}{filename}", f"doc={folder}{filename}&xbrl=true")
+        )
+        safe_href = viewer or (
             not parsed.query
             and not parsed.fragment
             and (
@@ -315,6 +325,8 @@ def _filing_documents(
         if not safe_href or filename not in allowed:
             raise ResearchToolError(f"unsafe filing index link for {t.field(filename, 100)}")
         documents.append(_FilingDocument(description, filename, kind, size))
+        if len(documents) >= _MAX_INDEX_ROWS:
+            break
     return documents
 
 
@@ -386,9 +398,19 @@ def filing(
             f"{accession} is not among CIK {cik}'s recent filings or newest {MAX_OLDER_PAGES} "
             "older pages; pass --ticker of the issuer if it was filed by an agent"
         )
-    documents = (
-        _filing_documents(cik, accession, settings, client) if exhibit or section == "8k" else []
-    )
+    documents: list[_FilingDocument] = []
+    if exhibit:
+        try:
+            documents = _filing_documents(cik, accession, settings, client)
+        except ValueError as error:
+            raise ResearchToolError(
+                f"filing index unreadable: {t.field(str(error), 100)}"
+            ) from error
+    elif section == "8k":
+        try:  # the exhibit hint is optional: a failed index never fails the 8-K read
+            documents = _filing_documents(cik, accession, settings, client)
+        except (ResearchToolError, ValueError, httpx.HTTPError):
+            documents = []
     accepted = t.field(row["acceptanceDateTime"], 30)
     if exhibit == "list":
         lines = [f"{row['form']} {accession} filed {row['filingDate']} accepted {accepted}"]

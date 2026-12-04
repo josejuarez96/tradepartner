@@ -136,3 +136,65 @@ def test_8k_section_hints_at_exhibits(edgar: list[str]) -> None:
     assert "EX-99.1" in out.stdout and "EX-99.2" in out.stdout
     assert "--exhibit" in out.stdout
     assert "2024-10-20T21:10:15.000Z" in out.stdout
+
+
+def _ixbrl_index(monkeypatch: pytest.MonkeyPatch, edgar: list[str]) -> None:
+    original = edgar_raw.filing_document_head
+    folder = "/Archives/edgar/data/320193/000032019324000121/"
+
+    def ix_index(cik: str, accession: str, filename: str, **kwargs: Any) -> bytes:
+        if filename.endswith("-index.htm"):
+            kwargs["on_status"](200)
+            raw = (FIXTURES / "analyst_8k_index.htm").read_bytes()
+            for name in (b"e.htm", b"ex99-1.htm", b"ex99-2.htm"):
+                raw = raw.replace(
+                    b'<a href="' + name + b'">' + name + b"</a>",
+                    b'<a href="/ix?doc=' + folder.encode() + name + b'">' + name + b"</a> iXBRL",
+                )
+            return raw
+        return original(cik, accession, filename, **kwargs)
+
+    monkeypatch.setattr(edgar_raw, "filing_document_head", ix_index)
+
+
+def test_inline_xbrl_index_rows_are_accepted(
+    monkeypatch: pytest.MonkeyPatch, edgar: list[str]
+) -> None:
+    _ixbrl_index(monkeypatch, edgar)
+    assert run("--section", "8k").exit_code == 0
+    out = run("--exhibit", "99.1")
+    assert out.exit_code == 0, out.output
+    assert edgar[-1] == "ex99-1.htm"
+
+
+def test_ix_link_to_other_document_refuses(
+    monkeypatch: pytest.MonkeyPatch, edgar: list[str]
+) -> None:
+    original = edgar_raw.filing_document_head
+
+    def bad(cik: str, accession: str, filename: str, **kwargs: Any) -> bytes:
+        if filename.endswith("-index.htm"):
+            kwargs["on_status"](200)
+            return (
+                (FIXTURES / "analyst_8k_index.htm")
+                .read_bytes()
+                .replace(b'href="ex99-1.htm"', b'href="/ix?doc=/Archives/edgar/data/1/2/x.htm"')
+            )
+        return original(cik, accession, filename, **kwargs)
+
+    monkeypatch.setattr(edgar_raw, "filing_document_head", bad)
+    out = run("--exhibit", "99.1")
+    assert out.exit_code == 1 and "unsafe" in out.output.lower()
+
+
+def test_failed_index_only_drops_the_8k_hint(
+    monkeypatch: pytest.MonkeyPatch, edgar: list[str]
+) -> None:
+    def broken(*a: Any, **k: Any) -> list[str]:
+        raise ValueError("malformed filing index.json")
+
+    monkeypatch.setattr(edgar_raw, "filing_index", broken)
+    out = run("--section", "8k")
+    assert out.exit_code == 0, out.output
+    assert "Item 2.02" in out.stdout and "--exhibit" not in out.stdout
+    assert run("--exhibit", "list").exit_code == 1
