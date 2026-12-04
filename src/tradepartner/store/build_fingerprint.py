@@ -117,6 +117,7 @@ EXCLUDED_SETTINGS_KEYS = (
     "edgar.verify_rotation_days",  # Health sampling window, not a derivation rule.
     "edgar.statement_backfill_chunk_ciks",  # T365: chunk size, not a derivation rule.
     "edgar.filename_fetch_workers",  # #2932: fetch concurrency, not a derivation rule.
+    "edgar.stamp_fetch_workers",  # #3931: fetch concurrency, not a derivation rule.
     "edgar.filename_fetch_max_failed_share",  # #2932: a failure threshold.
     "edgar.filename_fetch_outage_ciks",  # #2934: a failure threshold.
     # #2994, #3012: the Form 4 writer is not a builder this fingerprint guards (only

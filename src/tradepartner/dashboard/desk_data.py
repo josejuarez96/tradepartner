@@ -138,7 +138,9 @@ def _holding_rows(
     from a list stored for the next open."""
     weight = effective_targets(entered, max_hold)[-1] if entered else {}
     return tuple(
-        HoldingRow(h.ticker, weight.get(h.ticker, 0.0), h.entry_date, h.ret, h.reason) for h in held
+        HoldingRow(h.ticker, weight.get(h.ticker, 0.0), h.entry_date, h.ret, h.reason)
+        for h in held
+        if h.ret is not None  # the dashboard shows priced holdings only
     )
 
 
