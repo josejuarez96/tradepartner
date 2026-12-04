@@ -10,9 +10,9 @@ moment `at`, from only the facts known by then:
   quarter a filer reports on its own);
 - a longer year-to-date figure minus the longest earlier figure with the same
   `period_start` (the same fiscal year) is the quarter between them: Q2 = H1 -
-  Q1, Q3 = 9M - H1, Q4 = FY - 9M. The two must leave one quarter's span, else
-  the quarter is null with a reason. A reported three-month figure wins over
-  a subtraction ending on the same day;
+  Q1, Q3 = 9M - H1, Q4 = FY - 9M. The two must leave one quarter's span and
+  carry the same XBRL concept, else the quarter is null with a reason. A
+  reported three-month figure wins over a subtraction ending on the same day;
 - TTM is the sum of four quarters that abut by date (each one's start is the
   day after the previous one's end), otherwise null with a reason. Nothing is
   interpolated, and fiscal-year changes are handled by these dates, never by
@@ -30,7 +30,7 @@ convention, `period_end - period_start` in days.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Literal
@@ -57,6 +57,7 @@ class ReportedFact:
     period_end: date
     period_days: int
     known_at: datetime
+    xbrl_tag: str | None = None
 
 
 @dataclass(frozen=True)
@@ -95,6 +96,18 @@ def _subtracted(r: ReportedFact, earlier: Sequence[ReportedFact]) -> DerivedFact
     start = prev.period_end + _ONE_DAY
     days = (r.period_end - start).days
     ka = max(r.known_at, prev.known_at)
+    if r.xbrl_tag is not None and prev.xbrl_tag is not None and r.xbrl_tag != prev.xbrl_tag:
+        return DerivedFact(
+            r.name,
+            None,
+            None,
+            r.period_end,
+            None,
+            "quarter",
+            ka,
+            f"the {r.period_days}-day figure ({r.xbrl_tag}) and the earlier one "
+            f"({prev.xbrl_tag}) are different concepts",
+        )
     if not _quarter_like(days):
         return DerivedFact(
             r.name,
@@ -110,27 +123,71 @@ def _subtracted(r: ReportedFact, earlier: Sequence[ReportedFact]) -> DerivedFact
     return DerivedFact(r.name, r.value - prev.value, start, r.period_end, days, "quarter", ka)
 
 
-def _quarters(rows: Sequence[ReportedFact]) -> dict[date, DerivedFact]:
-    """The discrete quarter per period end, from duration rows of one name."""
-    by_start: dict[date, list[ReportedFact]] = defaultdict(list)
-    for r in rows:
-        if r.period_start is not None:
-            by_start[r.period_start].append(r)
-    direct: dict[date, DerivedFact] = {}
-    for r in sorted(rows, key=lambda f: (f.period_end, f.known_at, f.period_days)):
-        if _quarter_like(r.period_days) and r.period_end not in direct:
-            direct[r.period_end] = DerivedFact(
-                r.name, r.value, r.period_start, r.period_end, r.period_days, "quarter", r.known_at
-            )
-    derived: dict[date, DerivedFact] = {}
-    for r in sorted(rows, key=lambda f: (f.period_end, f.period_days)):
+def _quarter_ending(
+    same_end: Sequence[ReportedFact], by_start: Mapping[date, Sequence[ReportedFact]]
+) -> DerivedFact | None:
+    """The discrete quarter ending on the shared `period_end` of `same_end`: a reported
+    three-month figure (the first known) wins, else the first subtraction that works,
+    else the first that does not (null with its reason); None when nothing is that long."""
+    direct = [r for r in same_end if _quarter_like(r.period_days)]
+    if direct:
+        r = min(direct, key=lambda f: (f.known_at, f.period_days))
+        return DerivedFact(
+            r.name, r.value, r.period_start, r.period_end, r.period_days, "quarter", r.known_at
+        )
+    best: DerivedFact | None = None
+    for r in sorted(same_end, key=lambda f: f.period_days):
         if r.period_start is None or not YTD_MIN_DAYS <= r.period_days <= ANNUAL_DAYS[1]:
             continue
         q = _subtracted(r, [f for f in by_start[r.period_start] if f.period_end < r.period_end])
-        cur = derived.get(r.period_end)
-        if cur is None or (cur.value is None and q.value is not None):
-            derived[r.period_end] = q
-    return derived | direct  # a reported three-month figure wins
+        if best is None or (best.value is None and q.value is not None):
+            best = q
+    return best
+
+
+class QuarterBook:
+    """The discrete quarters of one fact name, kept current as facts arrive.
+
+    Feed `add` the facts that became known at one moment, in `known_at` order; after
+    each call `quarters` is exactly what `derive_statement_facts` gives at that moment.
+    Only period ends a new fact can touch are recomputed: its own, and the later ends
+    of its fiscal year (it may be their earlier figure).
+    """
+
+    def __init__(self) -> None:
+        self._by_end: dict[date, list[ReportedFact]] = defaultdict(list)
+        self._by_start: dict[date, list[ReportedFact]] = defaultdict(list)
+        self.quarters: dict[date, DerivedFact] = {}
+
+    def add(self, facts: Iterable[ReportedFact]) -> set[date]:
+        """Add facts (instants are ignored); return the period ends whose quarter changed."""
+        touched: set[date] = set()
+        for r in facts:
+            if r.period_days == 0:
+                continue
+            self._by_end[r.period_end].append(r)
+            touched.add(r.period_end)
+            if r.period_start is not None:
+                self._by_start[r.period_start].append(r)
+                touched.update(
+                    f.period_end
+                    for f in self._by_start[r.period_start]
+                    if f.period_end > r.period_end
+                )
+        changed: set[date] = set()
+        for end in touched:
+            q = _quarter_ending(self._by_end[end], self._by_start)
+            if q is not None and q != self.quarters.get(end):
+                self.quarters[end] = q
+                changed.add(end)
+        return changed
+
+
+def _quarters(rows: Sequence[ReportedFact]) -> dict[date, DerivedFact]:
+    """The discrete quarter per period end, from duration rows of one name."""
+    book = QuarterBook()
+    book.add(rows)
+    return dict(sorted(book.quarters.items()))
 
 
 def _ttm(q: DerivedFact, quarters: dict[date, DerivedFact]) -> DerivedFact:

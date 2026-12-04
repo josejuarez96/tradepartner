@@ -13,12 +13,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Any, Protocol, cast
+from datetime import date, datetime, timedelta
+from typing import Any, Protocol
 
 import polars as pl
 
-from tradepartner.store.statement_derivation import ReportedFact, derive_statement_facts
+from tradepartner.store.statement_derivation import DerivedFact, QuarterBook, ReportedFact
 
 _REQ: Any = object()  # marks a required parameter
 
@@ -196,39 +196,64 @@ def _insider(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
     return out
 
 
-def _discrete_quarters(facts: pl.DataFrame, fact: str, at: datetime | None) -> pl.DataFrame:
-    """`security_id, period_end, value, known_at` of each known discrete quarter of `fact`
-    (#3914: reported three-month figures, and year-to-date figures less the earlier one
-    of the same fiscal year), derived from the facts known by `at`.
+def _yoy(cur: DerivedFact, prior: DerivedFact) -> tuple[datetime, float | None]:
+    """`(ka, g)` of one quarter against the same quarter a year before."""
+    assert cur.value is not None and prior.value is not None
+    g = cur.value / prior.value - 1 if cur.value > 0 and prior.value > 0 else None
+    return max(cur.known_at, prior.known_at), g
 
-    Each quarter carries the latest `known_at` of its inputs, so the as-of join below
-    never sees it before all of them were known. Quarters that cannot be derived are
-    left out, as an unreported quarter was before.
+
+def _quarter_growth(facts: pl.DataFrame, fact: str) -> pl.DataFrame:
+    """`security_id, at, g, ka`: from each moment `at` a security's facts of `fact`
+    change, the year-over-year growth of its latest discrete quarter (#3914) as known
+    then (`ka`: the latest `known_at` of the two quarters' inputs, UTC).
+
+    The quarters are re-derived at every `known_at` from only the facts known by then
+    (`QuarterBook`), so a fact known later never changes what an earlier moment sees:
+    a later reported three-month figure replaces a subtraction only from its own
+    `known_at` on. As before, the latest report is the pair with the latest `ka`, a
+    pair is the same quarter's end 355-375 days earlier (the earliest-known one if
+    several), and quarters that cannot be derived are left out.
     """
-    rows: dict[str, list[Any]] = {"security_id": [], "period_end": [], "value": [], "known_at": []}
-    if at is not None:
-        own = facts.filter(pl.col("fact_name") == fact)
-        for (sid,), part in own.partition_by("security_id", as_dict=True).items():
-            reported = [
-                ReportedFact(fact, r[0], r[1], r[2], r[3], r[4])
-                for r in part.select(
-                    "value", "period_start", "period_end", "period_days", "known_at"
-                ).iter_rows()
-            ]
-            for q in derive_statement_facts(reported, at):
-                if q.basis == "quarter" and q.value is not None:
-                    rows["security_id"].append(sid)
-                    rows["period_end"].append(q.period_end)
-                    rows["value"].append(q.value)
-                    rows["known_at"].append(q.known_at)
+    out: dict[str, list[Any]] = {"security_id": [], "at": [], "g": [], "ka": []}
+    own = facts.filter(pl.col("fact_name") == fact)
+    cols = ("value", "period_start", "period_end", "period_days", "known_at", "xbrl_tag")
+    for (sid,), part in own.partition_by("security_id", as_dict=True).items():
+        by_known: dict[datetime, list[ReportedFact]] = {}
+        for r in part.select(*cols).iter_rows():
+            by_known.setdefault(r[4], []).append(ReportedFact(fact, *r))
+        book = QuarterBook()
+        pairs: dict[date, tuple[datetime, float | None]] = {}
+        last: tuple[datetime, float | None] | None = None
+        for at in sorted(by_known):
+            changed = book.add(by_known[at])
+            known = {e: q for e, q in book.quarters.items() if q.value is not None}
+            redo = changed | {e + timedelta(days=d) for e in changed for d in range(355, 376)}
+            for end in redo & known.keys():
+                found = [
+                    _yoy(known[end], known[end - timedelta(days=d)])
+                    for d in range(355, 376)
+                    if end - timedelta(days=d) in known
+                ]
+                if found:
+                    pairs[end] = min(found, key=lambda f: f[0])
+                else:
+                    pairs.pop(end, None)
+            for end in changed - known.keys():
+                pairs.pop(end, None)
+            if not pairs:
+                continue
+            best = pairs[max(pairs, key=lambda e: (pairs[e][0], e))]
+            if best != last:
+                out["security_id"].append(sid)
+                out["at"].append(at)
+                out["ka"].append(best[0])
+                out["g"].append(best[1])
+                last = best
+    ts = pl.Datetime("us", "UTC")
     return pl.DataFrame(
-        rows,
-        schema={
-            "security_id": facts.schema["security_id"],
-            "period_end": pl.Date,
-            "value": pl.Float64,
-            "known_at": facts.schema["known_at"],
-        },
+        out,
+        schema={"security_id": facts.schema["security_id"], "at": ts, "g": pl.Float64, "ka": ts},
     )
 
 
@@ -236,9 +261,9 @@ def fundamental_yoy_asof(ctx: Ctx, fact: str, period: str, max_age_days: int) ->
     """Year-over-year change of a stored fact from the latest report known by each row's
     close, as `rid, g, ka` in `ctx.p` row order (`ka`: that report's `known_at`, UTC).
 
-    `period` "quarter" compares discrete fiscal quarters (#3914), "year" reported annual
-    figures (350-380 days). Quarters are derived once from the facts known by the panel's
-    last close; each carries its inputs' latest `known_at`, which the join below respects.
+    `period` "quarter" compares discrete fiscal quarters re-derived as of every moment
+    a fact arrives (#3914, `_quarter_growth`); "year" reported annual figures (350-380
+    days), as stored. Either way a row sees only what was known by its close.
 
     `g` and `ka` are null when no report is known by then, the report is older than
     `max_age_days`, or either side of the ratio is not positive.
@@ -247,41 +272,43 @@ def fundamental_yoy_asof(ctx: Ctx, fact: str, period: str, max_age_days: int) ->
     if facts is None:
         raise ValueError("statement facts were not loaded")
     if period == "quarter":
-        v = _discrete_quarters(facts, fact, cast("datetime | None", ctx.p["cl"].max()))
+        g = _quarter_growth(facts, fact).sort("at")
     else:
         v = facts.filter(
             (pl.col("fact_name") == fact) & pl.col("period_days").is_between(350, 380)
-        ).select("security_id", "period_end", "value", "known_at")
-    # non-positive reports stay: the latest report must win even when growth is undefined
-    prev = v.select(
-        "security_id",
-        (pl.col("period_end") + pl.duration(days=365)).alias("period_end"),
-        pl.col("value").alias("pv"),
-        pl.col("known_at").alias("pk"),
-    )
-    g = (
-        v.join(prev, on="security_id", suffix="_p")
-        .filter((pl.col("period_end") - pl.col("period_end_p")).dt.total_days().abs() <= 10)
-        .select(
+        ).select(
+            "security_id", "period_end", "value", "known_at"
+        )  # non-positive reports stay: the latest report must win even when growth is undefined
+        prev = v.select(
             "security_id",
-            "period_end",
-            pl.when((pl.col("value") > 0) & (pl.col("pv") > 0))
-            .then(pl.col("value") / pl.col("pv") - 1)
-            .alias("g"),  # null (unknown) when either side is not positive
-            pl.max_horizontal("known_at", "pk")
-            .dt.convert_time_zone("UTC")
-            .dt.cast_time_unit("us")
-            .alias("ka"),
+            (pl.col("period_end") + pl.duration(days=365)).alias("period_end"),
+            pl.col("value").alias("pv"),
+            pl.col("known_at").alias("pk"),
         )
-        .sort("ka")
-        .unique(["security_id", "period_end"], keep="first", maintain_order=True)
-        .sort("ka")
-    )
+        g = (
+            v.join(prev, on="security_id", suffix="_p")
+            .filter((pl.col("period_end") - pl.col("period_end_p")).dt.total_days().abs() <= 10)
+            .select(
+                "security_id",
+                "period_end",
+                pl.when((pl.col("value") > 0) & (pl.col("pv") > 0))
+                .then(pl.col("value") / pl.col("pv") - 1)
+                .alias("g"),  # null (unknown) when either side is not positive
+                pl.max_horizontal("known_at", "pk")
+                .dt.convert_time_zone("UTC")
+                .dt.cast_time_unit("us")
+                .alias("ka"),
+            )
+            .sort("ka")
+            .unique(["security_id", "period_end"], keep="first", maintain_order=True)
+            .sort("ka")
+            .select("security_id", pl.col("ka").alias("at"), "g", "ka")
+        )
     keys = ctx.p.select("rid", "security_id", "cl").sort("cl")
     got = keys.join_asof(
         g,
         left_on="cl",
-        right_on="ka",
+        right_on="at",
         by="security_id",
         strategy="backward",
         check_sortedness=False,

@@ -80,6 +80,7 @@ def _facts(rows: list[dict[str, object]]) -> list[ReportedFact]:
             r["period_end"],  # type: ignore[arg-type]
             int(r["period_days"]),  # type: ignore[call-overload]
             r["known_at"],  # type: ignore[arg-type]
+            str(r["xbrl_tag"]),
         )
         for r in rows
     ]

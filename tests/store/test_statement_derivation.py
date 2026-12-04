@@ -185,3 +185,14 @@ def test_no_look_ahead_later_facts_change_nothing_known_earlier() -> None:
 def test_naive_at_is_refused() -> None:
     with pytest.raises(ValueError, match="timezone-aware"):
         derive_statement_facts(CAL_2024, datetime(2025, 5, 1))  # noqa: DTZ001
+
+
+def test_subtracting_two_different_concepts_is_null() -> None:
+    h1 = ReportedFact(
+        "revenue", 25, date(2024, 1, 1), date(2024, 6, 30), 181, EARLY, "us-gaap:SalesRevenueNet"
+    )
+    q1 = ReportedFact(
+        "revenue", 10, date(2024, 1, 1), date(2024, 3, 31), 90, EARLY, "us-gaap:Revenues"
+    )
+    q = one([q1, h1], "quarter", "2024-06-30")
+    assert q.value is None and "different concepts" in (q.reason or "")
