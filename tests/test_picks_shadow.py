@@ -460,6 +460,36 @@ def _execute(s: Settings, sql: str, *params: object) -> None:
         conn.execute(sql, list(params))
 
 
+def test_a_resumed_run_catches_a_held_split_stored_after_its_ex_date(
+    settings: Settings,
+) -> None:
+    """A split of a held name ex-dated inside the early run but stored afterwards makes the
+    resumed run recompute, so its new rows match a full run (the stored rows stay frozen, so
+    only the sessions after the last stored one are compared) (#3957)."""
+    other = Settings(
+        _env_file=None,
+        store={"path": str(Path(settings.store.path).parent / "late" / "late.duckdb")},
+    )
+    (Path(settings.store.path).parent / "late").mkdir()
+    _store(settings)
+    d = _lists(settings)
+    shadow_cmd.run_book(settings, BOOK, EARLY)  # through Nov 19, before the split is known
+    split = ("INSERT INTO corporate_actions (security_id, action_type, ex_date, "
+             "ratio_or_amount, known_at, ingested_at, source, provenance) "
+             "VALUES ('AAA', 'split', '2026-11-17', 2, ?, ?, 'x', 'action')")  # fmt: skip
+    known = datetime(2026, 11, 20, 21, tzinfo=UTC)  # after the Nov 19 stored row, before AT
+    _execute(settings, split, known, known)
+    shadow_cmd.run_book(settings, BOOK, AT)  # must not resume past the missed split
+    _store(other)
+    d2 = _lists(other)
+    _execute(other, split, known, known)
+    shadow_cmd.run_book(other, BOOK, AT)  # a single full run with the split
+    for v in shadow.VARIANTS:
+        late = [r for r in _substantive(_rows(d, v)) if r[0] > "2026-11-19"]
+        full = [r for r in _substantive(_rows(d2, v)) if r[0] > "2026-11-19"]
+        assert late == full, v
+
+
 def test_a_split_stored_late_is_still_applied_to_the_shares(settings: Settings) -> None:
     _store(settings)
     d = _lists(settings)
