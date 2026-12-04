@@ -292,6 +292,19 @@ def test_campaign_findings_are_not_passes_and_looks_are_not_mixed() -> None:
     assert "49 looks to date, 1 passed" in text  # 40 explore + 9 campaign, summed by engine
 
 
+def test_suspect_and_superseded_findings_are_not_listed_as_added_information() -> None:
+    d = _data()
+    stale = (
+        note.FindingLine("f-3", "suspect", "information_value", "risk", "x", 9, 9, RUN, 1),
+        note.FindingLine("f-4", "superseded", "information_value", "risk", "y", 9, 9, RUN, 1),
+    )
+    d = note.NoteData(**{**d.__dict__, "findings": (*d.findings, *stale)})
+    text = note.render(d, note.NoteConfig())
+    line = next(x for x in text.splitlines() if x.startswith("- Data sources that added"))
+    assert "f-2" in line and "f-3" not in line and "f-4" not in line
+    assert "1 suspect" in text and "1 superseded" in text  # still counted, flagged by status
+
+
 def test_the_all_tag_is_a_hotspot_group_and_hostile_errors_are_inert(
     settings: Settings, tmp_path: Path
 ) -> None:

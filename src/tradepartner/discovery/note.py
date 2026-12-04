@@ -420,7 +420,12 @@ def render(d: NoteData, cfg: NoteConfig) -> str:
         + (", ".join(f"{n} {s}" for s, n in sorted(status.items())) or "empty")
         + "."
     )
-    added = [_tok(f.id) for f in d.findings if f.kind == "information_value"]
+    # a suspect or superseded finding is not current knowledge (#3873)
+    added = [
+        _tok(f.id)
+        for f in d.findings
+        if f.kind == "information_value" and f.status not in ("suspect", "superseded")
+    ]
     out.append(
         "- Data sources that added information: "
         + (", ".join(added) if added else "none recorded yet")
