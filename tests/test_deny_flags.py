@@ -61,6 +61,29 @@ DENIED = [
     'bash -c "git push origin main"',
     "sh -lc 'git commit -m x --no-verify'",
     "cat <<EOF\ndon't\nEOF\ngit push origin main",
+    # #3882 safety review: newlines, compound commands, hooksPath, abbreviations
+    "git add x\ngit commit -n -m y",
+    "cd /x\ngit push origin main",
+    "git commit -m x\ngit push --force origin b",
+    "for b in x; do git push -f origin $b; done",
+    "if true; then git commit -n -m x; fi",
+    "{ git commit -n -m x; }",
+    "echo `git push origin main`",
+    "timeout 30 git push origin main",
+    "xargs git push --force",
+    "uv run --with x git commit -m x --no-verify",
+    "env -u HOME git push origin main",
+    "git -c core.hooksPath=/dev/null commit -m x",
+    "git -c core.hookspath=/dev/null push origin feat",
+    "GIT_CONFIG_PARAMETERS=x git commit -m x",
+    "git commit --no-verif -m x",
+    "git push --force-with-leas origin HEAD:b",
+    "git push --no-veri origin b",
+    "git push --mirr origin",
+    "git commit -S -n -m x",
+    "git commit -m fix#1 -n",
+    "git pull --no-verify",
+    "git rebase --no-verify main",
 ]
 
 ALLOWED = [
@@ -79,6 +102,11 @@ ALLOWED = [
     "git log --oneline main",
     "git merge --no-edit origin/main",
     "grep -n -- --no-verify CLAUDE.md",
+    "cat > f.md <<'EOF'\nit's fine to quote `git push origin main` and --no-verify here\nEOF",
+    "gh pr create --body-file b.md <<EOF\ngh pr merge 1 --admin\nEOF\necho done",
+    "git commit -m \"$(cat <<'EOF'\nfix: it's --no-verify in prose\nEOF\n)\"",
+    "git -c user.name=x commit -m y",
+    "git commit --no-edit --amend",
 ]
 
 
@@ -130,3 +158,26 @@ def test_settings_run_the_hook_and_deny_admin_merges() -> None:
         for h in entry["hooks"]
     ]
     assert any("scripts/hooks/deny_flags.py" in c for c in commands)
+
+
+def test_the_wired_command_blocks_and_a_missing_script_never_blocks(tmp_path: Path) -> None:
+    """#3882 review: a checkout that predates the hook must not block every Bash call."""
+    settings = json.loads((ROOT / ".claude" / "settings.json").read_text())
+    (command,) = [
+        h["command"]
+        for entry in settings["hooks"]["PreToolUse"]
+        if entry["matcher"] == "Bash"
+        for h in entry["hooks"]
+        if "deny_flags.py" in h["command"]
+    ]
+    payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "gh pr merge 1 --admin"}})
+    for project, code in ((ROOT, 2), (tmp_path, 0)):
+        result = subprocess.run(
+            ["sh", "-c", command],
+            input=payload,
+            capture_output=True,
+            text=True,
+            check=False,
+            env={"CLAUDE_PROJECT_DIR": str(project), "PATH": "/usr/bin:/bin"},
+        )
+        assert result.returncode == code, (project, result.stderr)
