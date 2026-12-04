@@ -29,7 +29,6 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import httpx
 import pytest
 from edgar_transport import FIXTURES, EdgarRouter, edgar_settings, index_header, index_line, load
 from test_edgar_fsn import FSN_PAGE_URL, _fsn_zip_bytes, _fsn_zip_url, _num, _sub, _txt
@@ -561,18 +560,24 @@ def test_a_header_naming_another_accession_skips_and_records(tmp_path: Path) -> 
     assert source.failed_filings == 1
 
 
-def test_an_http_error_on_a_ranged_header_propagates(tmp_path: Path) -> None:
+def test_a_persistent_5xx_on_a_ranged_header_is_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("tradepartner.adapters.edgar_raw.time.sleep", lambda _s: None)
     settings = _settings(tmp_path)
     router = _router()
     accession = "0000320193-26-000090"
     router.add(_header_url(APPLE, accession), 500)
     source = _source(settings, router)
     _seed_stamps(source, APPLE, {accession: _record(accession, "10-K", INSIDE_LAG)})
-    with pytest.raises(httpx.HTTPStatusError):
-        source.filing_headers(APPLE, ["10-K"])
+    assert source.filing_headers(APPLE, ["10-K"]) == []
+    assert source.failed_filings == 1
 
 
-def test_an_http_error_on_a_cover_page_document_propagates(tmp_path: Path) -> None:
+def test_a_persistent_5xx_on_a_cover_page_document_is_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("tradepartner.adapters.edgar_raw.time.sleep", lambda _s: None)
     settings = _settings(tmp_path)
     router = _router()
     accession = "0000320193-26-000091"
@@ -583,8 +588,8 @@ def test_an_http_error_on_a_cover_page_document_propagates(tmp_path: Path) -> No
         APPLE,
         {accession: _record(accession, "10-K", INSIDE_LAG, primary_document="fail.htm")},
     )
-    with pytest.raises(httpx.HTTPStatusError):
-        source.cover_pages(APPLE)
+    assert source.cover_pages(APPLE) == []
+    assert source.failed_filings == 1
 
 
 def test_a_per_document_header_cache_wins_over_fsn_until_a_version_bump(
@@ -1124,7 +1129,10 @@ def test_an_html_25nse_or_another_document_stays_pre_xml(
     assert not any("Archives/edgar/data/5555581" in u for u in router.urls)
 
 
-def test_an_http_error_on_a_delisting_document_propagates(tmp_path: Path) -> None:
+def test_a_persistent_5xx_on_a_delisting_document_is_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("tradepartner.adapters.edgar_raw.time.sleep", lambda _s: None)
     accession = "0005555556-26-000001"
     line = index_line("25", "Bad Corp", 5555556, "2026-09-01", accession)
     router = _delisting_router(line)
@@ -1135,8 +1143,8 @@ def test_an_http_error_on_a_delisting_document_propagates(tmp_path: Path) -> Non
     )
     router.add(_download_url("0005555556", accession, "primary_doc.xml"), 500)
     source = _delisting_source(router, tmp_path)
-    with pytest.raises(httpx.HTTPStatusError):
-        source.delistings()
+    assert accession not in {d.accession for d in source.delistings()}
+    assert source.failed_filings == 1
 
 
 def test_a_delisting_parse_error_skips_and_records(tmp_path: Path) -> None:
@@ -2315,3 +2323,33 @@ def test_a_quarantined_stored_failure_is_not_resolved_by_a_cache_hit_on_the_acce
     source._succeeded_this_run.add(APPLE_ACCESSION)
     source._quarantined_this_run.add(APPLE_ACCESSION)
     assert _cross_day_reasons(source)  # all 5 still count
+
+
+def test_a_form_25_before_delisting_documents_since_is_not_fetched(tmp_path: Path) -> None:
+    """#3814: a 2008 Form 25 keeps its index row but its document is never
+    requested (nor returned); a 2016 one is read as before."""
+    old, new = "0005555561-08-000001", "0005555562-16-000001"
+    lines = (
+        index_line("25", "Old Corp", 5555561, "2026-09-01", old),
+        index_line("25", "New Corp", 5555562, "2026-09-01", new),
+    )
+    router = _delisting_router(*lines)
+    _add_klx_document(router)
+    router.add(
+        f"{SUBMISSIONS_URL}CIK0005555561.json",
+        _xml_payload(5555561, old, "2008-09-01T20:00:00"),
+    )
+    router.add(
+        f"{SUBMISSIONS_URL}CIK0005555562.json",
+        _xml_payload(5555562, new, "2016-09-01T20:00:00"),
+    )
+    router.add(_download_url("0005555561", old, "primary_doc.xml"), _DELISTING_DOCUMENT)
+    router.add(_download_url("0005555562", new, "primary_doc.xml"), _DELISTING_DOCUMENT)
+    source = _delisting_source(router, tmp_path)
+    accessions = {d.accession for d in source.delistings()}
+    assert new in accessions
+    assert old not in accessions
+    assert source.pre_floor_delistings == 1
+    assert source._pre_floor_accessions == {old}
+    assert not any("Archives/edgar/data/5555561" in u for u in router.urls)
+    assert any("Archives/edgar/data/5555562" in u for u in router.urls)
