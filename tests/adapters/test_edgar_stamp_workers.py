@@ -165,6 +165,33 @@ def _fixture(router: EdgarRouter, count: int = 6) -> Fixture:
     f.want(_cik(8), _acc(7))
     for n in range(9, 9 + count):
         f.plain(n)
+    # Bodies that are not a payload: JSON null (an item failure) and not JSON at all.
+    for n, body in ((40, "null"), (41, "not json{")):
+        router.add(_sub_url(_cik(n)), lambda _r, b=body: httpx.Response(200, content=b.encode()))
+        f.want(_cik(n), _acc(n))
+    # The anchor header itself fails: gone, a 5xx past the retries, no acceptance.
+    headers: tuple[tuple[int, Any], ...] = (
+        (42, 404),
+        (43, 503),
+        (44, _ranged(_header(_acc(44), None))),
+    )
+    for n, header in headers:
+        cik = _cik(n)
+        router.add(
+            _sub_url(cik),
+            {"cik": cik, "filings": {"recent": _recent([(_acc(n), _at(n), date(2024, 3, 5))])}},
+        )
+        router.add(_header_url(cik, _acc(n)), header)
+        f.want(cik, _acc(n))
+    # Certain but not clean: CIK 46 also wants CIK 45's accession, which CIK 45
+    # (earlier) fetches first, so 46's anchor set is known only on the main thread.
+    f.plain(45)
+    cik = _cik(46)
+    rows = [(_acc(46), _at(460), date(2024, 3, 5)), (_acc(45), _at(450), date(2024, 3, 5))]
+    router.add(_sub_url(cik), {"cik": cik, "filings": {"recent": _recent(rows)}})
+    for accession, at, _ in rows:
+        router.add(_header_url(cik, accession), _ranged(_header(accession, at)))
+        f.want(cik, accession)
     return f
 
 
@@ -186,8 +213,12 @@ def _counts(source: EdgarFilingSource) -> dict[str, int]:
 
 
 def _files(settings: Settings) -> dict[str, Any]:
-    root = Path(settings.edgar.cache_dir) / "stamps"
-    return {p.name: json.loads(p.read_text()) for p in sorted(root.glob("*/*.json"))}
+    root = Path(settings.edgar.cache_dir)
+    files = {p.name: json.loads(p.read_text()) for p in sorted(root.glob("stamps/*/*.json"))}
+    unread = root / "sgml_unread" / "v1.json"
+    if unread.exists():
+        files["sgml_unread"] = json.loads(unread.read_text())
+    return files
 
 
 def _run(
@@ -231,9 +262,11 @@ def test_parallel_stamps_equal_the_sequential_path_exactly(tmp_path: Path) -> No
     assert source.stamp_prefetch_unused == 0
     assert source._stamp_prefetch == {}
     # The fixture exercises what it says it does.
-    assert sequential["failed"].keys() == {_cik(3)}
+    assert {_cik(3), _cik(40), _cik(43)} <= sequential["failed"].keys()
+    assert sequential["failed"][_cik(40)].startswith("ValueError: submissions: answer is JSON null")
     assert sequential["counts"]["stamps_from_sgml"] == 2
-    assert sequential["counts"]["stamps_reused"] == 1
+    assert sequential["counts"]["stamps_reused"] == 2
+    assert sequential["validation"]  # the undecodable body, recorded
     assert (
         sequential["urls"][f"https://data.sec.gov/submissions/CIK{_cik(6)}-submissions-001.json"]
         == 1
@@ -414,3 +447,36 @@ def test_the_outage_streak_stops_at_the_same_cik_in_order(tmp_path: Path, worker
     assert list(source.item_failed_ciks) == [_cik(20), _cik(21), _cik(22)]
     assert _files(settings).keys() == {f"{_cik(1)}.json"}
     assert source._stamp_prefetch == {}
+
+
+def test_a_running_prefetch_dropped_by_its_cik_is_still_waited_for(tmp_path: Path) -> None:
+    """An unused prefetch still in flight when its CIK is done (its worker may
+    be waiting SEC's block out) is kept: a later inline request refused unsent
+    waits for it, then is asked again, instead of failing the run."""
+    source = _source(_settings(tmp_path, 4), EdgarRouter())
+    prefetch = edgar_source._StampPrefetch(source, [])
+    source._stamp_pool_open = True
+    running: Any = edgar_source.Future()
+    assert running.set_running_or_notify_cancel()
+    source._stamp_prefetch[("header", _cik(1))] = running
+    prefetch.done(_cik(1))
+    assert source._stamp_orphans == [running]
+
+    threading.Timer(0.1, running.set_result, args=(edgar_source._NOT_PREFETCHED,)).start()
+    calls = {"n": 0}
+
+    def fetch() -> str:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            request = httpx.Request("GET", "https://data.sec.gov/x")
+            raise edgar_raw.RateLimitRefusedError(
+                "not sent", request=request, response=httpx.Response(403, request=request)
+            )
+        return "answer"
+
+    started = time.monotonic()
+    assert source._inline(fetch)() == "answer"
+    assert time.monotonic() - started >= 0.09
+    assert calls["n"] == 2
+    assert source._stamp_orphans == []
+    prefetch.close()

@@ -721,6 +721,10 @@ class EdgarFilingSource(FilingSource):
         # (`_prefetch_stamps`), keyed ("submissions", cik) and ("header", cik,
         # accession, size); taken out on the main thread by `_prefetched_or`.
         self._stamp_prefetch: dict[tuple[str, ...], Future[Any]] = {}
+        # Started prefetches no longer in a slot but still running (a CIK done
+        # before its worker): every wait for the pool waits for them too.
+        self._stamp_orphans: list[Future[Any]] = []
+        self._stamp_pool_open = False
         self.stamp_prefetch_unused = 0
         self._sec_forms_request_active = False
         self._sec_forms_counted: set[tuple[str, str]] = set()
@@ -2156,8 +2160,13 @@ class EdgarFilingSource(FilingSource):
                 return cast("_T", future.result())
 
             return take
-        wait_futures(list(self._stamp_prefetch.values()))
+        self._prefetch_wait()
         return self._inline(fetch)
+
+    def _prefetch_wait(self) -> None:
+        """#3931: wait for every started prefetch, slotted or orphaned."""
+        wait_futures([*self._stamp_prefetch.values(), *self._stamp_orphans])
+        self._stamp_orphans = [f for f in self._stamp_orphans if not f.done()]
 
     def _inline(self, fetch: Callable[[], _T]) -> Callable[[], _T]:
         """#3931: `fetch` on the main thread while workers may be running. A
@@ -2166,14 +2175,14 @@ class EdgarFilingSource(FilingSource):
         ends with them) and is asked once more, as the one-at-a-time path
         would have sent it after the wait. With no prefetch running it is
         `fetch` itself."""
-        if not self._stamp_prefetch:
+        if not self._stamp_pool_open:
             return fetch
 
         def guarded() -> _T:
             try:
                 return fetch()
             except edgar_raw.RateLimitRefusedError:
-                wait_futures(list(self._stamp_prefetch.values()))
+                self._prefetch_wait()
                 return fetch()
 
         return guarded
@@ -2197,7 +2206,7 @@ class EdgarFilingSource(FilingSource):
             text = answer.text
             return lambda: text
         if not _error_reusable(answer.error):
-            wait_futures(list(self._stamp_prefetch.values()))
+            self._prefetch_wait()
             return self._inline(fetch)
         error = answer.error
 
@@ -2253,9 +2262,12 @@ class EdgarFilingSource(FilingSource):
         submissions.set_result(payload)
         if not header.set_running_or_notify_cancel():
             return
-        anchor = (
-            None if anchors is None or payload is None else self._stamp_anchor(payload, anchors)
-        )
+        try:
+            anchor = (
+                None if anchors is None or payload is None else self._stamp_anchor(payload, anchors)
+            )
+        except BaseException:  # never leave the slot running: the main thread asks inline
+            anchor = None
         if anchor is None:
             header.set_result(_NOT_PREFETCHED)
             return
@@ -2470,7 +2482,11 @@ class EdgarFilingSource(FilingSource):
                 )
                 payload = self._isolated(
                     cik,
-                    partial(_answered, self._prefetched_or(("submissions", cik), ask)),
+                    partial(
+                        _answered,
+                        self._prefetched_or(("submissions", cik), ask),
+                        _label="submissions",
+                    ),
                     kind="cik",
                     passthrough=_UNDECODABLE,
                 )
@@ -2499,7 +2515,7 @@ class EdgarFilingSource(FilingSource):
                 )
                 page: Any = self._isolated(
                     cik,
-                    partial(_answered, self._inline(ask_page)),
+                    partial(_answered, self._inline(ask_page), _label="submissions_page"),
                     kind="cik",
                     passthrough=_UNDECODABLE,
                 )
@@ -5831,13 +5847,17 @@ _SGML_ANCHORS = 3
 
 #: What `response.json()` raises on a per-CIK API body that is not JSON
 #: (#578 part 3): recorded like any other parse failure of that input.
-def _answered(fetch: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+def _answered(
+    fetch: Callable[..., Any], *args: Any, _label: str | None = None, **kwargs: Any
+) -> Any:
     """`fetch(...)`'s payload, refusing a JSON `null` (#3822 review): `None` is
     `_isolated`'s "this item failed", so a null answer is recorded as one
-    item's failure (a `ValueError`) instead of passing as a missing input."""
+    item's failure (a `ValueError`) instead of passing as a missing input.
+    `_label` names the fetch in that message when `fetch` is a wrapper (#3931)."""
     payload = fetch(*args, **kwargs)
     if payload is None:
-        raise ValueError(f"{getattr(fetch, '__name__', 'fetch')}: answer is JSON null")
+        label = _label or getattr(fetch, "__name__", "fetch")
+        raise ValueError(f"{label}: answer is JSON null")
     return payload
 
 
@@ -6034,6 +6054,7 @@ class _StampPrefetch:
     def _launch(self, jobs: Sequence[tuple[str, frozenset[str] | None]]) -> None:
         source = self._source
         if self._pool is None:
+            source._stamp_pool_open = True
             self._pool = ThreadPoolExecutor(
                 max_workers=source._settings.edgar.stamp_fetch_workers,
                 thread_name_prefix="edgar-stamp",
@@ -6062,7 +6083,8 @@ class _StampPrefetch:
             if future is None:
                 continue
             if not future.done():
-                future.cancel()
+                if not future.cancel():  # running: its request may still wait a block out
+                    self._source._stamp_orphans.append(future)
                 continue
             if (
                 not future.cancelled()
@@ -6079,6 +6101,8 @@ class _StampPrefetch:
         self._closed = True
         if self._pool is not None:
             self._pool.shutdown(wait=True, cancel_futures=True)
+        self._source._stamp_pool_open = False
+        self._source._stamp_orphans.clear()
         for cik, _ in self._plan[: self._launched]:
             for key in (("submissions", cik), ("header", cik)):
                 future = self._source._stamp_prefetch.pop(key, None)
