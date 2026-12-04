@@ -124,14 +124,16 @@ def _cik(ticker: str, settings: Settings, client: httpx.Client | None) -> str:
 
 
 _ROW_KEYS = ("form", "filingDate", "acceptanceDateTime", "accessionNumber", "primaryDocument")
+#: Submissions columns read when present; `items` (the 8-K item numbers) is optional.
+_OPTIONAL_ROW_KEYS = ("items",)
 
 
 def _rows(block: dict[str, Any]) -> list[dict[str, str]]:
     """Rows of one submissions block; a malformed page is a clean refusal, not a traceback."""
     try:
-        return [
-            {k: str(block[k][i]) for k in _ROW_KEYS} for i in range(len(block["accessionNumber"]))
-        ]
+        count = len(block["accessionNumber"])
+        present = [k for k in _OPTIONAL_ROW_KEYS if k in block]
+        return [{k: str(block[k][i]) for k in (*_ROW_KEYS, *present)} for i in range(count)]
     except (KeyError, IndexError, TypeError) as exc:
         raise ResearchToolError(
             f"EDGAR returned a malformed submissions page ({type(exc).__name__})"
@@ -201,7 +203,7 @@ def filings(
     *,
     client: httpx.Client | None = None,
 ) -> ToolResult:
-    """Recent EDGAR filings of `ticker`: form, filed, accepted, accession, document URL."""
+    """Recent EDGAR filings of `ticker`: form, filed, accepted, accession, 8-K items, URL."""
     ticker, limit = _ticker(ticker), _limit(limit)
     wanted = {f.strip().upper() for f in forms.split(",") if f.strip()}
     if not wanted or not all(_FORM.fullmatch(f) for f in wanted):
@@ -215,11 +217,13 @@ def filings(
             "accepted": t.field(r["acceptanceDateTime"], 30),
             "accession": r["accessionNumber"],
             "url": _doc_url(cik, r),
+            **({"items": t.field(r["items"], 60)} if "items" in r else {}),
         }
         for r in rows
     ]
     lines = [f"{ticker} (CIK {cik}): {len(data)} filing(s), newest first"] + [
         f"{d['form']}  filed {d['filed']}  accepted {d['accepted']}  {d['accession']}  {d['url']}"
+        + (f"  items {d['items']}" if d.get("items") else "")
         for d in data
     ]
     return ToolResult({"ticker": ticker, "cik": cik, "filings": data}, lines)

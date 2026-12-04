@@ -172,6 +172,29 @@ def test_filings_lists_requested_forms_with_marker_first(adapters: list[str]) ->
     )
 
 
+def test_filings_include_each_8k_item_number_and_omit_a_missing_column(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded = json.loads((REPO / "tests/fixtures/edgar/submissions_plain_issuer.json").read_text())
+    monkeypatch.setattr(edgar_raw, "submissions_status", lambda *a, **k: (200, recorded))
+    out = run("filings", "--ticker", "AAPL", "--form", "8-K", "--limit", "2", "--json")
+    assert out.exit_code == 0, out.output
+    data = json.loads(out.stdout)["data"]
+    latest, next_one = data["filings"]
+    assert latest["items"] == "2.02,9.01" and latest["accession"] == "0000320193-26-000018"
+    assert next_one["items"] == "2.02,9.01"
+    assert next_one["accession"] == "0000320193-26-000011"
+    text = run("filings", "--ticker", "AAPL", "--form", "8-K", "--limit", "2")
+    listed = [line for line in text.stdout.splitlines() if "0000320193-26-000018" in line]
+    assert listed and listed[0].endswith("items 2.02,9.01")
+    without = json.loads(json.dumps(recorded))
+    del without["filings"]["recent"]["items"]
+    monkeypatch.setattr(edgar_raw, "submissions_status", lambda *a, **k: (200, without))
+    out = run("filings", "--ticker", "AAPL", "--form", "8-K", "--limit", "2", "--json")
+    assert out.exit_code == 0, out.output
+    assert all("items" not in row for row in json.loads(out.stdout)["data"]["filings"])
+
+
 def test_filing_returns_one_section_bounded_without_html() -> None:
     result = run("filing", "--accession", ACCESSION, "--section", "mdna", "--max-chars", "300")
     assert result.exit_code == 0, result.output
