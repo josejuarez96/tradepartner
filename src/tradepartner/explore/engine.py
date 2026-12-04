@@ -635,7 +635,8 @@ def _late_bar_keys(
 
     Keys are mapped through the chain known at `t`, as `prices_as_of` keys
     them: a correction stored under a predecessor is the successor's bar
-    (#3872).
+    (#3872). A session both ids put rows on therefore counts once; whether
+    that pair is a correction is the count-only question left to #3886.
     """
     if not sessions:
         return set()
