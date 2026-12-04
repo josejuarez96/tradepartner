@@ -5790,3 +5790,14 @@ def test_old_id_rule_matches_reworded_titles_and_ignores_missing_ones(
     assert not _old_id_check(fixture_store).passed
     fixture_store.execute("UPDATE listings SET class_title = NULL")
     assert _old_id_check(fixture_store).passed
+
+
+def test_health_report_counts_clock_suspect_ownership_rows(
+    fixture_store: duckdb.DuckDBPyConnection,
+) -> None:
+    """#3864: the report carries the per-table count of rows read at the filing-date close."""
+    report = health_report(fixture_store, T_END, _settings())
+    assert report.clock_suspect_sec_forms == {
+        "sec_filing_events": 0,
+        "sec_form4_transactions": 0,
+    }

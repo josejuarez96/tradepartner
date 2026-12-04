@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SAMPLE, NOT INSTALLED (#3809, plan #3784 section 3). Replace REPO with the production checkout's
+     absolute path and HOME_DIR with your home directory; launchd expands neither ~ nor $HOME.
+     Times are the Mac's local time, which must be US Eastern. See docs/runbooks/scheduling.md,
+     "The discovery jobs". No secret goes in a plist: keys stay in .env, read by the CLI. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.tradepartner.note</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/caffeinate</string>
+        <string>-i</string>
+        <string>/bin/zsh</string>
+        <string>-c</string>
+        <string>/opt/homebrew/bin/uv run --frozen tradepartner discovery weekly-note &amp;&amp; /opt/homebrew/bin/uv run --frozen tradepartner discovery ping note || /opt/homebrew/bin/uv run --frozen tradepartner discovery ping note --fail</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>REPO</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+
+    <key>StartCalendarInterval</key>
+    <array>
+        <dict>
+            <key>Weekday</key>
+            <integer>6</integer>
+            <key>Hour</key>
+            <integer>10</integer>
+            <key>Minute</key>
+            <integer>0</integer>
+        </dict>
+    </array>
+
+    <key>RunAtLoad</key>
+    <false/>
+
+    <key>StandardOutPath</key>
+    <string>HOME_DIR/Library/Logs/tradepartner/note.log</string>
+    <key>StandardErrorPath</key>
+    <string>HOME_DIR/Library/Logs/tradepartner/note.err.log</string>
+</dict>
+</plist>
