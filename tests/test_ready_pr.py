@@ -235,6 +235,13 @@ def test_dashboard_child_process_modules_require_their_reviews() -> None:
     assert ready_pr.required_reviews(["src/tradepartner/dashboard/home_page.py"]) == set()
 
 
+def test_moved_home_view_keeps_the_safety_review() -> None:
+    # home_view was safety-reviewed under execution/; the move keeps that (#3659, #3727)
+    assert ready_pr.required_reviews(["src/tradepartner/dashboard/home_view.py"]) == {
+        "safety-reviewer"
+    }
+
+
 def test_every_review_prefix_exists_on_the_tree_unless_planned() -> None:
     # a rename must not silently disable the gate (#357: exec/ vs execution/)
     for prefix in (*ready_pr.QUANT_PREFIXES, *ready_pr.SAFETY_PREFIXES):

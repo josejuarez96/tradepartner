@@ -219,6 +219,41 @@ def test_an_exam_ledger_change_is_class_b_although_under_docs_research(
     assert _eligible(_pr(fragment_texts=(FRAGMENT,)), paths=other) is None
 
 
+ORDER_PATH_CLASS_B = (
+    "src/tradepartner/execution/wrapper.py",
+    "src/tradepartner/picks/guard.py",
+    "src/tradepartner/picks/commands.py",
+)
+
+
+@pytest.mark.parametrize("path", ORDER_PATH_CLASS_B)
+def test_an_order_path_change_is_class_b_although_under_src(
+    monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """#3620 (owner, 2026-12-03): unattended agents trade through these files, so a PR
+    touching any of them needs the owner-ok label; its neighbours stay class A."""
+    monkeypatch.setattr(mt.ready_pr, "required_reviews", lambda _paths: ())
+    paths = (path, "tests/test_x.py", "changelog.d/12-thing.md")
+    refusal = _eligible(_pr(fragment_texts=(FRAGMENT,)), paths=paths)
+    assert refusal is not None and f"class B ({path})" in refusal
+    assert _eligible(_pr(labels=("owner-ok",), fragment_texts=(FRAGMENT,)), paths=paths) is None
+    sibling = (str(Path(path).with_name("other.py")), "changelog.d/12-thing.md")
+    assert _eligible(_pr(fragment_texts=(FRAGMENT,)), paths=sibling) is None
+
+
+def test_every_class_b_path_exists_and_is_named_in_the_rules() -> None:
+    """A rename must not silently drop a class-B file, and the prose rules (CLAUDE.md
+    rule 1, git-workflow rule 7) must name every entry of the one list (#3620)."""
+    root = _SCRIPTS.parent
+    claude = (root / "CLAUDE.md").read_text()
+    workflow = (root / "docs/ways-of-working/git-workflow.md").read_text()
+    for path in mt.CLASS_B_PATHS:
+        assert (root / path).is_file(), path
+        assert path in workflow, f"git-workflow rule 7 does not name {path}"
+        if path.startswith("src/"):
+            assert path in claude, f"CLAUDE.md rule 1 does not name {path}"
+
+
 # --- AC3: order --------------------------------------------------------------------------
 
 
