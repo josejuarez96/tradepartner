@@ -3420,6 +3420,9 @@ def test_portfolio_defaults() -> None:
         assert p.net_exposure == pytest.approx(1.0)
         assert p.short_min_price == pytest.approx(5.0)
         assert p.short_cover_weight == pytest.approx(0.10)
+        assert p.max_weight == 0.0
+        assert p.sizing == "equal"
+        assert p.vol_lookback_sessions == 63
     assert set(get_args(PortfolioConfig.model_fields["side"].annotation)) == {
         "long_only",
         "long_short",
@@ -3438,6 +3441,7 @@ def test_portfolio_is_a_settings_section() -> None:
         {"net_exposure": 0.5},
         {"short_min_price": 3.0},
         {"short_cover_weight": 0.2},
+        {"max_weight": 0.1, "sizing": "inverse_vol", "vol_lookback_sessions": 20},
     ],
 )
 def test_portfolio_accepts_each_valid_non_default_after_t223(override: dict[str, object]) -> None:
@@ -3460,6 +3464,10 @@ def test_portfolio_accepts_each_valid_non_default_after_t223(override: dict[str,
         {"short_min_price": -1.0},
         {"short_cover_weight": 0.0},
         {"short_cover_weight": 1.5},
+        {"max_weight": -0.1},
+        {"max_weight": 1.5},
+        {"sizing": "risk_parity"},
+        {"vol_lookback_sessions": 1},
     ],
 )
 def test_portfolio_rejects_out_of_range_values(override: dict[str, object]) -> None:
