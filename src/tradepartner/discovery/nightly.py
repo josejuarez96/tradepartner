@@ -29,7 +29,7 @@ from tradepartner.cli_record import _configured_secrets, scrub_text
 from tradepartner.config import Settings
 from tradepartner.discovery import records_backup
 from tradepartner.execution.alerts import Alerter
-from tradepartner.picks import guard, journal_cmd, reconcile, shadow_cmd
+from tradepartner.picks import guard, journal_cmd, reconcile
 from tradepartner.picks import ledger_cmd as picks_ledger
 from tradepartner.picks.commands import picks_dir
 from tradepartner.picks.rules import PicksConfig
@@ -197,6 +197,17 @@ def _backup_step(s: Settings, clock: Callable[[], datetime], dcfg: DiscoveryConf
     return f"{result.files} file(s) held, {len(result.copied)} copied now"
 
 
+def _shadow_step(s: Settings, clock: Callable[[], datetime], book: str) -> str:
+    """The book's shadow management books (#3894): records only, so any failure, an import
+    failure included, is one line and never a failed nightly."""
+    try:
+        from tradepartner.picks import shadow_cmd
+
+        return shadow_cmd.nightly_step(s, clock, book)
+    except Exception as exc:
+        return f"{book}: shadow skipped ({type(exc).__name__})"
+
+
 def default_steps(
     s: Settings, clock: Callable[[], datetime], dcfg: DiscoveryConfig | None = None
 ) -> list[Step]:
@@ -207,7 +218,7 @@ def default_steps(
     steps.append(("screens", _screens_step))
     steps += [(f"guard {b}", partial(_guard_step, s, b)) for b in books]
     steps += [(f"journal {b}", partial(journal_cmd.snapshot_step, s, clock, b)) for b in books]
-    steps += [(f"shadow {b}", partial(shadow_cmd.nightly_step, s, clock, b)) for b in books]
+    steps += [(f"shadow {b}", partial(_shadow_step, s, clock, b)) for b in books]
     steps.append(("backup records", lambda: _backup_step(s, clock, dcfg)))
     return steps
 
