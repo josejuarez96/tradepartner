@@ -22,8 +22,10 @@ from tradepartner.discovery.records import (
     target_kind,
     verified_rows,
 )
+from tradepartner.explore.passrule import PromotionRule
 
 T = datetime(2026, 12, 3, 15, tzinfo=UTC)
+PROMO = PromotionRule.from_config(Settings(_env_file=None).explore)
 
 
 def _row(kind: str = "null", look: str = "look-1") -> dict[str, object]:
@@ -32,7 +34,10 @@ def _row(kind: str = "null", look: str = "look-1") -> dict[str, object]:
         "target": "return", "statement": "s", "spec_sha256": "x", "frame_fingerprint": None,
         "engine": "explore", "window": ["2019-01-01", "2023-12-31"], "effect": 0.001,
         "same_date_effect": 0.001, "t": 1.0, "n_events": 10, "n_independent": 5,
-        "era_signs": [1, 1, 1], "incremental_oos": None, "residual_hotspots": [],
+        "era_signs": [1, 1, 1],
+        "by_horizon": [{"horizon": 5, "independent": 150, "same_date_t": 2.5}],
+        "intervals": [{"horizon": 5, "clusters": 30}],
+        "incremental_oos": None, "residual_hotspots": [],
         "data_gaps": [], "looks_in_question": 1, "looks_total": 1, "reason": "",
         "supersedes": None,
     }  # fmt: skip
@@ -68,6 +73,39 @@ def test_a_look_gets_exactly_one_finding(tmp_path: Path) -> None:
     assert len(verified_rows(p)) == 1
 
 
+def test_findings_carry_data_use(tmp_path: Path) -> None:
+    p = tmp_path / "findings.jsonl"
+    assert append_finding(p, _row())["data_use"] == "own"
+    assert (
+        append_finding(p, {**_row(look="look-2"), "data_use": "research_only:sharadar"})["data_use"]
+        == "research_only:sharadar"
+    )
+    with pytest.raises(RecordError, match="data_use"):
+        append_finding(p, {**_row(look="look-3"), "data_use": "unknown"})
+
+
+def test_finding_inherits_plan_data_use() -> None:
+    plan = {
+        "name": "x",
+        "parameters": {"outcome": "forward_return"},
+        "question_id": "q",
+        "look_id": "look-1",
+        "fingerprint": "abc",
+        "data_use": "research_only:sharadar",
+    }
+    result = {
+        "headline": [],
+        "passed": False,
+        "pass_reasons": [],
+        "at": T.isoformat(),
+        "window": ["2019-01-01", "2023-12-31"],
+    }
+    assert (
+        finding_from_look(plan, result, [plan | {"kind": "plan"}])["data_use"]
+        == "research_only:sharadar"
+    )
+
+
 def test_bad_kind_or_target_is_refused(tmp_path: Path) -> None:
     p = tmp_path / "findings.jsonl"
     with pytest.raises(RecordError):
@@ -84,14 +122,70 @@ def test_status_is_derived_from_rows_and_retired_is_final(tmp_path: Path) -> Non
     assert derive_status(verified_rows(p), "f-1") == "null"
     assert derive_status(verified_rows(p), "f-2") == "lead"
     with pytest.raises(RecordError, match="it is null"):
-        append_status(p, "f-1", "promote", "no", T)
-    append_status(p, "f-2", "promote", "passed", T)
+        append_status(p, "f-1", "promote", "no", T, PROMO)
+    append_status(p, "f-2", "promote", "passed", T, PROMO)
     assert derive_status(verified_rows(p), "f-2") == "screen"
     append_status(p, "f-2", "retire", "loss budget", T)
     assert derive_status(verified_rows(p), "f-2") == "retired"
     with pytest.raises(RecordError):
-        append_status(p, "f-2", "promote", "again", T)
+        append_status(p, "f-2", "promote", "again", T, PROMO)
     assert not any("status" in r for r in verified_rows(p))  # no row holds a status flag
+
+
+def test_promotion_needs_its_rule_and_the_bar(tmp_path: Path) -> None:
+    p = tmp_path / "findings.jsonl"
+    weak = {**_row("effect", "look-1"), "same_date_effect": 0.001,
+            "by_horizon": [{"horizon": 5, "independent": 150, "same_date_t": 1.5}]}  # fmt: skip
+    append_finding(p, weak)
+    append_finding(p, _row("effect", "look-2"))
+    with pytest.raises(RecordError, match=r"promotion bar.*below 2"):
+        append_status(p, "f-1", "promote", "x", T, PROMO)
+    with pytest.raises(RecordError, match="needs its rule"):
+        append_status(p, "f-2", "promote", "x", T)
+    assert derive_status(verified_rows(p), "f-1") == "lead"
+    append_status(p, "f-2", "promote", "t 2.5", T, PROMO)
+    assert derive_status(verified_rows(p), "f-2") == "screen"
+
+
+def test_labels_map_to_finding_kinds_and_old_rows_read_as_before() -> None:
+    plan = {"look_id": "look-1", "question_id": "q", "name": "n", "fingerprint": "fp",
+            "parameters": {"outcome": "excess_spy"}, "prompted_by": "look-0",
+            "expected_sign": "+"}  # fmt: skip
+    head = {"horizon": 5, "events": 50, "independent": 40, "diff": 0.1, "same_date_diff": 0.2,
+            "same_date_t": 2.0, "era_diffs": [0.1, 0.1, 0.1]}  # fmt: skip
+    base = {"at": T.isoformat(), "window": ["a", "b"], "headline": [head]}
+    plans = [{**plan, "kind": "plan"}]
+    kinds = {}
+    for label in ("interesting", "nothing seen", "too few independent events"):
+        row = finding_from_look(plan, {**base, "label": label, "intervals": []}, plans)
+        kinds[label] = row["kind"]
+        assert row["label"] == label and row["followups_in_question"] == 1
+        assert row["expected_sign"] == "+"
+        assert "pass" not in str(row["statement"])
+    assert kinds == {"interesting": "effect", "nothing seen": "null",
+                     "too few independent events": "null"}  # fmt: skip
+    # a look that finished before another follow-up started keeps the counts its result saved
+    saved = {**base, "label": "nothing seen", "looks_in_question": 1, "followups_in_question": 0}
+    later = [{**plan, "kind": "plan"}, {**plan, "look_id": "look-2", "kind": "plan"}]
+    row = finding_from_look(plan, saved, later)
+    assert row["looks_in_question"] == 1 and row["followups_in_question"] == 0
+    old = finding_from_look(plan, {**base, "passed": True, "pass_reasons": []}, plans)
+    assert old["kind"] == "effect" and "label" not in old and "followups_in_question" not in old
+    old_null = finding_from_look(plan, {**base, "passed": False, "pass_reasons": ["x"]}, plans)
+    assert old_null["kind"] == "null" and "did not pass: x" in str(old_null["statement"])
+
+
+def test_old_and_new_rows_share_one_register(tmp_path: Path) -> None:
+    p = tmp_path / "findings.jsonl"
+    append_finding(p, _row("null", "look-1"))  # a row from before the tiers: no label
+    append_finding(p, {**_row("effect", "look-2"), "label": "interesting",
+                       "followups_in_question": 2})  # fmt: skip
+    rows = verified_rows(p)
+    assert "label" not in rows[0] and rows[1]["label"] == "interesting"
+    from tradepartner.discovery.records import format_findings
+
+    text = format_findings(rows)
+    assert "looks 1 of 1  s" in text and "(2 follow-ups)" in text
 
 
 def test_target_kinds() -> None:
@@ -127,6 +221,7 @@ def test_record_campaign_keeps_aggregates_and_the_looklog_hash(tmp_path: Path) -
         n_events=300, n_independent=200, era_signs=[1, -1, 1], looks_in_question=5,
         looks_total=5,
     )  # fmt: skip
+    assert row["data_use"] == "research_only:unspecified"
     assert row["engine"] == "campaign" and row["look_ids"] == []
     assert row["campaign"] == {  # type: ignore[comparison-overlap]
         "folder": str(folder.resolve()),
@@ -151,13 +246,15 @@ def test_record_campaign_cli(tmp_path: Path) -> None:
             "--statement", "s", "--kind", "null", "--target", "business",
             "--window-start", "2019-01-01", "--window-end", "2023-12-31",
             "--n-events", "9", "--n-independent", "9", "--looks-in-question", "2",
-            "--looks-total", "2", "--era-sign", "1", "--era-sign", "-1"]  # fmt: skip
+            "--looks-total", "2", "--era-sign", "1", "--era-sign", "-1",
+            "--data-use", "research_only:sharadar"]  # fmt: skip
     r = CliRunner().invoke(app, args)
     assert r.exit_code == 0, r.output
     out = CliRunner().invoke(app, ["discovery", "findings"]).output
     assert "f-1" in out and "campaign" in out and "target=business" in out
     line = json.loads((tmp_path / "data" / "discovery" / "findings.jsonl").read_text())
     assert line["era_signs"] == [1, -1]
+    assert line["data_use"] == "research_only:sharadar"
 
 
 def test_a_campaign_finding_cannot_be_promoted(tmp_path: Path) -> None:
@@ -171,7 +268,7 @@ def test_a_campaign_finding_cannot_be_promoted(tmp_path: Path) -> None:
         n_independent=1, era_signs=[], looks_in_question=1, looks_total=1,
     )  # fmt: skip
     with pytest.raises(RecordError, match="campaign"):
-        append_status(p, "f-1", "promote", "x", T)
+        append_status(p, "f-1", "promote", "x", T, PROMO)
 
 
 def _camp(tmp_path: Path, **kw: object) -> dict[str, object]:

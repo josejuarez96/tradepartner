@@ -617,6 +617,7 @@ NOT_A_RECORD = {
     "execution/planning.py",
     "explore/conditions.py",
     "explore/engine.py",
+    "explore/frame.py",  # the frame manifest prints the question's `.params()`
     "explore/log.py",
     "explore/spec.py",
     "discovery/screens.py",  # its `.params` are a screen spec's, not a record's

@@ -18,6 +18,7 @@ from typing import get_args
 import pytest
 from pydantic import BaseModel, ValidationError
 
+from tradepartner import config
 from tradepartner.config import (
     _DEFAULT_SWEEPABLE_KEYS,
     ALLOWED_AXIS_PREFIXES,
@@ -63,12 +64,14 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
     Every variable `Settings` reads is cleared, found from its fields, so a new
     key or a nested one such as `STORE__PATH` is covered without a list edit (#360).
+    `TRADEPARTNER_ENV_FILE` is kept: `tests/conftest.py` points it at a missing
+    file so a bare `Settings()` never reads the real `.env` (#3623).
     """
     fields = {name.upper() for name in Settings.model_fields}
     nested = tuple(f"{name}__" for name in fields)
     for key in list(os.environ):
         upper = key.upper()
-        if upper in fields or upper.startswith(nested) or upper == "TRADEPARTNER_ENV_FILE":
+        if upper in fields or upper.startswith(nested):
             monkeypatch.delenv(key)
 
 
@@ -296,7 +299,8 @@ def test_edgar_statement_facts_defaults() -> None:
     defaults, in its precedence order; T78 (#1127) turned the switch on."""
     s = Settings(_env_file=None)
     assert s.edgar.statement_facts_enabled is True
-    assert s.edgar.statement_tags == {
+    tags = s.edgar.statement_tags
+    base = {
         "revenue": [
             "us-gaap:Revenues",
             "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
@@ -321,6 +325,7 @@ def test_edgar_statement_facts_defaults() -> None:
         "net_interest_income": ["us-gaap:InterestIncomeExpenseNet"],
         "noninterest_income": ["us-gaap:NoninterestIncome"],
     }
+    assert {name: tags[name] for name in base} == base
     assert s.edgar.statement_forms == ["10-K", "10-Q", "10-K/A", "10-Q/A", "10-KT", "10-QT"]
     assert s.edgar.statement_units == ["USD"]
 
@@ -451,13 +456,13 @@ def test_edgar_statement_tag_must_be_taxonomy_qualified(tag: str) -> None:
         Settings(_env_file=None, edgar={"statement_tags": {"revenue": [tag]}})
 
 
-def test_edgar_statement_fact_units_default_is_empty_and_checked() -> None:
-    """#2826: empty by default; a key must name a fact in `statement_tags`."""
-    assert Settings(_env_file=None).edgar.statement_fact_units == {}
+def test_edgar_statement_fact_units_default_is_eps_and_checked() -> None:
+    """#2826: a key must name a fact in `statement_tags`; #3792: EPS by default."""
+    assert set(Settings(_env_file=None).edgar.statement_fact_units) == {"eps_basic", "eps_diluted"}
     ok = Settings(_env_file=None, edgar={"statement_fact_units": {"revenue": ["USD", "EUR"]}})
     assert ok.edgar.statement_fact_units == {"revenue": ["USD", "EUR"]}
     with pytest.raises(ValidationError, match="not in statement_tags"):
-        Settings(_env_file=None, edgar={"statement_fact_units": {"eps_basic": ["USD/shares"]}})
+        Settings(_env_file=None, edgar={"statement_fact_units": {"nonexistent": ["USD/shares"]}})
     with pytest.raises(ValidationError):
         Settings(_env_file=None, edgar={"statement_fact_units": {"revenue": []}})
 
@@ -465,8 +470,33 @@ def test_edgar_statement_fact_units_default_is_empty_and_checked() -> None:
 def test_pre_2826_statement_facts_are_the_default_names() -> None:
     from tradepartner.config_edgar import PRE_2826_STATEMENT_FACTS
 
-    assert set(PRE_2826_STATEMENT_FACTS) == set(Settings(_env_file=None).edgar.statement_tags)
+    assert set(PRE_2826_STATEMENT_FACTS) < set(Settings(_env_file=None).edgar.statement_tags)
     assert len(PRE_2826_STATEMENT_FACTS) == 8
+
+
+def test_statement_tags_hold_the_frozen_and_debt_concepts() -> None:
+    """#3792: operating income, cash, capex and the debt names are stored names,
+    each one tag the concept itself; EPS reads `USD/shares`."""
+    edgar = Settings(_env_file=None).edgar
+    tags = edgar.statement_tags
+    assert tags["operating_income"] == ["us-gaap:OperatingIncomeLoss"]
+    assert tags["cash"] == ["us-gaap:CashAndCashEquivalentsAtCarryingValue"]
+    assert tags["capex"] == ["us-gaap:PaymentsToAcquirePropertyPlantAndEquipment"]
+    # debt balances (#3808, owner 2026-12-03): the two named tags, never the mixed one
+    assert tags["long_term_debt"] == ["us-gaap:LongTermDebtNoncurrent"]
+    assert tags["long_term_debt_current"] == ["us-gaap:LongTermDebtCurrent"]
+    assert "us-gaap:LongTermDebt" not in [t for ts in tags.values() for t in ts]
+    assert not {"debt_current", "short_term_borrowings", "long_term_debt_noncurrent"} & set(tags)
+    # a broader or narrower concept is never an alias (spec, "The names")
+    assert tags["depreciation"] == ["us-gaap:DepreciationDepletionAndAmortization"]
+    assert tags["depreciation_nonproduction"] == ["us-gaap:DepreciationAndAmortization"]
+    assert tags["eps_basic"][0] == "us-gaap:EarningsPerShareBasic"
+    assert edgar.statement_fact_units == {
+        "eps_basic": ["USD/shares"],
+        "eps_diluted": ["USD/shares"],
+    }
+    flat = [tag for name in tags for tag in tags[name] if name not in ("eps_basic", "eps_diluted")]
+    assert len(flat) == len(set(flat)), "one tag feeds one name"
 
 
 def test_edgar_statement_keys_override() -> None:
@@ -483,6 +513,7 @@ def test_edgar_statement_keys_override() -> None:
     assert s.edgar.statement_tags == {"revenue": ["ifrs-full:Revenue"]}
     assert s.edgar.statement_forms == ["10-K"]
     assert s.edgar.statement_units == ["USD", "EUR"]
+    assert s.edgar.statement_fact_units == {}  # the default EPS units follow the tags
 
 
 @pytest.mark.parametrize(
@@ -1006,15 +1037,23 @@ def test_env_file_anchored_to_project_root_not_cwd(
     """A decoy `.env` in an unrelated CWD (e.g. `$HOME` for a launchd job)
     must never be picked up.
     """
-    decoy = tmp_path / ".env"
-    decoy.write_text("ALPACA_API_KEY=decoy-should-not-load\n")
-    monkeypatch.chdir(tmp_path)
+    decoy_cwd = tmp_path / "home"
+    decoy_cwd.mkdir()
+    (decoy_cwd / ".env").write_text("ALPACA_API_KEY=decoy-should-not-load\n")
+    # A stand-in project root, so the default path is exercised without the real `.env`:
+    # the override that tests/conftest.py sets is removed here, and `config.__file__`
+    # points under tmp_path, so the tripwire there never sees the real file (#3623).
+    root = tmp_path / "project"
+    (root / "src" / "tradepartner").mkdir(parents=True)
+    (root / ".env").write_text("ALPACA_API_KEY=project-root-key\n")
+    monkeypatch.setattr(config, "__file__", str(root / "src" / "tradepartner" / "config.py"))
+    monkeypatch.delenv("TRADEPARTNER_ENV_FILE")
+    monkeypatch.chdir(decoy_cwd)
 
     settings = Settings()
 
-    assert settings.alpaca_api_key is None or (
-        settings.alpaca_api_key.get_secret_value() != "decoy-should-not-load"
-    )
+    assert settings.alpaca_api_key is not None
+    assert settings.alpaca_api_key.get_secret_value() == "project-root-key"
 
 
 def test_env_file_override_via_tradepartner_env_file(

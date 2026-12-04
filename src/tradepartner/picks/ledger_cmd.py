@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import random
+import re
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import replace
@@ -13,18 +14,21 @@ from pathlib import Path
 
 import duckdb
 
-from tradepartner.calendar import is_session, next_session, session_close
+from tradepartner.calendar import is_session, next_session, session_close, session_open
 from tradepartner.config import Settings
 from tradepartner.execution.lock import LockHeld, run_lock
+from tradepartner.picks import journal, journal_risk
 from tradepartner.picks import ledger as lg
 from tradepartner.picks.commands import (
+    StoreBusy,
     eligible_rows,
     load_series,
     picks_dir,
+    read_store,
     resolve_ids,
 )
 from tradepartner.picks.record import RecordError
-from tradepartner.picks.rules import PickList, PicksConfig, Refused
+from tradepartner.picks.rules import LedgerRefused, PickList, PicksConfig, Refused, aged_out
 from tradepartner.picks.score import Market, Rebalance, simulate
 
 
@@ -69,12 +73,14 @@ def build_rows(
     run_id: str,
     orders: dict[str, list[str]] | None,
     aged: frozenset[str] = frozenset(),
+    require_orders: bool = False,
 ) -> tuple[list[lg.Prediction], list[str]]:
     """The predictions a pick file states, plus the lines refusing it. `orders` (ticker ->
     client order ids) means the file is being traded: a nonzero pick is `traded`, a missing
-    horizon or comparison takes the config default; with None (`picks predict`) both must be
+    horizon or comparison takes the book profile's default; with None (`picks predict`) both must be
     stated, per row or as a file-level line. A pick in `aged` is only closed by the hold limit,
-    so it is not a traded keep."""
+    so it is not a traded keep. With `require_orders` a pick is `traded` only when `orders`
+    holds an order id for it (a backfill, which cannot know a held keep)."""
     problems: list[str] = []
     out: list[lg.Prediction] = []
     pick_names = {p.ticker for p in picks.picks}
@@ -83,6 +89,11 @@ def build_rows(
     asof = picks.list_date
     pools = sector_pool(conn, asof, known_at, cfg) if is_session(asof) else {}
     batch = pick_names | set(picks.candidates) | set(picks.cuts)
+    candidate_names: set[str] = set()
+    if not lg.valid_data_use(picks.data_use):
+        problems.append("data_use must be own or research_only:<vendor>")
+    if picks.archive_sha256 and not re.fullmatch(r"[0-9a-f]{64}", picks.archive_sha256):
+        problems.append("archive_sha256 must be a SHA-256 hex digest")
 
     def one(
         ticker: str, source: str, direction: str, weight: float, row: object, reason: str
@@ -91,8 +102,8 @@ def build_rows(
         horizon = picks.horizon if horizon is None else horizon
         comparison = getattr(row, "comparison", None) or picks.comparison
         if orders is not None:
-            horizon = lcfg.default_horizon_sessions if horizon is None else horizon
-            comparison = comparison or lcfg.default_comparison
+            horizon = cfg.profile.prediction_horizon_sessions if horizon is None else horizon
+            comparison = comparison or cfg.profile.prediction_comparison
         if horizon is None:
             problems.append(f"{ticker}: no horizon (a `horizon` column or a `horizon:` line)")
         if not comparison:
@@ -107,6 +118,8 @@ def build_rows(
             problems.append(f"{ticker}: comparison sector, but the store has no sector for it")
             return
         traded = orders is not None and weight != 0 and ticker not in aged
+        if require_orders and not (orders or {}).get(ticker):
+            traded = False
         out.append(
             lg.Prediction(
                 run_id=run_id,
@@ -128,13 +141,33 @@ def build_rows(
                 prompt_version=picks.prompt_version,
                 traded=traded,
                 order_ids=tuple((orders or {}).get(ticker, ())) if traded else (),
+                data_use=picks.data_use,
+                archive_sha256=picks.archive_sha256,
             )
         )
 
     for pk in picks.picks:
         direction = pk.direction or ("short" if pk.weight < 0 else "long")
-        source = pk.source or "analyst"
-        if source not in ("analyst", "human", "mechanical"):
+        # the control book's list is a screen's, written by no analyst
+        source = pk.source or ("mechanical" if cfg.profile.list_source == "screen" else "analyst")
+        if source == "candidate":
+            if pk.ticker in candidate_names:
+                problems.append(f"{pk.ticker}: duplicate candidate")
+            candidate_names.add(pk.ticker)
+            if pk.weight != 0 or pk.probability is not None:
+                problems.append(f"{pk.ticker}: a candidate needs zero weight and no probability")
+            if not is_session(asof):
+                problems.append(f"{pk.ticker}: {asof} is not a trading session")
+            if not resolve_ids(conn, pk.ticker, asof, known_at):
+                problems.append(f"{pk.ticker}: unknown ticker on {asof}")
+            continue
+        if source in ("analyst_pass", "skeptic_cut") and pk.weight != 0:
+            problems.append(f"{pk.ticker}: an untraded forecast needs zero weight")
+            continue
+        if source in ("analyst_pass", "skeptic_cut") and pk.probability is None:
+            problems.append(f"{pk.ticker}: an untraded forecast needs a stated probability")
+            continue
+        if source not in ("analyst", "human", "mechanical", "analyst_pass", "skeptic_cut"):
             problems.append(f"{pk.ticker}: a pick row cannot be source {lg.inert(source, 20)}")
             continue
         if pk.weight != 0 and direction != ("short" if pk.weight < 0 else "long"):
@@ -259,18 +292,129 @@ def _predict_file(
     with duckdb.connect(s.store.path, read_only=True) as conn:
         rows, problems = build_rows(
             conn, picks, book=book, cfg=cfg, lcfg=lcfg, known_at=now,
-            run_id=run_id_of(text), orders=None,
+            run_id=picks.run_id or run_id_of(text), orders=None,
         )  # fmt: skip
+    directory = picks_dir(s, cfg)
+    if any(pk.source == "candidate" for pk in picks.picks) and now >= session_open(
+        next_session(picks.list_date)
+    ):
+        problems.append("candidate recorded after the next session open")
     if not problems:
-        problems = _append_rows(picks_dir(s, cfg), rows, lcfg, now, skip_existing=False)
+        # Explicit untraded forecasts are idempotent for a rerun of the same desk record.
+        untraded = all(
+            p.source in ("analyst_pass", "skeptic_cut", "candidate") for p in picks.picks
+        )
+        # Verify the other chain before writing any predictions.
+        if any(p.source == "candidate" for p in picks.picks):
+            try:
+                lg.candidates(directory)
+            except RecordError as err:
+                problems.append(str(err))
+        if not problems:
+            problems = _append_rows(directory, rows, lcfg, now, skip_existing=untraded)
     if problems:
         raise Refused(*[f"refused: {p}" for p in problems])
+    candidate_rows: list[dict[str, object]] = []
+    for pk in picks.picks:
+        if pk.source == "candidate":
+            candidate_rows.append(
+                {
+                    "run_id": picks.run_id or run_id_of(text),
+                    "book": book,
+                    "asof": picks.list_date.isoformat(),
+                    "known_at": now.astimezone(UTC).isoformat(),
+                    "ticker": pk.ticker,
+                    "reason": pk.reason,
+                    "data_use": picks.data_use,
+                    "archive_sha256": picks.archive_sha256,
+                }
+            )
+    if candidate_rows:
+        existing = lg.candidates(directory)
+        keys = {(r["book"], r["asof"], r["ticker"]) for r in existing}
+        lg.append_chain(
+            directory / lg.CANDIDATES,
+            [r for r in candidate_rows if (r["book"], r["asof"], r["ticker"]) not in keys],
+        )
     by_source: dict[str, int] = defaultdict(int)
     for r in rows:
         by_source[r.source] += 1
     out(
         f"recorded {len(rows)} predictions for {picks.list_date}: {dict(sorted(by_source.items()))}"
     )
+
+
+def predict_backfill(
+    s: Settings,
+    cfg: PicksConfig,
+    now: datetime,
+    out: Callable[[str], None],
+) -> None:
+    """Backfill the ledger from the lists already stored (#3842). Each list is recorded as
+    `picks run` would have: known at the list's own store time (so before its entry session's
+    open, never later), the book profile's horizon and comparison, traded unless the hold
+    limit closed the name. Rows already in the ledger are skipped, so a rerun adds nothing."""
+    from tradepartner.picks.record import stored_lists
+
+    lcfg = lg.LedgerConfig()
+    directory = picks_dir(s, cfg)
+    lists = stored_lists(directory)
+    if not lists:
+        raise Refused("no stored lists for this book")
+    if not Path(s.store.path).exists():
+        raise Refused(f"no store at {s.store.path}")
+    from tradepartner.calendar import session_open
+    from tradepartner.picks.reconcile import sent_orders
+
+    sent = sent_orders(directory, cfg.book)
+    problems: list[str] = []
+    total = 0
+    for i, lst in enumerate(lists):
+        at = lst.known_at
+        if at is None:
+            problems.append(f"{lst.list_date}: the stored list has no known_at")
+            continue
+        try:
+            aged = frozenset(
+                aged_out(lists[:i], lst, next_session(lst.list_date), cfg.profile.max_hold_sessions)
+            )
+        except ValueError as err:
+            problems.append(f"{lst.list_date}: {err}")
+            continue
+        # the orders the run logged between storing the list and the entry session's open
+        opens = session_open(next_session(lst.list_date))
+        orders: dict[str, list[str]] = {}
+        for o in sent:
+            if at <= o.at < opens:
+                orders.setdefault(o.symbol, []).append(o.client_order_id)
+        with duckdb.connect(s.store.path, read_only=True) as conn:
+            rows, bad = build_rows(
+                conn, lst, book=cfg.book, cfg=cfg, lcfg=lcfg, known_at=at,
+                run_id=f"stored-{cfg.book}-{lst.list_date}", orders=orders, aged=aged,
+                require_orders=True,
+            )  # fmt: skip
+        if not bad:
+            # a list already recorded under other terms (its own horizon, or an older default)
+            # has a different id: match on the pick (date and ticker, whatever its source: the
+            # control book's old rows are `analyst`), never record a list twice. A stored
+            # random control is not a pick and never blocks one.
+            have = {
+                (p.asof, p.ticker)
+                for p in lg.predictions(directory)
+                if p.source != "random_control"
+            }
+            dropped = {
+                r.id for r in rows if r.source != "random_control" and (r.asof, r.ticker) in have
+            }
+            rows = [r for r in rows if r.id not in dropped and r.control_for not in dropped]
+            bad = _append_rows(
+                directory, rows, lcfg, at, skip_existing=True, require_probability=False
+            )
+        problems += [f"{lst.list_date}: {b}" for b in bad]
+        total += 0 if bad else len(rows)
+    out(f"checked {len(lists)} stored lists; {total} predictions offered, stored ones skipped")
+    if problems:
+        raise Refused(*[f"refused: {p}" for p in problems])
 
 
 def record_run(
@@ -289,11 +433,16 @@ def record_run(
     file carries) as predictions. Rows already stored are skipped, so a rerun adds nothing.
     With `write` False only the count is printed (dry run)."""
     lcfg = lg.LedgerConfig()
-    with duckdb.connect(s.store.path, read_only=True) as conn:
-        rows, problems = build_rows(
-            conn, picks, book=cfg.book, cfg=cfg, lcfg=lcfg, known_at=now,
-            run_id=run_id_of(text), orders=orders, aged=aged,
-        )  # fmt: skip
+    try:
+        with read_store(s) as conn:
+            rows, problems = build_rows(
+                conn, picks, book=cfg.book, cfg=cfg, lcfg=lcfg, known_at=now,
+                run_id=picks.run_id or run_id_of(text), orders=orders, aged=aged,
+            )  # fmt: skip
+    except StoreBusy as err:
+        if not write:
+            raise  # before the list is stored: refused, no switch
+        raise Refused(*err.lines) from None  # after it: a failed run, as before
     if not problems:
         problems = _append_rows(
             picks_dir(s, cfg),
@@ -306,7 +455,9 @@ def record_run(
             require_probability=uses_ledger_fields(picks),
         )
     if problems:
-        raise Refused(*[f"refused: {p}" for p in problems])
+        lines = [f"refused: {p}" for p in problems]
+        # the check before the list is stored is a plain refusal (nothing sent, no switch)
+        raise (Refused if write else LedgerRefused)(*lines)
     out(f"  ledger: {'recorded' if write else 'would record'} {len(rows)} predictions")
 
 
@@ -337,6 +488,60 @@ def window_return(
             return None, f"{ticker}: no close on {d}"
     run = simulate([Rebalance(days[0], {ticker: 1.0})], market, list(days), 1.0, cost_bp)
     return run.equity[days[-1]] - 1.0, ""
+
+
+def _note_paths(
+    directory: Path,
+    book: str,
+    rows: Sequence[dict[str, object]],
+    due: Sequence[lg.Prediction],
+    markets: dict[date, Market],
+    now: datetime,
+) -> None:
+    """The management journal's trade path for each prediction just resolved (#3870): worst
+    and best close against the entry open, their sessions, and realized volatility, from the
+    bars `_resolve_book` already loaded (known by `now`). Never raises: records only."""
+    by_id = {p.id: p for p in due}
+    for row in rows:
+        try:
+            if row["status"] != "resolved":
+                continue
+            p = by_id[str(row["prediction_id"])]
+            market = markets[p.asof]
+            days = _sessions(
+                date.fromisoformat(str(row["entry_session"])),
+                date.fromisoformat(str(row["exit_session"])),
+            )
+            entry = market.opens.get(p.ticker, {}).get(days[0])
+            path = journal_risk.trade_path(
+                entry or 0.0,
+                days,
+                market.closes.get(p.ticker, {}),
+                market.splits.get(p.ticker),
+                p.direction,
+            )
+            if path is None:
+                continue
+            journal.note_record(
+                directory,
+                journal_risk.PATH,
+                book,
+                now,
+                f"path:{book}:{p.id}",
+                {
+                    "prediction_id": p.id,
+                    "ticker": p.ticker,
+                    "source": p.source,
+                    "traded": p.traded,
+                    "direction": p.direction,
+                    "asof": p.asof.isoformat(),
+                    "entry_session": days[0].isoformat(),
+                    "exit_session": days[-1].isoformat(),
+                    **journal_risk.path_body(path),
+                },
+            )
+        except Exception:  # records only
+            continue
 
 
 def _resolve_book(
@@ -448,6 +653,7 @@ def _resolve_book(
             rows.append(body)
     if rows:
         lg.append_chain(directory / lg.RESOLUTIONS, rows)
+        _note_paths(directory, book, rows, due, markets, now)
     done = sum(r["status"] == "resolved" for r in rows)
     out(
         f"{len(due)} due: {done} resolved, {len(rows) - done} unresolvable, "
@@ -510,6 +716,7 @@ def _report_book(
         rows = [r for r in scored if r.pred.screen == name and r.pred.source != "random_control"]
         out("  " + lg.stat_line(lg.inert(name, 24) if name else "(none)", lg.stat(rows)))
     analyst = [r for r in scored if r.pred.source == "analyst"]
+    passes = [r for r in scored if r.pred.source == "analyst_pass"]
     unpicked = [r for r in scored if r.pred.source == "screen"]
     keeps = [r for r in analyst if r.pred.traded]
     cuts = [r for r in scored if r.pred.source == "skeptic_cut"]
@@ -525,6 +732,7 @@ def _report_book(
     paired(
         "  analyst picks minus unpicked screen candidates", analyst, unpicked, "analyst", "unpicked"
     )
+    paired("  analyst picks minus reviewed passes", analyst, passes, "analyst", "passes")
     paired("  traded keeps minus skeptic cuts", keeps, cuts, "keeps", "cuts")
     pct, covered = lg.control_percentile(
         analyst,
@@ -639,6 +847,19 @@ def predict_file(
             lambda: _predict_file(file, settings=settings, clock=clock, out=out, book=book)
         ),
     )
+
+
+def predict_stored(
+    *,
+    settings: Callable[[], Settings],
+    clock: Callable[[], datetime],
+    out: Callable[[str], None],
+    book: str,
+) -> None:
+    """`picks predict --backfill`: backfill the ledger (holds the run lock)."""
+    cfg = PicksConfig().select(book)
+    s = settings()
+    _locked(s, cfg, lambda: _guard(lambda: predict_backfill(s, cfg, clock(), out)))
 
 
 def resolve_book(

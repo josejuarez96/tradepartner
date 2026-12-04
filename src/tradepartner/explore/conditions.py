@@ -13,9 +13,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from datetime import date, datetime, timedelta
+from typing import Any, Protocol
 
 import polars as pl
+
+from tradepartner.store.statement_derivation import DerivedFact, QuarterBook, ReportedFact
 
 _REQ: Any = object()  # marks a required parameter
 
@@ -31,6 +34,17 @@ class Ctx:
     ciks: pl.DataFrame  # security_id, cik
     f4: pl.DataFrame | None = None
     facts: pl.DataFrame | None = None
+    price_windows: PriceWindows | None = None
+
+
+class PriceWindows(Protocol):
+    """An in-memory event-vintage price evaluator, aligned to the panel."""
+
+    def evaluate(self, name: str, n: int, side: str, threshold: float = 0.0) -> pl.Series:
+        """Return a nullable Boolean flag per panel row."""
+
+    def rel_volume(self, n: int) -> pl.Series:
+        """Return each row's volume over its `n` prior bars' mean, on one split basis."""
 
 
 @dataclass(frozen=True)
@@ -57,15 +71,21 @@ def _sma(n: int) -> pl.Expr:
 
 
 def _price_vs_sma(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    if ctx.price_windows is not None:
+        return ctx.price_windows.evaluate("price_vs_sma", a["n"], a["side"])
     return _series(ctx, _side(pl.col("close"), _sma(a["n"]), a["side"]))
 
 
 def _ret(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    if ctx.price_windows is not None:
+        return ctx.price_windows.evaluate("return", a["n"], a["side"], a["threshold"])
     r = pl.col("close") / _over(pl.col("close").shift(a["n"])) - 1
     return _series(ctx, _side(r, pl.lit(a["threshold"]), a["side"]))
 
 
 def _extreme(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    if ctx.price_windows is not None:
+        return ctx.price_windows.evaluate("new_extreme", a["n"], a["side"])
     hi = a["side"] == "high"
     roll = pl.col("close").rolling_max if hi else pl.col("close").rolling_min
     ref = _over(roll(a["n"], min_samples=a["n"]))
@@ -73,7 +93,11 @@ def _extreme(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
 
 
 def _rel_volume(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
-    # the mean of the n bars before today, so today's volume is not in its own base
+    # the mean of the n bars before today, so today's volume is not in its own base; the
+    # engine's windows put the base on the split basis known at each event (#3869)
+    if ctx.price_windows is not None:
+        ratio = ctx.price_windows.rel_volume(a["n"])
+        return ratio >= float(a["multiple"])
     prior = _over(
         pl.col("volume").cast(pl.Float64).rolling_mean(a["n"], min_samples=a["n"]).shift(1)
     )
@@ -83,6 +107,14 @@ def _rel_volume(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
 def _spy_vs_sma(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
     if ctx.spy_id is None:
         raise ValueError("the market filter needs the SPY benchmark in the store")
+    if ctx.price_windows is not None:
+        flags = ctx.price_windows.evaluate("price_vs_sma", a["n"], a["side"])
+        spy = (
+            ctx.p.with_columns(flags.alias("f"))
+            .filter(pl.col("security_id") == ctx.spy_id)
+            .select("si", "f")
+        )
+        return ctx.p.select("si").join(spy, on="si", how="left")["f"]
     spy = ctx.p.filter(pl.col("security_id") == ctx.spy_id).select(
         "si", _side(pl.col("close"), _sma(a["n"]), a["side"]).alias("f")
     )
@@ -164,56 +196,134 @@ def _insider(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
     return out
 
 
-def _fundamental(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
-    """Year-over-year change of a stored fact, from the latest report known by the day."""
+def _yoy(cur: DerivedFact, prior: DerivedFact) -> tuple[datetime, float | None]:
+    """`(ka, g)` of one quarter against the same quarter a year before."""
+    assert cur.value is not None and prior.value is not None
+    g = cur.value / prior.value - 1 if cur.value > 0 and prior.value > 0 else None
+    return max(cur.known_at, prior.known_at), g
+
+
+def _quarter_growth(facts: pl.DataFrame, fact: str) -> pl.DataFrame:
+    """`security_id, at, g, ka`: from each moment `at` a security's facts of `fact`
+    change, the year-over-year growth of its latest discrete quarter (#3914) as known
+    then (`ka`: the latest `known_at` of the two quarters' inputs, UTC).
+
+    The quarters are re-derived at every `known_at` from only the facts known by then
+    (`QuarterBook`), so a fact known later never changes what an earlier moment sees:
+    a later reported three-month figure replaces a subtraction only from its own
+    `known_at` on. As before, the latest report is the pair with the latest `ka`, a
+    pair is the same quarter's end 355-375 days earlier (the earliest-known one if
+    several), and quarters that cannot be derived are left out.
+    """
+    out: dict[str, list[Any]] = {"security_id": [], "at": [], "g": [], "ka": []}
+    own = facts.filter(pl.col("fact_name") == fact)
+    cols = ("value", "period_start", "period_end", "period_days", "known_at", "xbrl_tag")
+    for (sid,), part in own.partition_by("security_id", as_dict=True).items():
+        by_known: dict[datetime, list[ReportedFact]] = {}
+        for r in part.select(*cols).iter_rows():
+            by_known.setdefault(r[4], []).append(ReportedFact(fact, *r))
+        book = QuarterBook()
+        pairs: dict[date, tuple[datetime, float | None]] = {}
+        last: tuple[datetime | None, float | None] | None = None
+        for at in sorted(by_known):
+            changed = book.add(by_known[at])
+            known = {e: q for e, q in book.quarters.items() if q.value is not None}
+            redo = changed | {e + timedelta(days=d) for e in changed for d in range(355, 376)}
+            for end in redo & known.keys():
+                found = [
+                    _yoy(known[end], known[end - timedelta(days=d)])
+                    for d in range(355, 376)
+                    if end - timedelta(days=d) in known
+                ]
+                if found:
+                    pairs[end] = min(found, key=lambda f: f[0])
+                else:
+                    pairs.pop(end, None)
+            for end in changed - known.keys():
+                pairs.pop(end, None)
+            # no pair left (a quarter turned underivable): withdraw the growth from now on
+            best = pairs[max(pairs, key=lambda e: (pairs[e][0], e))] if pairs else (None, None)
+            if best != last and (last is not None or best[0] is not None):
+                out["security_id"].append(sid)
+                out["at"].append(at)
+                out["ka"].append(best[0])
+                out["g"].append(best[1])
+                last = best
+    ts = pl.Datetime("us", "UTC")
+    return pl.DataFrame(
+        out,
+        schema={"security_id": facts.schema["security_id"], "at": ts, "g": pl.Float64, "ka": ts},
+    )
+
+
+def fundamental_yoy_asof(ctx: Ctx, fact: str, period: str, max_age_days: int) -> pl.DataFrame:
+    """Year-over-year change of a stored fact from the latest report known by each row's
+    close, as `rid, g, ka` in `ctx.p` row order (`ka`: that report's `known_at`, UTC).
+
+    `period` "quarter" compares discrete fiscal quarters re-derived as of every moment
+    a fact arrives (#3914, `_quarter_growth`); "year" reported annual figures (350-380
+    days), as stored. Either way a row sees only what was known by its close.
+
+    `g` and `ka` are null when no report is known by then, the report is older than
+    `max_age_days`, or either side of the ratio is not positive.
+    """
     facts = ctx.facts
     if facts is None:
         raise ValueError("statement facts were not loaded")
-    lo, hi = (80, 100) if a["period"] == "quarter" else (350, 380)
-    v = facts.filter(
-        (pl.col("fact_name") == a["fact"]) & pl.col("period_days").is_between(lo, hi)
-    ).select(
-        "security_id", "period_end", "value", "known_at"
-    )  # non-positive reports stay: the latest report must win even when growth is undefined
-    prev = v.select(
-        "security_id",
-        (pl.col("period_end") + pl.duration(days=365)).alias("period_end"),
-        pl.col("value").alias("pv"),
-        pl.col("known_at").alias("pk"),
-    )
-    g = (
-        v.join(prev, on="security_id", suffix="_p")
-        .filter((pl.col("period_end") - pl.col("period_end_p")).dt.total_days().abs() <= 10)
-        .select(
+    if period == "quarter":
+        g = _quarter_growth(facts, fact).sort("at")
+    else:
+        v = facts.filter(
+            (pl.col("fact_name") == fact) & pl.col("period_days").is_between(350, 380)
+        ).select(
+            "security_id", "period_end", "value", "known_at"
+        )  # non-positive reports stay: the latest report must win even when growth is undefined
+        prev = v.select(
             "security_id",
-            "period_end",
-            pl.when((pl.col("value") > 0) & (pl.col("pv") > 0))
-            .then(pl.col("value") / pl.col("pv") - 1)
-            .alias("g"),  # null (unknown) when either side is not positive
-            pl.max_horizontal("known_at", "pk")
-            .dt.convert_time_zone("UTC")
-            .dt.cast_time_unit("us")
-            .alias("ka"),
+            (pl.col("period_end") + pl.duration(days=365)).alias("period_end"),
+            pl.col("value").alias("pv"),
+            pl.col("known_at").alias("pk"),
         )
-        .sort("ka")
-        .unique(["security_id", "period_end"], keep="first", maintain_order=True)
-        .sort("ka")
-    )
+        g = (
+            v.join(prev, on="security_id", suffix="_p")
+            .filter((pl.col("period_end") - pl.col("period_end_p")).dt.total_days().abs() <= 10)
+            .select(
+                "security_id",
+                "period_end",
+                pl.when((pl.col("value") > 0) & (pl.col("pv") > 0))
+                .then(pl.col("value") / pl.col("pv") - 1)
+                .alias("g"),  # null (unknown) when either side is not positive
+                pl.max_horizontal("known_at", "pk")
+                .dt.convert_time_zone("UTC")
+                .dt.cast_time_unit("us")
+                .alias("ka"),
+            )
+            .sort("ka")
+            .unique(["security_id", "period_end"], keep="first", maintain_order=True)
+            .sort("ka")
+            .select("security_id", pl.col("ka").alias("at"), "g", "ka")
+        )
     keys = ctx.p.select("rid", "security_id", "cl").sort("cl")
     got = keys.join_asof(
         g,
         left_on="cl",
-        right_on="ka",
+        right_on="at",
         by="security_id",
         strategy="backward",
         check_sortedness=False,
     )
+    fresh = (pl.col("cl") - pl.col("ka")).dt.total_days() <= max_age_days
     got = got.with_columns(
-        pl.when((pl.col("cl") - pl.col("ka")).dt.total_days() <= a["max_age_days"])
-        .then(pl.col("g"))
-        .alias("g")
+        pl.when(fresh).then(pl.col("g")).alias("g"),
+        pl.when(fresh).then(pl.col("ka")).alias("ka"),
     )
-    s = _aligned(ctx, got.select("rid", "g"), "g")
+    out: pl.DataFrame = ctx.p.select("rid").join(got.select("rid", "g", "ka"), on="rid", how="left")
+    return out
+
+
+def _fundamental(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    """Year-over-year change of a stored fact, from the latest report known by the day."""
+    s = fundamental_yoy_asof(ctx, a["fact"], a["period"], a["max_age_days"])["g"]
     out: pl.Series = s < a["threshold"] if a["side"] == "below" else s > a["threshold"]
     return out
 

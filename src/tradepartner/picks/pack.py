@@ -1,5 +1,5 @@
 """Pure calculations for `picks pack`: trailing returns, distance from the 52-week high,
-the latest fundamentals, recent corporate actions, the book's holdings and the summary text.
+the fundamentals' column layout, recent corporate actions, the book's holdings and the summary text.
 No I/O; the store is read at the edge (`pack_cmd.py`) through the as-of readers."""
 
 from __future__ import annotations
@@ -20,6 +20,14 @@ BASE_SLACK_DAYS = 5
 HIGH_DAYS = 365
 #: The statement facts the pack asks for; any the store lacks is reported, not invented.
 FACTS: tuple[str, ...] = ("revenue", "net_income", "total_assets", "total_equity", "gross_profit")
+#: The bases each fact is printed on (#3914): flows as the latest discrete quarter, the
+#: latest trailing twelve months and the latest reported year; balance-sheet values as
+#: the latest instant. Each is its own column group `<fact>_<basis><suffix>`.
+FACT_BASES: dict[str, tuple[str, ...]] = {
+    n: ("instant",) if n in ("total_assets", "total_equity") else ("quarter", "ttm", "annual")
+    for n in FACTS
+}
+FACT_SUFFIXES: tuple[str, ...] = ("", "_period_end", "_period_days", "_known_at", "_reason")
 
 
 def _on_or_before(series: Mapping[date, float], day: date) -> tuple[date, float] | None:
@@ -48,30 +56,6 @@ def distance_from_high(series: Mapping[date, float], as_of: date) -> float | Non
     if not window:
         return None
     return window[max(window)] / max(window.values()) - 1
-
-
-@dataclass(frozen=True)
-class Fact:
-    """One stored statement fact."""
-
-    name: str
-    value: float
-    period_end: date
-    period_days: int
-    form: str
-    known_at: datetime
-
-
-def latest_facts(facts: Sequence[Fact], at: datetime) -> dict[str, Fact]:
-    """Per fact name the latest period known at `at` (the longest period on a tie)."""
-    best: dict[str, Fact] = {}
-    for f in facts:
-        if f.known_at > at:
-            continue
-        cur = best.get(f.name)
-        if cur is None or (f.period_end, f.period_days) > (cur.period_end, cur.period_days):
-            best[f.name] = f
-    return best
 
 
 def recent_actions(actions: Sequence[tuple[str, date, float]], as_of: date, days: int = 90) -> str:
@@ -126,15 +110,21 @@ class Holding:
 
     ticker: str
     entry_date: date
-    entry_price: float
-    last_price: float
+    entry_price: float | None
+    last_price: float | None
     reason: str
     short: bool = False
+    #: the entry price is the raw recorded fill, not the adjusted open: no return is computed
+    entry_from_fill: bool = False
+    #: the book's recorded fills show it holds the name; False is only listed, not yet filled
+    filled: bool = True
 
     @property
-    def ret(self) -> float:
+    def ret(self) -> float | None:
         """Return since entry on the basis the caller passes (adjusted, dividends in); a
-        short earns the negative of the price move."""
+        short earns the negative of the price move. None while either price is missing."""
+        if self.entry_from_fill or not self.entry_price or self.last_price is None:
+            return None
         move = self.last_price / self.entry_price - 1
         return -move if self.short else move
 
@@ -146,11 +136,19 @@ def holdings(
     closes: Mapping[str, Mapping[date, float]],
     as_of: date,
     max_hold: int | None = None,
+    fill_cost: Mapping[str, float] | None = None,
+    filled: Mapping[str, float] | None = None,
 ) -> list[Holding]:
     """The latest list's names that are entered by `as_of` and not past the holding limit:
     entry date is the first session of the unbroken run of lists holding the name on the same
     side, entry price its open then, last price the last close on or before `as_of`; the
-    reason is the latest list's."""
+    reason is the latest list's. A held name is never dropped for want of bars: a missing
+    entry open falls back to `fill_cost` (the book's recorded average fill) and a price still
+    missing stays None, which the summary prints as "price not yet available". `filled` maps
+    each symbol the book's recorded fills show it holds to its signed shares (a fill on the
+    other side than the pick's does not count): any other listed name is marked
+    `filled=False` (listed, not yet filled), never presented as held; None means unknown and
+    marks every name held (the callers without fill records)."""
     done = [x for x in lists if entry_session[x.list_date] <= as_of]
     if not done:
         return []
@@ -169,8 +167,18 @@ def holdings(
         entry = entry_session[since]
         price = opens.get(pick.ticker, {}).get(entry)
         last = _on_or_before(closes.get(pick.ticker, {}), as_of)
-        if price and last:
-            out.append(Holding(pick.ticker, entry, price, last[1], pick.reason, pick.weight < 0))
+        from_fill = False
+        if not price:
+            price = (fill_cost or {}).get(pick.ticker)
+            from_fill = price is not None
+        out.append(
+            Holding(
+                pick.ticker, entry, price or None, last[1] if last else None,
+                pick.reason, pick.weight < 0, from_fill,
+                filled is None or ((filled.get(pick.ticker, 0.0) < 0) == (pick.weight < 0)
+                and pick.ticker in filled),
+            )
+        )  # fmt: skip
     return out
 
 
@@ -300,6 +308,7 @@ def summary(
     book: str = "",
     events: str = "",
     screens: str = "",
+    memory: str = "",
 ) -> str:
     """The markdown summary: data age per source, coverage, and the book's holdings."""
     edgar = edgar_known_at.astimezone(UTC).date().isoformat() if edgar_known_at else "none"
@@ -308,6 +317,16 @@ def summary(
         f"# Pick pack as of {as_of}" + (f" (book {book})" if book else ""),
         "",
         "Built only from rows the store knew at the end of that day (no look-ahead).",
+        "",
+        "Statement figures are like for like, never a mix of period lengths. `<fact>_quarter`"
+        " is the latest discrete fiscal quarter (a reported three-month figure, or a"
+        " year-to-date figure less the earlier one of the same fiscal year: Q4 = year less"
+        " nine months). `<fact>_ttm` is the sum of the latest four abutting quarters."
+        " `<fact>_annual` is the latest reported fiscal year. `<fact>_instant` is the latest"
+        " balance-sheet value. Each has `_period_end`, `_period_days` (end minus start: about"
+        " 90 a quarter, about 364 a year, 0 an instant) and `_known_at` (the latest filing"
+        " it uses). A blank figure with a `_reason` could not be derived from what was"
+        " known; nothing is estimated. All blank: the store has no such figure.",
         "",
         "## Data age",
         f"- latest price session: {price_session}",
@@ -327,17 +346,27 @@ def summary(
     lines += [events.rstrip("\n")] if events else []
     if screens:
         lines += ["", "## Recorded screens (the `candidates` column)", *screens.splitlines()]
+    if memory:
+        lines += ["", *memory.rstrip("\n").splitlines()]
     lines += ["", "## Current pick-book holdings"]
+    unfilled = [h for h in held if not h.filled]
+    held = [h for h in held if h.filled]
     if held:
         lines += [
             "| ticker | side | entry date | entry price | last | return | reason |",
             "|---|---|---|---|---|---|---|",
         ]
+        na = "price not yet available"
         lines += [
             f"| {h.ticker} | {'short' if h.short else 'long'} | {h.entry_date} "
-            f"| {h.entry_price:.2f} | {h.last_price:.2f} | {h.ret:+.1%} | {h.reason} |"
+            f"| {na if h.entry_price is None else f'{h.entry_price:.2f}'} "
+            f"| {na if h.last_price is None else f'{h.last_price:.2f}'} "
+            f"| {na if h.ret is None else f'{h.ret:+.1%}'} | {h.reason} |"
             for h in held
         ]
     else:
         lines.append("none")
+    if unfilled:
+        lines += ["", "## Listed, not yet filled (not held: no recorded fill)"]
+        lines += [f"- {h.ticker} ({'short' if h.short else 'long'}): {h.reason}" for h in unfilled]
     return "\n".join(lines) + "\n"

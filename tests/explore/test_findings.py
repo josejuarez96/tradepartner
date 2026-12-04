@@ -29,11 +29,12 @@ def test_one_look_gives_exactly_one_finding_pass_or_null(tmp_path: Path) -> None
     results = {r["look_id"]: r for r in log if r["kind"] == "result"}
     for r in rows:
         look = results[r["look_ids"][0]]  # type: ignore[index]
-        assert (r["kind"] == "effect") == look["passed"]
+        interesting = look["label"] == "interesting"
+        assert (r["kind"] == "effect") == interesting
         assert r["kind"] in ("effect", "null")
         assert r["target"] == "return" and r["engine"] == "explore"
         assert r["known_at"] == look["at"] and r["spec_sha256"]
-        assert derive_status(rows, str(r["id"])) == ("lead" if look["passed"] else "null")
+        assert derive_status(rows, str(r["id"])) == ("lead" if interesting else "null")
     assert rows[1]["looks_in_question"] == 2 and rows[1]["looks_total"] == 2
 
 
@@ -85,7 +86,7 @@ def test_broken_register_costs_no_look_and_a_missing_finding_is_backfilled(
     run_file(q, s, NOW, None)
     path = findings_path(db)
     good = path.read_text()
-    path.write_text(good.replace("did not", "did"))
+    path.write_text(good.replace("read as: too few", "read as: not too few"))
     before = len(read_log(log_path(db)))
     with pytest.raises(Exception, match="chain"):
         run_file(q, s, NOW, 5.0)

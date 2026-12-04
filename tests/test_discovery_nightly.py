@@ -435,3 +435,33 @@ def test_a_recorded_torn_store_is_named_even_when_the_reconcile_is_ok(tmp_path: 
     # the guard step also raises the same file's problem; the ATTENTION item is separate
     assert line.count("fills.jsonl is torn") >= 1
     assert [p for p in nt.fills_attention(s) if p.startswith("ATTENTION slow")]
+
+
+def test_the_backup_covers_both_pick_locations(tmp_path: Path) -> None:
+    s = _hb(tmp_path)
+    _store(s)
+    code = tmp_path / "data" / "picks" / "fast"
+    desk = tmp_path / "picks" / "fast"
+    code.mkdir(parents=True)
+    (desk / "archive" / "run-1").mkdir(parents=True)
+    (desk / "files").mkdir()
+    (desk / "journal").mkdir()
+    (code / "sent.jsonl").write_text('{"a":1}\n')
+    (desk / "archive" / "run-1" / "manifest.json").write_text('{"sealed": true}')
+    (desk / "files" / "2026-12-03.run-1.csv").write_text("ticker,weight\nAAA,0.05\n")
+    (desk / "journal" / "2026-12-03.run-1.md").write_text("journal\n")
+    res = nt.nightly(s, lambda: NOW, lambda _: None)
+    assert all(r.ok for r in res)
+    held = tmp_path / "backups/records/files"
+    assert (held / "data/picks/fast/sent.jsonl").is_file()
+    assert (held / "picks/fast/archive/run-1/manifest.json").read_text() == '{"sealed": true}'
+    assert (held / "picks/fast/files/2026-12-03.run-1.csv").is_file()
+    assert (held / "picks/fast/journal/2026-12-03.run-1.md").is_file()
+    again = nt.nightly(s, lambda: NOW, lambda _: None)
+    assert all(r.ok for r in again)
+
+
+def test_the_backup_warns_when_there_is_no_desk_folder_beside_the_store(tmp_path: Path) -> None:
+    s = _hb(tmp_path)
+    _store(s)
+    assert "WARNING no desk folder" in nt._backup_step(s, lambda: NOW, nt.DiscoveryConfig())

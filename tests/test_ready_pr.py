@@ -235,6 +235,13 @@ def test_dashboard_child_process_modules_require_their_reviews() -> None:
     assert ready_pr.required_reviews(["src/tradepartner/dashboard/home_page.py"]) == set()
 
 
+def test_moved_home_view_keeps_the_safety_review() -> None:
+    # home_view was safety-reviewed under execution/; the move keeps that (#3659, #3727)
+    assert ready_pr.required_reviews(["src/tradepartner/dashboard/home_view.py"]) == {
+        "safety-reviewer"
+    }
+
+
 def test_every_review_prefix_exists_on_the_tree_unless_planned() -> None:
     # a rename must not silently disable the gate (#357: exec/ vs execution/)
     for prefix in (*ready_pr.QUANT_PREFIXES, *ready_pr.SAFETY_PREFIXES):
@@ -1065,7 +1072,115 @@ def test_real_git_non_ascii_path_makes_review_stale(
     git("add", path)
     git("commit", "-m", "changed")
     runner = ready_pr.ShellRunner(tmp_path)
-    assert ready_pr._own_changes_since(runner, "main", reviewed_sha, [path]) == [path]
+    assert ready_pr.own_changes_since(runner, "main", reviewed_sha, [path]) == [path]
+
+
+def test_real_git_c_quoted_touched_path_makes_the_review_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3885: `touched` may hold a path `--name-only` C-quotes (merge_train's `pr_data`
+    reads the PR's paths that way), while `own_changes_since` lists raw `-z` names. The
+    path changed after the review, so it must count as changed (fail closed)."""
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(tmp_path), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    path = 'scripts/a"b.py'
+    git("init", "-b", "main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.com")
+    git("config", "core.quotePath", "true")
+    git("commit", "--allow-empty", "-m", "base")
+    git("switch", "-c", "feature")
+    file = tmp_path / path
+    file.parent.mkdir(parents=True)
+    file.write_text("first\n")
+    git("add", path)
+    git("commit", "-m", "reviewed")
+    reviewed_sha = git("rev-parse", "HEAD")
+    file.write_text("second\n")
+    git("add", path)
+    git("commit", "-m", "changed")
+    quoted = git(
+        "-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", "main"
+    ).strip()
+    assert quoted == '"scripts/a\\"b.py"'  # git C-quotes a `"` even with quotePath=false
+    runner = ready_pr.ShellRunner(tmp_path)
+    assert ready_pr.own_changes_since(runner, "main", reviewed_sha, [quoted]) == [quoted]
+    unresolved = '"scripts/a\\12x.py"'  # malformed escape: cannot be resolved, fail closed
+    assert ready_pr.own_changes_since(runner, "main", reviewed_sha, [unresolved]) == [unresolved]
+    # reviewed at head: a well-formed quoted path that did not change is not stale
+    head_sha = git("rev-parse", "HEAD")
+    assert ready_pr.own_changes_since(runner, "main", head_sha, [quoted]) == []
+    # duplicates in `touched` are reported once
+    assert ready_pr.own_changes_since(runner, "main", reviewed_sha, [quoted, quoted]) == [quoted]
+
+
+def test_a_quoted_path_gating_a_reviewer_is_stale_on_a_change_after_the_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3885, through `review_covers_head`: `required_reviews` must still gate a quoted
+    `src/` path, and `own_changes_since` must see it change."""
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(tmp_path), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    path = 'src/tradepartner/picks/a"b.py'
+    git("init", "-b", "main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.com")
+    git("commit", "--allow-empty", "-m", "base")
+    git("switch", "-c", "feature")
+    file = tmp_path / path
+    file.parent.mkdir(parents=True)
+    file.write_text("first\n")
+    git("add", path)
+    git("commit", "-m", "reviewed")
+    reviewed_sha = git("rev-parse", "HEAD")
+    file.write_text("second\n")
+    git("add", path)
+    git("commit", "-m", "changed")
+    quoted = git(
+        "-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", "main"
+    ).strip()
+    required = ready_pr.required_reviews([quoted])
+    assert required == {"quant-auditor", "safety-reviewer"}
+    runner = ready_pr.ShellRunner(tmp_path)
+    reviewed_at = dict.fromkeys(required, reviewed_sha)
+    assert ready_pr.review_covers_head(runner, "main", required, reviewed_at, [quoted]) == (
+        sorted(required)
+    )
+
+
+def test_c_unquote_reads_git_c_quoted_names() -> None:
+    """#3885: git's C-quoting, decoded by escapes only, so UTF-8 bytes survive."""
+    assert ready_pr._c_unquote("plain/a.py") == "plain/a.py"
+    assert ready_pr._c_unquote('"scripts/a\\"b.py"') == 'scripts/a"b.py'
+    assert ready_pr._c_unquote('"docs/café\\"x.md"') == 'docs/café"x.md'
+    assert ready_pr._c_unquote('"a\\tb\\n"') == "a\tb\n"
+    assert ready_pr._c_unquote('"a\\t\\001\\101"') == "a\t\x01A"
+    assert ready_pr._c_unquote('"a\\ooo\\101"') == '"a\\ooo\\101"'  # no `\o`: not git's
+    assert ready_pr._c_unquote('"half"') == "half"  # git only quotes a name needing it
+
+
+def test_c_unquote_leaves_a_malformed_escape_unchanged() -> None:
+    """#3885: a bad `\\ooo` is not decoded, so the caller sees it as changed and fails closed."""
+    assert ready_pr._c_unquote('"a\\12x"') == '"a\\12x"'  # not three octal digits
+    assert ready_pr._c_unquote('"a\\777"') == '"a\\777"'  # past 255, not a byte
 
 
 def test_main_merged_after_review_does_not_make_the_review_stale() -> None:

@@ -172,12 +172,85 @@ def test_filings_lists_requested_forms_with_marker_first(adapters: list[str]) ->
     )
 
 
+def test_filings_include_each_8k_item_number_and_omit_a_missing_column(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded = json.loads((REPO / "tests/fixtures/edgar/submissions_plain_issuer.json").read_text())
+    monkeypatch.setattr(edgar_raw, "submissions_status", lambda *a, **k: (200, recorded))
+    out = run("filings", "--ticker", "AAPL", "--form", "8-K", "--limit", "2", "--json")
+    assert out.exit_code == 0, out.output
+    data = json.loads(out.stdout)["data"]
+    latest, next_one = data["filings"]
+    assert latest["items"] == "2.02,9.01" and latest["accession"] == "0000320193-26-000018"
+    assert next_one["items"] == "2.02,9.01"
+    assert next_one["accession"] == "0000320193-26-000011"
+    text = run("filings", "--ticker", "AAPL", "--form", "8-K", "--limit", "2")
+    listed = [line for line in text.stdout.splitlines() if "0000320193-26-000018" in line]
+    assert listed and listed[0].endswith("items 2.02,9.01")
+    without = json.loads(json.dumps(recorded))
+    del without["filings"]["recent"]["items"]
+    monkeypatch.setattr(edgar_raw, "submissions_status", lambda *a, **k: (200, without))
+    out = run("filings", "--ticker", "AAPL", "--form", "8-K", "--limit", "2", "--json")
+    assert out.exit_code == 0, out.output
+    assert all("items" not in row for row in json.loads(out.stdout)["data"]["filings"])
+
+
 def test_filing_returns_one_section_bounded_without_html() -> None:
     result = run("filing", "--accession", ACCESSION, "--section", "mdna", "--max-chars", "300")
     assert result.exit_code == 0, result.output
     assert "<p>" not in result.stdout and "alert(1)" not in result.stdout
     assert "[TRUNCATED at 300 characters]" in result.stdout
     assert "Item 8" not in result.stdout
+
+
+EIGHT_K = (
+    "<html><head><script>alert(1)</script></head><body>"
+    "<p>UNITED STATES SECURITIES AND EXCHANGE COMMISSION FORM 8-K Current Report</p>"
+    "<p>Item 2.02 Results of Operations and Financial Condition.</p>"
+    "<p>On October 20 the company reported revenue of $5 million.</p>"
+    "<p>Item 9.01 Financial Statements and Exhibits.</p>"
+    f"<p>Exhibit 99.1 press release. {INJECTION}</p>"
+    "<p>SIGNATURES</p><p>Pursuant to the requirements, signed by A. Officer.</p>"
+    "</body></html>"
+)
+EIGHT_K_ACCESSION = "0000320193-24-000121"
+
+
+def test_filing_8k_section_returns_both_items_without_cover_or_signature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def head(*a: Any, **k: Any) -> bytes:
+        k["on_status"](200)
+        return EIGHT_K.encode()
+
+    monkeypatch.setattr(edgar_raw, "filing_document_head", head)
+    out = run("filing", "--accession", EIGHT_K_ACCESSION, "--section", "8k", "--json")
+    assert out.exit_code == 0, out.output
+    payload = json.loads(out.stdout)
+    assert payload["notice"] == t.MARKER
+    text = payload["data"]["text"]
+    assert text.startswith("Item 2.02") and "revenue of $5 million" in text
+    assert "Item 9.01" in text and "Exhibit 99.1" in text
+    assert INJECTION in text  # quoted data only
+    assert "UNITED STATES" not in text and "SIGNATURES" not in text
+    assert "alert(1)" not in text and "<p>" not in text
+
+
+def test_filing_8k_section_is_bounded_and_missing_items_are_a_clean_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def head(*a: Any, **k: Any) -> bytes:
+        k["on_status"](200)
+        return EIGHT_K.encode()
+
+    monkeypatch.setattr(edgar_raw, "filing_document_head", head)
+    out = run("filing", "--accession", EIGHT_K_ACCESSION, "--section", "8k", "--max-chars", "40")
+    assert out.exit_code == 0 and "[TRUNCATED at 40 characters]" in out.stdout
+    monkeypatch.setattr(
+        edgar_raw, "filing_document_head", lambda *a, **k: (k["on_status"](200), b"<p>none</p>")[1]
+    )
+    bad = run("filing", "--accession", EIGHT_K_ACCESSION, "--section", "8k")
+    assert bad.exit_code == 1 and "not found" in bad.output
 
 
 def test_filing_whole_document_json_carries_the_injection_only_as_quoted_data() -> None:
