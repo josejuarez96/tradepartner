@@ -372,7 +372,9 @@ class HttpModelClient:
 
     def _client(self) -> httpx.Client:
         if self._http is None:
-            self._http = httpx.Client(timeout=self._timeout_seconds, transport=self._transport)
+            self._http = httpx.Client(
+                timeout=self._timeout_seconds, transport=self._transport, trust_env=False
+            )
         return self._http
 
     def _backoff(self, attempt: int, retry_after: str | None) -> float:
@@ -632,7 +634,9 @@ class ClaudeModelClient:
     def _client(self) -> httpx.Client:
         if self._http is None:
             self._http = httpx.Client(
-                timeout=self._config.request_timeout_seconds, transport=self._transport
+                timeout=self._config.request_timeout_seconds,
+                transport=self._transport,
+                trust_env=False,
             )
         return self._http
 
