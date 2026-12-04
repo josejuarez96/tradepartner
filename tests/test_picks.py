@@ -1953,3 +1953,73 @@ def test_pack_prints_period_days_beside_each_figure(settings: Settings, tmp_path
     assert row["revenue_period_days"] == "90" and row["net_income_period_days"] == "272"
     assert row["total_assets_period_days"] == "0" and row["total_equity_period_days"] == ""
     assert "`_period_days` is the period length" in out.with_suffix(".md").read_text()
+
+
+def _register(settings: Settings) -> Path:
+    from tradepartner.discovery import records
+
+    path = records.findings_path(settings.store.path)
+    for text, kind in (("LEADSTMT", "effect"), ("NULLSTMT", "null")):
+        records.append_finding(
+            path,
+            {
+                "known_at": datetime(2026, 12, 1, tzinfo=UTC).isoformat(),
+                "question_id": "q-1",
+                "look_ids": [],
+                "kind": kind,
+                "target": "return",
+                "engine": "campaign",
+                "statement": text,
+                "looks_in_question": 1,
+                "looks_total": 1,
+            },
+        )
+    return path
+
+
+def test_the_memory_section_is_off_by_default_and_changes_nothing(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Off, the pack is byte-identical to one built without the feature; on, the only
+    difference is the section (everything else, in order, is the same bytes)."""
+    from tradepartner.discovery import memory
+
+    _store_with_bars(settings, ["AAA"], days=36)
+    _register(settings)
+    base = Path(settings.store.path).parent / "data" / "picks"
+    off = _pack(settings, "slow")
+    assert memory.HEADER not in off and "LEADSTMT" not in off
+    assert not (base / "pack-2026-12-10.memory.md").exists()
+    monkeypatch.setenv("PICKS_MEMORY_SECTION", "true")
+    on = _pack(settings, "slow")
+    section = (base / "pack-2026-12-10.memory.md").read_text()
+    assert section.startswith(memory.HEADER) and "LEADSTMT" in on and "NULLSTMT" not in on
+    assert on.replace("\n" + section, "", 1) == off  # the section is the only added text
+    from tradepartner.picks.archive import sha256_file
+
+    assert sha256_file(base / "pack-2026-12-10.memory.md") == memory.section_sha256(section)
+    monkeypatch.delenv("PICKS_MEMORY_SECTION")
+    assert _pack(settings, "slow") == off
+
+
+def test_the_memory_section_with_no_register_is_an_empty_section(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _store_with_bars(settings, ["AAA"], days=36)
+    monkeypatch.setenv("PICKS_MEMORY_SECTION", "true")
+    assert "No current leads are recorded." in _pack(settings, "slow")
+
+
+def test_a_broken_register_refuses_the_pack_when_the_section_is_on(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tradepartner.picks.rules import Refused
+
+    _store_with_bars(settings, ["AAA"], days=36)
+    path = _register(settings)
+    path.write_text(path.read_text().replace("LEADSTMT", "EDITED"))
+    monkeypatch.setenv("PICKS_MEMORY_SECTION", "true")
+    with pytest.raises(Refused, match="findings register is refused"):
+        _pack(settings, "slow")
+    monkeypatch.delenv("PICKS_MEMORY_SECTION")
+    _pack(settings, "slow")  # off: the register is never read
