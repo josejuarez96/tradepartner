@@ -1,20 +1,21 @@
 """`tradepartner discovery nightly|status|ping` (#3784 section 3, engine PR 5).
 
 `nightly` runs after the 18:30 ET ingest as a list of isolated steps: resolve each pick
-book's prediction ledger (#3777), run recorded screens (skipped until #3804's module is on
-main), read each book's guard and last reconcile, and copy the append-only JSONL records to
+book's prediction ledger (#3777), run every configured screen file for the latest session
+through `discovery screen` (#3837), read each book's guard and last reconcile, and copy the
+append-only JSONL records to
 the backup folder (`records_backup.py`). A step that raises is caught, its failure is
 alerted through `execution/alerts.py` (kind `run_failed`, no run, one alert per day and
 step) and the remaining steps still run. A step that raises `StepAttention` ran but found
 something the owner must act on (an engaged kill switch, #3940): it is ATTENTION, not ok, and
 alerts nothing (the guard alerted when it engaged). The off-Mac heartbeat `discovery` is
 pinged ok, and the command exits 0, only when every step passed. A rerun on the same day
-writes no new record, backup file or alert.
+writes no new record, backup file or alert. A book whose last reconcile carries a damaged
+`fills.jsonl` (#3836) is an ATTENTION item on `status` and the nightly's output, naming the book.
 """
 
 from __future__ import annotations
 
-import importlib.util
 import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -23,30 +24,32 @@ from functools import partial
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import duckdb
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from tradepartner import heartbeat
-from tradepartner.calendar import is_session
+from tradepartner.calendar import is_session, last_completed_session
 from tradepartner.cli_record import _configured_secrets, scrub_text
 from tradepartner.config import Settings
-from tradepartner.discovery import records_backup
+from tradepartner.discovery import records_backup, screens
+from tradepartner.discovery.commands import run_screen
 from tradepartner.execution.alerts import Alerter, raise_alert
 from tradepartner.picks import guard, journal_cmd, reconcile
 from tradepartner.picks import ledger_cmd as picks_ledger
 from tradepartner.picks.commands import picks_dir
-from tradepartner.picks.rules import PicksConfig
+from tradepartner.picks.rules import PicksConfig, Refused
 from tradepartner.store.db import open_for_write
 
 NEW_YORK = ZoneInfo("America/New_York")
 STATE_NAME = "discovery_nightly.json"
-SCREENS_MODULE = "tradepartner.discovery.screens"
+DEFAULT_SCREEN = "docs/research/screens/decline-63-seed.toml"
 
 
 class DiscoveryConfig(BaseSettings):
     """Where the nightly job keeps its copy; from `DISCOVERY_*` env vars."""
 
-    model_config = SettingsConfigDict(env_prefix="DISCOVERY_", extra="ignore")
+    model_config = SettingsConfigDict(env_file=None, env_prefix="DISCOVERY_", extra="ignore")
 
     #: relative to the store's folder (or absolute)
     backup_dir: str = "backups/records"
@@ -58,6 +61,9 @@ class DiscoveryConfig(BaseSettings):
     #: how long `discovery alert` waits for the store's write lock before it delivers
     #: through the other channels only (#3940)
     alert_store_wait_seconds: int = Field(default=30, ge=0, le=600)
+    #: the screen files the nightly runs for the latest session (`discovery screen <file>`),
+    #: relative to the working directory or absolute; empty runs none
+    screens: list[str] = Field(default_factory=lambda: [DEFAULT_SCREEN])
 
 
 class StepAttention(Exception):
@@ -161,11 +167,35 @@ def _resolve_step(s: Settings, clock: Callable[[], datetime], book: str) -> str:
     return lines[-1] if lines else "nothing to resolve"
 
 
-def _screens_step() -> str:
-    # TODO(#3804): call the screens module's nightly entry once it is on main.
-    if importlib.util.find_spec(SCREENS_MODULE) is None:
-        return "skipped: discovery.screens is not on main yet (#3804)"
-    return "skipped: no nightly entry wired yet (TODO #3804)"
+def _screens_step(s: Settings, clock: Callable[[], datetime], files: Sequence[str]) -> str:
+    """Run every configured screen file for the latest completed session through the
+    `discovery screen` path (recorded, forward). A screen that cannot run is named and fails
+    the step; the screens after it still run. A night with no prices landed records nothing
+    and reports skipped, as the stub did before the first ingest fills the store."""
+    if not Path(s.store.path).exists():
+        return "skipped: no store yet"
+    if not files:
+        return "no screen configured"
+    now = clock()
+    day = last_completed_session(now)
+    with duckdb.connect(s.store.path, read_only=True) as conn:
+        have, _before = screens.bar_coverage(conn, day, now)
+    if have == 0:
+        # nothing to screen: every screen would be refused, so none is tried
+        return f"skipped: no prices landed for {day}"
+    problems: list[str] = []
+    for name in files:
+        try:
+            run_screen(s, clock, Path(name), None, save=True)
+        except Refused as exc:
+            problems.append(f"{name}: {exc}")
+        except (OSError, duckdb.Error) as exc:  # the store busy: the rest still run
+            problems.append(f"{name}: {type(exc).__name__}: {exc}")
+    if problems:
+        raise RuntimeError(
+            f"{len(problems)} of {len(files)} screen(s) failed for {day}: " + "; ".join(problems)
+        )
+    return f"{len(files)} screen(s) ok for {day}"
 
 
 def _guard_step(s: Settings, book: str) -> str:
@@ -212,6 +242,33 @@ def _guard_line(s: Settings, book: str) -> str:
     if capped:
         raise RuntimeError(f"{book}: {note}{switch}, reconcile ok {last['at']}")
     return f"{book}: {switch}, reconcile ok {last['at']}"
+
+
+def fills_attention(s: Settings) -> list[str]:
+    """One line per book whose fills.jsonl is damaged (#3836) and nothing is appended to it
+    until a person repairs it: the last reconcile's `fills_store` key, which is written even
+    when the reconcile itself is ok. A file that is torn now but whose last reconcile predates
+    the tear is the guard step's line (it raises the store's own problem), so it is not named
+    twice."""
+    found: list[str] = []
+    for book in PicksConfig().books:
+        directory = picks_dir(s, PicksConfig().select(book))
+        try:
+            last = reconcile.last_result(directory, book)
+        except (OSError, ValueError):  # an unreadable reconcile is the guard's finding
+            continue
+        torn = reconcile.fills_file_problem(directory, book)
+        recorded = str(last["fills_store"]) if last and last.get("fills_store") else ""
+        if recorded:
+            problem = recorded
+        elif torn and last is not None and last["ok"]:
+            problem = torn
+        else:
+            # a tear the last reconcile predates is the guard step's line (it raises it)
+            continue
+        if problem:
+            found.append(f"ATTENTION {book}: {problem}")
+    return found
 
 
 def record_sources(s: Settings, dcfg: DiscoveryConfig) -> list[str]:
@@ -280,7 +337,7 @@ def default_steps(
     dcfg = dcfg or DiscoveryConfig()
     books = list(PicksConfig().books)
     steps: list[Step] = [(f"resolve {b}", partial(_resolve_step, s, clock, b)) for b in books]
-    steps.append(("screens", _screens_step))
+    steps.append(("screens", partial(_screens_step, s, clock, dcfg.screens)))
     steps += [(f"guard {b}", partial(_guard_step, s, b)) for b in books]
     steps += [(f"journal {b}", partial(journal_cmd.snapshot_step, s, clock, b)) for b in books]
     steps += [(f"shadow {b}", partial(_shadow_step, s, clock, b)) for b in books]
@@ -328,6 +385,8 @@ def nightly(
             json.loads(state_path.read_text(encoding="utf-8"))
     except ValueError:
         on_failure("state file", "the last-nightly state file is unreadable; it is rewritten")
+    for line in fills_attention(s):
+        safe_out(line)
     failed = [r.name for r in results if not r.ok and not r.attention]
     attention = [r.name for r in results if r.attention]
     try:
@@ -375,6 +434,10 @@ def status_line(s: Settings, clock: Callable[[], datetime]) -> tuple[bool, str]:
             parts.append(f"nightly {state['session']} is {age} days old")
         else:
             parts.append(f"nightly {state['session']} ok")
+    attention = fills_attention(s)
+    if attention:
+        healthy = False
+        parts += attention
     for book in PicksConfig().books:
         try:
             parts.append(_guard_step(s, book))
@@ -420,6 +483,7 @@ __all__ = [
     "alert_failure",
     "alert_job",
     "default_steps",
+    "fills_attention",
     "nightly",
     "ping",
     "run_steps",

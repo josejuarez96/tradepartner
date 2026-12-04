@@ -23,7 +23,7 @@ from tradepartner.config import RiskConfig, Settings
 from tradepartner.discovery import screens
 from tradepartner.execution.lock import LockHeld, run_lock
 from tradepartner.execution.wrapper import SuppliedOrderError, submit_supplied_orders
-from tradepartner.picks import guard, journal, reconcile, record
+from tradepartner.picks import guard, journal, reconcile, record, stated_exit
 from tradepartner.picks.rules import (
     Facts,
     LedgerRefused,
@@ -216,6 +216,26 @@ def run_picks(
     cannot race it. The guard comes first: an engaged kill switch, a loss trigger or a
     reconciliation break refuses the run (a hard loss liquidates instead); a failed or
     refused real run engages the switch."""
+
+    def body(b: Broker, cfg: PicksConfig, run_id: str) -> None:
+        _run(file, dry_run, settings, clock, b, out, cfg, run_id)
+
+    guarded_run(body, dry_run, settings=settings, clock=clock, broker=broker, out=out, book=book)
+
+
+def guarded_run(
+    body: Callable[[Broker, PicksConfig, str], None],
+    dry_run: bool,
+    *,
+    settings: Callable[[], Settings],
+    clock: Callable[[], datetime],
+    broker: BrokerFactory,
+    out: Callable[[str], None],
+    book: str = "slow",
+) -> None:
+    """Run `body` (given the broker, the book's config and the run id) under the book's run
+    lock, after the guard, between `run_start` and `run_end` rows: what `picks run` and
+    `picks manage` share. A refused or failed real body engages the switch."""
     cfg = PicksConfig().select(book)
     s = settings()
     directory = picks_dir(s, cfg)
@@ -250,7 +270,7 @@ def run_picks(
                     guard.append(directory, book, "run_end", clock(), outcome="failed")
                     raise Refused("kill switch engaged; nothing submitted")
             try:
-                _run(file, dry_run, settings, clock, b, out, cfg, run_id)
+                body(b, cfg, run_id)
             except Exception as err:
                 if not dry_run:
                     if isinstance(err, Refused):
@@ -628,8 +648,13 @@ def _run(
     facts = {
         t: Facts(assets.get(t), raw[t][1], raw[t][0], raw[t][2], borrow.get(t)) for t in tickers
     }
-    prior = [x for x in record.stored_lists(directory) if x.list_date < picks.list_date]
-    aged = aged_out(prior, picks, session, prof.max_hold_sessions)
+    prior = _known(
+        [x for x in record.stored_lists(directory) if x.list_date < picks.list_date], now
+    )
+    with read_store(s) as conn:
+        due = stated_exits(conn, [*prior, picks], picks.list_date, now)
+    # a name past its stated hold or at its sell condition is closed like an aged one (#3941)
+    aged = aged_out(prior, picks, session, prof.max_hold_sessions) | set(due)
     problems += validate(
         picks, facts, cfg, risk, order_session=session, sectors=sectors, aged=aged,
         positions=positions,
@@ -665,7 +690,10 @@ def _run(
         )
     account = b.account()
     for t in sorted(aged):
-        out(f"  {t}: held {prof.max_hold_sessions} sessions, closed whatever the list says")
+        if t in due:
+            out(f"  {t}: {due[t].code} ({due[t].detail}), closed whatever the list says")
+        else:
+            out(f"  {t}: held {prof.max_hold_sessions} sessions, closed whatever the list says")
     try:
         orders = plan_orders(
             picks,
@@ -711,7 +739,7 @@ def _run(
             directory, cfg.book, now, list_date=picks.list_date, session=session,
             picks=[(p.ticker, p.weight) for p in picks.picks], cuts=picks.cuts,
             closes=[(o.request.symbol, o.note) for o in orders if o.note in ("sell", "cover")],
-            aged=aged,
+            aged=aged, stated={t: d.code for t, d in due.items()},
         )  # fmt: skip
     try:
         sent_lines = send_orders(
@@ -777,7 +805,11 @@ def prepare_scoring(
     prof = cfg.profile
     plan = [
         Rebalance(next_session(x.list_date), w)
-        for x, w in zip(lists, effective_targets(lists, prof.max_hold_sessions), strict=True)
+        for x, w in zip(
+            lists,
+            effective_targets(lists, prof.max_hold_sessions, stated_drops(conn, lists, now)),
+            strict=True,
+        )
     ]
     names = {t for rb in plan for t in rb.weights} | set(cfg.benchmarks)
     market = load_series(conn, sorted(names), plan[0].session, now, resolve_on=first_sessions(plan))
@@ -1116,6 +1148,40 @@ def send_orders(
         else f"  already sent {r.client_order_id}"
         for r, was_sent in sent
     ]
+
+
+def _known(lists: list[PickList], now: datetime) -> list[PickList]:
+    """The stored lists known by `now` (a list with no recorded time counts as known)."""
+    return [x for x in lists if x.known_at is None or x.known_at <= now]
+
+
+def stated_exits(
+    conn: duckdb.DuckDBPyConnection, lists: list[PickList], last_close: date, now: datetime
+) -> dict[str, stated_exit.Due]:
+    """The names of the newest of `lists` due to close on their own stated hold or sell
+    condition by `last_close`, from raw closes and splits known by `now` (#3941)."""
+    starts = [
+        e[0] for p in (lists[-1].picks if lists else ()) if (e := stated_exit.entry_session(
+            lists, p.ticker)) is not None
+    ]  # fmt: skip
+    if not starts:
+        return {}
+    names = sorted({p.ticker for p in lists[-1].picks if p.weight != 0})
+    market = load_series(conn, names, previous_session(min(starts)), now)
+    return stated_exit.due_exits(lists, last_close, market.closes, market.splits)
+
+
+def stated_drops(
+    conn: duckdb.DuckDBPyConnection, lists: list[PickList], now: datetime
+) -> list[set[str]]:
+    """Per stored list, the names `picks run` closed on their own stated terms when it ran
+    that list: judged as known at the list's own time (`now` for one with no time), so the
+    score drops what the orders dropped. Mid-cycle `picks manage` exits are not included."""
+    out: list[set[str]] = []
+    for i, x in enumerate(lists):
+        at = x.known_at or now
+        out.append(set(stated_exits(conn, _known(lists[: i + 1], at), x.list_date, at)))
+    return out
 
 
 def _held_prices(
