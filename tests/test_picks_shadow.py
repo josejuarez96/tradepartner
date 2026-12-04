@@ -484,10 +484,17 @@ def test_a_resumed_run_catches_a_held_split_stored_after_its_ex_date(
     d2 = _lists(other)
     _execute(other, split, known, known)
     shadow_cmd.run_book(other, BOOK, AT)  # a single full run with the split
+    checked = 0
     for v in shadow.VARIANTS:
+        # a variant that held the name at the last stored row must continue as the full run
+        # does; one that had already sold it keeps its stored state (the rows are frozen)
+        if "AAA" not in _held(d, v, "2026-11-19"):
+            continue
+        checked += 1
         late = [r for r in _substantive(_rows(d, v)) if r[0] > "2026-11-19"]
         full = [r for r in _substantive(_rows(d2, v)) if r[0] > "2026-11-19"]
         assert late == full, v
+    assert checked >= 2
 
 
 def test_a_split_stored_late_is_still_applied_to_the_shares(settings: Settings) -> None:
@@ -695,3 +702,35 @@ def test_three_straight_shadow_failures_send_one_alert_and_a_success_resets(
     for night in after:
         nt._shadow_step(s, lambda night=night: night, BOOK)
     assert alerts(*after) == 1 and alerts(*nights) + alerts(*after) == 2
+
+
+def test_the_alert_threshold_comes_from_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tradepartner.execution.alerts import Alerter
+    from tradepartner.store.journal import alerts_for
+
+    monkeypatch.setattr(Alerter, "_macos", lambda self, kind, message: None)
+    monkeypatch.setenv("DISCOVERY_SHADOW_MAX_CONSECUTIVE_FAILURES", "2")
+
+    def broken(*args: object, **kwargs: object) -> str:
+        raise ValueError("missing bars")
+
+    monkeypatch.setattr(shadow_cmd, "run_book", broken)
+    s = _fail_store(tmp_path)
+    nights = [datetime(2026, 11, 30, 23, tzinfo=UTC) + timedelta(days=i) for i in range(2)]
+    for night in nights:
+        nt._shadow_step(s, lambda night=night: night, BOOK)
+    with duckdb.connect(s.store.path, read_only=True) as conn:
+        sent = sum(
+            len(
+                alerts_for(
+                    conn,
+                    kind="run_failed",
+                    session=nt._session_date(d),
+                    book_id=nt._alert_token(f"shadow {BOOK}"),
+                )
+            )
+            for d in nights
+        )
+    assert sent == 1  # N = 2 from the environment, not the default 3

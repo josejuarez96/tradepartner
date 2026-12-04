@@ -264,20 +264,22 @@ def _note_shadow(
                 _write_streak(s, counts)
         return detail
     streak = 1 if prev is None else int(str(prev["count"]))
+    alerted = prev is not None and bool(prev.get("alerted"))
     if prev is not None and prev.get("session") != session:
         streak += 1  # a new nightly session on a still-failing step
-    counts[book] = {"count": streak, "session": session}
-    # a streak that cannot be stored must not fail the nightly either
-    with contextlib.suppress(OSError):
-        _write_streak(s, counts)
     threshold = DiscoveryConfig().shadow_max_consecutive_failures
-    if streak == threshold:
-        alert_failure(
+    if streak >= threshold and not alerted:
+        # one alert per streak; an alert that could not be written is tried again next night
+        alerted = alert_failure(
             s,
             clock,
             f"shadow {book}",
             f"{book}: shadow failed {streak} straight nightly run(s): {detail}",
         )
+    counts[book] = {"count": streak, "session": session, "alerted": alerted}
+    # a streak that cannot be stored must not fail the nightly either
+    with contextlib.suppress(OSError):
+        _write_streak(s, counts)
     return detail
 
 
