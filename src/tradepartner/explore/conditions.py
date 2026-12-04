@@ -40,6 +40,9 @@ class PriceWindows(Protocol):
     def evaluate(self, name: str, n: int, side: str, threshold: float = 0.0) -> pl.Series:
         """Return a nullable Boolean flag per panel row."""
 
+    def rel_volume(self, n: int) -> pl.Series:
+        """Return each row's volume over its `n` prior bars' mean, on one split basis."""
+
 
 @dataclass(frozen=True)
 class Cond:
@@ -87,7 +90,11 @@ def _extreme(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
 
 
 def _rel_volume(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
-    # the mean of the n bars before today, so today's volume is not in its own base
+    # the mean of the n bars before today, so today's volume is not in its own base; the
+    # engine's windows put the base on the split basis known at each event (#3869)
+    if ctx.price_windows is not None:
+        ratio = ctx.price_windows.rel_volume(a["n"])
+        return ratio >= float(a["multiple"])
     prior = _over(
         pl.col("volume").cast(pl.Float64).rolling_mean(a["n"], min_samples=a["n"]).shift(1)
     )

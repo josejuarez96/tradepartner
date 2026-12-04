@@ -521,3 +521,30 @@ def test_the_adjust_test_list_covers_every_adjust_setting() -> None:
 
     covered = {"max_prior_close_gap_sessions", "max_dividend_to_prior_close", "apply_spin_offs"}
     assert set(AdjustConfig.model_fields) == covered
+
+
+def test_rel_volume_feature_reads_each_event_on_its_split_basis(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    """#3869: A splits 2-for-1 on S[52] (known at S[40]; raw closes halve, so the events
+    stay S[50..53]) and its raw volume doubles: each of A's events reads rel_volume 1. B's volume
+    triples on S[52], so a row read from the wrong name would show it."""
+    at = session_close(S[40])
+    store.execute(
+        "UPDATE prices_daily SET open = open / 2, high = high / 2, low = low / 2, "
+        "close = close / 2, volume = 2000000 WHERE security_id = 'SEC_A' AND session >= ?",
+        [S[52]],
+    )
+    store.execute(
+        "UPDATE prices_daily SET volume = 3000000 WHERE security_id = 'SEC_B' AND session >= ?",
+        [S[52]],
+    )
+    store.execute(
+        "INSERT INTO corporate_actions (security_id, action_type, ex_date, ratio_or_amount, "
+        "source_action_id, cancelled, known_at, ingested_at, source, provenance) "
+        "VALUES ('SEC_A', 'split', ?, 2.0, 'split-a', FALSE, ?, ?, 'test', 'action')",
+        [S[52], at, at],
+    )
+    f = _build(store).frame.filter(pl.col("security_id") == "SEC_A").sort("event_date")
+    assert f["event_date"].to_list() == S[50:54]
+    assert f["rel_volume"].to_list() == pytest.approx([1.0] * 4)

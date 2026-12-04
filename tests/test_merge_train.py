@@ -10,6 +10,7 @@ import fcntl
 import importlib.util
 import json
 import re
+import subprocess
 import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -76,10 +77,22 @@ PATHS = ("scripts/team.py", "changelog.d/12-thing.md")
 SAFETY_PATHS = ("src/tradepartner/adapters/fake_broker.py", "changelog.d/12-thing.md")
 
 
+def _approval(head: str = HEAD) -> object:
+    """The owner's word for a class-B PR at `head` (#3320): `owner-ok` and a head line."""
+    return _c(f"owner-ok\nhead {head}")
+
+
 def _eligible(
     pr: object | None = None, checks: object | None = None, paths=PATHS, comments=()
 ) -> str | None:
-    return mt.eligibility(pr or _pr(), checks or _checks(), paths, comments)
+    """`eligibility`, with the owner's word at the PR's own head added when the PR carries
+    the owner-ok label and the test names no approval of its own: the label alone is not
+    enough since #3320, and most tests are about another check."""
+    pr = pr or _pr()
+    named = any(c.body.split("\n", 1)[0] == "owner-ok" for c in comments)  # type: ignore[attr-defined]
+    if "owner-ok" in pr.labels and not named:  # type: ignore[attr-defined]
+        comments = (*comments, _approval(pr.head))  # type: ignore[attr-defined]
+    return mt.eligibility(pr, checks or _checks(), paths, comments)
 
 
 # --- AC1, AC1b, AC2: eligibility --------------------------------------------------------
@@ -217,6 +230,41 @@ def test_an_exam_ledger_change_is_class_b_although_under_docs_research(
     assert "docs/research/exam-ledger.toml" in mt.CLASS_B_PATHS
     other = ("docs/research/some-report.md", "changelog.d/12-thing.md")
     assert _eligible(_pr(fragment_texts=(FRAGMENT,)), paths=other) is None
+
+
+ORDER_PATH_CLASS_B = (
+    "src/tradepartner/execution/wrapper.py",
+    "src/tradepartner/picks/guard.py",
+    "src/tradepartner/picks/commands.py",
+)
+
+
+@pytest.mark.parametrize("path", ORDER_PATH_CLASS_B)
+def test_an_order_path_change_is_class_b_although_under_src(
+    monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """#3620 (owner, 2026-12-03): unattended agents trade through these files, so a PR
+    touching any of them needs the owner-ok label; its neighbours stay class A."""
+    monkeypatch.setattr(mt.ready_pr, "required_reviews", lambda _paths: ())
+    paths = (path, "tests/test_x.py", "changelog.d/12-thing.md")
+    refusal = _eligible(_pr(fragment_texts=(FRAGMENT,)), paths=paths)
+    assert refusal is not None and f"class B ({path})" in refusal
+    assert _eligible(_pr(labels=("owner-ok",), fragment_texts=(FRAGMENT,)), paths=paths) is None
+    sibling = (str(Path(path).with_name("other.py")), "changelog.d/12-thing.md")
+    assert _eligible(_pr(fragment_texts=(FRAGMENT,)), paths=sibling) is None
+
+
+def test_every_class_b_path_exists_and_is_named_in_the_rules() -> None:
+    """A rename must not silently drop a class-B file, and the prose rules (CLAUDE.md
+    rule 1, git-workflow rule 7) must name every entry of the one list (#3620)."""
+    root = _SCRIPTS.parent
+    claude = (root / "CLAUDE.md").read_text()
+    workflow = (root / "docs/ways-of-working/git-workflow.md").read_text()
+    for path in mt.CLASS_B_PATHS:
+        assert (root / path).is_file(), path
+        assert path in workflow, f"git-workflow rule 7 does not name {path}"
+        if path.startswith("src/"):
+            assert path in claude, f"CLAUDE.md rule 1 does not name {path}"
 
 
 # --- AC3: order --------------------------------------------------------------------------
@@ -663,10 +711,17 @@ class FakeRunner:
             "fragment_texts": (FRAGMENT,),
             "unresolved_threads": 0,
             "stale_reviews": (),
+            "owner_ok_changes": (),
             "title": f"PR {number}",
         }
         fields.update(pr_overrides)
         pr = mt.PullRequest(**fields)
+        if "owner-ok" in pr.labels and not any(
+            c.body.split("\n", 1)[0] == "owner-ok"  # type: ignore[attr-defined]
+            for c in comments
+        ):
+            # the owner's word at an earlier head with no class-B change since (#3320)
+            comments = (*comments, _approval("f" * 40))
         data = mt.PrData(
             pr,
             comments,
@@ -900,7 +955,8 @@ def test_build_is_inconclusive_on_an_infra_failure_and_resume_reattaches() -> No
     assert {n for n, _ in resumer.comments_posted} == {1, 2}
 
 
-# uv.lock needs the safety review (#382)
+# uv.lock needs the safety review (#382); it is class B, so the owner's word at the fake
+# runner's head (`head_of` below) rides with it (#3320)
 LOCK_PASS = (_c("safety-reviewer: PASS"),)
 
 
@@ -1743,6 +1799,30 @@ def test_shell_runner_merge_pr_treats_a_timeout_as_failed_not_success(
     assert captured["timeout"] is not None
 
 
+def test_shell_runner_merge_pr_never_uses_the_admin_bypass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3321: the train merges through the ruleset like anyone else: squash, pinned to the
+    head it tested, and never `--admin` (the bypass is the owner's alone)."""
+    runner = mt.ShellRunner(tmp_path)
+    captured: list[list[str]] = []
+
+    class _Result:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):  # type: ignore[no-untyped-def]
+        captured.append(list(cmd))
+        return _Result()
+
+    monkeypatch.setattr(mt.subprocess, "run", fake_run)
+    assert runner.merge_pr(5, "abc123").outcome == "merged"
+    (cmd,) = captured
+    assert cmd[:3] == ["gh", "pr", "merge"] and "--match-head-commit" in cmd
+    assert not any(arg.startswith("--admin") for arg in cmd)
+
+
 def test_shell_runner_merge_pr_treats_a_conflict_as_non_retryable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2123,7 +2203,7 @@ def test_shell_runner_pr_data_reads_the_fragment_at_the_head_so_h_passes(
                     "headRefOid": head,
                     "body": "Closes #7\n",
                     "labels": [{"name": "owner-ok"}],
-                    "comments": [],
+                    "comments": [{"author": {"login": OWNER}, "body": f"owner-ok\nhead {head}"}],
                     "title": "x",
                 }
             )
@@ -2230,7 +2310,7 @@ def _real_pr_data(
                     "headRefOid": head,
                     "body": "Closes #7\n",
                     "labels": [{"name": "owner-ok"}],
-                    "comments": [],
+                    "comments": [{"author": {"login": OWNER}, "body": f"owner-ok\nhead {head}"}],
                     "title": "x",
                 }
             )
@@ -2376,3 +2456,127 @@ def test_a_review_that_no_longer_covers_the_head_is_ineligible() -> None:
     assert (_eligible(unread, paths=SAFETY_PATHS, comments=verdict) or "").startswith("(i2)")
     covered = _pr(stale_reviews=(), labels=("owner-ok",))
     assert _eligible(covered, paths=SAFETY_PATHS, comments=verdict) is None
+
+
+# --- #3320: the owner's word names a head ----------------------------------------------
+
+
+def test_owner_ok_without_an_approval_comment_naming_a_head_is_ineligible() -> None:
+    """The label alone no longer carries the owner's word: the orchestrator's `owner-ok`
+    comment must name the full head SHA it covers (an abbreviation is not trusted), and
+    only the owner's own comments count."""
+    pr = _pr(labels=("owner-ok",))
+    for comments in (
+        (_c("owner-ok"),),
+        (_c(f"owner-ok\nhead {HEAD[:12]}"),),
+        (_c(f"owner-ok\nhead {HEAD}", author="someone"), _c("owner-ok")),
+    ):
+        reason = mt.eligibility(pr, _checks(), PATHS, comments)
+        assert reason is not None and reason.startswith("(k)") and "head <sha>" in reason
+    assert mt.eligibility(pr, _checks(), PATHS, (_approval(HEAD),)) is None
+
+
+def test_owner_ok_at_an_older_head_holds_only_while_no_class_b_path_changed() -> None:
+    """Approved at A, now at B: a class-B change since voids the word, naming the stale
+    head; a main merge or a class-A-only change keeps it; an unread change set refuses."""
+    older = "b" * 40
+    approval = (_approval(older),)
+    changed = _pr(labels=("owner-ok",), owner_ok_changes=("scripts/team.py",))
+    reason = mt.eligibility(changed, _checks(), PATHS, approval)
+    assert reason is not None and reason.startswith("(k)")
+    assert older[:7] in reason and "scripts/team.py changed since" in reason
+    unread = _pr(labels=("owner-ok",), owner_ok_changes=None)
+    assert (mt.eligibility(unread, _checks(), PATHS, approval) or "").startswith("(k)")
+    kept = _pr(labels=("owner-ok",), owner_ok_changes=())
+    assert mt.eligibility(kept, _checks(), PATHS, approval) is None
+
+
+def test_the_latest_owner_ok_comment_is_the_one_that_counts() -> None:
+    later = (_approval("b" * 40), _approval(HEAD))
+    stale_first = _pr(labels=("owner-ok",), owner_ok_changes=("scripts/team.py",))
+    assert mt.eligibility(stale_first, _checks(), PATHS, later) is None
+    assert mt.owner_ok_head([f"owner-ok\nhead {HEAD}", "owner-ok\nhead " + "b" * 40]) == "b" * 40
+    assert mt.owner_ok_head(["safety-reviewer: PASS\nhead " + HEAD]) is None
+
+
+def test_a_class_a_only_pr_needs_no_approval_comment() -> None:
+    paths = ("src/tradepartner/x.py", "tests/test_x.py", "changelog.d/12-thing.md")
+    assert mt.eligibility(_pr(owner_ok_changes=None), _checks(), paths, ()) is None
+
+
+def _sh(cwd: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def _commit(repo: Path, files: dict[str, str], message: str) -> str:
+    for name, text in files.items():
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        _sh(repo, "add", name)
+    _sh(repo, "commit", "-q", "-m", message)
+    return _sh(repo, "rev-parse", "HEAD")
+
+
+def test_real_git_owner_ok_changes_follow_the_prs_own_class_b_changes(tmp_path: Path) -> None:
+    """#3320 done line: owner-ok at head A, a class-B file changes at B -> listed; a main
+    merge or a class-A-only change after A -> nothing listed; an approved head that is not
+    an ancestor of the PR head voids the word for every class-B path."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _sh(repo, "init", "-q", "-b", "main")
+    _sh(repo, "config", "user.email", "t@example.invalid")
+    _sh(repo, "config", "user.name", "t")
+    lines = "".join(f"line {i}\n" for i in range(12))
+    _commit(repo, {"scripts/team.py": lines, "src/x.py": "x\n", "docs/m.md": "m\n"}, "base")
+    _sh(repo, "switch", "-q", "-c", "feat/1-x")
+    approved = _commit(repo, {"scripts/team.py": lines + "b\n", "src/x.py": "x\ny\n"}, "pr")
+    paths = ("scripts/team.py", "src/x.py")
+    runner = mt.ShellRunner(repo)
+
+    def changes(head: str) -> tuple[str, ...]:
+        pr = _pr(head=head, labels=("owner-ok",))
+        return runner._owner_ok_changes(pr, [f"owner-ok\nhead {approved}"], paths)  # type: ignore[attr-defined]
+
+    def set_origin_main() -> None:
+        _sh(repo, "update-ref", "refs/remotes/origin/main", _sh(repo, "rev-parse", "main"))
+
+    set_origin_main()
+    class_a_only = _commit(repo, {"src/x.py": "x\ny\nz\n"}, "class A fixup")
+    assert changes(class_a_only) == ()
+    _sh(repo, "switch", "-q", "main")
+    _commit(repo, {"docs/m.md": "m\nn\n"}, "main moves")
+    set_origin_main()
+    _sh(repo, "switch", "-q", "feat/1-x")
+    _sh(repo, "merge", "-q", "--no-edit", "main")
+    merged = _sh(repo, "rev-parse", "HEAD")
+    assert changes(merged) == ()
+    _sh(repo, "switch", "-q", "main")
+    _commit(repo, {"scripts/team.py": "top\n" + lines}, "main edits the same class-B file far off")
+    set_origin_main()
+    _sh(repo, "switch", "-q", "feat/1-x")
+    _sh(repo, "merge", "-q", "--no-edit", "main")
+    assert changes(_sh(repo, "rev-parse", "HEAD")) == ()
+    class_b = _commit(repo, {"scripts/team.py": "top\n" + lines + "b\nc\n"}, "class B change")
+    assert changes(class_b) == ("scripts/team.py",)
+    _sh(repo, "switch", "-q", "-c", "deletes", approved)
+    _sh(repo, "rm", "-q", "scripts/team.py")
+    _sh(repo, "commit", "-q", "-m", "delete a class-B file")
+    assert changes(_sh(repo, "rev-parse", "HEAD")) == ("scripts/team.py",)
+    _sh(repo, "switch", "-q", "-c", "other", "main")
+    unrelated = _commit(repo, {"scripts/team.py": "q\n"}, "not a descendant")
+    assert changes(unrelated) == ("scripts/team.py",)
+    assert changes(approved) == ()
+
+
+def test_a_quoted_class_b_path_voids_an_older_approval(tmp_path: Path) -> None:
+    """#3884 safety review: git C-quotes a name holding `"` even with core.quotePath=false,
+    while `own_changes_since` reads raw `-z` names, so such a path fails closed."""
+    runner = mt.ShellRunner(tmp_path)
+    quoted = '"scripts/a\\"b.py"'
+    pr = _pr(head="c" * 40, labels=("owner-ok",))
+    bodies = ["owner-ok\nhead " + "b" * 40]
+    got = runner._owner_ok_changes(pr, bodies, (quoted, "src/x.py"))  # type: ignore[attr-defined]
+    assert got == (quoted,)
