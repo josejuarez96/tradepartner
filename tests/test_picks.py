@@ -1953,3 +1953,184 @@ def test_pack_prints_period_days_beside_each_figure(settings: Settings, tmp_path
     assert row["revenue_period_days"] == "90" and row["net_income_period_days"] == "272"
     assert row["total_assets_period_days"] == "0" and row["total_equity_period_days"] == ""
     assert "`_period_days` is the period length" in out.with_suffix(".md").read_text()
+
+
+def _register(settings: Settings) -> Path:
+    from tradepartner.discovery import records
+
+    path = records.findings_path(settings.store.path)
+    for text, kind in (("LEADSTMT", "effect"), ("NULLSTMT", "null")):
+        records.append_finding(
+            path,
+            {
+                "known_at": datetime(2026, 12, 1, tzinfo=UTC).isoformat(),
+                "question_id": "q-1",
+                "look_ids": [],
+                "kind": kind,
+                "target": "return",
+                "engine": "campaign",
+                "statement": text,
+                "looks_in_question": 1,
+                "looks_total": 1,
+            },
+        )
+    return path
+
+
+def test_the_memory_section_is_off_by_default_and_changes_nothing(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Off, the pack is byte-identical to one built without the feature; on, the only
+    difference is the section (everything else, in order, is the same bytes)."""
+    from tradepartner.discovery import memory
+
+    _store_with_bars(settings, ["AAA"], days=36)
+    _register(settings)
+    base = Path(settings.store.path).parent / "data" / "picks"
+    off = _pack(settings, "slow")
+    assert memory.HEADER not in off and "LEADSTMT" not in off
+    assert not (base / "pack-2026-12-10.memory.md").exists()
+    monkeypatch.setenv("PICKS_MEMORY_SECTION", "true")
+    on = _pack(settings, "slow")
+    section = (base / "pack-2026-12-10.memory.md").read_text()
+    assert section.startswith(memory.HEADER) and "LEADSTMT" in on and "NULLSTMT" not in on
+    assert on.replace("\n" + section, "", 1) == off  # the section is the only added text
+    from tradepartner.picks.archive import sha256_file
+
+    assert sha256_file(base / "pack-2026-12-10.memory.md") == memory.section_sha256(section)
+    monkeypatch.delenv("PICKS_MEMORY_SECTION")
+    assert _pack(settings, "slow") == off
+    assert not (base / "pack-2026-12-10.memory.md").exists()  # stale file removed
+
+
+def test_the_memory_section_with_no_register_is_an_empty_section(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _store_with_bars(settings, ["AAA"], days=36)
+    monkeypatch.setenv("PICKS_MEMORY_SECTION", "true")
+    assert "No current findings are recorded." in _pack(settings, "slow")
+
+
+def test_a_broken_register_refuses_the_pack_when_the_section_is_on(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tradepartner.picks.rules import Refused
+
+    _store_with_bars(settings, ["AAA"], days=36)
+    path = _register(settings)
+    path.write_text(path.read_text().replace("LEADSTMT", "EDITED"))
+    monkeypatch.setenv("PICKS_MEMORY_SECTION", "true")
+    with pytest.raises(Refused, match="findings register is refused"):
+        _pack(settings, "slow")
+    monkeypatch.delenv("PICKS_MEMORY_SECTION")
+    _pack(settings, "slow")  # off: the register is never read
+
+
+def test_a_held_name_without_bars_still_appears_in_the_pack_holdings() -> None:
+    from tradepartner.picks.pack import holdings, summary
+
+    lists = [lst(FRI, ("AAA", 0.05), ("NTSK", 0.05))]
+    h = holdings(
+        lists,
+        {FRI: MON},
+        {"AAA": {MON: 10.0}},
+        {"AAA": {MON: 10.0}},
+        date(2026, 12, 8),
+    )
+    assert {x.ticker for x in h} == {"AAA", "NTSK"}
+    ntsk = next(x for x in h if x.ticker == "NTSK")
+    assert ntsk.entry_price is None and ntsk.last_price is None and ntsk.ret is None
+    md = summary(
+        as_of=date(2026, 12, 8), n_universe=1, price_session=None, edgar_known_at=None,
+        facts_known_at=None, coverage={}, missing_facts=[], held=h, sources=[], tbill=None,
+        book="fast", events="", screens="",
+    )  # fmt: skip
+    row = next(x for x in md.splitlines() if x.startswith("| NTSK"))
+    assert row.count("price not yet available") == 3
+    assert "\nnone\n" not in md
+
+
+def test_a_missing_entry_bar_falls_back_to_the_recorded_fill() -> None:
+    from tradepartner.picks.pack import holdings
+
+    h = holdings(
+        [lst(FRI, ("NTSK", 0.05))],
+        {FRI: MON},
+        {},
+        {"NTSK": {MON: 12.0}},
+        date(2026, 12, 8),
+        fill_cost={"NTSK": 10.0},
+    )
+    # the fill is a raw price and the close adjusted: show the fill, compute no return
+    assert h[0].entry_price == 10.0 and h[0].ret is None
+
+
+def test_pack_holdings_keep_a_name_with_no_bars_in_the_store(
+    settings: Settings, tmp_path: Path
+) -> None:
+    import duckdb
+
+    from tradepartner.picks import pack_cmd
+
+    _store_with_bars(settings, ["AAA"], days=36)
+    cfg = PicksConfig(data_dir="picks")
+    record.store_list(tmp_path / "picks", parse_pick_file(listing("ZZZ,0.05,x")), NOW, 26)
+    with duckdb.connect(settings.store.path, read_only=True) as conn:
+        held = pack_cmd._holdings(
+            conn, settings, cfg, date(2026, 12, 11), datetime(2026, 12, 12, tzinfo=UTC)
+        )
+    assert [(x.ticker, x.entry_price, x.last_price) for x in held] == [("ZZZ", None, None)]
+    assert not held[0].filled  # no recorded fill: listed, not held
+
+
+def test_a_listed_name_without_a_recorded_fill_is_not_shown_as_held() -> None:
+    from tradepartner.picks.pack import holdings, summary
+
+    lists = [lst(FRI, ("AAA", 0.05), ("NTSK", 0.05))]
+    h = holdings(
+        lists, {FRI: MON}, {}, {}, date(2026, 12, 8), fill_cost={"NTSK": 10.0}, filled={"NTSK": 5.0}
+    )
+    assert {x.ticker: x.filled for x in h} == {"AAA": False, "NTSK": True}
+    md = summary(
+        as_of=date(2026, 12, 8), n_universe=1, price_session=None, edgar_known_at=None,
+        facts_known_at=None, coverage={}, missing_facts=[], held=h, sources=[], tbill=None,
+        book="fast", events="", screens="",
+    )  # fmt: skip
+    held_part, _, listed_part = md.partition("## Listed, not yet filled")
+    assert "| NTSK" in held_part and "AAA" not in held_part.split("## Current pick-book")[-1]
+    assert "- AAA (long)" in listed_part and "NTSK" not in listed_part
+    nothing = holdings(lists, {FRI: MON}, {}, {}, date(2026, 12, 8), filled={})
+    md = summary(
+        as_of=date(2026, 12, 8), n_universe=1, price_session=None, edgar_known_at=None,
+        facts_known_at=None, coverage={}, missing_facts=[], held=nothing, sources=[], tbill=None,
+        book="fast", events="", screens="",
+    )  # fmt: skip
+    assert "\nnone\n" in md and "- AAA (long)" in md
+
+
+def test_a_fill_on_the_other_side_does_not_count_as_held() -> None:
+    from tradepartner.picks.pack import holdings
+
+    lists = [lst(FRI, ("AAA", -0.05), ("BBB", 0.05))]
+    h = holdings(lists, {FRI: MON}, {}, {}, date(2026, 12, 8), filled={"AAA": 5.0, "BBB": 5.0})
+    assert {x.ticker: x.filled for x in h} == {"AAA": False, "BBB": True}
+
+
+def test_the_whole_pack_md_is_byte_identical_with_the_memory_switch_off(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Off by default, off by explicit value and with a register present all give the same
+    bytes, and `summary` with `memory=""` is the text it gave before the argument existed."""
+    from tradepartner.picks.pack import summary
+
+    _store_with_bars(settings, ["AAA"], days=36)
+    _register(settings)
+    default = _pack(settings, "slow")
+    monkeypatch.setenv("PICKS_MEMORY_SECTION", "false")
+    explicit = _pack(settings, "slow")
+    assert explicit.encode() == default.encode()
+    kw = {"as_of": date(2026, 12, 10), "n_universe": 1, "price_session": None,
+          "edgar_known_at": None, "facts_known_at": None, "coverage": {"a": 1},
+          "missing_facts": [], "held": []}  # fmt: skip
+    assert summary(**kw, memory="").encode() == summary(**kw).encode()  # type: ignore[arg-type]
+    assert "Research findings" not in summary(**kw)  # type: ignore[arg-type]
