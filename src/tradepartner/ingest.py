@@ -1736,6 +1736,7 @@ def _unjudged_ciks(filings: FilingSource) -> Unjudged:
     unmapped = int(getattr(source, "_fsn_extraction_failures_this_run", 0))
     # #2932: a CIK failed closed on a filename fetch has no answer to judge.
     fetch_failed = set(getattr(source, "filename_fetch_failed_ciks", ()))
+    fetch_failed |= set(getattr(source, "item_failed_ciks", ()))  # #3822
     if not accessions:
         return Unjudged(frozenset(fetch_failed), unmapped)
     by_accession = {entry.accession: entry.cik for entry in filings.filing_index(None)}
@@ -2974,17 +2975,23 @@ def _rotation_report(
 
     if not batch.rotation or batch.rotation_recorded is None:
         return "incremental_drift: 0"
+    # #3822: a rotation CIK whose own fetch failed was rebuilt from missing
+    # inputs; comparing it would report an outage as drift.
+    skipped = set(getattr(_unwrap(batch.rotation_recorded), "item_failed_ciks", ()))
+    rotation = batch.rotation - skipped
+    if not rotation:
+        return "incremental_drift: 0"
     earlier = tuple(
         entry
         for entry in stored_snapshot_history(conn, now)
-        if entry.cik in batch.rotation or entry.ticker in settings.benchmarks
+        if entry.cik in rotation or entry.ticker in settings.benchmarks
     )
     master, delistings, classes, facts, _unmatched = _build_filings(
         batch.rotation_recorded,
         settings,
         now,
         earlier_fetches=earlier,
-        renames=stored_rename_changes(conn, now, batch.rotation),
+        renames=stored_rename_changes(conn, now, rotation),
     )
     products: dict[str, Sequence[Row]] = {
         "securities": master.securities,
@@ -2998,9 +3005,9 @@ def _rotation_report(
     for table, rows in products.items():
         for row in rows:
             cik = security_cik(row["security_id"])
-            if cik in batch.rotation:
+            if cik in rotation:
                 rebuilt.setdefault(cik, {}).setdefault(table, []).append(row)
-        ciks = sorted(batch.rotation)
+        ciks = sorted(rotation)
         for start in range(0, len(ciks), 500):
             chunk = ciks[start : start + 500]
             marks = ", ".join("?" for _ in chunk)
@@ -3089,6 +3096,7 @@ def _touch_after_build(
     out = dict(touch_cursor)
     incomplete = set(recorded_incomplete)
     incomplete.update(getattr(source, "filename_incomplete_ciks", ()))
+    incomplete.update(getattr(source, "item_failed_ciks", ()))  # #3822: asked again next run
     out["filename_incomplete"] = sorted(incomplete)
     failure_store = getattr(source, "_failure_store", None)
     if callable(failure_store):
@@ -3551,6 +3559,7 @@ def _fence_set(recorded: _Recorded) -> tuple[frozenset[str], int, int]:
     source = _unwrap(recorded)
     pending: Mapping[str, Any] = getattr(source, "_pending_failures", {})
     fetch_failed = set(getattr(source, "filename_fetch_failed_ciks", ()))
+    fetch_failed |= set(getattr(source, "item_failed_ciks", ()))  # #3822
     # A combined filing is listed under several issuer CIKs: every one is fenced.
     by_accession: dict[str, set[str]] = defaultdict(set)
     for entry in recorded.filing_index(None) if pending else ():
@@ -3607,7 +3616,7 @@ def _fetch_and_gate(recorded: _Recorded, settings: Settings) -> None:
     def gate(stopped_by: BaseException | None = None) -> None:
         if validation is not None:
             counted = {label: getattr(source, attribute, 0) for attribute, label in _EMPTY_COUNTS}
-            validation.raise_if_any(settings, counted, stopped_by=stopped_by)
+            validation.raise_if_any(settings, counted, stopped_by=stopped_by, fenced=True)
 
     try:
         _build_filings(recorded, settings, _FETCH_PASS, fetch=True)
