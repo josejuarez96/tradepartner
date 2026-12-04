@@ -69,6 +69,11 @@ class _Failing(FixtureFilingSource):
         if reasons:
             raise RuntimeError("; ".join(reasons))
 
+    def begin_sec_forms_chunk(self) -> None:
+        """The final 13D chunk judges only its own fetches, so EDGAR's failures reset."""
+        type(self).filing = []
+        type(self).outage = []
+
     def record_failed_check(self) -> None:
         type(self).failed_checks += 1
 
@@ -228,8 +233,8 @@ def test_fenced_ciks_13d_subjects_write_nothing(settings: Settings) -> None:
         filing("0000950123-19-000002", DUAL),
     ]
     result = _run(enabled, filings=source, source="edgar")
-    assert result.runs[0].status == OK
-    assert "sec_forms_added: 1" in result.runs[0].message  # DUAL's only
+    assert [(run.source, run.status) for run in result.runs] == [("edgar", OK), ("sec_forms", OK)]
+    assert "sec_forms_added: 1" in result.runs[1].message  # DUAL's only, in the final chunk
     with duckdb.connect(enabled.store.path, read_only=True) as conn:
         subjects = conn.execute("SELECT DISTINCT subject_cik FROM sec_filing_events").fetchall()
     assert subjects == [(DUAL,)]

@@ -197,6 +197,8 @@ SAFETY_PREFIXES = (
     "src/tradepartner/research/labeling/",
     # the off-Mac ping sends to a URL kept in config
     "src/tradepartner/heartbeat.py",
+    # the health rules for open alerts and the nightly outcome (#3940)
+    "src/tradepartner/ops_health.py",
     # modules that unwrap a secret (#3319 safety review)
     "src/tradepartner/research/models.py",
     "src/tradepartner/adapters/fred_raw.py",
