@@ -27,9 +27,10 @@ from tradepartner.backtest.store_provider import resolve_tickers_as_of
 from tradepartner.calendar import session_close
 from tradepartner.config import Settings
 from tradepartner.store import delistings, registry, schema
-from tradepartner.store.db import insert_row
+from tradepartner.store.db import configure_connection, insert_row
 
 DAY = date(2024, 1, 31)
+SETTINGS = Settings(_env_file=None)
 NEXT = date(2024, 2, 29)
 
 
@@ -175,12 +176,16 @@ def test_store_ticker_readers_resolve_rename_as_of_date() -> None:
             },
         )
 
-        assert resolve_tickers_as_of(conn, session_close(DAY), ["OLD", "NEW"]) == {"OLD": "A"}
-        assert resolve_tickers_as_of(conn, session_close(NEXT), ["OLD", "NEW"]) == {"NEW": "A"}
+        assert resolve_tickers_as_of(conn, session_close(DAY), ["OLD", "NEW"], SETTINGS) == {
+            "OLD": "A"
+        }
+        assert resolve_tickers_as_of(conn, session_close(NEXT), ["OLD", "NEW"], SETTINGS) == {
+            "NEW": "A"
+        }
         # 2024-02-01 01:00 UTC is still 2024-01-31 in New York: the rename is not yet in
         # force, so the old ticker still resolves (no look-ahead through the UTC date).
         evening = datetime(2024, 2, 1, 1, 0, tzinfo=UTC)
-        assert resolve_tickers_as_of(conn, evening, ["OLD", "NEW"]) == {"OLD": "A"}
+        assert resolve_tickers_as_of(conn, evening, ["OLD", "NEW"], SETTINGS) == {"OLD": "A"}
         # A second security bearing the same ticker makes it ambiguous: unresolved.
         insert_row(
             conn,
@@ -197,7 +202,7 @@ def test_store_ticker_readers_resolve_rename_as_of_date() -> None:
                 "provenance": "snapshot",
             },
         )
-        assert resolve_tickers_as_of(conn, session_close(NEXT), ["NEW"]) == {}
+        assert resolve_tickers_as_of(conn, session_close(NEXT), ["NEW"], SETTINGS) == {}
         # A fact known only after the stamp is not used.
         late = datetime(2024, 3, 5, tzinfo=UTC)
         insert_row(
@@ -215,8 +220,8 @@ def test_store_ticker_readers_resolve_rename_as_of_date() -> None:
                 "provenance": "snapshot",
             },
         )
-        assert resolve_tickers_as_of(conn, session_close(NEXT), ["LATER"]) == {}
-        assert resolve_tickers_as_of(conn, late, ["LATER"]) == {"LATER": "C"}
+        assert resolve_tickers_as_of(conn, session_close(NEXT), ["LATER"], SETTINGS) == {}
+        assert resolve_tickers_as_of(conn, late, ["LATER"], SETTINGS) == {"LATER": "C"}
 
 
 def test_delisted_selection_uses_engine_exit_value(tmp_path: Path) -> None:
@@ -371,3 +376,107 @@ def test_an_unfrozen_file_is_refused(tmp_path: Path) -> None:
     params = Settings(_env_file=None, external={"path": str(path)})
     with pytest.raises(ValueError, match="frozen"):
         plan(_provider(), params, DAY, family="external")
+
+
+def _fact(**row: object) -> dict[str, object]:
+    known = row.pop("known_at")
+    return {**row, "known_at": known, "ingested_at": known}
+
+
+def test_a_ticker_reused_after_a_delisting_resolves_to_the_new_holder() -> None:
+    """The dead holder no longer bears the ticker once its listing ended; until the new
+    holder's listing is known, the ticker is unresolved (never the dead name)."""
+    with duckdb.connect(":memory:") as conn:
+        configure_connection(conn)
+        schema.init_schema(conn)
+        early = datetime(2015, 1, 2, tzinfo=UTC)
+        insert_row(
+            conn,
+            "listings",
+            _fact(
+                security_id="DEAD",
+                ticker="XYZ",
+                exchange="NYSE",
+                class_title="Common Stock",
+                valid_from=date(2015, 1, 2),
+                known_at=early,
+                source="edgar",
+                provenance="filing",
+            ),
+        )
+        last_bar = date(2020, 3, 2)
+        insert_row(
+            conn,
+            "prices_daily",
+            _fact(
+                security_id="DEAD",
+                session=last_bar,
+                open=10.0,
+                high=10.0,
+                low=10.0,
+                close=10.0,
+                volume=1000,
+                known_at=session_close(last_bar),
+                source="alpaca",
+                provenance="bar",
+            ),
+        )
+        filed = datetime(2020, 3, 3, 21, 0, tzinfo=UTC)
+        insert_row(
+            conn,
+            "delistings",
+            _fact(
+                security_id="DEAD",
+                form="25",
+                class_title="Common Stock",
+                exchange="NYSE",
+                filed_at=filed,
+                effective_on=date(2020, 3, 13),
+                known_at=filed,
+                source="edgar",
+                provenance="filing",
+            ),
+        )
+        new_known = datetime(2021, 1, 4, 21, 0, tzinfo=UTC)
+        insert_row(
+            conn,
+            "listings",
+            _fact(
+                security_id="NEWCO",
+                ticker="XYZ",
+                exchange="NYSE",
+                class_title="Common Stock",
+                valid_from=date(2021, 1, 4),
+                known_at=new_known,
+                source="edgar",
+                provenance="filing",
+            ),
+        )
+        # While DEAD still traded, the ticker is DEAD's.
+        assert resolve_tickers_as_of(conn, session_close(last_bar), ["XYZ"], SETTINGS) == {
+            "XYZ": "DEAD"
+        }
+        # After its end, before NEWCO is known: unresolved, not the dead name.
+        assert (
+            resolve_tickers_as_of(conn, datetime(2020, 6, 1, 21, tzinfo=UTC), ["XYZ"], SETTINGS)
+            == {}
+        )
+        assert resolve_tickers_as_of(
+            conn, datetime(2021, 2, 1, 21, tzinfo=UTC), ["XYZ"], SETTINGS
+        ) == {"XYZ": "NEWCO"}
+
+
+def test_a_signal_delay_reads_the_list_known_at_the_delayed_read(tmp_path: Path) -> None:
+    """With `signal_delay_sessions = 1` the plan reads one rebalance session earlier, so a
+    list stamped after that earlier read is not used."""
+    path = _write(
+        tmp_path / "delay.csv",
+        [
+            (datetime(2023, 12, 1, tzinfo=UTC), "A", "long", 0.3),
+            (datetime(2024, 1, 30, tzinfo=UTC), "B", "long", 0.6),
+        ],
+    )
+    provider = _provider()
+    provider.members[date(2023, 12, 29)] = ["A", "B"]
+    params = _params(path, strategy={"signal_delay_sessions": 1})
+    assert plan(provider, params, DAY, family="external").targets == {"A": 0.3}
