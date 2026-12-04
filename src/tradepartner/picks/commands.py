@@ -50,6 +50,7 @@ from tradepartner.picks.score import (
     simulate,
 )
 from tradepartner.store.asof import borrow_status_as_of, live_actions_as_of
+from tradepartner.store.db import StoreLockedError, StoreSameProcessLockedError, open_read_only
 from tradepartner.store.journal import open_window
 from tradepartner.universe import _assets_snapshot_known
 
@@ -64,6 +65,31 @@ def picks_dir(s: Settings, cfg: PicksConfig) -> Path:
 
 def _fail(message: str) -> Refused:
     return Refused(message)
+
+
+class StoreBusy(Refused):
+    """Another process held the store's write lock for the whole `store.lock_retry_seconds`
+    wait (#3939). Nothing was sent; the book is not known to be wrong, so the kill switch is
+    left as it was and the next run tries again."""
+
+
+@contextlib.contextmanager
+def read_store(s: Settings) -> Iterator[duckdb.DuckDBPyConnection]:
+    """One short read-only store connection that waits for another process's write lock for
+    up to `store.lock_retry_seconds` (the write path's backoff), then raises `StoreBusy`. A
+    same-process mode clash is a bug and propagates as it is."""
+    with contextlib.ExitStack() as stack:
+        try:
+            conn = stack.enter_context(open_read_only(s, retry=True))
+        except StoreSameProcessLockedError:
+            raise
+        except StoreLockedError as err:
+            raise StoreBusy(
+                f"refused: the store is busy: another process held its write lock for "
+                f"{s.store.lock_retry_seconds}s ({s.store.path})",
+                "nothing submitted; the kill switch is unchanged; the next run tries again",
+            ) from err
+        yield conn
 
 
 @contextlib.contextmanager
@@ -201,11 +227,11 @@ def run_picks(
             try:
                 if _gate(s, directory, cfg, b, clock(), dry_run, out):
                     return
-            except Refused as err:
+            except Refused as err:  # a busy store included: refused, the switch unchanged
                 if not dry_run:
                     journaled = True
                     journal.note(
-                        directory, book, journal.REFUSED_GATE, clock(),
+                        directory, book, _refusal_code(err, journal.REFUSED_GATE), clock(),
                         lines=journal.clip(err.lines),
                     )  # fmt: skip
                 raise
@@ -228,12 +254,14 @@ def run_picks(
                     if isinstance(err, Refused):
                         journaled = True
                         journal.note(
-                            directory, book, journal.REFUSED_LIST, clock(), run_id=run_id,
-                            lines=journal.clip(err.lines),
+                            directory, book, _refusal_code(err, journal.REFUSED_LIST), clock(),
+                            run_id=run_id, lines=journal.clip(err.lines),
                         )  # fmt: skip
                     guard.append(directory, book, "run_end", clock(), outcome="failed")
-                if isinstance(err, LedgerRefused):
-                    raise  # refused before the list was stored or any order went: no switch
+                if isinstance(err, (LedgerRefused, StoreBusy)):
+                    # refused before the list was stored or any order went: no switch (a busy
+                    # store after the list is stored is raised as a plain `Refused`)
+                    raise
                 _engage_failed(directory, book, clock(), dry_run, f"run {run_id}: {err}")
                 if isinstance(err, Refused) and not dry_run:
                     raise Refused(
@@ -254,6 +282,12 @@ def run_picks(
         raise
 
 
+def _refusal_code(err: Refused, default: str) -> str:
+    """The journal code of a refusal: a busy store has its own, so it is never read as a
+    guard or list problem."""
+    return journal.REFUSED_STORE_BUSY if isinstance(err, StoreBusy) else default
+
+
 def _engage_failed(directory: Path, book: str, at: datetime, dry_run: bool, why: str) -> None:
     """A real run that fails or is refused engages the switch (a dry run never does)."""
     if not dry_run:
@@ -263,16 +297,23 @@ def _engage_failed(directory: Path, book: str, at: datetime, dry_run: bool, why:
 def store_splits(
     s: Settings, symbols: list[str], now: datetime
 ) -> dict[str, list[tuple[date, float]]]:
-    """Stored splits known by `now` per symbol: (ex-date, ratio), the share-count multiplier."""
-    out: dict[str, list[tuple[date, float]]] = {}
+    """Stored splits known by `now` per symbol: (ex-date, ratio), the share-count multiplier.
+    Waits for another process's write lock, then raises `StoreBusy`."""
     if not symbols or not Path(s.store.path).exists():
-        return out
-    with duckdb.connect(s.store.path, read_only=True) as conn:
-        for t in symbols:
-            for sid in resolve_ids(conn, t, now.date(), now):
-                for r in live_actions_as_of(conn, now, [sid]).iter_rows(named=True):
-                    if r["action_type"] == "split":
-                        out.setdefault(t, []).append((r["ex_date"], float(r["ratio_or_amount"])))
+        return {}
+    with read_store(s) as conn:
+        return _splits(conn, symbols, now)
+
+
+def _splits(
+    conn: duckdb.DuckDBPyConnection, symbols: list[str], now: datetime
+) -> dict[str, list[tuple[date, float]]]:
+    out: dict[str, list[tuple[date, float]]] = {}
+    for t in symbols:
+        for sid in resolve_ids(conn, t, now.date(), now):
+            for r in live_actions_as_of(conn, now, [sid]).iter_rows(named=True):
+                if r["action_type"] == "split":
+                    out.setdefault(t, []).append((r["ex_date"], float(r["ratio_or_amount"])))
     return out
 
 
@@ -375,21 +416,36 @@ def _liquidate(
 ) -> None:
     """Sell every long and cover every short the book itself holds, nothing else: only names
     it opened, capped at what its own filled orders say, never a name whose sign the broker
-    and the book disagree on, never one with an order still open."""
+    and the book disagree on, never one with an order still open.
+
+    The store is read once, for the strategy book's open paper window and the stored splits.
+    When another process holds it past `store.lock_retry_seconds` (#3939), the sells still go
+    from the broker's positions and the book's own records, and that both checks were
+    unverified is printed and journaled: the cap at the book's own filled quantity keeps any
+    other book's shares, and without the splits that cap can only sell less, never more."""
     book = cfg.book
     if not Path(s.store.path).exists():
         raise Refused(f"refused: no store at {s.store.path}; cannot check for an open window")
-    with duckdb.connect(s.store.path, read_only=True) as conn:
-        if open_window(conn, cfg.book_id) is not None:
-            raise Refused(
-                "refused: the strategy book has an open paper window on this account; "
-                "liquidating could sell its positions. Close it or resolve by hand."
-            )
+    symbols = sorted({x.symbol for x in reconcile.sent_orders(directory, book)})
+    store_checked = True
+    try:
+        with read_store(s) as conn:
+            window = open_window(conn, cfg.book_id)
+            splits = _splits(conn, symbols, now)
+    except StoreBusy as err:
+        store_checked, window, splits = False, None, {}
+        out(
+            f"  ATTENTION store busy ({err.lines[0].removeprefix('refused: ')}): the strategy "
+            "window and stored splits are unverified; liquidating only what the book's own "
+            "filled orders hold"
+        )
+    if window is not None:
+        raise Refused(
+            "refused: the strategy book has an open paper window on this account; "
+            "liquidating could sell its positions. Close it or resolve by hand."
+        )
     mine = record.opened_tickers(directory, cfg.book_id)
     raw = {sym: p.quantity for sym, p in b.positions().items()}
-    splits = store_splits(
-        s, sorted({x.symbol for x in reconcile.sent_orders(directory, book)}), now
-    )
     own = reconcile.book_holdings(
         b, directory, book, splits, now.astimezone(reconcile.NEW_YORK).date()
     )
@@ -451,6 +507,7 @@ def _liquidate(
         journal.note(
             directory, book, journal.LIQUIDATION, now,
             f"liq:{r.client_order_id}", symbol=r.symbol, side=r.side.value, quantity=r.quantity,
+            store_checked=store_checked,
         )  # fmt: skip
     try:
         submit_supplied_orders(
@@ -525,7 +582,7 @@ def _run(
     if not Path(s.store.path).exists():
         raise _fail(f"no store at {s.store.path}")
     tickers = [p.ticker for p in picks.picks]
-    with duckdb.connect(s.store.path, read_only=True) as conn:
+    with read_store(s) as conn:
         window_open = open_window(conn, cfg.book_id) is not None
         raw = store_facts(conn, tickers, now, cfg.liquidity_window)
         borrow = store_shortable(conn, tickers, now) if prof.allow_short else {}
@@ -563,7 +620,7 @@ def _run(
         raise Refused(*[f"refused: {line}" for line in stale])
     prices = {sym: p for sym, (_, p) in held.items()}
     prices.update({t: f.close for t, f in facts.items() if f.close is not None})
-    with duckdb.connect(s.store.path, read_only=True) as conn:
+    with read_store(s) as conn:
         factors = split_factors(conn, sorted(prices), picks.list_date, session, now)
     # whether the broker has applied a split yet is unknowable here: such a list is refused
     splitting = sorted(t for t, f in factors.items() if f != 1.0)
@@ -747,7 +804,7 @@ def report_picks(
     lists = record.stored_lists(picks_dir(s, cfg))
     if not lists:
         raise _fail("no stored lists yet")
-    with duckdb.connect(s.store.path, read_only=True) as conn:
+    with read_store(s) as conn:
         sc = prepare_scoring(conn, cfg, lists, now)
     plan, market, days, paths = sc.plan, sc.market, sc.days, sc.paths
     if sc.blind:
@@ -1036,6 +1093,6 @@ def _held_prices(
     """(session, close) of each held name's last bar, to value sells."""
     if not positions:
         return {}
-    with duckdb.connect(s.store.path, read_only=True) as conn:
+    with read_store(s) as conn:
         found = store_facts(conn, sorted(positions), now, 1)
     return {t: (v[0], v[1]) for t, v in found.items() if v[1] is not None}
