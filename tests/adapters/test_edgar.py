@@ -228,6 +228,26 @@ class TestFilingIndex:
 
 
 class TestCompanyTickers:
+    def test_quoted_snapshot_tickers_are_normalized(self) -> None:
+        payload = {
+            "fields": ["cik", "name", "ticker", "exchange"],
+            "data": [
+                [101, "CNA Corp", '"CNA"', "NYSE"],
+                [102, "CDTX Corp", '"""CDTX"""', "Nasdaq"],
+                [103, "Empty Corp", '""', "NYSE"],
+                [104, "Berkshire", "BRK.B", "NYSE"],
+                [105, "Brown-Forman", "BF-B", "NYSE"],
+            ],
+        }
+        fetched_at = datetime(2026, 12, 4, tzinfo=UTC)
+        entries = parse_company_tickers(payload, fetched_at)
+        assert [(entry.cik, entry.ticker, entry.fetched_at) for entry in entries] == [
+            ("0000000101", "CNA", fetched_at),
+            ("0000000102", "CDTX", fetched_at),
+            ("0000000104", "BRK.B", fetched_at),
+            ("0000000105", "BF-B", fetched_at),
+        ]
+
     def test_snapshot_entries(self) -> None:
         fetched_at = _utc(RECORDED_AT["edgar/company_tickers.json"])
         entries = parse_company_tickers(_json("company_tickers.json"), fetched_at)

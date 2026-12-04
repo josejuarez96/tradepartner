@@ -162,6 +162,7 @@ from tradepartner.ingest import (
     _counted,
     _dark_stale,
     _fetched,
+    _ingest_13d_chunk,
     _ingest_filings,
     _may_count,
     _prefetch,
@@ -273,6 +274,22 @@ def backfill(
             runs.append(chunk)
             if chunk.status != OK:
                 break
+    if (
+        source in ("all", "edgar")
+        and settings.events.sec_forms_enabled
+        and all(run.status != LOCKED for run in runs)
+    ):
+        runs.append(
+            _ingest_13d_chunk(
+                settings,
+                filings,
+                now,
+                clock,
+                f"since={since.isoformat()}",
+                dry_run=False,
+                fenced=recorded.fenced,
+            )
+        )
     return IngestResult(tuple(runs))
 
 
