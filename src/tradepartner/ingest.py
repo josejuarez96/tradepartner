@@ -1118,7 +1118,14 @@ def ingest_session(
         edgar_ok = next((run.status == OK for run in runs if run.source == "edgar"), False)
         runs.append(
             _ingest_13d_chunk(
-                settings, filings, now, clock, cursor, dry_run=dry_run, edgar_ok=edgar_ok
+                settings,
+                filings,
+                now,
+                clock,
+                cursor,
+                dry_run=dry_run,
+                edgar_ok=edgar_ok,
+                fenced=recorded.fenced,
             )
         )
     return IngestResult(tuple(runs))
@@ -4814,8 +4821,10 @@ def _ingest_13d_chunk(
     *,
     dry_run: bool,
     edgar_ok: bool = True,
+    fenced: frozenset[str] = frozenset(),
 ) -> SourceRun:
-    """Fetch and write 13D rows after the other chunks have finished."""
+    """Fetch and write 13D rows after the other chunks have finished. CIKs the
+    EDGAR chunk fenced (#3550) get no 13D rows, as before the move."""
     held: list[SecFormFiling] = []
     raw = _unwrap(filings)
     begin = getattr(raw, "begin_sec_forms_chunk", None)
@@ -4830,14 +4839,24 @@ def _ingest_13d_chunk(
             )
         if _SEC_13D_FORMS & frozenset(settings.events.sec_forms):
             held.extend(raw.sec_forms_13d(subjects))
+        validation = getattr(raw, "validation_failures", None)
+        if validation is not None:  # the input-validation gate (#578), as `ingest_sec_forms`
+            counted = {label: getattr(raw, name, 0) for name, label in _EMPTY_COUNTS}
+            validation.raise_if_any(settings, counted)
         if sec_check:
             _check_source_failures(raw, dry_run=dry_run, fence=False)
 
     def write(conn: duckdb.DuckDBPyConnection, _run_id: str) -> tuple[int, str]:
-        subjects = frozenset(
-            cik for (cik,) in conn.execute("SELECT DISTINCT cik FROM securities").fetchall()
+        subjects = (
+            frozenset(
+                cik for (cik,) in conn.execute("SELECT DISTINCT cik FROM securities").fetchall()
+            )
+            - fenced
         )
-        return _write_sec_forms(conn, settings, raw, lambda: held, subjects, now, form4=False)
+        written_at = ensure_tz_aware_utc(clock(), field_name="clock()")
+        return _write_sec_forms(
+            conn, settings, raw, lambda: held, subjects, written_at, form4=False
+        )
 
     return _with_sec_forms_lock(
         settings,

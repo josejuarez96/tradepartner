@@ -12404,3 +12404,54 @@ def test_a_transient_5xx_failure_never_marks_the_cik_quarantined_in_the_touch_cu
     out = ingest_module._touch_after_build(settings, Source(), {}, [])
     assert out["failures"][f"{ACME}-19-000001"][1] is False
     assert out["failures"][f"{ACME}-19-000002"][1] is True
+
+
+def _enabled_with_acme(settings: Settings) -> tuple[Settings, SecFormFiling]:
+    assert _run(settings, source="edgar").ok
+    enabled = settings.model_copy(
+        update={"events": settings.events.model_copy(update={"sec_forms_enabled": True})}
+    )
+    filing = SecFormFiling(
+        "0000950123-19-000014",
+        "SC 13D",
+        NOW - timedelta(hours=1),
+        SESSION,
+        (ACME,),
+        ("0000222222",),
+    )
+    return enabled, filing
+
+
+def test_13d_chunk_runs_the_input_validation_gate(settings: Settings, tmp_path: Path) -> None:
+    enabled, filing = _enabled_with_acme(settings)
+
+    class Bad(FixtureFilingSource):
+        validation_failures: ValidationFailures
+
+        def sec_forms_13d(self, subjects: frozenset[str] | None = None) -> list[SecFormFiling]:
+            self.validation_failures.record("submissions", f"CIK{ACME}.json", ValueError("bad"))
+            return [filing]
+
+    def make(**kwargs: Any) -> Bad:
+        source = Bad(**kwargs)
+        source.validation_failures = ValidationFailures(tmp_path / "validation", lambda: NOW)
+        return source
+
+    run = ingest_module._ingest_13d_chunk(
+        enabled, _filings(cls=make), NOW, lambda: NOW, "c", dry_run=False
+    )
+    assert run.status == FAILED
+    with duckdb.connect(enabled.store.path, read_only=True) as conn:
+        assert conn.execute("SELECT count(*) FROM sec_filing_events").fetchone() == (0,)
+
+
+def test_13d_chunk_writes_nothing_for_fenced_ciks(settings: Settings) -> None:
+    enabled, filing = _enabled_with_acme(settings)
+    source = _filings()
+    source._sec_forms_13d = [filing]
+    run = ingest_module._ingest_13d_chunk(
+        enabled, source, NOW, lambda: NOW, "c", dry_run=False, fenced=frozenset({ACME})
+    )
+    assert run.status == OK
+    with duckdb.connect(enabled.store.path, read_only=True) as conn:
+        assert conn.execute("SELECT count(*) FROM sec_filing_events").fetchone() == (0,)
