@@ -1,0 +1,303 @@
+"""Built-in event conditions, each a pure function of the point-in-time panel.
+
+A condition returns a Boolean series aligned with `Ctx.p` (one value per stock-day):
+true, false, or null when its inputs do not exist yet (short history, no fact). A null
+never triggers an event and never counts as "failing" a condition either.
+
+No look-ahead: price conditions read the bar of the day and earlier; Form 4 rows and
+statement facts count only once their `known_at` is at or before that day's close.
+Windows count **bars** (a name's own trading rows), not calendar days.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+import polars as pl
+
+_REQ: Any = object()  # marks a required parameter
+
+
+@dataclass(frozen=True)
+class Ctx:
+    """What a condition may read. `p` has `rid, security_id, si, close, rclose, volume, cl`
+    (`cl`: the day's UTC close), sorted by `security_id, si`; `cal` has `si, cl`."""
+
+    p: pl.DataFrame
+    cal: pl.DataFrame
+    spy_id: str | None
+    ciks: pl.DataFrame  # security_id, cik
+    f4: pl.DataFrame | None = None
+    facts: pl.DataFrame | None = None
+    price_windows: PriceWindows | None = None
+
+
+class PriceWindows(Protocol):
+    """An in-memory event-vintage price evaluator, aligned to the panel."""
+
+    def evaluate(self, name: str, n: int, side: str, threshold: float = 0.0) -> pl.Series:
+        """Return a nullable Boolean flag per panel row."""
+
+
+@dataclass(frozen=True)
+class Cond:
+    params: Mapping[str, Any]
+    build: Callable[[Ctx, Mapping[str, Any]], pl.Series]
+    needs: tuple[str, ...] = field(default=())
+
+
+def _over(e: pl.Expr) -> pl.Expr:
+    return e.over("security_id")
+
+
+def _series(ctx: Ctx, e: pl.Expr) -> pl.Series:
+    return ctx.p.select(e.alias("f")).to_series()
+
+
+def _side(x: pl.Expr, y: pl.Expr, side: str) -> pl.Expr:
+    return x < y if side == "below" else x > y
+
+
+def _sma(n: int) -> pl.Expr:
+    return _over(pl.col("close").rolling_mean(n, min_samples=n))
+
+
+def _price_vs_sma(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    if ctx.price_windows is not None:
+        return ctx.price_windows.evaluate("price_vs_sma", a["n"], a["side"])
+    return _series(ctx, _side(pl.col("close"), _sma(a["n"]), a["side"]))
+
+
+def _ret(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    if ctx.price_windows is not None:
+        return ctx.price_windows.evaluate("return", a["n"], a["side"], a["threshold"])
+    r = pl.col("close") / _over(pl.col("close").shift(a["n"])) - 1
+    return _series(ctx, _side(r, pl.lit(a["threshold"]), a["side"]))
+
+
+def _extreme(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    if ctx.price_windows is not None:
+        return ctx.price_windows.evaluate("new_extreme", a["n"], a["side"])
+    hi = a["side"] == "high"
+    roll = pl.col("close").rolling_max if hi else pl.col("close").rolling_min
+    ref = _over(roll(a["n"], min_samples=a["n"]))
+    return _series(ctx, pl.col("close") >= ref if hi else pl.col("close") <= ref)
+
+
+def _rel_volume(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    # the mean of the n bars before today, so today's volume is not in its own base
+    prior = _over(
+        pl.col("volume").cast(pl.Float64).rolling_mean(a["n"], min_samples=a["n"]).shift(1)
+    )
+    return _series(ctx, pl.col("volume") >= prior * a["multiple"])
+
+
+def _spy_vs_sma(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    if ctx.spy_id is None:
+        raise ValueError("the market filter needs the SPY benchmark in the store")
+    if ctx.price_windows is not None:
+        flags = ctx.price_windows.evaluate("price_vs_sma", a["n"], a["side"])
+        spy = (
+            ctx.p.with_columns(flags.alias("f"))
+            .filter(pl.col("security_id") == ctx.spy_id)
+            .select("si", "f")
+        )
+        return ctx.p.select("si").join(spy, on="si", how="left")["f"]
+    spy = ctx.p.filter(pl.col("security_id") == ctx.spy_id).select(
+        "si", _side(pl.col("close"), _sma(a["n"]), a["side"]).alias("f")
+    )
+    out: pl.Series = ctx.p.select("si").join(spy, on="si", how="left")["f"]
+    return out
+
+
+def _aligned(ctx: Ctx, found: pl.DataFrame, col: str) -> pl.Series:
+    """`found` (rid, <col>) back in `ctx.p` row order."""
+    out: pl.Series = ctx.p.select("rid").join(found, on="rid", how="left")[col]
+    return out
+
+
+def _cum_at(ctx: Ctx, flow: pl.DataFrame, offset: int) -> pl.DataFrame:
+    keys = ctx.p.select("rid", "security_id", (pl.col("si") - offset).alias("q")).sort("q")
+    got = keys.join_asof(
+        flow.sort("asi"),
+        left_on="q",
+        right_on="asi",
+        by="security_id",
+        strategy="backward",
+        check_sortedness=False,
+    )
+    return got.select("rid", pl.col("cum").fill_null(0.0).alias(f"cum{offset}"))
+
+
+def _insider(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    """Net open-market buying (code P) minus selling (code S) in shares over `n` sessions.
+
+    A filing is counted from the first session whose close is at or after its
+    `known_at`, so it never triggers an event on or before the day it became known.
+    """
+    f4 = ctx.f4
+    if f4 is None:
+        raise ValueError("Form 4 rows were not loaded")
+    # A joint transaction is stored once per reporting owner (same accession and line, same
+    # shares): count it once.
+    keys = [k for k in ("accession", "line_no") if k in f4.columns]
+    once = f4.unique(subset=keys, keep="first", maintain_order=True) if len(keys) == 2 else f4
+    rows = (
+        once.filter(
+            pl.col("transaction_code").is_in(["P", "S"])
+            & pl.col("date_of_original_submission").is_null()  # originals, not 4/A copies
+        )
+        .select(
+            pl.col("issuer_cik").alias("cik"),
+            pl.when(pl.col("transaction_code") == "P")
+            .then(pl.col("shares").cast(pl.Float64))
+            .otherwise(-pl.col("shares").cast(pl.Float64))
+            .alias("signed"),
+            pl.col("known_at").dt.convert_time_zone("UTC").dt.cast_time_unit("us").alias("ka"),
+        )
+        .join(ctx.ciks, on="cik")
+        # A filing known before the panel's first close has no session to count from (a forward
+        # as-of would pin it to the first one and fake a fresh purchase); it is old, drop it.
+        .filter(pl.col("ka") >= ctx.cal["cl"].min())
+        .sort("ka")
+        .join_asof(
+            ctx.cal.select("cl", pl.col("si").alias("asi")),
+            left_on="ka",
+            right_on="cl",
+            strategy="forward",
+        )
+        .drop_nulls("asi")
+    )
+    flow = (
+        rows.group_by("security_id", "asi")
+        .agg(pl.col("signed").sum().alias("net"))
+        .sort("security_id", "asi")
+        .with_columns(pl.col("net").cum_sum().over("security_id").alias("cum"))
+    )
+    now = _cum_at(ctx, flow, 0)
+    before = _cum_at(ctx, flow, a["n"])
+    net = now.join(before, on="rid").select(
+        "rid", (pl.col("cum0") - pl.col(f"cum{a['n']}")).alias("net")
+    )
+    s = _aligned(ctx, net, "net")
+    out: pl.Series = (s > a["min_shares"]) if a["side"] == "buy" else (s < -a["min_shares"])
+    return out
+
+
+def fundamental_yoy_asof(ctx: Ctx, fact: str, period: str, max_age_days: int) -> pl.DataFrame:
+    """Year-over-year change of a stored fact from the latest report known by each row's
+    close, as `rid, g, ka` in `ctx.p` row order (`ka`: that report's `known_at`, UTC).
+
+    `g` and `ka` are null when no report is known by then, the report is older than
+    `max_age_days`, or either side of the ratio is not positive.
+    """
+    facts = ctx.facts
+    if facts is None:
+        raise ValueError("statement facts were not loaded")
+    lo, hi = (80, 100) if period == "quarter" else (350, 380)
+    v = facts.filter(
+        (pl.col("fact_name") == fact) & pl.col("period_days").is_between(lo, hi)
+    ).select(
+        "security_id", "period_end", "value", "known_at"
+    )  # non-positive reports stay: the latest report must win even when growth is undefined
+    prev = v.select(
+        "security_id",
+        (pl.col("period_end") + pl.duration(days=365)).alias("period_end"),
+        pl.col("value").alias("pv"),
+        pl.col("known_at").alias("pk"),
+    )
+    g = (
+        v.join(prev, on="security_id", suffix="_p")
+        .filter((pl.col("period_end") - pl.col("period_end_p")).dt.total_days().abs() <= 10)
+        .select(
+            "security_id",
+            "period_end",
+            pl.when((pl.col("value") > 0) & (pl.col("pv") > 0))
+            .then(pl.col("value") / pl.col("pv") - 1)
+            .alias("g"),  # null (unknown) when either side is not positive
+            pl.max_horizontal("known_at", "pk")
+            .dt.convert_time_zone("UTC")
+            .dt.cast_time_unit("us")
+            .alias("ka"),
+        )
+        .sort("ka")
+        .unique(["security_id", "period_end"], keep="first", maintain_order=True)
+        .sort("ka")
+    )
+    keys = ctx.p.select("rid", "security_id", "cl").sort("cl")
+    got = keys.join_asof(
+        g,
+        left_on="cl",
+        right_on="ka",
+        by="security_id",
+        strategy="backward",
+        check_sortedness=False,
+    )
+    fresh = (pl.col("cl") - pl.col("ka")).dt.total_days() <= max_age_days
+    got = got.with_columns(
+        pl.when(fresh).then(pl.col("g")).alias("g"),
+        pl.when(fresh).then(pl.col("ka")).alias("ka"),
+    )
+    out: pl.DataFrame = ctx.p.select("rid").join(got.select("rid", "g", "ka"), on="rid", how="left")
+    return out
+
+
+def _fundamental(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    """Year-over-year change of a stored fact, from the latest report known by the day."""
+    s = fundamental_yoy_asof(ctx, a["fact"], a["period"], a["max_age_days"])["g"]
+    out: pl.Series = s < a["threshold"] if a["side"] == "below" else s > a["threshold"]
+    return out
+
+
+_SIDE = ("below", "above")
+CONDITIONS: dict[str, Cond] = {
+    "price_vs_sma": Cond({"n": _REQ, "side": _SIDE}, _price_vs_sma),
+    "return": Cond({"n": _REQ, "threshold": _REQ, "side": _SIDE}, _ret),
+    "new_extreme": Cond({"n": _REQ, "side": ("high", "low")}, _extreme),
+    "rel_volume": Cond({"n": 20, "multiple": _REQ}, _rel_volume),
+    "spy_vs_sma": Cond({"n": _REQ, "side": _SIDE}, _spy_vs_sma),
+    "insider_net": Cond(
+        {"n": _REQ, "side": ("buy", "sell"), "min_shares": 0.0}, _insider, needs=("f4",)
+    ),
+    "fundamental_yoy": Cond(
+        {
+            "fact": _REQ,
+            "threshold": _REQ,
+            "side": _SIDE,
+            "period": ("quarter", "year"),
+            "max_age_days": 200,
+        },
+        _fundamental,
+        needs=("facts",),
+    ),
+}
+
+
+def validate_condition(name: Any, given: dict[str, Any], where: str) -> dict[str, Any]:
+    """The condition's parameters with defaults filled in; `ValueError` on a bad one.
+
+    A tuple default is a choice list: its first entry is the default only when the
+    parameter is optional, otherwise the key is required and must be one of them.
+    """
+    if name not in CONDITIONS:
+        raise ValueError(f"{where}: unknown condition {name!r}; known: {sorted(CONDITIONS)}")
+    spec = CONDITIONS[name].params
+    extra = set(given) - set(spec)
+    if extra:
+        raise ValueError(f"{where}/{name}: unknown parameters {sorted(extra)}")
+    out: dict[str, Any] = {}
+    for key, default in spec.items():
+        if key not in given:
+            if default is _REQ or isinstance(default, tuple):
+                raise ValueError(f"{where}/{name}: `{key}` is required")
+            out[key] = default
+            continue
+        v = given[key]
+        if isinstance(default, tuple) and v not in default:
+            raise ValueError(f"{where}/{name}: `{key}` must be one of {list(default)}")
+        if key in ("n", "max_age_days") and (not isinstance(v, int) or v < 1):
+            raise ValueError(f"{where}/{name}: `{key}` must be a positive whole number")
+        out[key] = v
+    return out

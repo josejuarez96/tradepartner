@@ -19,7 +19,7 @@ from pydantic import SecretStr
 from pydantic_settings.sources.providers.dotenv import DotEnvSettingsSource
 
 from tradepartner.config import Settings
-from tradepartner.dashboard import book_actions
+from tradepartner.dashboard import book_actions, lab_child
 from tradepartner.dashboard.book_actions import KillRefused, KillStatus
 from tradepartner.store import schema
 from tradepartner.store.db import open_for_write, open_read_only
@@ -139,6 +139,66 @@ def test_the_live_file_with_a_backup_manifest_beside_it_refuses(live: Settings) 
     store.with_name(f"{store.name}.manifest.json").write_text("{}")
     refusal = book_actions.store_refusal(live)
     assert refusal is not None and "backup" in refusal
+
+
+def test_a_home_named_page_store_is_expanded_so_the_kill_passes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    home = tmp_path / "home"
+    (home / "data").mkdir(parents=True)
+    store = _store(home / "data" / "live.duckdb")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(book_actions, "PROJECT_ROOT", home)
+    monkeypatch.delenv("STORE__PATH", raising=False)
+    monkeypatch.delenv("TRADEPARTNER_ENV_FILE", raising=False)
+    (home / ".env").write_text("STORE__PATH=~/data/live.duckdb\n")
+    named = Settings(_env_file=None, store={"path": "~/data/live.duckdb"})
+    assert book_actions.live_store_path(named) == store
+    fake = _fake(monkeypatch, _Fake(0))
+    monkeypatch.setattr(book_actions, "_entry_point", lambda: Path(sys.executable))
+    book_actions.kill(named, "main", _REASON)
+    assert fake.calls[0]["env"]["STORE__PATH"] == str(store)
+
+
+def test_a_relative_home_named_store_expands_before_resolving(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    home = tmp_path / "home"
+    (home / "data").mkdir(parents=True)
+    store = _store(home / "data" / "live.duckdb")
+    monkeypatch.setattr(book_actions, "PROJECT_ROOT", tmp_path / "root")  # never created
+    monkeypatch.setenv("HOME", str(home))
+    named = Settings(_env_file=None, store={"path": "~/data/live.duckdb"})
+    assert book_actions.live_store_path(named) == store
+
+
+def test_the_lab_appends_its_files_to_the_expanded_store(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    named = Settings(_env_file=None, store={"path": "~/data/live.duckdb"})
+    assert lab_child.log_path(named) == home / "data" / "live.duckdb.lab-run.log"
+    assert lab_child._child_env(named)["STORE__PATH"] == str(home / "data" / "live.duckdb")
+
+
+def test_an_unknown_home_name_in_the_live_config_refuses_instead_of_raising(
+    live: Settings, tmp_path: Path
+) -> None:
+    unknown = Settings(_env_file=None, store={"path": "~no_such_user_3753/live.duckdb"})
+    refusal = book_actions.store_refusal(live, unknown, "main")
+    assert refusal is not None and "tradepartner paper kill" in refusal
+    assert lab_child.store_refusal(live, unknown) is not None
+
+
+def test_an_unknown_home_name_in_the_page_s_store_refuses_instead_of_raising(
+    live: Settings,
+) -> None:
+    page = Settings(_env_file=None, store={"path": "~no_such_user_3807/live.duckdb"})
+    refusal = book_actions.store_refusal(page, book="main")
+    assert refusal is not None and "tradepartner paper kill" in refusal
+    assert lab_child.store_refusal(page, live) is not None
+    assert lab_child.log_path(page) == Path("~no_such_user_3807/live.duckdb.lab-run.log")
 
 
 def test_an_outside_or_missing_path_refuses(live: Settings, tmp_path: Path) -> None:

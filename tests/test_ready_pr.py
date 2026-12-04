@@ -623,6 +623,7 @@ class FakeRunner:
         draft: bool = True,
         dirty: bool = False,
         test_sources: dict[str, str] | None = None,
+        src_sources: dict[str, str] | None = None,
         review_sha_ancestor: bool = True,
         since_review_touched: Sequence[str] = (),
         own_patch_at_review: str = "+a",
@@ -643,6 +644,7 @@ class FakeRunner:
         self.checks_after = list(checks_after)
         self.dirty = dirty
         self.test_sources = dict(test_sources or {})
+        self.src_sources = dict(src_sources or {})
         self.review_sha_ancestor = review_sha_ancestor
         self.since_review_touched = list(since_review_touched)
         self.own_patch_at_review = own_patch_at_review
@@ -693,6 +695,8 @@ class FakeRunner:
                 return "\0".join(self.since_review_touched) + "\0"
             case ("ls-files", "tests"):
                 return "\n".join([*self.test_sources, "tests/fixtures/a.json"])
+            case ("ls-files", "src"):
+                return "\n".join(self.src_sources)
             case ("push", *_):
                 self.pushed.append(args[-1])
                 self.events.append("push")
@@ -717,6 +721,8 @@ class FakeRunner:
     def read(self, path: str) -> str:
         if path in self.test_sources:
             return self.test_sources[path]
+        if path in self.src_sources:
+            return self.src_sources[path]
         if path not in self.files and path.startswith("changelog.d/"):
             return "- #69 done (PR #70)\n### Added\n- x (#69)\n"
         return self.files[path]
@@ -775,7 +781,7 @@ def test_a_draft_gets_the_full_ci_label_before_its_push_and_ready_after_green() 
     # one on that head), waits for that run, and only then marks the PR ready.
     r = FakeRunner(checks_after=["pending", "success", "pending", "success"])
     assert ready_pr.ready(r, 69, poll_s=0) == 0
-    assert r.labelled == [(69, "ci:full")]
+    assert r.labelled == [(69, "ci:run")]
     assert r.events == ["push", "wait", "wait", "label", "wait", "wait", "ready"]
 
 
@@ -798,8 +804,8 @@ def test_a_cancelled_full_run_is_retriggered_once_then_goes_green() -> None:
     # completed, successful `checks` on the exact head.
     r = FakeRunner(checks_after=["success", CANCELLED_FULL, "pending", "success"])
     assert ready_pr.ready(r, 69, poll_s=0, retrigger_grace_s=0) == 0
-    assert r.labelled == [(69, "ci:full"), (69, "ci:full")]
-    assert r.unlabelled == [(69, "ci:full")]
+    assert r.labelled == [(69, "ci:run"), (69, "ci:run")]
+    assert r.unlabelled == [(69, "ci:run")]
     assert r.readied == [69]
 
 
@@ -807,7 +813,7 @@ def test_a_second_cancel_fails_and_never_marks_ready() -> None:
     r = FakeRunner(checks_after=["success", CANCELLED_FULL, CANCELLED_FULL, CANCELLED_FULL])
     with pytest.raises(ready_pr.ReadyError, match="CI cancelled"):
         ready_pr.ready(r, 69, poll_s=0, retrigger_grace_s=0)
-    assert r.unlabelled == [(69, "ci:full")] and r.readied == []
+    assert r.unlabelled == [(69, "ci:run")] and r.readied == []
 
 
 def test_the_old_cancelled_run_is_tolerated_while_the_retrigger_starts() -> None:
@@ -820,7 +826,7 @@ def test_a_failed_full_run_leaves_the_draft_a_draft() -> None:
     r = FakeRunner(checks_after=["success", "failure"])
     with pytest.raises(ready_pr.ReadyError, match="CI failure"):
         ready_pr.ready(r, 69, poll_s=0)
-    assert r.labelled == [(69, "ci:full")]
+    assert r.labelled == [(69, "ci:run")]
     assert r.readied == []
 
 
@@ -1377,7 +1383,7 @@ def test_pytest_decision_is_printed(capsys: pytest.CaptureFixture[str]) -> None:
     )
     assert "skipping local pytest" in capsys.readouterr().out
     ready_pr.ready(FakeRunner(), 69, dry_run=True)
-    assert "CI runs the full suite" in capsys.readouterr().out
+    assert "CI runs this diff's tests" in capsys.readouterr().out
     ready_pr.ready(FakeRunner(), 69, dry_run=True, run_tests=False)
     assert "--no-tests" in capsys.readouterr().out
 
@@ -1570,6 +1576,9 @@ SOURCES = {
     "tests/backtest/test_store_provider.py": "from tradepartner.backtest import store_provider\n",
     "tests/backtest/test_costs.py": "from tradepartner.backtest.costs import cost\n",
     "tests/test_ci_workflow.py": 'CI = ROOT / ".github" / "workflows" / "ci.yml"\n',
+    "tests/picks/test_score.py": "from tradepartner.picks.score import score\n",
+    "tests/backtest/test_engine.py": "from tradepartner.backtest.engine import run\n",
+    "tests/dashboard/test_desk.py": "from tradepartner.dashboard.desk import page\n",
 }
 SRC_WIDE = (
     "tests/execution/test_boundaries.py",
@@ -1580,14 +1589,105 @@ SRC_WIDE = (
 
 
 def test_a_changed_module_runs_the_tests_that_import_it_and_the_tree_scans() -> None:
-    got = ready_pr.targeted_tests(["src/tradepartner/store/asof.py"], SOURCES)
-    assert got == tuple(
-        sorted({"tests/store/test_asof.py", "tests/lookahead/test_la.py", *SRC_WIDE})
+    got = ready_pr.targeted_tests(["src/tradepartner/picks/score.py"], SOURCES)
+    assert got == tuple(sorted({"tests/picks/test_score.py", *SRC_WIDE}))
+    # a picks/ change selects picks tests and not backtest tests (#3795)
+    assert "tests/backtest/test_costs.py" not in got
+
+
+def test_a_module_reaches_the_tests_of_the_modules_that_import_it() -> None:
+    """#3795: a test that imports only `picks.pack` still runs when `picks.score`, which
+    `pack` imports (through a chain), changes."""
+    src = {
+        "src/tradepartner/picks/pack.py": "from tradepartner.picks import score\n",
+        "src/tradepartner/picks/cmd.py": "import tradepartner.picks.pack\n",
+        "src/tradepartner/picks/score.py": "X = 1\n",
+    }
+    tests = {
+        **SOURCES,
+        "tests/picks/test_cmd.py": "from tradepartner.picks.cmd import run\n",
+    }
+    got = ready_pr.targeted_tests(["src/tradepartner/picks/score.py"], tests, (), src)
+    assert got is not None and "tests/picks/test_cmd.py" in got
+    assert "tests/picks/test_cmd.py" not in (
+        ready_pr.targeted_tests(["src/tradepartner/picks/score.py"], tests) or ()
     )
-    # a top-level module, and the docs-budget test is never in the targeted list
-    assert ready_pr.targeted_tests(["src/tradepartner/config.py"], SOURCES) == tuple(
-        sorted({"tests/test_config.py", *SRC_WIDE})
-    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "src/tradepartner/config.py",
+        "src/tradepartner/config_data.py",
+        "src/tradepartner/store/schema.py",
+        "src/tradepartner/store/asof.py",
+        "src/tradepartner/execution/plan.py",
+        "src/tradepartner/adapters/alpaca_broker.py",
+        "src/tradepartner/adapters/broker.py",
+        "src/tradepartner/adapters/fake_broker.py",
+        "src/tradepartner/picks/guard_cmd.py",
+        "src/tradepartner/picks/commands.py",
+        "src/tradepartner/dashboard/book_actions.py",
+        "tests/conftest.py",
+        "tests/store/conftest.py",
+        "tests/fixtures/alpaca/orders.json",
+        "pyproject.toml",
+        "uv.lock",
+        ".github/workflows/ci.yml",
+    ],
+)
+def test_a_core_path_selects_the_full_suite(path: str) -> None:
+    assert ready_pr.is_core_path(path)
+    assert ready_pr.targeted_tests([path], SOURCES) is None
+    assert ready_pr.ci_scope([path, "src/tradepartner/picks/score.py"], SOURCES) == ("full", ())
+
+
+def test_ci_scope_none_files_or_full() -> None:
+    assert ready_pr.ci_scope(["docs/a.md", "changelog.d/1-x.md"], SOURCES) == ("none", ())
+    # a picks/ change: the picks tests, the static checks and the docs budget; no backtest test
+    kind, files = ready_pr.ci_scope(["src/tradepartner/picks/score.py"], SOURCES)
+    assert kind == "files"
+    assert "tests/picks/test_score.py" in files
+    assert ready_pr.DOCS_BUDGET_TEST in files
+    assert set(ready_pr.STATIC_INVARIANT_TESTS) <= set(files)
+    assert "tests/backtest/test_costs.py" not in files
+    # a changed test file selects itself
+    kind, files = ready_pr.ci_scope(["tests/store/test_journal.py"], SOURCES)
+    assert kind == "files" and "tests/store/test_journal.py" in files
+    # a module no test names cannot be told: the full suite
+    assert ready_pr.ci_scope(["src/tradepartner/picks/orphan.py"], SOURCES) == ("full", ())
+
+
+def test_a_wide_mapping_runs_the_full_suite_and_shards_follow_the_file_count() -> None:
+    many = {
+        f"tests/picks/test_f{i}.py": "from tradepartner.picks.score import s\n" for i in range(300)
+    }
+    assert ready_pr.ci_scope(["src/tradepartner/picks/score.py"], many) == ("full", ())
+    assert ready_pr.targeted_shards(["tests/a.py"]) == 1
+    assert ready_pr.targeted_shards([f"tests/t{i}.py" for i in range(8)]) == 1
+    assert ready_pr.targeted_shards([f"tests/t{i}.py" for i in range(9)]) == 2
+    assert ready_pr.targeted_shards([f"tests/t{i}.py" for i in range(200)]) == 10
+    # a node id counts as its file
+    assert ready_pr.targeted_shards(["tests/a.py", "tests/a.py::test_x"]) == 1
+    assert ready_pr.matrix_base("pytest-targeted (3)") == "pytest-targeted"
+
+
+def test_the_cli_ci_scope_prints_the_choice(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import io
+
+    for stdin, first in (
+        ("docs/a.md\n", "none"),
+        ("src/tradepartner/config.py\n", "full"),
+        ("tests/test_ci_workflow.py\n", "files 1"),
+    ):
+        monkeypatch.setattr("sys.stdin", io.StringIO(stdin))
+        assert ready_pr.main(["--ci-scope"]) == 0
+        out = capsys.readouterr().out.splitlines()
+        assert out[0] == first, (stdin, out[:3])
+        if first.startswith("files"):
+            assert "tests/test_ci_workflow.py" in out
 
 
 def test_changed_tests_and_scripts_run_themselves_or_their_tests() -> None:
@@ -1599,11 +1699,10 @@ def test_changed_tests_and_scripts_run_themselves_or_their_tests() -> None:
     assert ready_pr.targeted_tests(
         ["tests/store/test_gone.py", "tests/store/test_journal.py"], SOURCES
     ) == ("tests/store/test_journal.py",)
-    # a .github file runs the tests that read it; one no test names maps to nothing
-    assert ready_pr.targeted_tests([".github/workflows/ci.yml"], SOURCES) == (
-        "tests/test_ci_workflow.py",
-    )
+    # a .github file outside workflows/ runs the tests that read it; one no test names maps
+    # to nothing. A workflow is a core path: the full suite (#3795).
     assert ready_pr.targeted_tests([".github/ISSUE_TEMPLATE/bug.yml"], SOURCES) == ()
+    assert ready_pr.targeted_tests([".github/workflows/ci.yml"], SOURCES) is None
 
 
 def test_paths_no_test_can_fail_map_to_nothing() -> None:
@@ -1647,6 +1746,7 @@ def test_tests_runs_only_the_mapped_tests_unless_full_tests(
 ) -> None:
     targeted = FakeRunner(
         test_sources=SOURCES,
+        touched=["src/tradepartner/picks/score.py", "changelog.d/69-x.md"],
         comments=(
             "quant-auditor: PASS\nreviewed at abc1234def",
             "safety-reviewer: PASS\nreviewed at abc1234def",
@@ -1655,7 +1755,7 @@ def test_tests_runs_only_the_mapped_tests_unless_full_tests(
     assert ready_pr.ready(targeted, 69, dry_run=True, run_tests=True) == 0
     assert targeted.checks_run[-1] == (
         *ready_pr.PYTEST_CHECK,
-        *sorted({"tests/store/test_asof.py", "tests/lookahead/test_la.py", *SRC_WIDE}),
+        *sorted({"tests/picks/test_score.py", *SRC_WIDE}),
     )
     assert "targeted" in capsys.readouterr().out
 
@@ -1683,7 +1783,7 @@ def test_tests_runs_only_the_mapped_tests_unless_full_tests(
     )
     assert ready_pr.ready(ci_only, 69, dry_run=True) == 0
     assert not _ran_suite(ci_only)
-    assert "CI runs the full suite" in capsys.readouterr().out
+    assert "CI runs this diff's tests" in capsys.readouterr().out
 
 
 def test_a_moved_module_counts_as_deleted_at_its_old_path() -> None:

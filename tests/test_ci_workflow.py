@@ -22,7 +22,10 @@ def _concurrency_block() -> dict[str, str]:
 
 
 TRAIN = "startsWith(github.ref, 'refs/heads/train/')"
-NOISE = "(github.event.action == 'labeled' && github.event.label.name != 'ci:full')"
+NOISE = (
+    "(github.event.action == 'labeled' && github.event.label.name != 'ci:full' "
+    "&& github.event.label.name != 'ci:run')"
+)
 MAIN_SHARED = (
     "ci-${{ "
     + NOISE
@@ -46,8 +49,8 @@ def test_main_runs_in_progress_are_never_cancelled() -> None:
 
 
 def test_a_label_event_other_than_ci_full_has_its_own_group_and_never_cancels() -> None:
-    """#1753: a non-`ci:full` label starts a run of skipped jobs; it must sit in a group
-    of its own (its run id) and not cancel, so it can never cancel the head's real run."""
+    """#1753: a label other than `ci:run`/`ci:full` starts a run of skipped jobs; it must sit
+    in a group of its own (its run id) and not cancel, so it never cancels the head's real run."""
     block = _concurrency_block()
     assert "format('noise-{0}', github.run_id)" in block["group"], block
     assert "!" + NOISE in block["cancel-in-progress"], block
@@ -91,7 +94,7 @@ def test_the_checks_job_token_is_read_only() -> None:
 def test_tests_run_in_parallel_inside_each_shard() -> None:
     """#2056: CI shards use xdist worksteal and skip the redundant count pass."""
     shard = _job("pytest-shard", "checks")
-    assert "run: uv run pytest -n auto --dist worksteal --durations=0 --durations-min=1.0" in shard
+    assert "uv run pytest -n auto --dist worksteal --durations=0 --durations-min=1.0" in shard
     assert "Collected count (this shard)" not in shard
     assert "--collect-only" not in shard
 
@@ -118,6 +121,7 @@ def _job(name: str, nxt: str) -> str:
 
 DRAFT = (
     "github.event.pull_request.draft == true && "
+    "!contains(github.event.pull_request.labels.*.name, 'ci:run') && "
     "!contains(github.event.pull_request.labels.*.name, 'ci:full')"
 )
 DRAFT_NEEDING_TESTS = DRAFT + " && needs.scope.outputs.tests-needed != 'no'"
@@ -170,22 +174,57 @@ def test_pytest_shard_matrix_sets_the_index_and_count_env() -> None:
     """Each shard tells `tests/conftest.py`'s bucketing hook which slice it is."""
     text = CI.read_text()
     shard = text[text.index("\n  pytest-shard:\n") : text.index("\n  checks:\n")]
-    assert "matrix:\n        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]" in shard
+    assert "matrix:\n        shard: ${{ fromJSON(needs.scope.outputs.shards) }}" in shard
+    assert "PYTEST_SHARD_COUNT: ${{ needs.scope.outputs.shard-count }}" in shard
     assert "PYTEST_SHARD_INDEX: ${{ matrix.shard }}" in shard
     assert "fail-fast: false" in shard
 
 
 def test_shard_count_matches_the_matrix_length() -> None:
-    """The workflow-level `PYTEST_SHARD_COUNT` and the matrix's shard list must agree, or
-    some shard index would never be requested (or some would be requested but unassigned)."""
+    """The workflow-level `PYTEST_SHARD_COUNT` and the scope's default (full-suite) shard
+    list must agree, or some shard index would never be requested (or some would be
+    requested but unassigned). A targeted PR run overrides both to one shard (#3795)."""
     text = CI.read_text()
-    m = re.search(r"PYTEST_SHARD_COUNT:\s*(\d+)", text)
+    m = re.search(r"^  PYTEST_SHARD_COUNT:\s*(\d+)", text, re.MULTILINE)
     assert m, "no workflow-level PYTEST_SHARD_COUNT"
     count = int(m.group(1))
-    m = re.search(r"shard:\s*\[([^\]]+)\]", text)
-    assert m, "no shard matrix"
-    indices = [int(x) for x in m.group(1).split(",")]
-    assert indices == list(range(count)), indices
+    scope = _scope_step()
+    m = re.search(r"^\s+shards='\[([^\]]+)\]'$", scope, re.MULTILINE)
+    assert m, "no default shard matrix"
+    assert [int(x) for x in m.group(1).split(",")] == list(range(count))
+    assert f"          shard_count={count}\n" in scope
+
+
+def test_only_a_pr_runs_a_targeted_subset_and_the_label_or_a_failed_mapping_runs_it_all() -> None:
+    """#3795: the shards run the mapped test files in one shard only on a `pull_request`
+    event whose tests are needed, with no `ci:full` label and a non-empty diff, and only on
+    the exact first word `files` from `ready_pr.py --ci-scope`. Pushes to main and
+    `train/**` keep the 10-shard full suite; anything else (a core path, a failed mapping)
+    falls through to it."""
+    scope = _scope_step()
+    start = 'if [ "${{ github.event_name }}" = "pull_request" ] && [ "$needed"'
+    gate = scope[scope.index(start) :]
+    gate = gate[: gate.index('echo "Tests needed')]
+    assert '[ "$needed" = "yes" ]' in gate
+    assert '[ "$FORCE_FULL" != "true" ]' in gate
+    force = "FORCE_FULL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:full') }}"
+    assert force in scope
+    assert "python3 scripts/ready_pr.py --ci-scope" in gate
+    assert '= "files" ]' in gate
+    # the shard count is narrowed in this one place (after the `files` word), never on a push
+    assert scope.count("shard_count=$n\n") == 1
+    assert gate.index("shard_count=$n") > gate.index('= "files" ]')
+    assert 'echo "test_args=$test_args" >> "$GITHUB_OUTPUT"' in scope
+
+
+def test_the_shard_runs_the_mapped_files_without_shell_evaluation() -> None:
+    """The file list reaches pytest as an env var split into an array, never as shell text."""
+    text = CI.read_text()
+    shard = text[text.index("\n  pytest-shard:\n") : text.index("\n  checks:\n")]
+    assert "TEST_ARGS: ${{ needs.scope.outputs.test-args }}" in shard
+    assert 'read -ra targets <<< "$TEST_ARGS"' in shard
+    assert '"${targets[@]}"' in shard
+    assert "${{ needs.scope.outputs.test-args }}" not in shard.split("run:")[1]
 
 
 def test_pytest_shard_skips_with_checks_fast_when_no_tests_needed() -> None:
@@ -227,7 +266,7 @@ def test_a_pr_missing_the_dashboard_ignores_tests_dashboard_and_every_push_runs_
     text = CI.read_text()
     shard = text[text.index("\n  pytest-shard:\n") : text.index("\n  checks:\n")]
     assert (
-        "run: uv run pytest -n auto --dist worksteal --durations=0 --durations-min=1.0 "
+        "uv run pytest -n auto --dist worksteal --durations=0 --durations-min=1.0 "
         "${{ needs.scope.outputs.dashboard-tests == 'no' && '--ignore=tests/dashboard' || '' }}"
     ) in shard
     assert text.count("--ignore=") == 1
@@ -240,3 +279,17 @@ def test_the_kill_action_test_still_gates_every_pr() -> None:
     kept = tests / "execution" / "test_book_actions.py"
     assert "from tradepartner.dashboard import book_actions" in kept.read_text()
     assert not (tests / "dashboard" / "test_book_actions.py").exists()
+
+
+def test_a_targeted_run_is_never_named_like_a_full_shard() -> None:
+    """#3795: main's tested-tree lookup reads `pytest-shard (0..9)` as "the full suite passed
+    on this head". A targeted run, even over ten shards, must report under another name, so a
+    subset never lets a push to main skip the full suite."""
+    text = CI.read_text()
+    shard = text[text.index("\n  pytest-shard:\n") : text.index("\n  checks:\n")]
+    assert (
+        "name: ${{ needs.scope.outputs.test-args != '' && "
+        "format('pytest-targeted ({0})', matrix.shard) || "
+        "format('pytest-shard ({0})', matrix.shard) }}"
+    ) in shard
+    assert "pytest-targeted" in Path(CI.parents[2] / "scripts" / "ready_pr.py").read_text()
