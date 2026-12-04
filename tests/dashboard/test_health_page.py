@@ -79,6 +79,23 @@ def store_path(tmp_path: Path) -> Path:
                 "message": "fixture run",
             },
         )
+        # The stored rates rows need a fresh ok FRED run, or the page rightly says
+        # "stale: fred never ran ok" (#3553); the stale test below is about the bars.
+        insert_row(
+            conn,
+            "ingestion_runs",
+            {
+                "run_id": 100,
+                "started_at": FINISHED - timedelta(minutes=5),
+                "finished_at": FINISHED,
+                "status": "ok",
+                "source": "fred",
+                "mode": "session",
+                "rows_added": 0,
+                "chunk_cursor": None,
+                "message": "fixture run",
+            },
+        )
     finally:
         conn.close()
     return path
