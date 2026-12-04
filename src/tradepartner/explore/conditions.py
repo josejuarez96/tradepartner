@@ -224,7 +224,7 @@ def _quarter_growth(facts: pl.DataFrame, fact: str) -> pl.DataFrame:
             by_known.setdefault(r[4], []).append(ReportedFact(fact, *r))
         book = QuarterBook()
         pairs: dict[date, tuple[datetime, float | None]] = {}
-        last: tuple[datetime, float | None] | None = None
+        last: tuple[datetime | None, float | None] | None = None
         for at in sorted(by_known):
             changed = book.add(by_known[at])
             known = {e: q for e, q in book.quarters.items() if q.value is not None}
@@ -241,10 +241,9 @@ def _quarter_growth(facts: pl.DataFrame, fact: str) -> pl.DataFrame:
                     pairs.pop(end, None)
             for end in changed - known.keys():
                 pairs.pop(end, None)
-            if not pairs:
-                continue
-            best = pairs[max(pairs, key=lambda e: (pairs[e][0], e))]
-            if best != last:
+            # no pair left (a quarter turned underivable): withdraw the growth from now on
+            best = pairs[max(pairs, key=lambda e: (pairs[e][0], e))] if pairs else (None, None)
+            if best != last and (last is not None or best[0] is not None):
                 out["security_id"].append(sid)
                 out["at"].append(at)
                 out["ka"].append(best[0])

@@ -413,6 +413,22 @@ def test_fundamental_a_later_reported_quarter_never_changes_an_earlier_event() -
     assert _quarter_g(rows, [early, later]) == [pytest.approx(0.5), pytest.approx(0.55)]
 
 
+def test_fundamental_growth_is_withdrawn_when_its_quarter_turns_underivable() -> None:
+    """quant-auditor on #3938: a later earlier-figure that leaves Q3 underivable withdraws
+    the growth from its known_at on, rather than keeping the stale value."""
+    rows = []
+    for year, h1, m9 in ((2018, 30.0, 50.0), (2019, 40.0, 70.0)):
+        known = datetime(year, 11, 1, tzinfo=UTC)
+        rows += [
+            _fact_row(date(year, 1, 1), date(year, 6, 30), h1, known),
+            _fact_row(date(year, 1, 1), date(year, 9, 30), m9, known),
+        ]
+    late = datetime(2020, 3, 1, tzinfo=UTC)  # a seven-month figure, stored late
+    rows.append(_fact_row(date(2019, 1, 1), date(2019, 7, 31), 50.0, late))
+    before, after = datetime(2020, 2, 1, tzinfo=UTC), datetime(2020, 3, 2, tzinfo=UTC)
+    assert _quarter_g(rows, [before, after]) == [pytest.approx(0.5), None]  # Q3: 30 / 20 - 1
+
+
 def test_fundamental_quarters_mixing_concepts_are_not_subtracted() -> None:
     rows = []
     for year, q1, h1 in ((2018, 10.0, 30.0), (2019, 20.0, 50.0)):
