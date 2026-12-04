@@ -206,7 +206,8 @@ def _write_pack(
     other = _other_sources(conn, s, ids, ciks, {r[0]: r[1] for r in rows}, day, t)
     fields = [
         "ticker", "name", "close", "dollar_volume", *WINDOWS, "from_52w_high", "market_cap",
-        "shares_as_of", *(f"{n}{x}" for n in FACTS for x in ("", "_period_end", "_known_at")),
+        "shares_as_of",
+        *(f"{n}{x}" for n in FACTS for x in ("", "_period_end", "_period_days", "_known_at")),
         "last_filing_form", "last_filing_date", "last_filing_known_at", "recent_actions",
         "insider_net_shares_30d", "insider_net_usd_30d", "insider_net_shares_90d",
         "insider_net_usd_90d", "insiders_90d", "n_8k_30d", "items_8k_30d", "n_13d_90d",
@@ -240,6 +241,7 @@ def _write_pack(
                 row[n], row[f"{n}_period_end"], row[f"{n}_known_at"] = (
                     f.value, f.period_end, f.known_at.date(),
                 )  # fmt: skip
+                row[f"{n}_period_days"] = f.period_days
             seen_facts |= set(latest)
             fl = filings.get(cik)
             if fl:
