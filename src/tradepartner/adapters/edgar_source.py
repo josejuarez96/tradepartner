@@ -297,7 +297,7 @@ import shutil
 import threading
 import zipfile
 import zlib
-from collections import OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -307,7 +307,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar, cast
 from zoneinfo import ZoneInfo
 
 import duckdb
@@ -484,6 +484,31 @@ class FilenameFetchOutageError(RuntimeError):
     and the run fails closed rather than retrying every remaining CIK."""
 
 
+class ItemOutageError(RuntimeError):
+    """Raised by `_isolated` (#3822) once `edgar.filename_fetch_outage_ciks`
+    items in a row failed their own fetch past the retries: an SEC outage, so
+    the pass stops rather than fencing every remaining CIK one by one."""
+
+
+def _item_failure(error: BaseException) -> str | None:
+    """The cleaned message when `error` is ONE item's own failure (#3822): a
+    parser's `ValueError`, a 404/410, a 5xx still failing after the retries,
+    or a transport error (a timeout, a dropped connection); `None` for what
+    must stop the run: a 403/429 block, any other HTTP status, a tripped
+    path-safety guard (`InvalidFilingReferenceError`, a `ValueError` that is
+    never an item's fault, #275) and a local `OSError` (a full disk). The
+    caller re-raises on `None`."""
+    if isinstance(error, edgar_raw.InvalidFilingReferenceError):
+        return None
+    if isinstance(error, httpx.HTTPStatusError):
+        status = error.response.status_code
+        if status not in (404, 410) and not 500 <= status < 600:
+            return None
+    elif not isinstance(error, ValueError | httpx.TransportError):
+        return None
+    return f"{type(error).__name__}: {error}"
+
+
 class FilingFailuresError(RuntimeError):
     """Raised by `check_failures()` (T11h) when the failure policy's
     thresholds are crossed; the chunk fails with no row written."""
@@ -658,6 +683,7 @@ class EdgarFilingSource(FilingSource):
         hooks["response"] = [*hooks.get("response", []), self._count_not_modified]
         self._client.event_hooks = hooks
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._started_at = ensure_tz_aware_utc(self._clock(), field_name="clock()")
         self._cache = Path(settings.edgar.cache_dir)
         # #578: the fetch pass's parse failures, for `ingest._prefetch`'s gate.
         self.validation_failures = ValidationFailures(self._cache / "validation", self._clock)
@@ -692,7 +718,17 @@ class EdgarFilingSource(FilingSource):
             retries_backoffs=0,
         )
         self._sec_header_text: OrderedDict[tuple[str, str, int], str] = OrderedDict()
+        # #3931: the stamp path's raw fetches started on worker threads
+        # (`_prefetch_stamps`), keyed ("submissions", cik) and ("header", cik,
+        # accession, size); taken out on the main thread by `_prefetched_or`.
+        self._stamp_prefetch: dict[tuple[str, ...], Future[Any]] = {}
+        # Started prefetches no longer in a slot but still running (a CIK done
+        # before its worker): every wait for the pool waits for them too.
+        self._stamp_orphans: list[Future[Any]] = []
+        self._stamp_pool_open = False
+        self.stamp_prefetch_unused = 0
         self._sec_forms_request_active = False
+        self._sec_forms_chunk = False
         self._sec_forms_counted: set[tuple[str, str]] = set()
         self._clock_suspect_seen: set[tuple[str, str]] = set()
         self._open_quarters: dict[Quarter, str] = {}
@@ -742,6 +778,7 @@ class EdgarFilingSource(FilingSource):
         self._fsn_unwritten_periods: list[str] = []
         # T11f: Form 25/25-NSE primary documents skipped pre-fetch (not XML).
         self.pre_xml_delistings = 0
+        self.pre_floor_delistings = 0
         self.unstamped_delistings = 0
         # #3084: issuer HTML Form 25s read (now or before) with no class or exchange.
         self.unread_html_delistings = 0
@@ -808,6 +845,14 @@ class EdgarFilingSource(FilingSource):
         # #2934: CIKs in a row (of those that sent a fetch) whose filename
         # fetch failed past the retries; an answered fetch resets it.
         self._filename_failed_streak = 0
+        # #3822: CIKs whose own item (a submissions page, a companyfacts
+        # answer, an SGML header) failed past the retries, each with its first
+        # error; fenced by `ingest._fence_set`. `_isolated_*` is the share
+        # rule's count, `_isolated_streak` the outage rule's.
+        self._item_failed: dict[str, str] = {}
+        self._isolated_attempts = 0
+        self._isolated_failures = 0
+        self._isolated_streak = 0
         # T11h: the failure policy.
         self.failed_filings = 0
         self.quarantined = 0
@@ -830,6 +875,10 @@ class EdgarFilingSource(FilingSource):
         self.stamp_check_mismatched_ciks = 0
         self.stamp_check_unread_ciks = 0
         self.stamps_from_sgml = 0
+        # #3911: stamps copied from another CIK of the same batch, and
+        # accessions left to their own fetch because those CIKs disagreed.
+        self.stamps_reused = 0
+        self.stamp_reuse_conflicts = 0
         self.stamps_sgml_unread = 0
         self.stamps_sgml_overlong = 0
         # #1686: after `edgar.stamp_sgml_fallback_runs` consecutive runs with no
@@ -854,6 +903,11 @@ class EdgarFilingSource(FilingSource):
         # one key, not a fetch): counted toward `_check_cross_day_pairs` only,
         # never `_check_per_document_group`'s numerator.
         self._collision_failures: set[str] = set()
+        # #3814: accessions whose failure is an SEC 5xx (transient), never quarantined.
+        self._transient_failures: set[str] = set()
+        # #3814: accessions `delistings()` skipped as before the document floor:
+        # their stored failures are not judged and are retired on write.
+        self._pre_floor_accessions: set[str] = set()
         # Accessions whose guarded fetch succeeded this run: their stale
         # failed_filings.json entries are pruned by `record_failures()`.
         self._succeeded_this_run: set[str] = set()
@@ -902,9 +956,15 @@ class EdgarFilingSource(FilingSource):
     def _sec_header(self, cik: str, accession: str, size: int) -> str:
         key = (cik, accession, size)
         if key not in self._sec_header_text:
-            self._sec_header_text[key] = edgar_raw.filing_sgml_header(
-                cik, accession, header_bytes=size, settings=self._settings, client=self._client
+            fetch: Callable[[], str] = partial(
+                edgar_raw.filing_sgml_header,
+                cik,
+                accession,
+                header_bytes=size,
+                settings=self._settings,
+                client=self._client,
             )
+            self._sec_header_text[key] = self._prefetched_header(cik, accession, size, fetch)()
             if len(self._sec_header_text) > 8:
                 self._sec_header_text.popitem(last=False)
         else:
@@ -969,11 +1029,26 @@ class EdgarFilingSource(FilingSource):
             self.close()
             self._index_released = True
 
-    def _open_index(self, path: Path) -> duckdb.DuckDBPyConnection:
-        """A configured read-write handle; a lock or a same-process mode
-        conflict is `StoreLockedError` with fixed text (no path, no PID)."""
+    def _open_index(
+        self, path: Path, *, read_only: bool = False, prefer_read_only: bool = False
+    ) -> duckdb.DuckDBPyConnection:
+        """A configured handle on the stored index (#3626).
+
+        Read-only for the fetch pass (``prefer_read_only``), so other readers
+        are not locked out while EDGAR is fetched; the writer's read-write
+        mode on a reopen. ``prefer_read_only`` falls back to read-write only
+        when this process already holds the store read-write (a first open
+        inside a write chunk): the lock is already held, nothing new is
+        taken. A lock or a same-process mode conflict is `StoreLockedError`
+        with fixed text (no path, no PID).
+        """
         try:
-            conn = duckdb.connect(str(path))
+            try:
+                conn = duckdb.connect(str(path), read_only=read_only or prefer_read_only)
+            except duckdb.ConnectionException:
+                if not prefer_read_only or read_only:
+                    raise
+                conn = duckdb.connect(str(path))
         except duckdb.IOException as exc:
             if _is_lock_error(exc):
                 raise StoreLockedError("store busy: the filing index is locked") from None
@@ -1009,10 +1084,13 @@ class EdgarFilingSource(FilingSource):
         path = Path(self._settings.store.path)
         if not path.is_file():
             return
-        # Keep the same connection mode as the later writer: DuckDB rejects
-        # simultaneous read-only and read-write handles to one store. The
-        # fetch pass releases it (`release_index`) before any other opens.
-        conn = self._open_index(path)
+        # Read-only for the fetch pass (#3626): every use of this handle is
+        # a read, and a read-write one would lock every other process out of
+        # the store while EDGAR is fetched. Inside a write chunk of this
+        # process it takes the writer's mode instead (DuckDB rejects mixed
+        # modes in one process). The fetch pass releases it
+        # (`release_index`); the reopen above is in the writer's mode.
+        conn = self._open_index(path, prefer_read_only=True)
         try:
             # #2924: a statement backfill's `ok` row reads no index, so it
             # is not a seed and must not make a stale index look fresh.
@@ -1088,6 +1166,20 @@ class EdgarFilingSource(FilingSource):
                 wanted = issuers & touched if touched is not None else issuers
                 self._load_first_known((wanted | {cik}) - reads.loaded)
         return reads.first_rows.get(cik, [])
+
+    def preload_first_known(self, ciks: Iterable[str]) -> None:
+        """Read the first-known rows of every CIK in `ciks` in one scan.
+
+        The fetch pass asks per CIK, and a CIK outside the stored issuer set
+        would otherwise be read alone, one filtered scan of the whole table
+        each. A CIK with no rows is recorded as loaded and empty. Same
+        `known_at <= now` cut as the per-CIK read; a no-op without a bound
+        index.
+        """
+        self._maybe_use_stored_index()
+        if self._index_conn is None:
+            return
+        self._load_first_known(set(ciks) - self._stored.loaded)
 
     def _load_first_known(self, ciks: AbstractSet[str]) -> None:
         """Read `ciks`' first-known rows into this binding's reads, one scan."""
@@ -1533,7 +1625,11 @@ class EdgarFilingSource(FilingSource):
         quarter = first_quarter
         while quarter <= last:
             year, number = quarter
-            if self._settled(quarter, now):
+            # A quarter the index walk did not date (it settled only by this
+            # run's `now`; a rebuild's later chunk clock, #3908) takes the open
+            # branch below, which reads or lists its daily files; if the index
+            # walk did not list any for a settled quarter it fails closed there.
+            if self._settled(quarter, now) and quarter in state.settled_listed_on:
                 path = self._cache / "index" / f"{year}-QTR{number}.idx.gz"
                 text = gzip.decompress(path.read_bytes()).decode("utf-8")
                 listed_on = state.settled_listed_on[quarter]
@@ -1905,6 +2001,12 @@ class EdgarFilingSource(FilingSource):
         end = datetime(year + qtr // 4, qtr % 4 * 3 + 1, 1, tzinfo=_EASTERN)
         return at >= end + timedelta(days=self._settings.edgar.index_settle_days)
 
+    def _settled_before_restart(self, quarter: Quarter) -> bool:
+        """Whether `quarter` settled before this source started, from `clock()` at
+        construction (#3908): a rebuild's chunk clock runs later than the night's
+        `now`, so it must not count the newest quarter as settled."""
+        return self._settled(quarter, self._started_at)
+
     def _unstampable(self, quarter: Quarter, at: datetime) -> bool:
         """#2865: whether a fetch at `at` that lacks an accession of `quarter`
         settles it as unstampable: `edgar.unstampable_retry_days` past the
@@ -1933,8 +2035,17 @@ class EdgarFilingSource(FilingSource):
         from `kept`; the CIKs are listed before the first is read."""
         stamps: dict[str, dict[str, SubmissionRecord]] = {}
         pending: dict[str, set[str]] = {}
+        # #3911: an accession listed under several of the batch's CIKs (a Form 4
+        # under its issuer and each owner) is stamped once; each CIK's stamp of
+        # it is kept here as it is read or fetched, for the others to reuse.
+        listed: Counter[str] = Counter(a for accessions in kept.values() for a in accessions)
+        shared = {a for a, n in listed.items() if n > 1}
+        del listed
+        donors: dict[str, dict[str, SubmissionRecord]] = defaultdict(dict)
         for cik in list(kept):
             loaded = self._load_stamps(cik)
+            for accession in shared.intersection(kept[cik]).intersection(loaded):
+                donors[accession][cik] = loaded[accession]
             wanted = {a for a in kept[cik] if a not in loaded}
             if wanted:
                 stamps[cik], pending[cik] = loaded, wanted
@@ -1946,24 +2057,298 @@ class EdgarFilingSource(FilingSource):
         if edgar.bulk_stamps_enabled and len(pending) > edgar.bulk_stamp_threshold_ciks:
             unparsed = self._stamp_bulk(pending, stamps)  # #1382: off by default
         for cik, wanted in pending.items():
-            wanted -= stamps[cik].keys()
+            wanted.difference_update(stamps[cik])  # in place: `-=` with a keys view rebinds
+        plan = self._stamp_fetch_plan(
+            [(cik, wanted) for cik, wanted in pending.items() if wanted and cik not in unparsed],
+            donors,
+        )
+        prefetch = _StampPrefetch(self, plan)
+        try:
+            yield from self._stamp_pending(
+                kept, stamps, pending, unparsed, shared, donors, prefetch
+            )
+        finally:
+            prefetch.close()
+
+    def _stamp_pending(
+        self,
+        kept: Mapping[str, Mapping[str, tuple[UnstampedFiling, Quarter]]],
+        stamps: dict[str, dict[str, SubmissionRecord]],
+        pending: Mapping[str, set[str]],
+        unparsed: AbstractSet[str],
+        shared: set[str],
+        donors: dict[str, dict[str, SubmissionRecord]],
+        prefetch: _StampPrefetch,
+    ) -> Iterator[tuple[str, dict[str, SubmissionRecord]]]:
+        """`_stamp_each`'s fetch loop, one CIK at a time in `pending`'s order.
+        `prefetch` keeps the next CIKs' raw fetches in flight (#3931); every
+        answer is taken here, in this order, as the inline fetch's would be."""
+        for cik, wanted in pending.items():
             if not wanted or cik in unparsed:
                 continue  # #578: a recorded bad zip member is never topped up per CIK
-            submissions = self._fetch_submissions(cik, wanted)
-            new = {a: submissions.records[a] for a in wanted if a in submissions.records}
-            for accession in wanted - new.keys():
-                if submissions.empty:
-                    break  # #576: an empty answer proves nothing unstampable
-                row, quarter = kept[cik][accession]
-                if self._unstampable(quarter, submissions.fetched_at):
-                    new[accession] = SubmissionRecord(accession, row.form, "", False, None)
-            new = self._sgml_checked(cik, new)
+            prefetch.reach(cik)
+            reused = self._reused_stamps(cik, wanted, kept[cik], donors)
+            new = dict(reused)
+            wanted -= new.keys()
+            if wanted:
+                submissions = self._fetch_submissions(cik, wanted)
+                fetched = {a: submissions.records[a] for a in wanted if a in submissions.records}
+                for accession in wanted - fetched.keys():
+                    if submissions.empty:
+                        break  # #576: an empty answer proves nothing unstampable
+                    row, quarter = kept[cik][accession]
+                    if self._unstampable(quarter, submissions.fetched_at):
+                        fetched[accession] = SubmissionRecord(accession, row.form, "", False, None)
+                fetched = self._sgml_checked(cik, fetched)
+                for accession in shared.intersection(fetched):
+                    donors[accession][cik] = fetched[accession]
+                new.update(fetched)
             if new:
                 for record in new.values():
                     self._check_event_clock(cik, record)
                 stamps[cik].update(new)
-                self._save_stamps(cik, stamps[cik])
+                # #3911: a reused record from an old-layout or unrefreshed donor
+                # has no `items`; the file is left unrefreshed so `filing_events`
+                # fills them from this CIK's payload, as it would its own.
+                unknown_items = any(new[a].items is None for a in reused)
+                self._save_stamps(
+                    cik, stamps[cik], items_refreshed=False if unknown_items else None
+                )
+            prefetch.done(cik)
+        prefetch.close()
         yield from stamps.items()
+
+    def _donor_record(
+        self,
+        cik: str,
+        accession: str,
+        donors: Mapping[str, Mapping[str, SubmissionRecord]],
+    ) -> SubmissionRecord | bool:
+        """#3911's rule for one accession: the donor record `cik` would reuse,
+        `False` when no other CIK holds it, `True` when they disagree (or one
+        holds it unstampable). Counts nothing."""
+        records = [r for c, r in sorted(donors.get(accession, {}).items()) if c != cik]
+        if not records:
+            return False
+        if any(r.accepted_at is None for r in records) or (
+            len({(r.form, r.accepted_at) for r in records}) > 1
+        ):
+            return True
+        return records[0]
+
+    def _stamp_fetch_plan(
+        self,
+        order: Sequence[tuple[str, AbstractSet[str]]],
+        donors: Mapping[str, Mapping[str, SubmissionRecord]],
+    ) -> list[tuple[str, frozenset[str] | None]]:
+        """#3931: the CIKs whose submissions `_stamp_pending` will certainly ask,
+        in its order, so a worker asking them early sends no extra request.
+
+        A CIK is certain when one of its wanted accessions no earlier CIK of
+        `order` wants and the donors already read cannot stamp (#3911): no
+        fetch in this batch can add a donor for it first. Its anchor accession
+        set (the second element) is given only when NO wanted accession is
+        wanted earlier, so the set left after reuse is the one the main thread
+        will have; otherwise `None` (its SGML header is asked inline). A CIK
+        already memoised this run is skipped (the main thread asks nothing)."""
+        if self._settings.edgar.stamp_fetch_workers <= 1:
+            return []
+        plan: list[tuple[str, frozenset[str] | None]] = []
+        earlier: set[str] = set()
+        for cik, wanted in order:
+            left = frozenset(
+                a
+                for a in wanted
+                if not isinstance(self._donor_record(cik, a, donors), SubmissionRecord)
+            )
+            certain = any(a not in earlier for a in left)
+            clean = not (wanted & earlier)
+            earlier.update(wanted)
+            if certain and cik not in self._submissions:
+                plan.append((cik, left if clean else None))
+        return plan
+
+    def _prefetched_or(self, key: tuple[str, ...], fetch: Callable[[], _T]) -> Callable[[], _T]:
+        """#3931: the fetch for `key`, answered by its prefetched future when
+        one was started and its outcome is the one this call would get
+        (`_prefetch_reusable`); otherwise `fetch` itself, inline. A worker
+        that skipped the request (`_NOT_PREFETCHED`) leaves it inline. A
+        future refused by a rate-limit block first lets every other started
+        fetch finish (a wait in progress ends), then asks inline, as #2932."""
+        future = self._stamp_prefetch.pop(key, None)
+        if future is None:
+            return self._inline(fetch)
+        if _prefetch_reusable(future):
+            if future.exception() is None and future.result() is _NOT_PREFETCHED:
+                return self._inline(fetch)
+
+            def take() -> _T:
+                return cast("_T", future.result())
+
+            return take
+        self._prefetch_wait()
+        return self._inline(fetch)
+
+    def _prefetch_wait(self) -> None:
+        """#3931: wait for every started prefetch, slotted or orphaned."""
+        wait_futures([*self._stamp_prefetch.values(), *self._stamp_orphans])
+        self._stamp_orphans = [f for f in self._stamp_orphans if not f.done()]
+
+    def _inline(self, fetch: Callable[[], _T]) -> Callable[[], _T]:
+        """#3931: `fetch` on the main thread while workers may be running. A
+        request refused unsent because a worker is waiting SEC's block out
+        (`RateLimitRefusedError`) waits for every started prefetch (the wait
+        ends with them) and is asked once more, as the one-at-a-time path
+        would have sent it after the wait. With no prefetch running it is
+        `fetch` itself."""
+        if not self._stamp_pool_open:
+            return fetch
+
+        def guarded() -> _T:
+            try:
+                return fetch()
+            except edgar_raw.RateLimitRefusedError:
+                self._prefetch_wait()
+                return fetch()
+
+        return guarded
+
+    def _prefetched_header(
+        self, cik: str, accession: str, size: int, fetch: Callable[[], str]
+    ) -> Callable[[], str]:
+        """#3931: `fetch` for one SGML header, answered by `cik`'s prefetched
+        anchor header when the worker read this very accession at this size,
+        under `_prefetched_or`'s rule. Another accession or size leaves the
+        prefetch for `_StampPrefetch.done` (counted unused there)."""
+        key = ("header", cik)
+        future = self._stamp_prefetch.get(key)
+        if future is None or size != self._settings.edgar.header_bytes or future.cancelled():
+            return self._inline(fetch)
+        answer = future.result()
+        if not isinstance(answer, _HeaderPrefetch) or answer.accession != accession:
+            return self._inline(fetch)
+        del self._stamp_prefetch[key]
+        if answer.error is None:
+            text = answer.text
+            return lambda: text
+        if not _error_reusable(answer.error):
+            self._prefetch_wait()
+            return self._inline(fetch)
+        error = answer.error
+
+        def raise_it() -> str:
+            raise error
+
+        return raise_it
+
+    def _stamp_anchor(self, payload: Any, wanted: AbstractSet[str]) -> str | None:
+        """#3931, on a worker: the accession whose SGML header `_sgml_checked`
+        asks first for these `wanted` given this submissions `payload`, or
+        `None` when that is not certain from the payload alone (the check
+        off, an empty or unparseable payload, an older page still to read,
+        nothing stamped). Pure: records nothing."""
+        if not self._settings.edgar.stamp_sgml_check or _empty_object(payload):
+            return None
+        try:
+            records, pages = reduce_submissions(payload)
+        except Exception:  # the main thread's parse records it; no prefetch here
+            return None
+        if pages and not wanted <= records.keys():
+            return None
+        stamped = [
+            records[a] for a in wanted if a in records and records[a].accepted_at is not None
+        ]
+        if not stamped:
+            return None
+        return max(stamped, key=lambda r: (r.accepted_at, r.accession)).accession
+
+    def _prefetch_stamp_job(
+        self,
+        cik: str,
+        anchors: frozenset[str] | None,
+        submissions: Future[Any],
+        header: Future[Any],
+        skip: threading.Event,
+    ) -> None:
+        """#3931, on a worker: `cik`'s submissions payload into `submissions`
+        and its first anchor header into `header`, raw (nothing counted,
+        cached or recorded). Nothing is sent while SEC's rate-limit block is
+        set (`_FetchDeferred`, asked again inline in order), nor once the main
+        thread has finished `cik` (`skip`): both slots then hold
+        `_NOT_PREFETCHED`. The slots are never cancelled; each always resolves."""
+        submissions.set_running_or_notify_cancel()
+        header.set_running_or_notify_cancel()
+        if skip.is_set():
+            submissions.set_result(_NOT_PREFETCHED)
+            header.set_result(_NOT_PREFETCHED)
+            return
+        try:
+            if edgar_raw.rate_limit_blocked():
+                raise _FetchDeferred(cik)
+            payload = edgar_raw.submissions(cik, settings=self._settings, client=self._client)
+        except BaseException as error:  # handed to the main thread, raised in order there
+            submissions.set_exception(error)
+            header.set_result(_NOT_PREFETCHED)
+            return
+        submissions.set_result(payload)
+        try:
+            anchor = (
+                None if anchors is None or payload is None else self._stamp_anchor(payload, anchors)
+            )
+        except BaseException:  # never leave the slot running: the main thread asks inline
+            anchor = None
+        if anchor is None or skip.is_set():
+            header.set_result(_NOT_PREFETCHED)
+            return
+        try:
+            if edgar_raw.rate_limit_blocked():
+                raise _FetchDeferred(cik)
+            text = edgar_raw.filing_sgml_header(
+                cik,
+                anchor,
+                header_bytes=self._settings.edgar.header_bytes,
+                settings=self._settings,
+                client=self._client,
+            )
+        except BaseException as error:  # raised on the main thread only for this accession
+            header.set_result(_HeaderPrefetch(anchor, "", error))
+        else:
+            header.set_result(_HeaderPrefetch(anchor, text, None))
+
+    def _reused_stamps(
+        self,
+        cik: str,
+        wanted: AbstractSet[str],
+        rows: Mapping[str, tuple[UnstampedFiling, Quarter]],
+        donors: Mapping[str, Mapping[str, SubmissionRecord]],
+    ) -> dict[str, SubmissionRecord]:
+        """#3911: `cik`'s stamps for `wanted` that another CIK of the batch
+        already holds, with no request. An acceptance belongs to the accession:
+        every CIK it is listed under reads the same submissions stamp and the
+        same SGML header, so their checked stamps are one. Two cases differ from
+        `cik`'s own fetch, neither earlier than the true acceptance: an accession
+        `cik`'s own submissions do not list is stamped rather than left
+        unstamped, and a donor cached on the API fallback (#1686, late or exact)
+        passes its stamp on. A stamp is reused only
+        when every other CIK's record of it is stamped (never an unstampable
+        one, which says only that THAT CIK's submissions lacked it) and they
+        agree on form and acceptance; any disagreement (counted) leaves the
+        accession to `cik`'s own fetch. The donor's filing date, or the index
+        row's for a record read from the cache (which never keeps it), goes on
+        the record so `_check_event_clock` judges it as a fetched one."""
+        reused: dict[str, SubmissionRecord] = {}
+        for accession in sorted(wanted):
+            record = self._donor_record(cik, accession, donors)
+            if record is False:
+                continue
+            if record is True:
+                self.stamp_reuse_conflicts += 1
+                continue
+            assert isinstance(record, SubmissionRecord)
+            filed = record.filing_date or rows[accession][0].filed_on
+            reused[accession] = replace(record, filing_date=filed)
+        self.stamps_reused += len(reused)
+        return reused
 
     def _sgml_checked(
         self, cik: str, new: Mapping[str, SubmissionRecord]
@@ -2003,7 +2388,8 @@ class EdgarFilingSource(FilingSource):
             if all(miss is _HeaderMiss.NO_ACCEPTANCE for miss in headers.values()):
                 self.stamp_check_unread_ciks += 1
                 return checked
-            if self._unread_run_reached(cik):
+            failed = any(miss is _HeaderMiss.FAILED for miss in headers.values())
+            if not failed and self._unread_run_reached(cik):
                 # #1686: the API stamp, which is late or exact (never earlier
                 # than true) unless it is provably early (`_fallback_stamp`).
                 for record in stamped:
@@ -2067,6 +2453,16 @@ class EdgarFilingSource(FilingSource):
             self.stamps_sgml_unread += 1
 
     def _header_acceptance(self, cik: str, accession: str) -> datetime | _HeaderMiss:
+        """`_header_acceptance_read` isolated per CIK (#3822): a 5xx past the
+        retries or a timeout on one header is `_HeaderMiss.FAILED` (the stamp
+        is left out and asked again next run; the CIK is fenced), never a
+        failed run. A 403/429 block still propagates."""
+        truth = self._isolated(
+            cik, partial(self._header_acceptance_read, cik, accession), kind="cik"
+        )
+        return _HeaderMiss.FAILED if truth is None else truth
+
+    def _header_acceptance_read(self, cik: str, accession: str) -> datetime | _HeaderMiss:
         """`accession`'s SGML acceptance (UTC), or why it is missing: a 404/410
         or an unparseable header (`UNREAD`), a header longer than
         `edgar.stamp_header_bytes` (`OVERLONG`), or a header with no acceptance
@@ -2108,8 +2504,23 @@ class EdgarFilingSource(FilingSource):
         nothing it would stamp is cached as unstampable this run."""
         memo = self._submissions.get(cik)
         if memo is None:
+            payload: Any
             try:
-                payload = edgar_raw.submissions(cik, settings=self._settings, client=self._client)
+                ask: Callable[[], Any] = partial(
+                    edgar_raw.submissions, cik, settings=self._settings, client=self._client
+                )
+                payload = self._isolated(
+                    cik,
+                    partial(
+                        _answered,
+                        self._prefetched_or(("submissions", cik), ask),
+                        _label="submissions",
+                    ),
+                    kind="cik",
+                    passthrough=_UNDECODABLE,
+                )
+                if payload is None:  # #3822: one CIK's 404/5xx/timeout: fenced, lists nothing
+                    payload = _NOT_JSON
             except _UNDECODABLE as error:  # #578: a body that is not JSON
                 self.validation_failures.record(_SUBMISSIONS_API, f"CIK{cik}.json", error)
                 payload = _NOT_JSON
@@ -2128,9 +2539,19 @@ class EdgarFilingSource(FilingSource):
         while memo.pages and not wanted <= memo.records.keys():
             name = memo.pages.pop(0)
             try:
-                page = edgar_raw.submissions_page(
-                    name, settings=self._settings, client=self._client
+                ask_page: Callable[[], Any] = partial(
+                    edgar_raw.submissions_page, name, settings=self._settings, client=self._client
                 )
+                page: Any = self._isolated(
+                    cik,
+                    partial(_answered, self._inline(ask_page), _label="submissions_page"),
+                    kind="cik",
+                    passthrough=_UNDECODABLE,
+                )
+                if page is None:  # #3822: fenced; lists nothing, as an unreadable page below
+                    memo.pages.clear()
+                    memo.empty = True
+                    break
             except _UNDECODABLE as error:  # #578: recorded; lists nothing, as below
                 self.validation_failures.record(_SUBMISSIONS_API, name, error)
                 memo.pages.clear()
@@ -3421,13 +3842,20 @@ class EdgarFilingSource(FilingSource):
         `primaryDocument` that is not an `.xml` file is not downloaded:
         counted on `.pre_xml_delistings` (`parse_delisting` reads XML only,
         and the index runs from 1993, long before EDGAR's XML forms). A
-        cached parse, or a quarantined accession (T11h), makes no request."""
+        cached parse, or a quarantined accession (T11h), makes no request.
+        A filing accepted before `edgar.delisting_documents_since` (#3814)
+        keeps its index row but is neither fetched nor returned: counted on
+        `.pre_floor_delistings`."""
         if since is not None:
             since = ensure_tz_aware_utc(since, field_name="since")
         self._maybe_use_stored_index()
         self.pre_xml_delistings = 0
+        self.pre_floor_delistings = 0
         self.unstamped_delistings = 0
         self.unread_html_delistings = 0
+        delisting_floor = datetime.combine(
+            self._settings.edgar.delisting_documents_since, time.min, tzinfo=_EASTERN
+        )
         start = (self._settings.edgar.index_first_year, 1)
         last = quarter_of(self._now())
         quarters = [(y, q) for y in range(start[0], last[0] + 1) for q in range(1, 5)]
@@ -3509,6 +3937,10 @@ class EdgarFilingSource(FilingSource):
                 self.unstamped_delistings += 1
                 continue
             cik, record, accepted_at = stamped[0]
+            if accepted_at < delisting_floor:
+                self.pre_floor_delistings += 1  # #3814: index row kept, document not read
+                self._pre_floor_accessions.add(accession)
+                continue
             cached = self._load_delisting_cache(accession)
             if cached is not None:
                 self._note_cache_hit(accession)  # #610 policy 1, #3259
@@ -3931,7 +4363,7 @@ class EdgarFilingSource(FilingSource):
                     )
                 )
         except (httpx.HTTPStatusError, httpx.TransportError) as error:
-            if isinstance(error, httpx.HTTPStatusError) and error.response.status_code < 500:
+            if _item_failure(error) is None:
                 raise  # a 403/429 block given up on, or another refusal: as before
             # #2932: a 5xx or a transport error past the retries fails this CIK
             # closed (no answer, the failed filing uncached, asked again next
@@ -4112,7 +4544,9 @@ class EdgarFilingSource(FilingSource):
                 fetch = future.result
             else:
                 wait_futures(list(prefetched.values()) if prefetched else [])
-        extract = self._guarded(record.accession, record.form.removesuffix("/A"), fetch)
+        extract = self._guarded(
+            record.accession, record.form.removesuffix("/A"), fetch, record_5xx=False
+        )
         if extract is None:
             self.filename_incomplete_ciks.add(cik)
         else:
@@ -4220,33 +4654,111 @@ class EdgarFilingSource(FilingSource):
         per-document entries stay quarantined"), only `check_failures`'s
         thresholds."""
         entry = self._failure_store().get(accession)
-        if entry is None or entry.get("kind") == "collision":
-            return False  # a collision counts toward the pair rule only, never quarantine
+        if entry is None or entry.get("kind") in ("collision", "transient"):
+            # a collision counts toward the pair rule only; an SEC 5xx (#3814) is
+            # SEC's outage, not the document's fault: asked again each run
+            return False
         return bool(entry["count"] >= self._settings.edgar.max_filing_failures)
 
-    def _guarded(self, accession: str, base_form: str, fn: Callable[[], _T]) -> _T | None:
-        """Run one per-document fetch/parse, skipping (never raising) the
-        four failure kinds plan T11h names: a `ValueError` from a parser (a
-        malformed document, a forged fact collision, or `_ranged_header`'s
-        own accession-mismatch check), or a 404/410 for the document or
-        header itself. Any other `httpx.HTTPStatusError` (a 500, say) still
-        propagates and fails the chunk. Records `accession` as attempted
-        this run either way (`check_failures`'s per-document denominator)."""
-        self._per_document_attempted.add(accession)
+    def _guarded(
+        self,
+        accession: str,
+        base_form: str,
+        fn: Callable[[], _T],
+        *,
+        record_5xx: bool = True,
+    ) -> _T | None:
+        """`_isolated` for one document (an accession). `record_5xx=False`
+        (the filename fetch, whose own #2932 policy fails a CIK closed on a 5xx
+        or a transport error) lets those propagate as before."""
+        return self._isolated(
+            accession, fn, kind="document", base_form=base_form, record_5xx=record_5xx
+        )
+
+    def _isolated(
+        self,
+        key: str,
+        fn: Callable[[], _T],
+        *,
+        kind: Literal["document", "cik"],
+        base_form: str = "",
+        record_5xx: bool = True,
+        passthrough: tuple[type[Exception], ...] = (),
+    ) -> _T | None:
+        """Run one item's fetch/parse, recording its own failure and returning
+        `None` instead of failing the run (#3822). What counts as one item's
+        failure is `_item_failure`'s (a parser `ValueError`, a 404/410, a 5xx
+        past the retries, a timeout); a 403/429 block, any other status, a
+        path-safety trip and a local `OSError` propagate, as does any `passthrough`
+        error (an undecodable body, which the caller records on
+        `validation_failures`).
+
+        `kind="document"` keys `key` as an accession and records it in
+        `_pending_failures` (plan T11h's per-document share and cross-day
+        rules judge it; it is attempted this run either way). `kind="cik"`
+        keys `key` as a CIK and records it in `item_failed_ciks`, which the
+        fence reads; the run fails closed on that share
+        (`outage_reasons`) and on `edgar.filename_fetch_outage_ciks` failures
+        in a row (`ItemOutageError`, an SEC outage). An answered item resets
+        the streak."""
+        document = kind == "document"
+        if document:
+            self._per_document_attempted.add(key)
+        else:
+            self._isolated_attempts += 1
         try:
             result = fn()
-        except httpx.HTTPStatusError as error:
-            if error.response.status_code not in (404, 410):
+        except (httpx.HTTPStatusError, httpx.TransportError, ValueError) as error:
+            message = _item_failure(error)
+            if message is None or isinstance(error, passthrough):
                 raise
-            self._record_failure(accession, type(error).__name__, base_form, str(error))
+            gone = isinstance(error, httpx.HTTPStatusError) and error.response.status_code in (
+                404,
+                410,
+            )
+            if not record_5xx and not (gone or isinstance(error, ValueError)):
+                raise  # the caller's own policy judges a 5xx or a transport error
+            if document:
+                transient = isinstance(error, httpx.TransportError) or (
+                    isinstance(error, httpx.HTTPStatusError) and error.response.status_code >= 500
+                )
+                self._record_failure(
+                    key, type(error).__name__, base_form, str(error), transient=transient
+                )
+                return None
+            self._fail_item_cik(key, message, error)
             return None
-        except edgar_raw.InvalidFilingReferenceError:
-            raise  # a tripped path-safety guard is not a filing failure (#275)
-        except ValueError as error:
-            self._record_failure(accession, type(error).__name__, base_form, str(error))
-            return None
-        self._succeeded_this_run.add(accession)
+        if document:
+            self._succeeded_this_run.add(key)
+        else:
+            self._isolated_streak = 0
         return result
+
+    def _fail_item_cik(self, cik: str, message: str, error: BaseException) -> None:
+        """Record `cik`'s own item failure (#3822); raise `ItemOutageError`
+        once the streak reaches `edgar.filename_fetch_outage_ciks`."""
+        self._item_failed.setdefault(cik, self._stored_message(message))
+        self._isolated_failures += 1
+        self._isolated_streak += 1
+        limit = self._settings.edgar.filename_fetch_outage_ciks
+        if self._isolated_streak >= limit:
+            raise ItemOutageError(
+                f"EDGAR fetch stopped: {limit} items in a row failed past the retries "
+                f"(edgar.filename_fetch_outage_ciks), an SEC outage; nothing failed is "
+                f"cached, rerun once SEC answers; last: {cik} "
+                f"{self._stored_message(message)}"
+            ) from error
+
+    @property
+    def item_failed_ciks(self) -> dict[str, str]:
+        """The CIKs whose own item failed this run (#3822), fenced by ingest:
+        `_isolated`'s, and those whose input did not parse (a malformed
+        companyfacts or submissions payload, recorded on `validation_failures`
+        and tolerated under the share)."""
+        failed = dict(self._item_failed)
+        for cik in self.validation_failures.ciks:
+            failed.setdefault(cik, "input did not parse")
+        return failed
 
     def _note_cache_hit(self, accession: str) -> None:
         """A per-document cache hit: attempted (#610 policy 1) and parsed this
@@ -4263,6 +4775,7 @@ class EdgarFilingSource(FilingSource):
         message: str,
         *,
         collision: bool = False,
+        transient: bool = False,
     ) -> None:
         """Record one skipped failure for `record_failures()` to write later.
         `collision=True` (a `facts()` key withheld, not a fetch skipped) is
@@ -4271,6 +4784,8 @@ class EdgarFilingSource(FilingSource):
         self._pending_failures[accession] = (error_class, base_form, message)
         if collision:
             self._collision_failures.add(accession)
+        if transient:
+            self._transient_failures.add(accession)
         self._update_failed_filings_count()
 
     def _update_failed_filings_count(self) -> None:
@@ -4315,8 +4830,8 @@ class EdgarFilingSource(FilingSource):
     def record_failures(self) -> None:
         """The `after_commit` hook (T11h): advances `failed_filings.json`'s
         consecutive-counted-day counts for this run's per-document failures
-        (`_pending_failures`, messages included), and marks every
-        still-uncommitted FSN manifest `committed: true`.
+        (`_pending_failures`, messages included), and, for the EDGAR chunk,
+        marks every still-uncommitted FSN manifest `committed: true`.
 
         Counts advance at most once per Eastern calendar day, the day read
         from the clock now (commit time). A second writer the same day is
@@ -4326,14 +4841,17 @@ class EdgarFilingSource(FilingSource):
         preserved across an advance.
         """
         self._write_failure_store()
-        for period in self._cached_fsn_periods():
-            manifest = self._load_fsn_manifest(period)
-            if manifest is not None and not manifest.get("committed", False):
-                manifest["committed"] = True
-                self._save_fsn_manifest(period, manifest)
+        if not self._sec_forms_chunk:
+            for period in self._cached_fsn_periods():
+                manifest = self._load_fsn_manifest(period)
+                if manifest is not None and not manifest.get("committed", False):
+                    manifest["committed"] = True
+                    self._save_fsn_manifest(period, manifest)
         # The run is recorded: its in-memory failures and attempts end with it.
         self._pending_failures.clear()
         self._collision_failures.clear()
+        self._transient_failures.clear()
+        self._pre_floor_accessions.clear()
         self._per_document_attempted.clear()
         self._quarantined_this_run.clear()
         self._succeeded_this_run.clear()
@@ -4358,6 +4876,8 @@ class EdgarFilingSource(FilingSource):
             # Re-read under the lock, never the copy loaded at the fetch pass:
             # an owner's hand edit (or another writer) since then is kept (#275).
             store = dict(self._load_failed_filings())
+            for accession in self._pre_floor_accessions:
+                store.pop(accession, None)  # #3814: no longer asked for: retired
             resolved = self._succeeded_this_run - self._pending_failures.keys()
             for accession in resolved - self._quarantined_this_run:
                 # It parses now: the old failure is resolved. A quarantined one
@@ -4419,7 +4939,13 @@ class EdgarFilingSource(FilingSource):
                 "last_counted_day": today,
                 # `accepted` was given for one error: a different one is reviewed again.
                 "accepted": bool(entry.get("accepted", False)) if same and entry else False,
-                "kind": "collision" if accession in self._collision_failures else "fetch",
+                "kind": (
+                    "collision"
+                    if accession in self._collision_failures
+                    else "transient"
+                    if accession in self._transient_failures
+                    else "fetch"
+                ),
             }
 
     def check_failures(self) -> None:
@@ -4438,12 +4964,25 @@ class EdgarFilingSource(FilingSource):
         message, so the run row's `ingest.max_message_chars` cut keeps it
         whatever the reasons' length (#884); `failed_filings.json` (written
         on a non-dry run by `record_failed_check`) holds them too, and
-        accepting one stays the hand edit there."""
-        reasons: list[str] = []
-        self._check_filename_fetches(reasons)
-        self._check_fsn_group(reasons)
-        self._check_per_document_group(reasons)
-        self._check_cross_day_pairs(reasons)
+        accepting one stays the hand edit there. The independent SEC forms
+        chunk judges its own 13D failures without reusing EDGAR's counters."""
+        if self._sec_forms_chunk:
+            reasons = []
+            reason = self._threshold_reason(
+                "isolated CIK items", self._isolated_failures, self._isolated_attempts
+            )
+            if reason:
+                reasons.append(reason)
+            self._check_document_5xx(reasons)
+            self._check_per_document_group(reasons)
+            self._check_cross_day_pairs(reasons, forms=frozenset({"SC 13D", "SCHEDULE 13D"}))
+            failed = self.item_failed_ciks
+            if failed:
+                limit = self._settings.edgar.max_validation_listed
+                first = "; ".join(f"{cik} {m}" for cik, m in list(failed.items())[:limit])
+                reasons.append(f"isolated item failures: {len(failed)} CIKs; first: {first}")
+        else:
+            reasons = [*self.outage_reasons(), *self.filing_reasons()]
         if reasons:
             full_list, listing = self._unaccepted_listing()
             raise FilingFailuresError(
@@ -4453,6 +4992,52 @@ class EdgarFilingSource(FilingSource):
                 + f" and the FSN manifests under {self._fsn_root() / 'manifests'}"
                 + listing
             )
+
+    def begin_sec_forms_chunk(self) -> None:
+        """Judge SEC forms separately from the earlier EDGAR chunk's failures."""
+        self._sec_forms_chunk = True
+        self.validation_failures = ValidationFailures(self._cache / "validation", self._clock)
+        self._item_failed.clear()
+        self._isolated_attempts = 0
+        self._isolated_failures = 0
+        self._isolated_streak = 0
+        self._pending_failures.clear()
+        self._collision_failures.clear()
+        self._transient_failures.clear()
+        self._pre_floor_accessions.clear()
+        self._succeeded_this_run.clear()
+        self._per_document_attempted.clear()
+        self._quarantined_this_run.clear()
+        self.failed_filings = 0
+
+    def outage_reasons(self) -> list[str]:
+        """The reasons `check_failures` raises for an outage, which no fence
+        can excuse (#3550): too many filename fetches or FSN extractions
+        failed, so the run's inputs are absent rather than a few bad filings."""
+        reasons: list[str] = []
+        self._check_filename_fetches(reasons)
+        self._check_fsn_group(reasons)
+        reason = self._threshold_reason(
+            "isolated CIK items", self._isolated_failures, self._isolated_attempts
+        )
+        if reason:
+            reasons.append(reason)
+        self._check_document_5xx(reasons)
+        return reasons
+
+    def filing_reasons(self) -> list[str]:
+        """The reasons `check_failures` raises for bad filings (#3550): the
+        per-document share rule and the cross-day pair rule. `ingest` may
+        fence the CIKs of this run's failed filings instead of failing."""
+        reasons: list[str] = []
+        self._check_per_document_group(reasons)
+        self._check_cross_day_pairs(reasons)
+        failed = self.item_failed_ciks
+        if failed:  # #3822: tolerated under the share, but never written as if read
+            limit = self._settings.edgar.max_validation_listed
+            first = "; ".join(f"{cik} {m}" for cik, m in list(failed.items())[:limit])
+            reasons.append(f"isolated item failures: {len(failed)} CIKs; first: {first}")
+        return reasons
 
     def _unaccepted_listing(self) -> tuple[str, str]:
         """`check_failures`'s message parts for this run's unaccepted
@@ -4538,6 +5123,24 @@ class EdgarFilingSource(FilingSource):
         if reason:
             reasons.append(reason)
 
+    def _check_document_5xx(self, reasons: list[str]) -> None:
+        """#3814 review: persistent SEC 5xx on documents, over the same share
+        as the per-document rule, is an outage (the run's inputs are absent),
+        never fenced; an isolated 5xx stays a fenceable document failure."""
+        failures = sum(
+            1
+            for accession, (error_class, _form, message) in self._pending_failures.items()
+            if accession in self._transient_failures
+            and not self._accepted(accession, error_class, message)
+        )
+        reason = self._threshold_reason(
+            "document fetches failing with SEC 5xx",
+            failures,
+            len(self._per_document_attempted | self._quarantined_this_run),
+        )
+        if reason:
+            reasons.append(reason)
+
     def _check_per_document_group(self, reasons: list[str]) -> None:
         """Per-document's denominator is the accessions fetched or read from
         the per-document cache this run (#610 policy 1; a co-registrant's
@@ -4587,7 +5190,9 @@ class EdgarFilingSource(FilingSource):
             f"edgar.filename_fetch_max_failed_share {share:g}; first: {first}"
         )
 
-    def _check_cross_day_pairs(self, reasons: list[str]) -> None:
+    def _check_cross_day_pairs(
+        self, reasons: list[str], *, forms: frozenset[str] | None = None
+    ) -> None:
         """One (error class, base form) pair with at least
         `edgar.min_failed_filings` distinct accessions, `accepted: true`
         entries excluded, across `failed_filings.json` and this run's
@@ -4596,8 +5201,12 @@ class EdgarFilingSource(FilingSource):
         pairs: dict[tuple[str, str], set[str]] = defaultdict(set)
         store = self._failure_store()
         for accession, entry in store.items():
+            if forms is not None and entry["base_form"] not in forms:
+                continue
             if accession in self._pending_failures:
                 continue  # judged below, by this run's own error
+            if accession in self._pre_floor_accessions:
+                continue  # #3814: skipped before the floor, retired on write
             if (
                 accession in self._succeeded_this_run
                 and accession not in self._quarantined_this_run
@@ -4607,6 +5216,8 @@ class EdgarFilingSource(FilingSource):
             if not entry.get("accepted", False):
                 pairs[(entry["error_class"], entry["base_form"])].add(accession)
         for accession, (error_class, base_form, message) in self._pending_failures.items():
+            if forms is not None and base_form not in forms:
+                continue
             if not self._accepted(accession, error_class, message):
                 pairs[(error_class, base_form)].add(accession)
         min_n = self._settings.edgar.min_failed_filings
@@ -5233,15 +5844,26 @@ class EdgarFilingSource(FilingSource):
                 self.facts_bulk_empty += 1
             if holds:
                 return bulk_payload, True, _FACTS_MEMBER
-        try:
-            payload = edgar_raw.company_facts(cik, settings=self._settings, client=self._client)
-        except httpx.HTTPStatusError as error:
-            if error.response.status_code != 404:
+
+        def ask() -> Any:
+            try:
+                return _answered(
+                    edgar_raw.company_facts, cik, settings=self._settings, client=self._client
+                )
+            except httpx.HTTPStatusError as error:
+                if error.response.status_code == 404:
+                    return _NO_FACTS
                 raise
-            absent = True
+
+        try:
+            payload: Any = self._isolated(cik, ask, kind="cik", passthrough=_UNDECODABLE)
         except _UNDECODABLE as error:  # #578: a body that is not JSON; absent, nothing cached
             self.validation_failures.record(_FACTS_API, f"CIK{cik}.json", error)
             return None, False, None
+        if payload is None:  # #3822: one CIK's 5xx or timeout: fenced, absent, nothing cached
+            return None, False, None
+        if payload is _NO_FACTS:
+            absent = True
         else:
             absent = _empty_object(payload)
             if absent:
@@ -5285,13 +5907,32 @@ class _HeaderMiss(enum.Enum):
     UNREAD = "unread"
     OVERLONG = "overlong"
     NO_ACCEPTANCE = "no acceptance"
+    FAILED = "failed"  # #3822: a 5xx or timeout past the retries; not an unread run
 
 
 #: #1494: how many of a CIK's newest new stamps are tried, newest first, as the
 #: anchor whose SGML header decides whether its submissions payload is trusted.
 _SGML_ANCHORS = 3
+
+
 #: What `response.json()` raises on a per-CIK API body that is not JSON
 #: (#578 part 3): recorded like any other parse failure of that input.
+def _answered(
+    fetch: Callable[..., Any], *args: Any, _label: str | None = None, **kwargs: Any
+) -> Any:
+    """`fetch(...)`'s payload, refusing a JSON `null` (#3822 review): `None` is
+    `_isolated`'s "this item failed", so a null answer is recorded as one
+    item's failure (a `ValueError`) instead of passing as a missing input.
+    `_label` names the fetch in that message when `fetch` is a wrapper (#3931)."""
+    payload = fetch(*args, **kwargs)
+    if payload is None:
+        label = _label or getattr(fetch, "__name__", "fetch")
+        raise ValueError(f"{label}: answer is JSON null")
+    return payload
+
+
+#: `_company_facts_payload`: the per-CIK API answered 404 (no XBRL facts).
+_NO_FACTS = object()
 _UNDECODABLE: tuple[type[Exception], ...] = (json.JSONDecodeError, UnicodeDecodeError)
 #: `_fetch_submissions`'s marker for a recorded undecodable body.
 _NOT_JSON = object()
@@ -5410,7 +6051,7 @@ class _FetchDeferred(Exception):
     """A pool worker's fetch not sent: SEC's rate-limit block was set (#2932)."""
 
 
-def _prefetch_reusable(future: Future[_FilenameExtract]) -> bool:
+def _prefetch_reusable(future: Future[Any]) -> bool:
     """Whether a prefetched fetch's outcome is the one a sequential ask would
     get (#2932). Waits for the future. Every outcome is, but a cancelled or
     deferred one (nothing sent) and a `403`/`429` raised by `edgar_raw`'s
@@ -5420,12 +6061,137 @@ def _prefetch_reusable(future: Future[_FilenameExtract]) -> bool:
     order."""
     if future.cancelled():
         return False
-    error = future.exception()
+    return _error_reusable(future.exception())
+
+
+def _error_reusable(error: BaseException | None) -> bool:
+    """`_prefetch_reusable`'s rule for a fetch's raised `error` (`None`: none)."""
     if isinstance(error, _FetchDeferred):
         return False
     return not (
         isinstance(error, httpx.HTTPStatusError) and error.response.status_code in (403, 429)
     )
+
+
+#: #3931: a worker that sent no request for a prefetch slot (nothing certain to ask).
+_NOT_PREFETCHED = object()
+
+
+@dataclass(frozen=True)
+class _HeaderPrefetch:
+    """#3931: a worker's read of `cik`'s first anchor header: the accession it
+    read, and the text or the error the read raised."""
+
+    accession: str
+    text: str
+    error: BaseException | None
+
+
+class _StampPrefetch:
+    """#3931: the stamp path's raw fetches on at most `edgar.stamp_fetch_workers`
+    threads, `stamp_fetch_workers * 4` planned CIKs ahead of the main thread.
+
+    Each planned CIK gets two futures in `source._stamp_prefetch`: its
+    submissions payload and its first anchor header (`_HeaderPrefetch`, or
+    `_NOT_PREFETCHED`). A worker only fetches; the main thread takes each
+    answer in order through `_prefetched_or` / `_prefetched_header`, inside
+    the same `_isolated` wrappers, so every count, failure record, streak
+    and cache write is the sequential path's. An empty plan starts no thread.
+    Every request still goes through `edgar_raw`'s one process-wide limiter
+    and its rate-limit block."""
+
+    def __init__(
+        self, source: EdgarFilingSource, plan: Sequence[tuple[str, frozenset[str] | None]]
+    ) -> None:
+        self._source = source
+        self._plan = list(plan)
+        self._position = {cik: i for i, (cik, _) in enumerate(self._plan)}
+        self._launched = 0
+        self._window = source._settings.edgar.stamp_fetch_workers * 4
+        self._pool: ThreadPoolExecutor | None = None
+        self._closed = False
+        # Per launched CIK: set once the main thread is done with it, so a job
+        # not yet sent sends nothing (its slots resolve to `_NOT_PREFETCHED`).
+        self._skip: dict[str, threading.Event] = {}
+
+    def reach(self, cik: str) -> None:
+        """The main thread is at `cik`: keep the next planned CIKs in flight."""
+        position = self._position.get(cik)
+        if position is None or self._closed:
+            return
+        target = min(len(self._plan), position + self._window)
+        if target > self._launched:
+            self._launch(self._plan[self._launched : target])
+            self._launched = target
+
+    def _launch(self, jobs: Sequence[tuple[str, frozenset[str] | None]]) -> None:
+        source = self._source
+        if self._pool is None:
+            source._stamp_pool_open = True
+            self._pool = ThreadPoolExecutor(
+                max_workers=source._settings.edgar.stamp_fetch_workers,
+                thread_name_prefix="edgar-stamp",
+            )
+        work = []
+        for cik, anchors in jobs:
+            submissions: Future[Any] = Future()
+            header: Future[Any] = Future()
+            source._stamp_prefetch[("submissions", cik)] = submissions
+            source._stamp_prefetch[("header", cik)] = header
+            skip = self._skip[cik] = threading.Event()
+            work.append((contextvars.copy_context(), cik, anchors, submissions, header, skip))
+
+        def run(
+            job: tuple[
+                contextvars.Context,
+                str,
+                frozenset[str] | None,
+                Future[Any],
+                Future[Any],
+                threading.Event,
+            ],
+        ) -> None:
+            context, cik, anchors, submissions, header, skip = job
+            context.run(source._prefetch_stamp_job, cik, anchors, submissions, header, skip)
+
+        # `map` queues every job now (the boundary test refuses `.submit`).
+        self._pool.map(run, work)
+
+    def done(self, cik: str) -> None:
+        """`cik` is stamped: drop its prefetches the main thread did not take. A
+        job not yet sent is told to send nothing; one still in flight (it may
+        be waiting SEC's block out) is kept as an orphan every pool wait covers."""
+        if (skip := self._skip.pop(cik, None)) is not None:
+            skip.set()
+        for key in (("submissions", cik), ("header", cik)):
+            future = self._source._stamp_prefetch.pop(key, None)
+            if future is None:
+                continue
+            if not future.done():
+                self._source._stamp_orphans.append(future)
+                continue
+            if (
+                not future.cancelled()
+                and future.exception() is None
+                and future.result() is not _NOT_PREFETCHED
+            ):
+                self._source.stamp_prefetch_unused += 1
+
+    def close(self) -> None:
+        """Stop the pool (queued jobs cancelled, running ones finished) and drop
+        every slot left; safe to call twice."""
+        if self._closed:
+            return
+        self._closed = True
+        for skip in self._skip.values():
+            skip.set()  # a job still queued sends nothing
+        if self._pool is not None:
+            self._pool.shutdown(wait=True, cancel_futures=True)
+        self._source._stamp_pool_open = False
+        self._source._stamp_orphans.clear()
+        for cik, _ in self._plan[: self._launched]:
+            for key in (("submissions", cik), ("header", cik)):
+                self._source._stamp_prefetch.pop(key, None)
 
 
 def _twelve_b_table_read(buffer: bytes) -> bool:

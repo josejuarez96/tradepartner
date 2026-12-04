@@ -19,6 +19,12 @@ from tradepartner.store.benchmarks import (
     research_benchmark_security_ids,
 )
 from tradepartner.store.db import open_read_only
+from tradepartner.universe import (
+    _NEW_YORK,
+    _split_factors,
+    already_split_divisor,
+    straddle_terms,
+)
 
 
 class EventStudyReader:
@@ -87,6 +93,56 @@ class EventStudyReader:
                 sessions_from=sessions_from,
             )
         return adjusted, raw
+
+    def split_factor(
+        self,
+        security_id: str,
+        event_known_at: datetime,
+        *,
+        as_of: date,
+        through: date,
+        facts_read: str = "event_known_at",
+        history: list[tuple[date, float, datetime]] | None = None,
+    ) -> float:
+        """Product of the split ratios known at the read time with `as_of < ex_date <= through`.
+
+        Universe rule 8 (#3055): a share count dated `as_of` is carried to the price
+        date `through` by the splits in between, via `universe._split_factors` (the
+        live revision per action, a cancelled split not at all). Only splits known at
+        the event or declared window cut (`facts_read`, as `shares`) count, so a split
+        announced later never moves the count (#3681).
+
+        With `universe.shares_split_dating` on (#3701) and `history` given (one
+        `(as_of, value, known_at)` per date, ascending, the last being the fact), the
+        walk of `universe.shares_as_of` (#3055) runs over it: each fact filed after a
+        split dated after its `as_of` that already reports the post-split count is
+        read back as filed, and the next fact's baseline is that split-dated value. The
+        first fact stays as filed. Outlier and pre-trading-seed filters are not applied.
+        Splits are those known at the read time."""
+        if facts_read not in {"event_known_at", "window_end"}:
+            raise ValueError("invalid facts_read mode")
+        event_t = self._record(event_known_at)
+        t = self._record(self.cutoff if facts_read == "window_end" else event_t)
+        dating = self.settings.universe.shares_split_dating and bool(history)
+        accepted = [h[2].astimezone(_NEW_YORK).date() for h in history or []]
+        with open_read_only(self.settings) as conn:
+            splits = _split_factors(
+                conn, t, [security_id], max([through, *accepted]) if dating else through
+            )
+        listed = splits.get(security_id, [])
+        factor = 1.0
+        for ex_date, ratio in listed:
+            if as_of < ex_date <= through:
+                factor *= ratio
+        if dating and history:
+            baseline = (history[0][0], history[0][1])
+            divisor = 1.0
+            for (day, value, _), accepted_day in zip(history[1:], accepted[1:], strict=True):
+                straddling, moved = straddle_terms(listed, baseline, day, accepted_day)
+                divisor = already_split_divisor(value, moved, straddling)
+                baseline = (day, value / divisor)
+            factor /= divisor
+        return factor
 
     def shares(
         self,

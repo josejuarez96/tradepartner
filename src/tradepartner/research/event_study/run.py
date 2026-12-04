@@ -41,7 +41,7 @@ PRE_MATCH_DROP_REASONS = (
     "no_mcap",
     "no_beta",
 )
-MATCH_DROP_REASONS = ("small_size_group", "no_peers")
+MATCH_DROP_REASONS = ("entry_after_open", "small_size_group", "no_peers")
 
 
 @dataclass(frozen=True)
@@ -154,8 +154,9 @@ def match_events(
     """Size buckets and matched peers over built event rows (pure).
 
     Returns the rows with their buckets and peer spreads, and the counts this
-    stage derives (`n_dropped_small_size_group_*`, `n_dropped_no_peers_*`,
-    `n_traded_*`), which the caller adds to the earlier stages' counts.
+    stage derives (`n_dropped_entry_after_open_*`, `n_dropped_small_size_group_*`,
+    `n_dropped_no_peers_*`, `n_traded_*`), which the caller adds to the earlier
+    stages' counts.
     """
     derived: dict[str, int] = defaultdict(int)
     # Default cuts and peer pools are re-evaluated at the treated event's entry.
@@ -208,7 +209,13 @@ def match_events(
                     min_bucket_events=int(design["min_bucket_events"]),
                 )
             pool = bucket_cache[cache_key]
-            event = next(row for row in pool if row["event_id"] == event["event_id"])
+            # #3876: an event known after its own entry open is not visible to
+            # itself in the causal pool; skip it and count it rather than raise.
+            current = next((row for row in pool if row["event_id"] == event["event_id"]), None)
+            if current is None:
+                derived[f"n_dropped_entry_after_open_{event['group']}"] += 1
+                continue
+            event = current
         else:
             pool = peer_index.get(
                 (*tuple(event[key] for key in design["peer_by"]), event["bucket"]), []
@@ -307,9 +314,12 @@ def summarise_study(
     }
     # A windowed line (`entry_start`) never stands in for its side's full-window line.
     by_side: dict[str, dict[str, Any]] = {}
+    side_line_name: dict[str, str] = {}
+    killed_by_line: dict[str, float] = {}
     for line in design["kill"]:
         if "entry_start" not in line:
             by_side.setdefault(str(line["side"]), kills[str(line["name"])])
+            side_line_name.setdefault(str(line["side"]), str(line["name"]))
     fallback = {
         "readings": ["raw"],
         "metric": "net_bp",
@@ -391,7 +401,13 @@ def summarise_study(
             readings,
         )
         summary["kill"][str(line["name"])] = result
-        summary["secondary"][f"kill_{line['name']}"] = float(result["killed"])
+        killed_by_line[str(line["name"])] = float(result["killed"])
+        summary["secondary"][f"kill_{line['name']}"] = killed_by_line[str(line["name"])]
+    # `summarise`'s kill_long / kill_short judge the max horizon, the first treated
+    # group and the primary cost: the line's own figures only for a line named so. A
+    # side's flag comes from the line `by_side` stood in for, whatever it is called (#3681).
+    for side, name in side_line_name.items():
+        summary["secondary"][f"kill_{side}"] = killed_by_line[name]
     return summary
 
 
@@ -525,7 +541,35 @@ def run_study(
         if not eligible:
             drop(group, "no_mcap")
             continue
-        mcap = float(str(eligible[-1]["value"])) * float(prior_raw["close"])
+        latest = eligible[-1]
+        latest_date = latest["as_of_date"]
+        assert isinstance(latest_date, date)  # `eligible` holds dated facts only
+        # Universe rule 8 (#3681): the raw close is post-split, so a share count dated
+        # before a split is carried over the splits known at the read time.
+        by_date: dict[date, tuple[float, datetime]] = {}
+        for fact in facts:  # sorted by (as_of_date, known_at): the last revision per date wins
+            fact_day, fact_value, fact_known = (
+                fact.get("as_of_date"),
+                fact.get("value"),
+                fact.get("known_at"),
+            )
+            if (
+                isinstance(fact_day, date)
+                and fact_day <= latest_date
+                and isinstance(fact_value, (int, float))
+                and fact_value > 0
+                and isinstance(fact_known, datetime)
+            ):
+                by_date[fact_day] = (float(fact_value), fact_known)
+        shares = float(str(latest["value"])) * reader.split_factor(
+            sid,
+            known_at,
+            as_of=latest_date,
+            through=prior,
+            facts_read=str(design["facts_read"]),
+            history=[(day, *by_date[day]) for day in sorted(by_date)],
+        )
+        mcap = shares * float(prior_raw["close"])
         beta = _beta(
             sid,
             entry_i,
@@ -601,6 +645,9 @@ def run_study(
             "slug": run.slug,
             "max_read_t": reader.max_read_t,
             "matching": matching,
+            # #3701: the live setting changes the market cap, so the artifact records it
+            # (only when on, so every earlier artifact keeps its bytes).
+            **({"shares_split_dating": True} if cfg.universe.shares_split_dating else {}),
         },
         "events": processed,
         "summary": summary,
