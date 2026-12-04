@@ -63,7 +63,10 @@ def test_every_listed_setting_changes_hash(key: str) -> None:
 # then #3362's `BUILD_RULES_VERSION` 10 (at 9 the hash is 0512a8aa...996a855).
 # then #3390's `BUILD_RULES_VERSION` 11 (at 10 the hash is c5591bf7...12cfe).
 # then #3325's `BUILD_RULES_VERSION` 12 (at 11 the hash is 0b36a3c6...b69452).
-MAIN_DEFAULT_HASH = "12d62e301d2eb3b01b74e30e447c6fd3d85d381a47a0939a61865f0b82bb4437"
+# then #3792's added statement names and the default EPS units (at 12 with the eight
+# names the hash is 12d62e30...bb4437; a store seeded then backfills additively).
+PRE_3792_DEFAULT_HASH = "12d62e301d2eb3b01b74e30e447c6fd3d85d381a47a0939a61865f0b82bb4437"
+MAIN_DEFAULT_HASH = "c7555f68a85d73b418a627ef288cf299757c140a1e0cd12ba58e735805edaa99"
 
 
 def test_hash_at_defaults_equals_the_hex_pinned_from_main() -> None:
@@ -82,10 +85,7 @@ def test_form25_html_cap_is_hashed() -> None:
 def test_statement_fact_units_is_classified_and_hashed_only_when_non_empty() -> None:
     settings = Settings(_env_file=None)
     assert "edgar.statement_fact_units" in module.HASHED_SETTINGS_KEYS
-    edgar = settings.edgar.model_copy(update={"statement_fact_units": {}})
-    assert module.build_fingerprint(settings.model_copy(update={"edgar": edgar})).hash == (
-        MAIN_DEFAULT_HASH
-    )
+    assert module.build_fingerprint(_pre_2826()).hash == PRE_3792_DEFAULT_HASH
     edgar = settings.edgar.model_copy(update={"statement_fact_units": {"revenue": ["EUR"]}})
     assert module.build_fingerprint(settings.model_copy(update={"edgar": edgar})).hash != (
         MAIN_DEFAULT_HASH
@@ -322,6 +322,17 @@ def test_statement_version_cache_versions_rules_and_schema_are_not_additive(
     with monkeypatch.context() as patch:
         patch.setattr(schema, "CURRENT_SCHEMA_VERSION", schema.CURRENT_SCHEMA_VERSION + 1)
         assert _refused(change, row)
+
+
+def test_the_default_names_are_additive_over_a_store_that_holds_the_eight() -> None:
+    """#3792: the shipped defaults add operating income, cash and capex to a store
+    seeded with the eight, so the scoped backfill (not `--rebuild-index`) is the
+    path; the eight names stay as they were."""
+    result = module.additive_statement_change(Settings(_env_file=None), _row(_pre_2826()))
+    assert result.ok, result.refusal
+    for name in ("operating_income", "cash", "capex"):
+        assert name in result.added
+    assert not set(PRE_2826_STATEMENT_FACTS) & set(result.added)
 
 
 def test_delisting_floor_is_hashed_only_off_its_default() -> None:
