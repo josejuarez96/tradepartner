@@ -757,6 +757,7 @@ def _row(**kw: object) -> Row:
         "same_date_dates": 200,
         "clusters": 30,
         "era_diffs": (0.01, 0.02, 0.005),
+        "same_date_clusters": 30,
     }
     return Row(**{**base, **kw})  # type: ignore[arg-type]
 
@@ -768,7 +769,9 @@ PROMO = PromotionRule.from_config(Settings(_env_file=None).explore)
 def test_a_look_is_labelled_never_passed_or_failed() -> None:
     clear = read_look([_row()], RULE)  # diff 0.01, se 0.002: the 90% interval leaves zero
     assert clear.label == INTERESTING
-    assert clear.intervals[0]["low"] == pytest.approx(0.01 - 1.6449 * (0.01 / 3.5), abs=1e-5)
+    # t(29) at 95%: 1.6991, not the normal 1.6449 (#3891)
+    assert clear.intervals[0]["low"] == pytest.approx(0.01 - 1.6991 * (0.01 / 3.5), abs=1e-5)
+    assert clear.intervals[0]["clusters"] == 30
     assert clear.intervals[0]["level"] == 0.90
     assert (
         read_look([_row(same_date_diff=0.001, same_date_se=0.00286)], RULE).label == NOTHING
@@ -837,6 +840,7 @@ def _finding(**kw: object) -> dict[str, object]:
         "same_date_effect": 0.01,
         "era_signs": [1, 1, -1],
         "by_horizon": [{"horizon": 5, "independent": 150, "same_date_t": 2.1}],
+        "intervals": [{"horizon": 5, "clusters": 30}, {"horizon": 20, "clusters": 30}],
     }
     return {**base, **kw}
 

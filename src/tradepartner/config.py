@@ -1313,7 +1313,10 @@ class ExploreConfig(_ClosedConfig):
     events per horizon below which it reads "too few independent events" (a printing
     floor, not evidence). Promotion to a paper screen needs same-date |t| of at least
     `promote_min_abs_t`, `promote_min_independent` independent events per horizon and the
-    same sign in more than `promote_min_era_share` of the eras. Looks per question and
+    same sign in more than `promote_min_era_share` of the eras. Both tiers read the
+    same-date t against t(G - 1), G its clusters, and need at least `min_clusters` of
+    them (#3891: a normal reference over-rejects with few clusters; the parked event-study
+    null harness of #3703 put the floor at 8). Looks per question and
     follow-ups are counted and printed, never capped.
     `explore log` calls a plan with no result `running` for `running_grace_minutes`
     after its plan row, then `abandoned (no result)`.
@@ -1339,6 +1342,7 @@ class ExploreConfig(_ClosedConfig):
     promote_min_abs_t: float = Field(default=2.0, gt=0)
     promote_min_independent: int = Field(default=100, ge=1)
     promote_min_era_share: float = Field(default=0.5, ge=0, lt=1)
+    min_clusters: int = Field(default=8, ge=2)
     running_grace_minutes: int = Field(default=60, ge=1)
     late_bar_grace_sessions: int = Field(default=5, ge=0)
     delisting_failure_return: DelistingFailureReturn = "failure_v1"
