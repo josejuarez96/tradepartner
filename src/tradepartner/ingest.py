@@ -968,8 +968,9 @@ def ingest_session(
     if rebuild_classifications and source == "alpaca":
         raise ValueError("rebuild_classifications needs the edgar source")
     if rebuild_index:
+        index_fenced: set[str] = set()
         result = _rebuild_index_session(
-            settings, filings, clock=clock, dry_run=dry_run, prices=prices
+            settings, filings, clock=clock, dry_run=dry_run, prices=prices, fenced_out=index_fenced
         )
         if (
             settings.events.sec_forms_enabled
@@ -985,6 +986,7 @@ def ingest_session(
                 "rebuild_index",
                 dry_run=dry_run,
                 edgar_ok=result.runs[0].status == OK,
+                fenced=frozenset(index_fenced),
             )
             return IngestResult((*result.runs, forms))
         return result
@@ -3162,8 +3164,10 @@ def _rebuild_index_session(
     clock: Callable[[], datetime],
     dry_run: bool,
     prices: PriceSource,
+    fenced_out: set[str] | None = None,
 ) -> IngestResult:
-    """Seed or repair the index in quarter chunks, then publish one ok gate row."""
+    """Seed or repair the index in quarter chunks, then publish one ok gate row.
+    The CIKs the final chunk fenced are added to `fenced_out` when it is given."""
     from tradepartner.store.build_fingerprint import build_fingerprint
 
     del prices  # the CLI permits rebuild only with --source edgar
@@ -3310,6 +3314,8 @@ def _rebuild_index_session(
         release = getattr(_unwrap(filings), "release_index", None)
         if callable(release):
             release()
+    if fenced_out is not None:
+        fenced_out |= recorded.fenced
     return IngestResult((final,))
 
 

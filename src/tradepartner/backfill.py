@@ -281,7 +281,13 @@ def backfill(
     ):
         runs.append(
             _ingest_13d_chunk(
-                settings, filings, now, clock, f"since={since.isoformat()}", dry_run=False
+                settings,
+                filings,
+                now,
+                clock,
+                f"since={since.isoformat()}",
+                dry_run=False,
+                fenced=recorded.fenced,
             )
         )
     return IngestResult(tuple(runs))

@@ -12455,3 +12455,41 @@ def test_13d_chunk_writes_nothing_for_fenced_ciks(settings: Settings) -> None:
     assert run.status == OK
     with duckdb.connect(enabled.store.path, read_only=True) as conn:
         assert conn.execute("SELECT count(*) FROM sec_filing_events").fetchone() == (0,)
+
+
+def test_13d_chunk_gets_the_fence_from_session_and_backfill(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both entry points hand the chunk the CIKs the EDGAR chunk fenced (#3550)."""
+    from tradepartner import backfill as backfill_module
+
+    enabled = settings.model_copy(
+        update={"events": settings.events.model_copy(update={"sec_forms_enabled": True})}
+    )
+    seen: list[frozenset[str]] = []
+    real = ingest_module._ingest_13d_chunk
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs["fenced"])
+        return real(*args, **kwargs)
+
+    real_prefetch = ingest_module._prefetch
+
+    def prefetch(recorded: Any, settings: Settings, *, dry_run: bool) -> None:
+        real_prefetch(recorded, settings, dry_run=dry_run)
+        recorded.fenced = frozenset({ACME})
+
+    monkeypatch.setattr(ingest_module, "_ingest_13d_chunk", spy)
+    monkeypatch.setattr(backfill_module, "_ingest_13d_chunk", spy)
+    monkeypatch.setattr(ingest_module, "_prefetch", prefetch)
+    monkeypatch.setattr(backfill_module, "_prefetch", prefetch)
+    assert _run(enabled, source="all").ok
+    backfill_module.backfill(
+        enabled,
+        prices=_Prices(),
+        filings=_filings(),
+        since=date(2019, 6, 28),
+        source="edgar",
+        clock=lambda: NOW,
+    )
+    assert seen == [frozenset({ACME}), frozenset({ACME})]
