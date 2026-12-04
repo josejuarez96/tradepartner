@@ -54,7 +54,28 @@ def _settings(tmp_path: Path, store: Path | None = None, **overrides: Any) -> Se
     return settings.model_copy(update={"edgar": fast})
 
 
+def _seed_fresh_sources(settings: Settings, clock: Any) -> None:
+    """Give a store with no `ok` EDGAR or FRED run one finished before `clock()`, so
+    `health --check` is not failing on the source staleness (#3553) these tests are not about."""
+    now = clock()
+    with open_for_write(settings) as conn:
+        for source in ("edgar", "fred"):
+            have = conn.execute(
+                "SELECT count(*) FROM ingestion_runs WHERE source = ? AND status = 'ok' "
+                "AND mode = 'session'",
+                [source],
+            ).fetchone()
+            if have is None or have[0]:
+                continue
+            conn.execute(
+                "INSERT INTO ingestion_runs VALUES (?, ?, ?, 'ok', ?, 'session', 0, NULL, NULL)",
+                [f"seed-{source}", now - timedelta(hours=3), now - timedelta(hours=2), source],
+            )
+
+
 def _invoke(settings: Settings, args: Sequence[str], **kwargs: Any) -> Any:  # click.testing.Result
+    if args[:1] == ["health"] and "--check" in args and Path(settings.store.path).exists():
+        _seed_fresh_sources(settings, kwargs.get("clock", lambda: NOW))
     app = cli.make_app(settings=lambda: settings, clock=kwargs.pop("clock", lambda: NOW), **kwargs)
     return CliRunner().invoke(app, list(args))
 
@@ -248,6 +269,27 @@ def test_all_backfill_appends_fred_run(
     assert result.exit_code == 0, result.output
     assert legacy.calls
     assert "fred" in result.output
+    with duckdb.connect(str(secrets_set.store.path), read_only=True) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM ingestion_runs WHERE source='fred'"
+        ).fetchone() == (1,)
+
+
+def test_all_backfill_failed_sec_forms_chunk_does_not_skip_fred(
+    monkeypatch: pytest.MonkeyPatch, secrets_set: Settings
+) -> None:
+    """The final sec_forms chunk never gates FRED (#3949)."""
+    done = _ok("edgar", "alpaca")
+    failed = IngestResult((*done.runs, SourceRun("sec_forms", "failed", 0, "c", "boom")))
+    _patched(monkeypatch, "backfill", failed)
+    rates = FixtureRateSource([RateObservation("DTB3", date(2020, 6, 29), 0.1, date(2020, 6, 30))])
+    result = _invoke(
+        secrets_set,
+        ["ingest", "--backfill", "--since", "2020-06-29"],
+        rate_source=lambda _settings: rates,
+        clock=lambda: datetime(2020, 7, 3, 22, tzinfo=UTC),
+    )
+    assert result.exit_code == 1, result.output
     with duckdb.connect(str(secrets_set.store.path), read_only=True) as conn:
         assert conn.execute(
             "SELECT count(*) FROM ingestion_runs WHERE source='fred'"

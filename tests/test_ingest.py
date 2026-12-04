@@ -8,6 +8,7 @@ with a `FixtureFilingSource` of synthetic filings and `_Prices`, a stub
 from __future__ import annotations
 
 import csv
+import fcntl
 import gzip
 import hashlib
 import json
@@ -39,7 +40,11 @@ from tradepartner.adapters.edgar import (
     parse_statement_facts,
 )
 from tradepartner.adapters.edgar_insider_bulk import BulkAccession, InsiderBulk
-from tradepartner.adapters.edgar_source import EdgarFilingSource, SubmissionRecord
+from tradepartner.adapters.edgar_source import (
+    EdgarFilingSource,
+    FilingFailuresError,
+    SubmissionRecord,
+)
 from tradepartner.adapters.edgar_validation import InputValidationError, ValidationFailures
 from tradepartner.adapters.filings import (
     CompanySnapshotEntry,
@@ -2101,8 +2106,15 @@ def test_rebuild_settled_quarter_preserves_stored_revision(
     path = tmp_path / "edgar-cache/index/2024-QTR1.idx.gz"
     path.parent.mkdir(parents=True)
     path.write_bytes(gzip.compress(text.encode()))
+    stat = path.stat()
     path.with_name(f"{path.name}.validators.json").write_text(
-        json.dumps({"last_modified": "Wed, 01 May 2024 14:00:00 GMT"})
+        json.dumps(
+            {
+                "size": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns,
+                "last_modified": "Wed, 01 May 2024 14:00:00 GMT",
+            }
+        )
     )
     monkeypatch.setattr(edgar_raw, "cached_quarterly_index", lambda *_a, **_k: (path, True))
     source = EdgarFilingSource(configured, clock=lambda: run_at)
@@ -2114,6 +2126,203 @@ def test_rebuild_settled_quarter_preserves_stored_revision(
         added, _ = ingest_module._write_index_state(conn, batch, run_at, "rebuild-revision")
         assert added == 0
         assert conn.execute("SELECT count(*) FROM filing_index").fetchone() == (2,)
+
+
+_QUARTERLY_BODY = (
+    b"10-K" + b" " * 12 + b"New Corp" + b" " * 46 + b"999"
+    b"         2025-02-03  edgar/data/999/0000000999-25-000001.txt\n"
+)
+_STALE_QUARTERLY_BODY = b"stale body with no sidecar\n"
+_QUARTERLY_LAST_MODIFIED = "Wed, 01 Apr 2026 12:00:00 GMT"
+
+
+class _QuarterlyRequests:
+    """Counts each quarterly conditional GET."""
+
+    def __init__(self) -> None:
+        self.count = 0
+
+    def counted(self, _body: bytes) -> None:
+        self.count += 1
+
+
+def _quarterly_source(
+    configured: Settings, monkeypatch: pytest.MonkeyPatch, run_at: datetime
+) -> tuple[EdgarFilingSource, _QuarterlyRequests]:
+    """An EDGAR source over a settled quarterly cache, its real conditional GET
+    answered offline by a mock transport; `requests` counts each (no network)."""
+    from tradepartner.adapters import edgar_raw
+
+    (Path(configured.edgar.cache_dir) / "index").mkdir(parents=True, exist_ok=True)
+    requests = _QuarterlyRequests()
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        # The fetched body differs from the cached one for a pre-sidecar
+        # quarter; the chunk quarter's own body is inert (no rows).
+        requests.counted(len(request.content))
+        body = _QUARTERLY_BODY if "2025" in request.url.path else _STALE_QUARTERLY_BODY
+        return httpx.Response(
+            200, content=body, headers={"Last-Modified": _QUARTERLY_LAST_MODIFIED}
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handle))
+    source = EdgarFilingSource(configured, client=client, clock=lambda: run_at)
+    monkeypatch.setattr(
+        edgar_raw, "daily_index_listing", lambda *_a, **_k: {"directory": {"item": []}}
+    )
+    monkeypatch.setattr(source, "_incremental_stamps", lambda _rows: {})
+    return source, requests
+
+
+def _quarterly_settings(settings: Settings, tmp_path: Path, first_year: int) -> Settings:
+    edgar = settings.edgar.model_copy(
+        update={"index_first_year": first_year, "cache_dir": str(tmp_path / "edgar-cache")}
+    )
+    return settings.model_copy(
+        update={
+            "edgar": edgar,
+            "sec_edgar_user_agent": SecretStr("TradePartner test-agent test@example.com"),
+        }
+    )
+
+
+def _write_quarterly(
+    settings: Settings, year: int, quarter: int, body: bytes, *, sidecar: bool
+) -> Path:
+    """A cached quarterly file, with its sidecar or (pre-sidecar) without one."""
+    path = Path(settings.edgar.cache_dir) / "index" / f"{year}-QTR{quarter}.idx.gz"
+    path.write_bytes(gzip.compress(body, mtime=0))
+    if sidecar:
+        stat = path.stat()
+        path.with_name(f"{path.name}.validators.json").write_text(
+            json.dumps(
+                {
+                    "size": stat.st_size,
+                    "mtime_ns": stat.st_mtime_ns,
+                    "last_modified": _QUARTERLY_LAST_MODIFIED,
+                }
+            )
+        )
+    return path
+
+
+def test_rebuild_refetches_a_settled_quarter_cached_without_a_sidecar(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3908: a rebuild chunk for (2026, 1) also walks every other settled cached
+    quarter to fill its listing dates. One cached without `.validators.json` is
+    an unknown validator: it is refetched and given a sidecar, never crashed on."""
+    run_at = datetime(2026, 5, 20, tzinfo=UTC)
+    configured = _quarterly_settings(settings, tmp_path, 2025)
+    with open_for_write(configured) as conn:
+        init_schema(conn)
+    source, requests = _quarterly_source(configured, monkeypatch, run_at)
+    # All but the chunk's own quarter carry sidecars (normal for the fetch
+    # path); 2025-Q1 predates them, as the issue reports, and is only reached
+    # through the settled-day walk, not as a chunk quarter.
+    without = _write_quarterly(configured, 2025, 1, _STALE_QUARTERLY_BODY, sidecar=False)
+    _write_quarterly(configured, 2025, 2, _STALE_QUARTERLY_BODY, sidecar=True)
+    _write_quarterly(configured, 2025, 3, _STALE_QUARTERLY_BODY, sidecar=True)
+    _write_quarterly(configured, 2025, 4, _STALE_QUARTERLY_BODY, sidecar=True)
+    assert not without.with_name(f"{without.name}.validators.json").exists()
+    # Stamp the laid-out body with known_at so its one listing reaches the
+    # chunk (the fetch path always stamps its rows; the column parser alone
+    # has no SEC submission stamp).
+    monkeypatch.setattr(
+        source,
+        "_incremental_stamps",
+        lambda rows: {
+            (cik, accession): _at(2025, 2, 3)
+            for cik, records in rows.items()
+            for accession in records
+        },
+    )
+    batch = ingest_module._prepare_index(configured, source, run_at, quarter_filter=(2026, 1))
+    # The chunk's own quarter reaches its listing date through the fetch path it
+    # always used; the pre-sidecar quarter is fetched once more, by the walk,
+    # unconditionally (no validator to send), and given a sidecar.
+    assert requests.count == 2
+    assert without.with_name(f"{without.name}.validators.json").is_file()
+    assert gzip.decompress(without.read_bytes()) == _QUARTERLY_BODY
+    # The refetched (changed) quarter is reconciled, not only dated: the row of
+    # its new body is in the chunk that read it.
+    with open_for_write(configured) as conn:
+        ingest_module._write_index_state(conn, batch, run_at, "rebuild-no-sidecar")
+        assert conn.execute("SELECT cik, form FROM filing_index").fetchall() == [
+            ("0000000999", "10-K")
+        ]
+
+
+def test_a_quarter_open_at_start_is_not_refetched_by_a_later_chunk(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3908: a chunk runs with a clock later than the night's `now`, so the
+    quarters it walks are `now`'s settled ones. A sidecar-less cache at 2026-Q1,
+    still open when the source started (and after `now`), is neither read nor
+    fetched: its listing date is left to the nightly that runs with that `now`."""
+    run_at = datetime(2026, 3, 20, tzinfo=UTC)
+    later = run_at + timedelta(days=30)
+    configured = _quarterly_settings(settings, tmp_path, 2025)
+    with open_for_write(configured) as conn:
+        init_schema(conn)
+    source, requests = _quarterly_source(configured, monkeypatch, run_at)
+    _write_quarterly(configured, 2025, 4, _STALE_QUARTERLY_BODY, sidecar=True)
+    open_quarter = _write_quarterly(configured, 2026, 1, _STALE_QUARTERLY_BODY, sidecar=False)
+    assert source._settled((2026, 1), later) and not source._settled_before_restart((2026, 1))
+    ingest_module._prepare_index(configured, source, later, quarter_filter=(2025, 4))
+    assert not open_quarter.with_name(f"{open_quarter.name}.validators.json").exists()
+    # 2025-Q4, its chunk quarter, is fetched once (it carries a sidecar, so the
+    # request is conditional); the walk over 2025-Q1..Q3 finds no file there.
+    assert requests.count == 1
+
+
+def test_quarter_last_modified_is_none_without_a_usable_sidecar(tmp_path: Path) -> None:
+    """`_quarter_last_modified` never raises: an absent, unreadable, unbound or
+    unparseable sidecar all mean "unknown validator"."""
+    path = tmp_path / "2026-QTR1.idx.gz"
+    path.write_bytes(gzip.compress(b"body", mtime=0))
+    sidecar = path.with_name(f"{path.name}.validators.json")
+    assert ingest_module._quarter_last_modified(path) is None
+    sidecar.write_text("{not json")
+    assert ingest_module._quarter_last_modified(path) is None
+    stat = path.stat()
+    for last_modified in ("not a date", "Wed, 01 Apr 2026 12:00:00"):
+        sidecar.write_text(
+            json.dumps(
+                {
+                    "size": stat.st_size,
+                    "mtime_ns": stat.st_mtime_ns,
+                    "last_modified": last_modified,
+                }
+            )
+        )
+        assert ingest_module._quarter_last_modified(path) is None
+    # A sidecar that does not bind to the file (by size or mtime) is stale: a
+    # replaced body must not be dated by the old sidecar's Last-Modified.
+    for size, mtime_ns in (
+        (stat.st_size + 1, stat.st_mtime_ns),
+        (stat.st_size, stat.st_mtime_ns + 1),
+    ):
+        sidecar.write_text(
+            json.dumps(
+                {
+                    "size": size,
+                    "mtime_ns": mtime_ns,
+                    "last_modified": _QUARTERLY_LAST_MODIFIED,
+                }
+            )
+        )
+        assert ingest_module._quarter_last_modified(path) is None
+    sidecar.write_text(
+        json.dumps(
+            {
+                "size": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns,
+                "last_modified": _QUARTERLY_LAST_MODIFIED,
+            }
+        )
+    )
+    assert ingest_module._quarter_last_modified(path) == datetime(2026, 4, 1, 12, tzinfo=UTC)
 
 
 def test_incremental_snapshot_rename_confirms_on_second_night(
@@ -9887,13 +10096,13 @@ def test_sec_13d_full_ingest_switch_and_run_message(settings: Settings) -> None:
         update={"events": settings.events.model_copy(update={"sec_forms_enabled": True})}
     )
     first = _run(enabled, filings=source, source="edgar")
-    assert first.ok and "sec_forms_added: 2" in first.runs[0].message
-    assert "sec_forms_requests_headers: 2" in first.runs[0].message
-    assert "sec_forms_requests_submissions_pages: 3" in first.runs[0].message
-    assert "sec_forms_requests_retries_backoffs: 1" in first.runs[0].message
+    assert first.ok and "sec_forms_added: 2" in first.runs[-1].message
+    assert "sec_forms_requests_headers: 2" in first.runs[-1].message
+    assert "sec_forms_requests_submissions_pages: 3" in first.runs[-1].message
+    assert "sec_forms_requests_retries_backoffs: 1" in first.runs[-1].message
     second = _run(enabled, filings=source, source="edgar")
-    assert second.ok and "sec_forms_added: 0" in second.runs[0].message
-    assert "sec_forms_changed: 0" in second.runs[0].message
+    assert second.ok and "sec_forms_added: 0" in second.runs[-1].message
+    assert "sec_forms_changed: 0" in second.runs[-1].message
     with duckdb.connect(settings.store.path) as conn:
         assert conn.execute(
             "SELECT filer_cik FROM sec_filing_events ORDER BY filer_cik"
@@ -9927,7 +10136,7 @@ def test_sec_13d_prefetch_keeps_subject_already_in_securities(
         update={"events": settings.events.model_copy(update={"sec_forms_enabled": True})}
     )
     result = _run(enabled, filings=source, source="edgar")
-    assert result.ok and "sec_forms_added: 1" in result.runs[0].message
+    assert result.ok and "sec_forms_added: 1" in result.runs[-1].message
     assert True in retries
 
 
@@ -9948,11 +10157,245 @@ def test_sec_13d_pending_subject_is_found_after_it_joins_securities(settings: Se
         filings=FixtureFilingSource(sec_forms_13d=[filing]),
         source="edgar",
     )
-    assert first.ok and "sec_forms_added: 0" in first.runs[0].message
+    assert first.ok and "sec_forms_added: 0" in first.runs[-1].message
     source = _filings()
     source._sec_forms_13d = [filing]
     second = _run(enabled, filings=source, source="edgar")
-    assert second.ok and "sec_forms_added: 1" in second.runs[0].message
+    assert second.ok and "sec_forms_added: 1" in second.runs[-1].message
+
+
+def test_ingest_all_13d_chunk_writes_same_rows_after_prices(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    enabled = settings.model_copy(
+        update={"events": settings.events.model_copy(update={"sec_forms_enabled": True})}
+    )
+    filing = SecFormFiling(
+        "0000950123-19-000011",
+        "SC 13D",
+        NOW - timedelta(hours=1),
+        SESSION,
+        (ACME,),
+        ("0000222222", "0000333333"),
+    )
+    source = _filings()
+    source._sec_forms_13d = [filing]
+    original = source.sec_forms_13d
+    requested: list[frozenset[str] | None] = []
+
+    def fetch(subjects: frozenset[str] | None = None) -> list[SecFormFiling]:
+        with duckdb.connect(enabled.store.path, read_only=True) as conn:
+            assert conn.execute("SELECT count(*) FROM prices_daily").fetchone() == (len(IDS),)
+        requested.append(subjects)
+        return original(subjects)
+
+    monkeypatch.setattr(source, "sec_forms_13d", fetch)
+    result = _run(enabled, filings=source, source="all")
+    assert result.ok, result.runs
+    assert [run.source for run in result.runs] == ["edgar", "alpaca", "sec_forms"]
+    assert requested == [frozenset({ACME, DUAL, SPY_TRUST})]
+    with duckdb.connect(enabled.store.path, read_only=True) as conn:
+        assert conn.execute(
+            "SELECT accession, form, subject_cik, filer_cik, accepted_at, filed_date "
+            "FROM sec_filing_events ORDER BY filer_cik"
+        ).fetchall() == [
+            (filing.accession, filing.form, ACME, filer, filing.accepted_at, filing.filed_date)
+            for filer in filing.filer_ciks
+        ]
+
+
+def test_sec_forms_failure_leaves_prices_and_edgar_ok(settings: Settings) -> None:
+    enabled = settings.model_copy(
+        update={"events": settings.events.model_copy(update={"sec_forms_enabled": True})}
+    )
+    source = _filings()
+
+    def fail(_subjects: frozenset[str] | None = None) -> list[SecFormFiling]:
+        with duckdb.connect(enabled.store.path, read_only=True) as conn:
+            assert conn.execute("SELECT count(*) FROM prices_daily").fetchone() == (len(IDS),)
+        raise RuntimeError("SEC unavailable")
+
+    source.sec_forms_13d = fail  # type: ignore[method-assign]
+    result = _run(enabled, filings=source, source="all")
+    assert [(run.source, run.status) for run in result.runs] == [
+        ("edgar", OK),
+        ("alpaca", OK),
+        ("sec_forms", FAILED),
+    ]
+    with duckdb.connect(enabled.store.path, read_only=True) as conn:
+        assert conn.execute("SELECT count(*) FROM prices_daily").fetchone() == (len(IDS),)
+
+
+def test_13d_rows_land_when_edgar_write_fails(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert _run(settings, source="edgar").ok  # previous committed master
+    enabled = settings.model_copy(
+        update={"events": settings.events.model_copy(update={"sec_forms_enabled": True})}
+    )
+    filing = SecFormFiling(
+        "0000950123-19-000012",
+        "SC 13D",
+        NOW - timedelta(hours=1),
+        SESSION,
+        (ACME,),
+        ("0000222222",),
+    )
+    source = _filings()
+    source._sec_forms_13d = [filing]
+
+    def broken(*_args: object, **_kwargs: object) -> tuple[int, str]:
+        raise RuntimeError("EDGAR write failed")
+
+    monkeypatch.setattr(ingest_module, "_ingest_filings", broken)
+    result = _run(enabled, filings=source, source="all")
+    assert [(run.source, run.status) for run in result.runs] == [
+        ("edgar", FAILED),
+        ("alpaca", OK),
+        ("sec_forms", OK),
+    ]
+    with duckdb.connect(enabled.store.path, read_only=True) as conn:
+        assert conn.execute(
+            "SELECT accession, subject_cik, filer_cik FROM sec_filing_events"
+        ).fetchall() == [(filing.accession, ACME, filing.filer_ciks[0])]
+
+
+def test_13d_rows_land_when_edgar_failure_check_fails(settings: Settings) -> None:
+    class Failing(FixtureFilingSource):
+        forms_started = False
+        checks = 0
+
+        def check_failures(self) -> None:
+            self.checks += 1
+            if not self.forms_started:
+                raise RuntimeError("EDGAR documents failed")
+
+        def begin_sec_forms_chunk(self) -> None:
+            self.forms_started = True
+
+    assert _run(settings, source="edgar").ok
+    enabled = settings.model_copy(
+        update={"events": settings.events.model_copy(update={"sec_forms_enabled": True})}
+    )
+    filing = SecFormFiling(
+        "0000950123-19-000013",
+        "SC 13D",
+        NOW - timedelta(hours=1),
+        SESSION,
+        (ACME,),
+        ("0000222222",),
+    )
+    source = _filings(cls=Failing)
+    source._sec_forms_13d = [filing]
+    result = _run(enabled, filings=source, source="all")
+    assert [(run.source, run.status) for run in result.runs] == [
+        ("edgar", FAILED),
+        ("alpaca", OK),
+        ("sec_forms", OK),
+    ]
+    assert source.checks == 2
+    with duckdb.connect(enabled.store.path, read_only=True) as conn:
+        assert conn.execute("SELECT accession FROM sec_filing_events").fetchall() == [
+            (filing.accession,)
+        ]
+
+
+def test_13d_chunk_runs_after_seeded_fred(settings: Settings) -> None:
+    old = RateObservation("DTB3", date(2019, 6, 26), 0.1, date(2019, 6, 26))
+    new = RateObservation("DTB3", date(2019, 6, 27), 0.2, date(2019, 6, 27))
+    ingest_module.ingest_rates(
+        settings,
+        FixtureRateSource([old]),
+        since=old.observation_date,
+        clock=lambda: datetime(2019, 6, 28, 22, tzinfo=UTC),
+    )
+    enabled = settings.model_copy(
+        update={"events": settings.events.model_copy(update={"sec_forms_enabled": True})}
+    )
+    result = _run(enabled, source="all", rates=FixtureRateSource([new]))
+    assert [run.source for run in result.runs] == ["edgar", "alpaca", "fred", "sec_forms"]
+    assert result.ok
+
+
+def test_rebuild_index_writes_13d_in_final_chunk(settings: Settings) -> None:
+    configured = settings.model_copy(
+        update={
+            "edgar": settings.edgar.model_copy(update={"index_first_year": 2018}),
+            "events": settings.events.model_copy(update={"sec_forms_enabled": True}),
+        }
+    )
+    with open_for_write(configured) as conn:
+        init_schema(conn)
+    filing = SecFormFiling(
+        "0000950123-19-000014",
+        "SC 13D",
+        NOW - timedelta(hours=1),
+        SESSION,
+        (ACME,),
+        ("0000222222",),
+    )
+    source = _filings()
+    source._sec_forms_13d = [filing]
+    result = _run(configured, filings=source, source="edgar", rebuild_index=True)
+    assert [(run.source, run.status) for run in result.runs] == [
+        ("edgar", OK),
+        ("sec_forms", OK),
+    ]
+    with duckdb.connect(configured.store.path, read_only=True) as conn:
+        assert conn.execute("SELECT accession FROM sec_filing_events").fetchall() == [
+            (filing.accession,)
+        ]
+
+
+def test_sec_forms_failure_scope_checks_only_its_own_fetches(
+    settings: Settings, tmp_path: Path
+) -> None:
+    configured = settings.model_copy(
+        update={"edgar": settings.edgar.model_copy(update={"cache_dir": str(tmp_path / "edgar")})}
+    )
+    client = httpx.Client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(599, request=request))
+    )
+    with client:
+        source = EdgarFilingSource(configured, client=client, clock=lambda: NOW)
+        source._item_failed[ACME] = "earlier EDGAR failure"
+        source.validation_failures.record("companyfacts", f"CIK{ACME}.json", ValueError("bad"))
+        with pytest.raises(FilingFailuresError):
+            source.check_failures()
+        source.begin_sec_forms_chunk()
+        source.check_failures()
+        source._item_failed[ACME] = "13D failure"
+        with pytest.raises(FilingFailuresError, match="isolated item failures"):
+            source.check_failures()
+
+
+def test_sec_forms_lock_skips_nightly_and_backfill(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    enabled = settings.model_copy(
+        update={"events": settings.events.model_copy(update={"sec_forms_enabled": True})}
+    )
+    source = _filings()
+    calls: list[object] = []
+
+    def fetch(subjects: frozenset[str] | None = None) -> list[SecFormFiling]:
+        calls.append(subjects)
+        return []
+
+    monkeypatch.setattr(source, "sec_forms_13d", fetch)
+    lock_path = Path(f"{enabled.store.path}.sec_forms.lock")
+    with lock_path.open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        nightly = _run(enabled, filings=source, source="all")
+        alone = ingest_module.ingest_sec_forms(enabled, source, clock=lambda: NOW)
+    assert [(run.source, run.status) for run in nightly.runs] == [
+        ("edgar", OK),
+        ("alpaca", OK),
+        ("sec_forms", OK),
+    ]
+    assert "lock held" in nightly.runs[-1].message
+    assert alone.runs[0].source == "sec_forms" and "lock held" in alone.runs[0].message
+    assert calls == []
 
 
 def test_sec_form_write_refuses_future_acceptance(fixture_store: duckdb.DuckDBPyConnection) -> None:
@@ -12165,3 +12608,92 @@ def test_a_transient_5xx_failure_never_marks_the_cik_quarantined_in_the_touch_cu
     out = ingest_module._touch_after_build(settings, Source(), {}, [])
     assert out["failures"][f"{ACME}-19-000001"][1] is False
     assert out["failures"][f"{ACME}-19-000002"][1] is True
+
+
+def _enabled_with_acme(settings: Settings) -> tuple[Settings, SecFormFiling]:
+    assert _run(settings, source="edgar").ok
+    enabled = settings.model_copy(
+        update={"events": settings.events.model_copy(update={"sec_forms_enabled": True})}
+    )
+    filing = SecFormFiling(
+        "0000950123-19-000014",
+        "SC 13D",
+        NOW - timedelta(hours=1),
+        SESSION,
+        (ACME,),
+        ("0000222222",),
+    )
+    return enabled, filing
+
+
+def test_13d_chunk_runs_the_input_validation_gate(settings: Settings, tmp_path: Path) -> None:
+    enabled, filing = _enabled_with_acme(settings)
+
+    class Bad(FixtureFilingSource):
+        validation_failures: ValidationFailures
+
+        def sec_forms_13d(self, subjects: frozenset[str] | None = None) -> list[SecFormFiling]:
+            self.validation_failures.record("submissions", f"CIK{ACME}.json", ValueError("bad"))
+            return [filing]
+
+    def make(**kwargs: Any) -> Bad:
+        source = Bad(**kwargs)
+        source.validation_failures = ValidationFailures(tmp_path / "validation", lambda: NOW)
+        return source
+
+    run = ingest_module._ingest_13d_chunk(
+        enabled, _filings(cls=make), NOW, lambda: NOW, "c", dry_run=False
+    )
+    assert run.status == FAILED
+    with duckdb.connect(enabled.store.path, read_only=True) as conn:
+        assert conn.execute("SELECT count(*) FROM sec_filing_events").fetchone() == (0,)
+
+
+def test_13d_chunk_writes_nothing_for_fenced_ciks(settings: Settings) -> None:
+    enabled, filing = _enabled_with_acme(settings)
+    source = _filings()
+    source._sec_forms_13d = [filing]
+    run = ingest_module._ingest_13d_chunk(
+        enabled, source, NOW, lambda: NOW, "c", dry_run=False, fenced=frozenset({ACME})
+    )
+    assert run.status == OK
+    with duckdb.connect(enabled.store.path, read_only=True) as conn:
+        assert conn.execute("SELECT count(*) FROM sec_filing_events").fetchone() == (0,)
+
+
+def test_13d_chunk_gets_the_fence_from_session_and_backfill(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both entry points hand the chunk the CIKs the EDGAR chunk fenced (#3550)."""
+    from tradepartner import backfill as backfill_module
+
+    enabled = settings.model_copy(
+        update={"events": settings.events.model_copy(update={"sec_forms_enabled": True})}
+    )
+    seen: list[frozenset[str]] = []
+    real = ingest_module._ingest_13d_chunk
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs["fenced"])
+        return real(*args, **kwargs)
+
+    real_prefetch = ingest_module._prefetch
+
+    def prefetch(recorded: Any, settings: Settings, *, dry_run: bool) -> None:
+        real_prefetch(recorded, settings, dry_run=dry_run)
+        recorded.fenced = frozenset({ACME})
+
+    monkeypatch.setattr(ingest_module, "_ingest_13d_chunk", spy)
+    monkeypatch.setattr(backfill_module, "_ingest_13d_chunk", spy)
+    monkeypatch.setattr(ingest_module, "_prefetch", prefetch)
+    monkeypatch.setattr(backfill_module, "_prefetch", prefetch)
+    assert _run(enabled, source="all").ok
+    backfill_module.backfill(
+        enabled,
+        prices=_Prices(),
+        filings=_filings(),
+        since=date(2019, 6, 28),
+        source="edgar",
+        clock=lambda: NOW,
+    )
+    assert seen == [frozenset({ACME}), frozenset({ACME})]

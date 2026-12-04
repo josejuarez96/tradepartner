@@ -167,6 +167,11 @@ class PicksConfig(BaseSettings):
     earnings_sessions: int = Field(default=2, gt=0)
     earnings_items: tuple[str, ...] = ("2.02",)
     earnings_forms: tuple[str, ...] = ("10-Q", "10-K")
+    #: the pack's research-findings section (#3915): OFF until the owner switches it on, its
+    #: size cap in lines and the longest statement it quotes, in characters
+    memory_section: bool = False
+    memory_max_lines: int = Field(default=25, ge=4)
+    memory_statement_chars: int = Field(default=400, gt=0)
 
     def __init__(self, **kwargs: Any) -> None:
         for old, new in _REMOVED_ENV.items():
@@ -542,14 +547,22 @@ def aged_out(
     return out
 
 
-def effective_targets(lists: Sequence[PickList], max_hold: int | None) -> list[dict[str, float]]:
+def effective_targets(
+    lists: Sequence[PickList],
+    max_hold: int | None,
+    stated: Sequence[set[str]] | None = None,
+) -> list[dict[str, float]]:
     """The weights each list actually holds, as `plan_orders` would act on them: a name past
     its holding limit is dropped, and a name that changes sign is closed that session (it
-    opens on the other side on a later list). The score uses this so it matches the orders."""
+    opens on the other side on a later list). `stated`, one set per list, drops the names
+    that list's run closed on their own stated hold or sell condition (#3941). The score
+    uses this so it matches the orders."""
     out: list[dict[str, float]] = []
     for i, current in enumerate(lists):
         session = next_session(current.list_date)
         drop = aged_out(lists[:i], current, session, max_hold)
+        if stated is not None:
+            drop |= stated[i]
         before = out[-1] if out else {}
         out.append(
             {

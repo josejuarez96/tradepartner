@@ -463,6 +463,7 @@ import polars as pl
 import typer
 
 from tradepartner import heartbeat, research_tools
+from tradepartner import ops_health as ops_health_module
 from tradepartner.action_retract import retract_action
 from tradepartner.adapters import alpaca_raw, edgar_raw, fred_raw
 from tradepartner.adapters.alpaca_prices import AlpacaPriceSource, FetchBars
@@ -565,6 +566,7 @@ from tradepartner.health import (
     health_verdict,
 )
 from tradepartner.ingest import (
+    SEC_FORMS_SOURCE,
     SOURCES,
     AssetsImport,
     IngestResult,
@@ -589,7 +591,9 @@ from tradepartner.netwait import wait_for_hosts
 from tradepartner.picks import commands as picks_commands
 from tradepartner.picks import guard_cmd as picks_guard_cmd
 from tradepartner.picks import ledger_cmd as picks_ledger
+from tradepartner.picks import manage as picks_manage
 from tradepartner.picks import pack_cmd as picks_pack_module
+from tradepartner.picks import shadow_cmd as picks_shadow
 from tradepartner.picks.rules import PicksConfig
 from tradepartner.picks.rules import Refused as PicksRefused
 from tradepartner.repair import (
@@ -3240,7 +3244,12 @@ def make_app(
             result = backfill(
                 s, prices=prices, filings=filings, since=start, source=source, clock=clock
             )
-            if source == "all" and result.ok and all_rates is not None:
+            # The final sec_forms chunk never gates FRED (#3949, #3888 part a).
+            if (
+                source == "all"
+                and IngestResult(tuple(r for r in result.runs if r.source != SEC_FORMS_SOURCE)).ok
+                and all_rates is not None
+            ):
                 fred = ingest_rates(s, all_rates, since=start, clock=clock)
                 result = IngestResult(result.runs + fred.runs)
         else:
@@ -4181,7 +4190,18 @@ def make_app(
     @app.command()
     def health(
         check: Annotated[
-            bool, typer.Option(help="exit non-zero if any integrity rule fails")
+            bool, typer.Option(help="exit non-zero if any integrity or operations rule fails")
+        ] = False,
+        data_only: Annotated[
+            bool,
+            typer.Option(
+                "--data-only",
+                help=(
+                    "with --check, gate on the data rules only (a data sitting's gate); the "
+                    "operations rules (open_alerts, nightly_not_ok, pick_switch_engaged) "
+                    "are still printed"
+                ),
+            ),
         ] = False,
         jumps_before: Annotated[
             str | None,
@@ -4222,6 +4242,7 @@ def make_app(
                 report = health_report(
                     conn, t, s, jumps_before=cutoff, with_coverage_reference=coverage
                 )
+                ops = ops_health_module.ops_health(conn, t, s)
         except StoreLockedError as exc:
             raise _fail(_scrubbed(f"store busy: {exc}", s), 1) from None
         except (duckdb.CatalogException, duckdb.BinderException) as exc:
@@ -4240,6 +4261,9 @@ def make_app(
         )
         typer.echo(health_verdict(report, expected_warnings))
         _print_report(report)
+        typer.echo("\nOperations (#3940):")
+        for line in ops.lines:
+            _echo_scrubbed(line, s)
         warnings = 0
         if (count := _quarantined(report)) > 0:
             warnings += 1
@@ -4280,7 +4304,7 @@ def make_app(
             warnings += 1
             typer.echo(f"warning: {disk_warning}", err=True)
         if check:
-            failed = report.check_failures
+            failed = (*report.check_failures, *(() if data_only else ops.failures))
             failures = len(failed)
             if failures:
                 typer.echo(f"health check failed: {', '.join(failed)}", err=True)
@@ -5982,7 +6006,7 @@ def make_app(
     @discovery_app.command("nightly")
     def discovery_nightly_cmd() -> None:
         """Resolve ledgers, read guards, back up the JSONL records; one failing step alerts and
-        the rest still run. Exit 1 if any step failed."""
+        the rest still run. Exit 1 if any step failed or needs attention (an engaged switch)."""
         s = settings()
         results = discovery_nightly.nightly(s, clock, typer.echo)
         raise typer.Exit(0 if all(r.ok for r in results) else 1)
@@ -6008,6 +6032,23 @@ def make_app(
         if job not in discovery_nightly.JOBS:
             raise _fail(f"unknown heartbeat job {job!r}", 2)
         discovery_nightly.ping(settings(), job, ok=not fail)
+
+    @discovery_app.command("alert")
+    def discovery_alert_cmd(
+        job: Annotated[str, typer.Argument(help="the failed job: desk, note or discovery")],
+        message: Annotated[str, typer.Option(help="what failed (exit code, run id)")],
+        book: Annotated[str, typer.Option(help="the book the run was for, if any")] = "",
+    ) -> None:
+        """Raise one `run_failed` alert for a scheduled job's failed run (#3940): journaled
+        and delivered, or delivered without the store when it is busy. Exit 1 when it could
+        not be delivered at all."""
+        if job not in discovery_nightly.JOBS:
+            raise _fail(f"unknown job {job!r}", 2)
+        s = settings()
+        line = discovery_nightly.alert_job(s, clock, job, book, message)
+        _echo_scrubbed(f"alert: {line}", s)
+        if line.startswith("not delivered"):
+            raise typer.Exit(1)
 
     @discovery_app.command("findings")
     def discovery_findings() -> None:
@@ -7772,6 +7813,22 @@ def make_app(
         except PicksRefused as err:
             raise picks_refusal(err) from None
 
+    @picks_app.command("manage")
+    def picks_manage_cmd(
+        book: Annotated[str, typer.Option(help="pick book: slow (weekly) or fast (daily)")],
+        dry_run: Annotated[
+            bool, typer.Option("--dry-run/--no-dry-run", help="print orders, send none")
+        ] = True,
+    ) -> None:
+        """Exits only, no list: close held names past the profile's hold limit, past the
+        pick's stated hold_days, or at its sell condition. Safe to schedule daily."""
+        try:
+            picks_manage.manage_book(
+                dry_run, settings=settings, clock=clock, broker=broker, out=typer.echo, book=book
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
     @picks_app.command("stop")
     def picks_stop(
         reason: Annotated[str, typer.Option(help="why the book is stopped")],
@@ -7833,6 +7890,17 @@ def make_app(
         """Score the stored lists from stored prices against SPY, QQQ and a random control."""
         try:
             picks_commands.report_picks(settings=settings, clock=clock, out=typer.echo, book=book)
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("shadow")
+    def picks_shadow_command(
+        book: Annotated[str, typer.Option(help="pick book id")],
+        report: Annotated[bool, typer.Option("--report", help="paired daily differences")] = False,
+    ) -> None:
+        """Update the book's shadow records, optionally reporting every paired variant."""
+        try:
+            typer.echo(picks_shadow.run_book(settings(), book, clock(), report=report))
         except PicksRefused as err:
             raise picks_refusal(err) from None
 

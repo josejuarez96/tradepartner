@@ -20,7 +20,18 @@ done
 [[ "$BOOK" == "slow" || "$BOOK" == "fast" ]] || { echo "--book must be slow or fast" >&2; exit 2; }
 [[ "$DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "--date must be YYYY-MM-DD (the list date)" >&2; exit 2; }
 [[ "$UNATTENDED" -eq 0 || "$SEND" -eq 1 ]] || { echo "--unattended only applies with --send" >&2; exit 2; }
-: "${DESK_MODEL:?set DESK_MODEL to the full model id (it goes in the pick file model line)}"
+# #3940: a failed or refused run (any non-zero exit from here on, `picks run` included) raises one
+# alert through the store and the alert channels, beside the heartbeat. Never changes the exit code.
+alert_failed() {
+  [[ "$1" -ne 0 ]] || return 0
+  # from the repo the script lives in, so the CLI reads the right .env and store
+  (cd "$(dirname "${BASH_SOURCE[0]}")/.." && uv run tradepartner discovery alert desk --book "$BOOK" \
+    --message "desk run ${RUN_ID:-for list $DATE} exited $1; read the job's log${ARCH:+ and $ARCH}" >&2) \
+    || echo "desk: the failure alert could not be delivered" >&2
+}
+trap 'rc=$?; trap - EXIT; alert_failed "$rc"; exit "$rc"' EXIT
+# (an explicit test, not ${DESK_MODEL:?}: that expansion error leaves $? 0 in the EXIT trap)
+[[ -n "${DESK_MODEL:-}" ]] || { echo "set DESK_MODEL to the full model id (it goes in the pick file model line)" >&2; exit 1; }
 MAX_NAMES="${DESK_MAX_NAMES:-20}"
 # Minimum draft size: 15 for the slow book (a smaller draft is an incomplete analyst run); the fast
 # book's thin-data days honestly produce 1-3 names, so its default is 3.
@@ -63,14 +74,16 @@ AGENTS_JSON=""
 seal_archive() {
   local rc=$? spec
   trap - EXIT
-  spec="$(python3 -I - "$BOOK" "$DATE" "$RUN_ID" "$DESK_MODEL" "${AP:-}" "${SP:-}" "${CUTOFF:-}" "$PACK" "${PACK%.csv}.md" "$WORK/$P.analyst-notes.md" "$DRAFT" "$WORK/$P.skeptic-out.md" "$WORK/$P.skeptic.csv" "$FINAL" "$JOURNAL" .claude/agents/desk-analyst.md .claude/agents/desk-skeptic.md "$UNTRADED" <<'PY'
-import json, sys
-b, d, rid, model, ap, sp, cutoff, pack, packmd, notes, draft, sout, skep, final, jr, ap_f, sp_f, untraded = sys.argv[1:]
+  spec="$(python3 -I - "$BOOK" "$DATE" "$RUN_ID" "$DESK_MODEL" "${AP:-}" "${SP:-}" "${CUTOFF:-}" "$PACK" "${PACK%.csv}.md" "$WORK/$P.analyst-notes.md" "$DRAFT" "$WORK/$P.skeptic-out.md" "$WORK/$P.skeptic.csv" "$FINAL" "$JOURNAL" .claude/agents/desk-analyst.md .claude/agents/desk-skeptic.md "$UNTRADED" "${PACK%.csv}.memory.md" <<'PY'
+import json, os, sys
+b, d, rid, model, ap, sp, cutoff, pack, packmd, notes, draft, sout, skep, final, jr, ap_f, sp_f, untraded, memory = sys.argv[1:]
 meta = {"run_id": rid, "book": b, "list_date": d, "model": model, "as_of": d, "cutoff": cutoff,
         "prompt_versions": {"analyst": ap, "skeptic": sp}}
 files = {"pack": pack, "pack_md": packmd, "analyst_notes": notes, "draft": draft, "skeptic_out": sout,
          "skeptic": skep, "final": final, "journal": jr, "analyst_prompt": ap_f, "skeptic_prompt": sp_f,
          "untraded": untraded}
+if os.path.isfile(memory):  # written by the pack only when the research-findings section is on
+    meta["memory_path"] = memory
 print(json.dumps({"meta": meta, "files": files}))
 PY
 )" || spec=""
@@ -78,6 +91,7 @@ PY
     echo "archive: could not seal $ARCH; the run fails (an unsealed archive is not a record)" >&2
     [[ "$rc" -ne 0 ]] || rc=1   # keep an earlier failure status; a clean run becomes a failure
   fi
+  alert_failed "$rc"
   exit "$rc"
 }
 trap seal_archive EXIT

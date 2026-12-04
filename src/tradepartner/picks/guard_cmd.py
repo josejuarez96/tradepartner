@@ -26,8 +26,9 @@ def stop_book(
     book = cfg.book
     if not reason.strip():
         raise Refused("refused: --reason is required")
-    directory = picks_dir(settings(), cfg)
-    guard.append(directory, book, "stop", clock(), reason=reason.strip())
+    s = settings()
+    directory = picks_dir(s, cfg)
+    guard.append(directory, book, "stop", clock(), alert_to=s, reason=reason.strip())
     out(f"book {book}: stopped by hand ({reason.strip()}); `picks run` submits nothing")
 
 
@@ -62,6 +63,7 @@ def resume_book(
                 book,
                 "resume",
                 clock(),
+                alert_to=s,
                 reason=reason.strip(),
                 equity=equity,
                 released=state.cause,
@@ -93,7 +95,7 @@ def reconcile_book(
                 breaks
                 and not guard.derive(guard.rows(directory, book), guard.GuardConfig()).engaged
             ):
-                guard.engage_on_breaks(directory, book, breaks, now)
+                guard.engage_on_breaks(directory, book, breaks, now, alert_to=s)
     except LockHeld as err:
         raise Refused(f"refused: {err}") from None
     problem = reconcile.fills_file_problem(directory, book)

@@ -69,6 +69,7 @@ from tradepartner.config_backtest import Cadence as Cadence
 from tradepartner.config_backtest import CombinedConfig as CombinedConfig
 from tradepartner.config_backtest import CostsConfig as CostsConfig
 from tradepartner.config_backtest import DelistingFailureReturn
+from tradepartner.config_backtest import ExternalConfig as ExternalConfig
 from tradepartner.config_backtest import FamilySpec as FamilySpec
 from tradepartner.config_backtest import FilingDelayConfig as FilingDelayConfig
 from tradepartner.config_backtest import HoldoutConfig as HoldoutConfig
@@ -1070,7 +1071,7 @@ class AlertsConfig(BaseModel):
     model_config = _PHASE3_MODEL_CONFIG
 
     channels: list[AlertChannel] = Field(default_factory=lambda: list(_DEFAULT_ALERT_CHANNELS))
-    delivery_timeout_seconds: float = Field(default=10.0, gt=0)
+    delivery_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
     # The off-Mac heartbeat ping (#2155, `heartbeat.py`): bounds the one HTTP request
     # `paper run` and `ingest` make on completion, so a dead network cannot hold a run.
     heartbeat_timeout_seconds: float = Field(default=5.0, gt=0)
@@ -1541,6 +1542,7 @@ class Settings(BaseSettings):
     strategy: StrategyConfig = Field(default_factory=StrategyConfig)
     profitability: ProfitabilityConfig = Field(default_factory=ProfitabilityConfig)
     combined: CombinedConfig = Field(default_factory=CombinedConfig)
+    external: ExternalConfig = Field(default_factory=ExternalConfig)
     irrx: IrrxConfig = Field(default_factory=IrrxConfig)
     costs: CostsConfig = Field(default_factory=CostsConfig)
     holdout: HoldoutConfig = Field(default_factory=HoldoutConfig)
