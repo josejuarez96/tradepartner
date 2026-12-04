@@ -120,7 +120,7 @@ def test_size_cap_newest_first(tmp_path: Path) -> None:
     assert len(lines) <= 10
     shown = [x.split()[1] for x in lines if x.startswith("- ")]
     assert shown == list(reversed(ids))[:7]
-    assert lines[-1] == "(23 older current leads not shown)"
+    assert lines[-1] == "(23 older current findings not shown)"
     assert len(_section(p).splitlines()) <= 25
 
 
@@ -137,7 +137,7 @@ def test_no_look_ahead_findings_and_events_after_the_cut_are_unknown(tmp_path: P
 
 def test_empty_register_says_so(tmp_path: Path) -> None:
     out = memory.memory_section([], CUT, max_lines=25, statement_chars=400)
-    assert "No current leads are recorded." in out
+    assert "No current findings are recorded." in out
 
 
 def test_sha256_is_of_the_exact_text() -> None:
@@ -166,3 +166,38 @@ def test_flaws_and_metadata_dated_after_the_cut_are_unknown(tmp_path: Path) -> N
     assert f"- {fid} [lead]" in out  # neither the later flaw nor the later weak mark applies
     after = _section(p, t=late + timedelta(hours=1))
     assert "FLAWABLE" not in after
+
+
+def test_a_promoted_finding_is_listed_first_tagged_screen(tmp_path: Path) -> None:
+    from tradepartner.config import Settings
+    from tradepartner.explore.passrule import PromotionRule
+
+    p = tmp_path / "findings.jsonl"
+    promotable = {
+        "known_at": T0.isoformat(), "question_id": "q", "look_ids": ["look-1"], "kind": "effect",
+        "target": "return", "statement": "SCREENED text", "spec_sha256": "x",
+        "frame_fingerprint": None, "engine": "explore", "window": ["2019-01-01", "2023-12-31"],
+        "effect": 0.001, "same_date_effect": 0.001, "t": 1.0, "n_events": 10,
+        "n_independent": 5, "era_signs": [1, 1, 1],
+        "by_horizon": [{"horizon": 5, "independent": 150, "same_date_t": 2.5}],
+        "intervals": [{"horizon": 5, "clusters": 30}], "incremental_oos": None,
+        "residual_hotspots": [], "data_gaps": [], "looks_in_question": 1, "looks_total": 1,
+        "reason": "", "supersedes": None,
+    }  # fmt: skip
+    screened = str(records.append_finding(p, promotable)["id"])
+    lead = _finding(p, "NEWER LEAD", at=T0 + timedelta(hours=1))
+    null = _finding(p, "NULL text", kind="null")
+    sus = _finding(p, "SUSPECT text", inputs=["x.y.flawed"])
+    old = _finding(p, "OLD text")
+    new = _finding(p, "REPLACEMENT text")
+    rule = PromotionRule.from_config(Settings(_env_file=None).explore)
+    records.append_status(p, screened, "promote", "t 2.5", T0, rule)
+    records.append_status(p, sus, "suspect", "off", T0)
+    records.append_status(p, old, "superseded_by", "better", T0, replacement=new)
+    out = _section(p)
+    ids = [x.split()[1] for x in out.splitlines() if x.startswith("- ")]
+    assert ids[0] == screened
+    assert ids.index(screened) < ids.index(lead)
+    assert f"- {screened} [screen]" in out and f"- {lead} [lead]" in out
+    for gone in (null, sus, old):
+        assert f"- {gone} " not in out

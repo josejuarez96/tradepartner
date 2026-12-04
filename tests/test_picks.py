@@ -2008,7 +2008,7 @@ def test_the_memory_section_with_no_register_is_an_empty_section(
 ) -> None:
     _store_with_bars(settings, ["AAA"], days=36)
     monkeypatch.setenv("PICKS_MEMORY_SECTION", "true")
-    assert "No current leads are recorded." in _pack(settings, "slow")
+    assert "No current findings are recorded." in _pack(settings, "slow")
 
 
 def test_a_broken_register_refuses_the_pack_when_the_section_is_on(
