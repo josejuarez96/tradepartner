@@ -2,8 +2,18 @@
 
 from __future__ import annotations
 
+import itertools
+import os
+import platform
+import random
 import re
+import shutil
+import string
+import subprocess
+import urllib.request
 from pathlib import Path
+
+import pytest
 
 CI = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
 
@@ -293,3 +303,293 @@ def test_a_targeted_run_is_never_named_like_a_full_shard() -> None:
         "format('pytest-shard ({0})', matrix.shard) }}"
     ) in shard
     assert "pytest-targeted" in Path(CI.parents[2] / "scripts" / "ready_pr.py").read_text()
+
+
+def test_checks_fast_scans_the_commit_range_for_secrets() -> None:
+    """#3619: the pre-commit `gitleaks` hook is `protect --staged`, which scans nothing on
+    a CI checkout (nothing is staged). `checks-fast` runs a pinned, checksum-verified
+    gitleaks over the PR's commit range (and main's full history) instead, redacted."""
+    fast = _job("checks-fast", "pytest-shard")
+    assert "fetch-depth: 0" in fast
+    assert "gitleaks git" in fast
+    assert "--redact" in fast
+    assert "gitleaks_8.21.2_linux_x64.tar.gz" in fast
+    assert "| sha256sum -c -)" in fast
+    assert fast.count('--log-opts="--diff-merges=first-parent ') == 3
+    hygiene = [ln.strip() for ln in fast.splitlines() if "pre-commit run" in ln]
+    assert hygiene == [
+        "run: SKIP=no-commit-to-branch,gitleaks,ruff-check,ruff-format "
+        "uv run pre-commit run --all-files"
+    ], hygiene
+
+
+# --- #3619: the secret-scan step, run for real on a throwaway repo -------------------
+
+# The official checksums for the pinned release (gitleaks_8.21.2_checksums.txt, re-read
+# 2026-12-03). The step itself pins linux_x64; a macOS laptop runs the same script with
+# only the tarball name and checksum swapped for its own platform's.
+_GITLEAKS_TARBALLS = {
+    ("Linux", "x86_64"): (
+        "gitleaks_8.21.2_linux_x64.tar.gz",
+        "5bc41815076e6ed6ef8fbecc9d9b75bcae31f39029ceb55da08086315316e3ba",
+    ),
+    ("Darwin", "arm64"): (
+        "gitleaks_8.21.2_darwin_arm64.tar.gz",
+        "cad3de5dc9a4d5447d967a70a4d49499c557f04db028274cc324f9ff983f6502",
+    ),
+}
+
+
+def _secret_scan_script() -> str:
+    """The `run: |` block of the `Secret scan` step, dedented, for this platform."""
+    fast = _job("checks-fast", "pytest-shard")
+    lines = fast.splitlines()
+    start = next(i for i, ln in enumerate(lines) if "name: Secret scan" in ln)
+    run = next(i for i in range(start, len(lines)) if lines[i].strip() == "run: |")
+    indent = len(lines[run + 1]) - len(lines[run + 1].lstrip())
+    body: list[str] = []
+    for ln in lines[run + 1 :]:
+        if ln.strip() and len(ln) - len(ln.lstrip()) < indent:
+            break
+        body.append(ln[indent:])
+    script = "\n".join(body) + "\n"
+    pinned_name, pinned_sum = _GITLEAKS_TARBALLS[("Linux", "x86_64")]
+    assert pinned_name in script and pinned_sum in script, "the step's pin moved; update both"
+    name, digest = _GITLEAKS_TARBALLS[(platform.system(), platform.machine())]
+    return script.replace(pinned_name, name).replace(pinned_sum, digest)
+
+
+def _fake_token() -> str:
+    """A GitHub-token-shaped string built at run time, as gitleaks' own rule tests build
+    theirs (prefix plus 36 random alphanumerics), so no file in this repo holds one."""
+    rng = random.Random(3619)
+    alphabet = string.ascii_letters + string.digits
+    return "gh" + "p_" + "".join(rng.choice(alphabet) for _ in range(36))
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+
+
+def _commit(repo: Path, name: str, text: str) -> None:
+    (repo / name).write_text(text)
+    _git(repo, "add", name)
+    _git(repo, "commit", "-q", "-m", f"add {name}")
+
+
+def _repo_with_main(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _commit(repo, "README.md", "hello\n")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(repo, "switch", "-q", "-c", "feature")
+    return repo
+
+
+_RELEASE_URL = "https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/"
+
+_SCAN_RUNS_HERE = pytest.mark.skipif(
+    (platform.system(), platform.machine()) not in _GITLEAKS_TARBALLS
+    or shutil.which("sha256sum") is None,
+    reason="needs sha256sum and a platform listed in _GITLEAKS_TARBALLS",
+)
+
+
+@pytest.fixture(scope="session")
+def gitleaks_tarball(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The pinned release tarball for this platform, downloaded once per session (per
+    xdist worker). A download that fails (no network, a GitHub outage or rate limit)
+    skips the scan tests instead of turning a full-suite run red with no code change;
+    the CI step itself still fails closed on a failed download. The bytes are not
+    checked here: the step's own `sha256sum -c -` checks them on every run."""
+    name, _ = _GITLEAKS_TARBALLS[(platform.system(), platform.machine())]
+    target = tmp_path_factory.mktemp("gitleaks-release") / name
+    try:
+        with urllib.request.urlopen(_RELEASE_URL + name, timeout=60) as response:
+            target.write_bytes(response.read())
+    except (OSError, TimeoutError) as exc:  # URLError and HTTPError are OSErrors
+        pytest.skip(f"could not download {name} ({exc}); the scan tests need the release")
+    return target
+
+
+def _offline_curl(bin_dir: Path, tarball: Path) -> None:
+    """A `curl` stand-in that writes the session's cached tarball to `--output`, so the
+    step's script runs as written apart from the download itself."""
+    bin_dir.mkdir(exist_ok=True)
+    curl = bin_dir / "curl"
+    curl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'while [ $# -gt 0 ]; do if [ "$1" = --output ]; then out="$2"; shift; fi; shift; done\n'
+        f'cp "{tarball}" "$out"\n'
+    )
+    curl.chmod(0o755)
+
+
+def _run_scan(
+    repo: Path,
+    tmp_path: Path,
+    tarball: Path,
+    event: str,
+    ref: str,
+    script: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    runner_temp = tmp_path / "runner"
+    runner_temp.mkdir(exist_ok=True)
+    bin_dir = tmp_path / "bin"
+    _offline_curl(bin_dir, tarball)
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "RUNNER_TEMP": str(runner_temp),
+        "EVENT_NAME": event,
+        "BASE_REF": "main",
+        "REF": ref,
+    }
+    return subprocess.run(
+        ["bash", "-c", script if script is not None else _secret_scan_script()],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+
+
+@_SCAN_RUNS_HERE
+def test_the_secret_scan_fails_a_pr_that_adds_then_removes_a_token(
+    tmp_path: Path, gitleaks_tarball: Path
+) -> None:
+    """A token added in one commit and deleted in the next is still in the PR's range:
+    the step exits non-zero, and `--redact` keeps the token out of the log."""
+    repo = _repo_with_main(tmp_path)
+    token = _fake_token()
+    _commit(repo, "settings.py", f'GITHUB_TOKEN = "{token}"\n')
+    _commit(repo, "settings.py", "GITHUB_TOKEN = None\n")
+    done = _run_scan(repo, tmp_path, gitleaks_tarball, "pull_request", "refs/pull/1/merge")
+    log = done.stdout + done.stderr
+    assert done.returncode == 1, log
+    assert "leaks found: 1" in log, log
+    assert token not in log
+
+
+@_SCAN_RUNS_HERE
+def test_the_secret_scan_passes_a_clean_pr_and_scans_main_in_full(
+    tmp_path: Path, gitleaks_tarball: Path
+) -> None:
+    repo = _repo_with_main(tmp_path)
+    _commit(repo, "settings.py", "GITHUB_TOKEN = None\n")
+    clean = _run_scan(repo, tmp_path, gitleaks_tarball, "pull_request", "refs/pull/1/merge")
+    assert clean.returncode == 0, clean.stdout + clean.stderr
+    # main's scan reads main's history only: a token on another fetched branch is not its finding
+    _git(repo, "switch", "-q", "-c", "stray", "main")
+    _commit(repo, "stray.py", f'T = "{_fake_token()}"\n')
+    _git(repo, "switch", "-q", "main")
+    main_only = _run_scan(repo, tmp_path, gitleaks_tarball, "push", "refs/heads/main")
+    assert main_only.returncode == 0, main_only.stdout + main_only.stderr
+    # the same token on main, outside any PR range, is found by main's full-history scan
+    _commit(repo, "old.py", f'T = "{_fake_token()}"\n')
+    on_main = _run_scan(repo, tmp_path, gitleaks_tarball, "push", "refs/heads/main")
+    assert on_main.returncode == 1, on_main.stdout + on_main.stderr
+    # a train push scans its range over main: the main commit is outside it
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(repo, "switch", "-q", "-c", "train/1")
+    _commit(repo, "x.py", "x = 1\n")
+    train = _run_scan(repo, tmp_path, gitleaks_tarball, "push", "refs/heads/train/1")
+    assert train.returncode == 0, train.stdout + train.stderr
+
+
+@_SCAN_RUNS_HERE
+def test_the_secret_scan_fails_closed_on_an_unknown_event(
+    tmp_path: Path, gitleaks_tarball: Path
+) -> None:
+    repo = _repo_with_main(tmp_path)
+    done = _run_scan(repo, tmp_path, gitleaks_tarball, "workflow_dispatch", "refs/heads/feature")
+    assert done.returncode == 1
+    assert "no commit range is defined" in done.stderr
+
+
+@_SCAN_RUNS_HERE
+def test_the_secret_scan_fails_closed_on_a_checksum_mismatch(
+    tmp_path: Path, gitleaks_tarball: Path
+) -> None:
+    repo = _repo_with_main(tmp_path)
+    _commit(repo, "settings.py", "GITHUB_TOKEN = None\n")
+    _, digest = _GITLEAKS_TARBALLS[(platform.system(), platform.machine())]
+    script = _secret_scan_script().replace(digest, "0" * 64)
+    done = _run_scan(repo, tmp_path, gitleaks_tarball, "pull_request", "refs/pull/1/merge", script)
+    assert done.returncode != 0
+    assert not (tmp_path / "runner" / "gitleaks-bin" / "gitleaks").exists()
+
+
+@_SCAN_RUNS_HERE
+def test_the_secret_scan_reads_a_token_typed_while_resolving_a_merge_conflict(
+    tmp_path: Path, gitleaks_tarball: Path
+) -> None:
+    """A merge commit has no patch of its own in a plain `git log -p`, so a key added
+    only in a conflict resolution was invisible; `--diff-merges=first-parent` shows it."""
+    repo = _repo_with_main(tmp_path)
+    _commit(repo, "f.py", "a = 1\n")
+    _git(repo, "switch", "-q", "main")
+    _commit(repo, "f.py", "a = 2\n")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(repo, "switch", "-q", "feature")
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "merge", "-q", "main"],
+        cwd=repo,
+        capture_output=True,
+        check=False,  # the conflict is the point
+    )
+    token = _fake_token()
+    (repo / "f.py").write_text(f'a = 3\nT = "{token}"\n')
+    _git(repo, "add", "f.py")
+    _git(repo, "commit", "-q", "--no-edit")
+    done = _run_scan(repo, tmp_path, gitleaks_tarball, "pull_request", "refs/pull/1/merge")
+    log = done.stdout + done.stderr
+    assert done.returncode == 1, log
+    assert token not in log
+
+
+# --- #3649: every job time-boxed, every action pinned by commit ----------------------
+
+
+def _job_names() -> list[str]:
+    text = CI.read_text()
+    jobs = text[text.index("\njobs:\n") :]
+    return re.findall(r"^  ([A-Za-z_][A-Za-z0-9_-]*):$", jobs, flags=re.M)
+
+
+def test_every_job_has_a_timeout() -> None:
+    """#3649: a hung step fails at the job's own limit, not at GitHub's 6 hours, which would
+    hold a runner and stall the merge train."""
+    names = _job_names()
+    assert names == ["scope", "checks-fast", "pytest-shard", "checks", "claims"], names
+    text = CI.read_text()
+    bodies = {
+        name: text[text.index(f"\n  {name}:\n") : text.index(f"\n  {nxt}:\n")]
+        for name, nxt in itertools.pairwise(names)
+    }
+    bodies[names[-1]] = text[text.index(f"\n  {names[-1]}:\n") :]
+    missing = [
+        name
+        for name, body in bodies.items()
+        if not re.search(r"^    timeout-minutes: \d+$", body, re.M)
+    ]
+    assert not missing, missing
+
+
+def test_every_action_is_pinned_by_commit_sha() -> None:
+    """#3649: a moved or hijacked tag cannot change what CI runs; the comment names the
+    release the SHA was read from (`git ls-remote --tags`), so a bump stays readable."""
+    for workflow in CI.parent.glob("*.y*ml"):
+        uses = re.findall(r"^\s*-?\s*uses:\s*(\S+)(.*)$", workflow.read_text(), flags=re.M)
+        assert uses, workflow
+        for ref, rest in uses:
+            assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", ref), (workflow.name, ref)
+            assert re.fullmatch(r"\s+# v\d+\.\d+\.\d+", rest), (workflow.name, ref, rest)

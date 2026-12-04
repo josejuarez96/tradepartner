@@ -36,6 +36,7 @@ def _row(kind: str = "null", look: str = "look-1") -> dict[str, object]:
         "same_date_effect": 0.001, "t": 1.0, "n_events": 10, "n_independent": 5,
         "era_signs": [1, 1, 1],
         "by_horizon": [{"horizon": 5, "independent": 150, "same_date_t": 2.5}],
+        "intervals": [{"horizon": 5, "clusters": 30}],
         "incremental_oos": None, "residual_hotspots": [],
         "data_gaps": [], "looks_in_question": 1, "looks_total": 1, "reason": "",
         "supersedes": None,
