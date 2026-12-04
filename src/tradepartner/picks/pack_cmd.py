@@ -317,7 +317,7 @@ def _holdings(
     for sid, session, o, c in frame.select("security_id", "session", "open", "close").iter_rows():
         opens.setdefault(ticker_of[sid], {})[session] = o
         closes.setdefault(ticker_of[sid], {})[session] = c
-    costs = _fill_costs(picks_dir(s, cfg), cfg.book, t)
+    costs, qty = _fill_costs(picks_dir(s, cfg), cfg.book, t)
     # the book's recorded fills decide what is held; a listed name without one is not held
     return holdings(
         lists,
@@ -327,11 +327,13 @@ def _holdings(
         day,
         cfg.profile.max_hold_sessions,
         costs,
-        set(costs),
+        qty,
     )
 
 
-def _fill_costs(directory: Path, book: str, t: datetime) -> dict[str, float]:
+def _fill_costs(
+    directory: Path, book: str, t: datetime
+) -> tuple[dict[str, float], dict[str, float]]:
     """The book's recorded average fill price per open name, known by `t` (the fallback
     entry price when the entry session's bars are not stored yet). A damaged or missing
     record gives none: the pack then says the price is not yet available."""
@@ -339,8 +341,9 @@ def _fill_costs(directory: Path, book: str, t: datetime) -> dict[str, float]:
         sent = {x.client_order_id: x.symbol for x in reconcile.sent_orders(directory, book)}
         fills = journal.fill_rows(reconcile.recorded_fills(directory, book, t), sent)
     except (OSError, ValueError, KeyError, AttributeError, TypeError, record.RecordError):
-        return {}
-    return {sym: h.avg_cost for sym, h in journal.holdings(fills, None, t.date()).items()}
+        return {}, {}
+    held = journal.holdings(fills, None, t.date())
+    return {s: h.avg_cost for s, h in held.items()}, {s: h.shares for s, h in held.items()}
 
 
 def _events(

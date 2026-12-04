@@ -4,7 +4,7 @@ No I/O; the store is read at the edge (`pack_cmd.py`) through the as-of readers.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from math import prod
@@ -153,15 +153,16 @@ def holdings(
     as_of: date,
     max_hold: int | None = None,
     fill_cost: Mapping[str, float] | None = None,
-    filled: Collection[str] | None = None,
+    filled: Mapping[str, float] | None = None,
 ) -> list[Holding]:
     """The latest list's names that are entered by `as_of` and not past the holding limit:
     entry date is the first session of the unbroken run of lists holding the name on the same
     side, entry price its open then, last price the last close on or before `as_of`; the
     reason is the latest list's. A held name is never dropped for want of bars: a missing
     entry open falls back to `fill_cost` (the book's recorded average fill) and a price still
-    missing stays None, which the summary prints as "price not yet available". `filled` names
-    the symbols the book's recorded fills show it holds: any other listed name is marked
+    missing stays None, which the summary prints as "price not yet available". `filled` maps
+    each symbol the book's recorded fills show it holds to its signed shares (a fill on the
+    other side than the pick's does not count): any other listed name is marked
     `filled=False` (listed, not yet filled), never presented as held; None means unknown and
     marks every name held (the callers without fill records)."""
     done = [x for x in lists if entry_session[x.list_date] <= as_of]
@@ -190,7 +191,8 @@ def holdings(
             Holding(
                 pick.ticker, entry, price or None, last[1] if last else None,
                 pick.reason, pick.weight < 0, from_fill,
-                filled is None or pick.ticker in filled,
+                filled is None or ((filled.get(pick.ticker, 0.0) < 0) == (pick.weight < 0)
+                and pick.ticker in filled),
             )
         )  # fmt: skip
     return out

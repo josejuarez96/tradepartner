@@ -2017,7 +2017,7 @@ def test_a_listed_name_without_a_recorded_fill_is_not_shown_as_held() -> None:
 
     lists = [lst(FRI, ("AAA", 0.05), ("NTSK", 0.05))]
     h = holdings(
-        lists, {FRI: MON}, {}, {}, date(2026, 12, 8), fill_cost={"NTSK": 10.0}, filled={"NTSK"}
+        lists, {FRI: MON}, {}, {}, date(2026, 12, 8), fill_cost={"NTSK": 10.0}, filled={"NTSK": 5.0}
     )
     assert {x.ticker: x.filled for x in h} == {"AAA": False, "NTSK": True}
     md = summary(
@@ -2028,10 +2028,18 @@ def test_a_listed_name_without_a_recorded_fill_is_not_shown_as_held() -> None:
     held_part, _, listed_part = md.partition("## Listed, not yet filled")
     assert "| NTSK" in held_part and "AAA" not in held_part.split("## Current pick-book")[-1]
     assert "- AAA (long)" in listed_part and "NTSK" not in listed_part
-    nothing = holdings(lists, {FRI: MON}, {}, {}, date(2026, 12, 8), filled=set())
+    nothing = holdings(lists, {FRI: MON}, {}, {}, date(2026, 12, 8), filled={})
     md = summary(
         as_of=date(2026, 12, 8), n_universe=1, price_session=None, edgar_known_at=None,
         facts_known_at=None, coverage={}, missing_facts=[], held=nothing, sources=[], tbill=None,
         book="fast", events="", screens="",
     )  # fmt: skip
     assert "\nnone\n" in md and "- AAA (long)" in md
+
+
+def test_a_fill_on_the_other_side_does_not_count_as_held() -> None:
+    from tradepartner.picks.pack import holdings
+
+    lists = [lst(FRI, ("AAA", -0.05), ("BBB", 0.05))]
+    h = holdings(lists, {FRI: MON}, {}, {}, date(2026, 12, 8), filled={"AAA": 5.0, "BBB": 5.0})
+    assert {x.ticker: x.filled for x in h} == {"AAA": False, "BBB": True}
