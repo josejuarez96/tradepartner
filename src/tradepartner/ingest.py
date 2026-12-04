@@ -2269,10 +2269,10 @@ def _propose_index(
         for year, number in quarters:
             if quarter_filter is not None and (year, number) > quarter_filter:
                 continue
-            # #3908: one clock decides "settled" for a chunk, the source's start,
-            # so a quarter that settles while a rebuild runs takes no cache-only
-            # path here that the walk and the adapter would instead read with
-            # daily files (or none).
+            # #3908: one clock decides "settled" for a pass, the source's start
+            # (equal to `now` for a nightly), so a quarter that settles while a
+            # rebuild runs takes no cache-only path here that the walk and the
+            # adapter would instead read with daily files (or none).
             if source._settled_before_restart((year, number)):
                 # #2864: a quarter that settled since the last ok index run (a
                 # key-off gap) still owes its daily files, which a nightly
