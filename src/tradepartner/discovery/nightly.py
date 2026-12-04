@@ -263,7 +263,10 @@ def _note_shadow(
             with contextlib.suppress(OSError):
                 _write_streak(s, counts)
         return detail
-    streak = 1 if prev is None else int(str(prev["count"]))
+    try:
+        streak = 1 if prev is None else int(str(prev["count"]))
+    except (KeyError, ValueError):
+        prev, streak = None, 1  # a damaged entry starts the streak again
     alerted = prev is not None and bool(prev.get("alerted"))
     if prev is not None and prev.get("session") != session:
         streak += 1  # a new nightly session on a still-failing step

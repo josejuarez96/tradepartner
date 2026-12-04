@@ -92,7 +92,9 @@ def load_market(
 
     The third result maps ticker -> split or dividend ex-date -> the `known_at` of the row
     read: a resumed run uses it to catch a split or dividend learned after the last stored
-    session, which a full recompute would have applied on its ex-date.
+    session, which a full recompute would have applied on its ex-date. Delistings are left
+    out: the full run reads them as of `at` on every resume, so they cannot leave a stored
+    holding stale.
     """
     names = sorted(first)
     acct = load_series(conn, names, since, at, resolve_on=dict(first))
@@ -269,6 +271,8 @@ def resume_state(
     split or dividend ex-dated on or before `through` whose row (`action_known`) was known
     only after the last stored row's `known_at`. A full run would apply that action on its
     ex-date; a resumed one loops only over later sessions, so the caller must recompute.
+    A late action on a name no longer held is not checked: it could only change the frozen
+    past (cash already stored), never a later session, and stored rows are append-only.
     """
     path = state_path(directory, variant)
     if not path.exists():
@@ -287,21 +291,21 @@ def resume_state(
                 return through, None  # a split or dividend learned after the stored row
     marks: dict[str, float] = {}
     for t in held:
+        entered: date | None = None
+        for r in reversed(ordered):  # back to the start of its current unbroken holding run
+            if t not in _positions(r):
+                break
+            entered = date.fromisoformat(str(r["session"]))
+        if entered is None:
+            continue
         closes = [
-            market.closes[t][d] for d in days if d <= through and d in market.closes.get(t, {})
+            market.closes[t][d]
+            for d in days
+            if entered <= d <= through and d in market.closes.get(t, {})
         ]
         if closes:
             marks[t] = closes[-1]
-            continue
-        entered = next(
-            (
-                date.fromisoformat(str(r["session"]))
-                for r in reversed(ordered)  # back to the start of its current holding run
-                if t in _positions(r)
-            ),
-            None,
-        )
-        if entered is not None and entered in market.opens.get(t, {}):
+        elif entered in market.opens.get(t, {}):
             marks[t] = market.opens[t][entered]
     return through, ResumedState(float(last["cash"]), held, marks)  # type: ignore[arg-type]
 

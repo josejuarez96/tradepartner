@@ -734,3 +734,33 @@ def test_the_alert_threshold_comes_from_config(
             for d in nights
         )
     assert sent == 1  # N = 2 from the environment, not the default 3
+
+
+def test_resume_marks_a_reentered_name_at_its_entry_open_not_an_old_close(tmp_path: Path) -> None:
+    """A name sold and bought again with no close since: its mark is the re-entry open, not
+    a close from its earlier holding (#3957)."""
+    d0, d1, d2, d3 = date(2026, 12, 1), date(2026, 12, 2), date(2026, 12, 3), date(2026, 12, 4)
+    days = [d0, d1, d2, d3]
+    market = Market({"AAA": {d0: 90.0, d2: 100.0}}, {"AAA": {d0: 120.0}}, {}, {}, {})
+    at = datetime(2026, 12, 5, 6, tzinfo=UTC)
+    equity = {d0: 1.0, d1: 1.0, d2: 1.0, d3: 1.0}
+    cash = {d: 1.0 for d in days}
+    shares = {d0: {"AAA": 1.0}, d1: {}, d2: {"AAA": 1.0}, d3: {"AAA": 1.0}}
+    shadow_cmd.write_state(tmp_path, "equal", BOOK, at, equity, cash, shares, market)
+    _, seed = shadow_cmd.resume_state(tmp_path, "equal", market, days, {})
+    assert seed is not None and seed.last == {"AAA": 100.0}
+
+
+def test_a_damaged_streak_entry_never_fails_the_nightly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tradepartner.execution.alerts import Alerter
+
+    monkeypatch.setattr(Alerter, "_macos", lambda self, kind, message: None)
+    monkeypatch.setattr(shadow_cmd, "run_book", lambda *a, **k: (_ for _ in ()).throw(ValueError()))
+    s = _fail_store(tmp_path)
+    path = nt._shadow_streak_path(s)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({BOOK: {"session": "2026-11-30"}}))
+    night = datetime(2026, 12, 1, 23, tzinfo=UTC)
+    assert "shadow skipped" in nt._shadow_step(s, lambda: night, BOOK)
