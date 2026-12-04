@@ -1421,6 +1421,9 @@ def test_a_registration_stored_before_the_entry_still_matches_and_is_returned(
         "portfolio.net_exposure",
         "portfolio.short_min_price",
         "portfolio.short_cover_weight",
+        "portfolio.max_weight",
+        "portfolio.sizing",
+        "portfolio.vol_lookback_sessions",
         "costs.borrow_bps_per_year",
         "costs.borrow_sensitivity_bps",
     )
