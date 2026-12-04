@@ -6123,6 +6123,7 @@ def make_app(
             str | None, typer.Option("--market-state-known-at")
         ] = None,
         question_resolution: Annotated[str | None, typer.Option("--question-resolution")] = None,
+        data_use: Annotated[str, typer.Option("--data-use")] = "research_only:unspecified",
     ) -> None:
         """Enter an outside campaign's aggregates, its folder path and its LOOKLOG hash."""
         s = settings()
@@ -6156,6 +6157,7 @@ def make_app(
                     if market_state_known_at is not None
                     else None
                 ),
+                data_use=data_use,
             )
         except (discovery_records.RecordError, OSError, ValueError) as exc:
             raise _fail(_scrubbed(f"discovery: {exc}", s), 1) from None

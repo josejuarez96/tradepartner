@@ -28,6 +28,7 @@ from statistics import NormalDist
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from tradepartner.picks.journal_risk import InvestedReturn
 from tradepartner.picks.ledger import Prediction, cluster_labels, clustered_se, inert
 
 
@@ -215,6 +216,8 @@ class BookLine:
     sentence: str
     detail: str
     switch: str
+    #: the return on invested capital beside SPY on the same capital (empty when unread)
+    invested: str = ""
 
 
 @dataclass(frozen=True)
@@ -261,6 +264,35 @@ class FindingLine:
 
 
 @dataclass(frozen=True)
+class RiskView:
+    """The latest stored list's risk split: concentration under the listed weights versus
+    under forecast risk (daily bars, as known at the list time)."""
+
+    list_date: date
+    n_names: int
+    top_weight: tuple[str, float]
+    top_risk: tuple[str, float]
+    eff_names_weight: float
+    eff_names_risk: float
+    basis: str  # "sample correlations" or "zero correlations"
+
+
+@dataclass(frozen=True)
+class ManagementView:
+    """One book's management journal as known at the run time (#3870)."""
+
+    book: str
+    risk: RiskView | None
+    #: (reason code, this week, total)
+    interventions: tuple[tuple[str, int, int], ...]
+    paths: int
+    path_dates: int
+    median_mae: float | None
+    median_mfe: float | None
+    median_vol: float | None
+
+
+@dataclass(frozen=True)
 class NoteData:
     """Everything the note says, gathered by the edge (all as known at `now`)."""
 
@@ -269,6 +301,7 @@ class NoteData:
     books: tuple[BookLine, ...] = ()
     ledgers: tuple[LedgerView, ...] = ()
     attributions: tuple[AttributionView, ...] = ()
+    management: tuple[ManagementView, ...] = ()
     findings: tuple[FindingLine, ...] = ()
     data_gaps: tuple[str, ...] = ()
     #: problems that need the owner (a broken chain, a failed nightly); the first leads
@@ -337,7 +370,14 @@ def render(d: NoteData, cfg: NoteConfig) -> str:
     ]
     if d.books:
         for b in d.books:
-            out += [f"- {b.sentence}", f"  - {b.detail}", f"  - Switch: {b.switch}"]
+            label = (
+                "Account return as scored (lists simulated at the open, after costs, "
+                "equity over start cash)"
+            )
+            out += [f"- {label}: {b.sentence}"]
+            if b.invested:
+                out.append(f"  - {b.invested}")
+            out += [f"  - {b.detail}", f"  - Switch: {b.switch}"]
     else:
         out.append("- No book scoreboard could be read.")
 
@@ -362,6 +402,8 @@ def render(d: NoteData, cfg: NoteConfig) -> str:
             )
         )
         out.append("- " + agreement_line(v.agreement, cfg))
+
+    out += ["", "## Management", *management_lines(d, cfg)]
 
     since = d.now.timestamp() - cfg.look_back_days * 86400
     new = [f for f in d.findings if f.known_at.timestamp() > since]
@@ -424,6 +466,68 @@ def render(d: NoteData, cfg: NoteConfig) -> str:
         f"about {chance_passes(looks, cfg.bar_t):.1f} would pass by chance alone.",
     ]
     return "\n".join(out) + "\n"
+
+
+def management_lines(d: NoteData, cfg: NoteConfig) -> list[str]:
+    """The management section: risk concentration under the listed weights, the median trade
+    path of resolved predictions, and the interventions by reason. Daily bars only."""
+    if not d.management:
+        return ["- No management journal could be read."]
+    out = [
+        "- How positions were managed, beside what was predicted. Daily bars only: the worst "
+        "and best close say nothing about the order of moves inside a session."
+    ]
+    for m in d.management:
+        out.append(f"### Book {m.book}")
+        if m.risk is None:
+            out.append("- Risk at the last list: not recorded yet.")
+        else:
+            r = m.risk
+            out.append(
+                f"- Risk at the {r.list_date} list ({r.n_names} names, {r.basis}): the biggest "
+                f"weight is {_tok(r.top_weight[0])} at {r.top_weight[1]:.1%} of gross; the biggest "
+                f"risk is {_tok(r.top_risk[0])} at {r.top_risk[1]:.1%} of book variance "
+                f"(absolute contribution). "
+                f"Effective names by weight {r.eff_names_weight:.1f}, by risk "
+                f"{r.eff_names_risk:.1f}."
+            )
+        if m.paths < cfg.min_group_n:
+            out.append(
+                f"- Trade path of resolved predictions: held back (n={m.paths}, "
+                f"n_dates={m.path_dates}; under the display floor of {cfg.min_group_n})."
+            )
+        else:
+            out.append(
+                f"- Trade path of {m.paths} resolved predictions ({m.path_dates} entry dates): "
+                f"median worst close {_pct(m.median_mae)}, median best close {_pct(m.median_mfe)}, "
+                f"median realized daily volatility {_pct(m.median_vol, signed=False)}."
+            )
+        if m.interventions:
+            out.append(
+                "- Interventions by reason (this week / to date): "
+                + ", ".join(f"{_tok(c)} {w}/{n}" for c, w, n in m.interventions)
+                + "."
+            )
+        else:
+            out.append("- Interventions: none recorded.")
+    return out
+
+
+def _pct(x: float | None, signed: bool = True) -> str:
+    return "n/a" if x is None else (f"{x:+.1%}" if signed else f"{x:.1%}")
+
+
+def invested_line(r: InvestedReturn) -> str:
+    """The return on invested capital beside SPY held on the same capital."""
+    return (
+        f"Return on invested capital, {r.first} to {r.last} ({r.intervals} snapshot intervals, "
+        f"average capital ${r.avg_gross:,.0f}, the larger of each interval's opening and "
+        f"closing gross): book {r.book_return:+.2%} (P&L ${r.pnl:+,.0f}), "
+        f"SPY on the same capital {r.spy_return:+.2%} (${r.spy_pnl:+,.0f}), difference "
+        f"{r.book_return - r.spy_return:+.2%}. Price return, from the book's own fills "
+        "in the journal's snapshots; "
+        "a short window is a gauge, not evidence."
+    )
 
 
 def _finding_line(f: FindingLine, cfg: NoteConfig) -> str:

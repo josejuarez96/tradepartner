@@ -35,7 +35,7 @@ from tradepartner.execution.risk import round_down
 _TICKER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9./-]{0,11}$")
 _DATE_LINE = re.compile(r"^list_date:\s*(\d{4}-\d{2}-\d{2})\s*$")
 _META_LINE = re.compile(
-    r"^(model|prompt_version|screen|screen_version|candidates|cuts|horizon|comparison):\s*(.*?)\s*$"
+    r"^(model|prompt_version|screen|screen_version|candidates|cuts|horizon|comparison|data_use|run_id|archive_sha256):\s*(.*?)\s*$"
 )
 #: Optional pick-file columns after `ticker,weight,reason` (the prediction ledger's fields).
 EXTRA_COLUMNS = ("horizon", "comparison", "probability", "sell_condition", "source", "direction")
@@ -285,6 +285,9 @@ class PickList:
     cuts: tuple[str, ...] = ()
     horizon: int | None = None
     comparison: str | None = None
+    data_use: str = "own"
+    run_id: str = ""
+    archive_sha256: str = ""
 
 
 def parse_pick_file(text: str) -> PickList:
@@ -364,6 +367,9 @@ def parse_pick_file(text: str) -> PickList:
         names("cuts"),
         file_horizon,
         meta.get("comparison") or None,
+        meta.get("data_use", "own"),
+        meta.get("run_id", ""),
+        meta.get("archive_sha256", ""),
     )
 
 

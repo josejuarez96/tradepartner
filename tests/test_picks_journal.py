@@ -337,7 +337,11 @@ def test_a_real_run_journals_the_cut_and_the_ledger_still_records(
     )
     res = CliRunner().invoke(app, ["picks", "run", "--file", str(f), "--no-dry-run"])  # type: ignore[arg-type]
     assert res.exit_code == 0, res.output
-    got = {(r["code"], r.get("symbol")) for r in journal.rows(_dir(settings))}
+    got = {
+        (r["code"], r.get("symbol"))
+        for r in journal.rows(_dir(settings))
+        if r["row"] == "intervention"
+    }
     assert got == {("skeptic_cut", "BBB")}
     assert len(broker.open_orders()) == 1
 
@@ -441,3 +445,44 @@ def test_a_refusal_before_the_gate_and_a_stop_before_the_run_start_are_journaled
     assert CliRunner().invoke(app, run).exit_code != 0  # a dry run adds nothing
     assert len(journal.rows(_dir(settings))) == 1
     assert commands is not None
+
+
+def test_a_stored_split_with_ratio_zero_is_no_split_and_raises_nothing(settings: Settings) -> None:
+    _book_with_one_buy(settings)
+    stamp = datetime(2026, 12, 1, tzinfo=UTC)
+    with duckdb.connect(settings.store.path) as conn:
+        cols = [r[0] for r in conn.execute("DESCRIBE corporate_actions").fetchall()]
+        row = {
+            "security_id": "AAA", "action_type": "split", "ex_date": date(2026, 12, 3),
+            "ratio_or_amount": 0.0, "known_at": stamp, "ingested_at": stamp,
+            "source": "x", "provenance": "action",
+        }  # fmt: skip
+        have = {c: row[c] for c in cols if c in row}
+        marks = ", ".join("?" * len(have))
+        conn.execute(
+            f"INSERT INTO corporate_actions ({', '.join(have)}) VALUES ({marks})",
+            list(have.values()),
+        )
+    journal_cmd.write_snapshot(settings, BOOK, NOW)
+    (row_,) = journal.rows(_dir(settings))
+    assert row_["positions"][0]["shares"] == 20.0  # type: ignore[index]
+    assert row_["positions"][0]["mark"] == 50.0  # type: ignore[index]
+
+
+def test_a_ledger_refusal_before_the_list_is_stored_is_journaled_once_without_the_switch(
+    settings: Settings, tmp_path: Path
+) -> None:
+    _store_with_bars(settings, ["AAA"])
+    app, _ = _app(settings)
+    f = tmp_path / "list.txt"
+    f.write_text(  # ledger fields without a probability: refused by the ledger check
+        "list_date: 2026-12-04\nmodel: m1\nprompt_version: p1\nhorizon: 5\ncomparison: SPY\n"
+        "ticker,weight,reason\nAAA,0.05,x\n"
+    )
+    res = CliRunner().invoke(app, ["picks", "run", "--file", str(f), "--no-dry-run"])  # type: ignore[arg-type]
+    assert res.exit_code != 0 and "probability" in res.output
+    d = _dir(settings)
+    assert [r["code"] for r in journal.rows(d)] == ["refused_list"]
+    types = [r["type"] for r in guard.rows(d, BOOK)]
+    assert "engage" not in types and types[-1] == "run_end"
+    assert not guard.derive(guard.rows(d, BOOK), guard.GuardConfig()).engaged
