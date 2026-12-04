@@ -2019,7 +2019,8 @@ class EdgarFilingSource(FilingSource):
             wanted -= stamps[cik].keys()
             if not wanted or cik in unparsed:
                 continue  # #578: a recorded bad zip member is never topped up per CIK
-            new = self._reused_stamps(cik, wanted, kept[cik], donors)
+            reused = self._reused_stamps(cik, wanted, kept[cik], donors)
+            new = dict(reused)
             wanted -= new.keys()
             if wanted:
                 submissions = self._fetch_submissions(cik, wanted)
@@ -2038,7 +2039,13 @@ class EdgarFilingSource(FilingSource):
                 for record in new.values():
                     self._check_event_clock(cik, record)
                 stamps[cik].update(new)
-                self._save_stamps(cik, stamps[cik])
+                # #3911: a reused record from an old-layout or unrefreshed donor
+                # has no `items`; the file is left unrefreshed so `filing_events`
+                # fills them from this CIK's payload, as it would its own.
+                unknown_items = any(new[a].items is None for a in reused)
+                self._save_stamps(
+                    cik, stamps[cik], items_refreshed=False if unknown_items else None
+                )
         yield from stamps.items()
 
     def _reused_stamps(
@@ -2051,7 +2058,11 @@ class EdgarFilingSource(FilingSource):
         """#3911: `cik`'s stamps for `wanted` that another CIK of the batch
         already holds, with no request. An acceptance belongs to the accession:
         every CIK it is listed under reads the same submissions stamp and the
-        same SGML header, so their checked stamps are one. A stamp is reused only
+        same SGML header, so their checked stamps are one. Two cases differ from
+        `cik`'s own fetch, neither earlier than the true acceptance: an accession
+        `cik`'s own submissions do not list is stamped rather than left
+        unstamped, and a donor cached on the API fallback (#1686, late or exact)
+        passes its stamp on. A stamp is reused only
         when every other CIK's record of it is stamped (never an unstampable
         one, which says only that THAT CIK's submissions lacked it) and they
         agree on form and acceptance; any disagreement (counted) leaves the

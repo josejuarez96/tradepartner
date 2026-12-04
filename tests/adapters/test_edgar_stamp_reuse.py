@@ -12,6 +12,7 @@ test, so a reuse that still fetched would fail here.
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -37,6 +38,13 @@ CASES = (
         "4",
         date(2024, 3, 5),
         "2024-03-05T21:09:08.000Z",
+        datetime(2024, 3, 5, 21, 9, 8, tzinfo=UTC),
+    ),
+    (  # the API served the stamp 5 h late (#1494); the SGML check corrects it
+        "sgml-corrected",
+        "4",
+        date(2024, 3, 5),
+        "2024-03-06T02:09:08.000Z",
         datetime(2024, 3, 5, 21, 9, 8, tzinfo=UTC),
     ),
     ("pre-2001", "SC 13D", date(1999, 5, 3), "1999-05-03T00:00:00.000Z", None),
@@ -277,3 +285,24 @@ def test_a_clock_suspect_reused_stamp_is_refused_by_the_sec_forms_read(tmp_path:
         )
     assert results[0] == results[1]
     assert results[1][0] is None and results[1][1].get("clock_suspect") == 1
+
+
+def test_a_reused_record_with_unknown_items_leaves_the_file_unrefreshed(tmp_path: Path) -> None:
+    """A donor from an old-layout or unrefreshed file has no `items`; the
+    receiving file stays `items_refreshed: false`, so `filing_events` fills
+    them from this CIK's own payload instead of treating them as final."""
+    settings = _settings(tmp_path / "items")
+    seed = _source(settings, EdgarRouter())
+    at = datetime(2024, 3, 5, 21, 9, 8, tzinfo=UTC)
+    record = SubmissionRecord(ACCESSION, "4", "doc.xml", False, at, None)
+    seed._save_stamps(ISSUER, {ACCESSION: record}, items_refreshed=False)
+
+    source = _source(settings, EdgarRouter())
+    source._stamp(_kept((ISSUER, OWNER), "4", date(2024, 3, 5)))
+
+    assert source.stamps_reused == 1
+    stored = json.loads(
+        next((Path(settings.edgar.cache_dir) / "stamps").glob(f"*/{OWNER}.json")).read_text()
+    )
+    assert stored["items_refreshed"] is False
+    assert stored["records"][ACCESSION][4] is None
