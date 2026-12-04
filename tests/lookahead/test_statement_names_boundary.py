@@ -6,7 +6,8 @@ trial. That is exact only while no trial reads a new name, so this source scan
 holds the readers to it:
 
 - no module under `backtest/`, `research/` or `universe.py` names a fact
-  outside the constant as a string literal, and
+  outside the constant as a string literal (bar `portfolio.py`'s own `"cash"`
+  column, #3792), and
 - every function there that reads `statement_facts` (the `statement_facts_as_of`
   call or a `FROM statement_facts` query) filters `fact_name` on a named
   constant, and that constant lies inside `PRE_2826_STATEMENT_FACTS`.
@@ -31,6 +32,11 @@ _HELD = frozenset(PRE_2826_STATEMENT_FACTS)
 _EXAMPLE_NEW = frozenset(
     {"eps_diluted", "eps_basic", "net_income", "operating_income", "total_liabilities"}
 )
+
+
+#: A module's string literal that equals a new fact name by coincidence: backtest/
+#: portfolio.py's `"cash"` is its own cash column. Exactly this pair is exempt.
+_NOT_A_FACT_READ: dict[str, frozenset[str]] = {"portfolio.py": frozenset({"cash"})}
 
 
 def _scanned() -> list[Path]:
@@ -134,7 +140,10 @@ def unfiltered_readers(source: str) -> list[str]:
 
 def test_no_scanned_module_names_a_new_statement_name() -> None:
     for path in _scanned():
-        assert literal_new_names(path.read_text(), _new_names() | _EXAMPLE_NEW) == [], path
+        names = _new_names() | _EXAMPLE_NEW
+        if path.name in _NOT_A_FACT_READ:  # a portfolio column, not a statement fact (#3792)
+            names = names - _NOT_A_FACT_READ[path.name]
+        assert literal_new_names(path.read_text(), names) == [], path
 
 
 def test_every_scanned_statement_read_filters_fact_name_on_a_named_constant() -> None:
@@ -185,3 +194,21 @@ def test_the_scan_fails_on_a_planted_unfiltered_read() -> None:
     assert unfiltered_readers(variable) == ["read"]
     join = 'def read(c):\n    return c.execute("SELECT * FROM x JOIN statement_facts f ON 1")\n'
     assert unfiltered_readers(join) == ["read"]
+
+
+def test_no_scanned_module_uses_the_total_debt_reader() -> None:
+    """#3808: `store.total_debt` reads two new names, so a trial or research
+    module may not import or call it until the vintage rule is widened."""
+    for path in _scanned():
+        tree = ast.parse(path.read_text())
+        used = {
+            n.id if isinstance(n, ast.Name) else n.attr
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Name | ast.Attribute)
+        } | {
+            a.name
+            for n in ast.walk(tree)
+            if isinstance(n, ast.ImportFrom | ast.Import)
+            for a in n.names
+        }
+        assert not used & {"total_debt", "total_debt_as_of"}, path.name

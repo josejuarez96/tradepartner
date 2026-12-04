@@ -4207,6 +4207,66 @@ def test_released_repair_index_frees_the_store_and_reopens_for_the_write(
     source.close()
 
 
+def _repair_index_source(tmp_path: Path) -> tuple[Settings, EdgarFilingSource]:
+    """A seeded store with one listing and a `prefer_stored_index` source."""
+    settings = _seeded_store_settings(tmp_path, CLOCK)
+    conn = duckdb.connect(settings.store.path)
+    stored_index.insert_listings(
+        conn,
+        [
+            stored_index.Listing(
+                APPLE,
+                "0000320193-26-000151",
+                "10-K",
+                "Apple",
+                date(2026, 9, 24),
+                CLOCK - timedelta(days=1),
+                date(2026, 9, 24),
+                True,
+            ),
+        ],
+        CLOCK,
+    )
+    conn.close()
+    return settings, EdgarFilingSource(settings, clock=lambda: CLOCK, prefer_stored_index=True)
+
+
+def test_repair_index_handle_does_not_lock_out_readers_during_the_fetch_pass(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """#3626: the repair's stored-index handle is read-only for the fetch
+    pass, so a read-only open (the dashboard, `paper run`, the dry run)
+    succeeds while the handle is still held."""
+    from tradepartner.store.db import open_read_only
+
+    settings, source = _repair_index_source(tmp_path)
+    monkeypatch.setattr(source, "_rows", lambda *_args: pytest.fail("quarter walk"))
+    try:
+        assert [entry.accession for entry in source.filing_index()] == ["0000320193-26-000151"]
+        assert source._owned_index_conn is not None  # the handle is still held
+        with open_read_only(settings) as read:
+            assert read.execute("SELECT count(*) FROM ingestion_runs").fetchone() == (1,)
+    finally:
+        source.close()
+
+
+def test_repair_index_first_open_inside_a_write_chunk_falls_back_to_the_writers_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """#3626: a first open made while this process already holds the store
+    read-write (inside a write chunk) takes the writer's mode, not a
+    `StoreLockedError`; the process already holds the lock."""
+    from tradepartner.store.db import open_for_write
+
+    settings, source = _repair_index_source(tmp_path)
+    monkeypatch.setattr(source, "_rows", lambda *_args: pytest.fail("quarter walk"))
+    try:
+        with open_for_write(settings):
+            assert [entry.accession for entry in source.filing_index()] == ["0000320193-26-000151"]
+    finally:
+        source.close()
+
+
 def test_pending_settle_check_uses_first_known_filed_on_quarter(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -4546,3 +4606,65 @@ def test_stored_per_cik_reads_take_a_fixed_number_of_queries(tmp_path: Path, cik
     source.filing_index()
     assert issuers > ciks // 2
     assert counting.queries <= 10, counting.queries  # was 337 (50 CIKs), 3,280 (500)
+
+
+def _first_known_calls(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+    real = stored_index.first_known
+
+    def spy(conn: Any, t: datetime, **kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return real(conn, t, **kwargs)
+
+    monkeypatch.setattr(stored_index, "first_known", spy)
+    return calls
+
+
+def test_preload_first_known_reads_every_asked_cik_in_one_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fetch pass preloads the master's CIKs: the stamps of non-issuer and
+    unknown CIKs equal the per-CIK reads, with no single-CIK scan, and a row
+    known after `now` is never seen."""
+    settings = edgar_settings(tmp_path)
+    conn, names = _stored_index_fixture(60)
+    late = f"{9999:010d}"
+    stored_index.insert_listings(
+        conn,
+        [
+            stored_index.Listing(
+                late,
+                f"{late}-26-000001",
+                "10-K",
+                "Late",
+                date(2026, 9, 5),
+                CLOCK + timedelta(days=1),  # accepted, so known, after the clock
+                date(2026, 9, 5),
+                True,
+                0,
+            )
+        ],
+        CLOCK + timedelta(days=1),  # known after the clock
+    )
+    asked = [*names, late, f"{1234:010d}"]  # a CIK with no rows, one known too late
+    alone = EdgarFilingSource(settings, clock=lambda: CLOCK)
+    alone.use_index(conn, touched_ciks=frozenset())  # every CIK read by itself
+    expected = [alone._index_for_cik(cik, first=True) for cik in asked]
+
+    calls = _first_known_calls(monkeypatch)
+    source = EdgarFilingSource(settings, clock=lambda: CLOCK)
+    source.use_index(conn)
+    source.preload_first_known(asked)
+    assert [source._index_for_cik(cik, first=True) for cik in asked] == expected
+    assert any(not source._is_issuer_cik(cik) for cik in names)  # non-issuers are in it
+    assert [c for c in calls if "cik" in c] == []
+    assert source._stored.loaded >= set(asked)
+    assert source._index_for_cik(late, first=True) == []  # no look-ahead
+    assert source._index_for_cik(f"{1234:010d}", first=True) == []
+
+
+def test_preload_first_known_without_an_index_is_a_noop(tmp_path: Path) -> None:
+    source = EdgarFilingSource(edgar_settings(tmp_path), clock=lambda: CLOCK)
+    source._index_checked = True
+    source.preload_first_known(["0000000001"])
+    assert source._stored.loaded == set()
