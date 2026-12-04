@@ -170,7 +170,22 @@ def test_backfilled_inputs_make_an_old_finding_suspect_until_rechecked(tmp_path:
     assert "superseded(by f-2)" in records.format_findings(rows)
     rendered = knowledge_map.render(rows)
     assert "Old result, no lineage on the row." not in rendered
-    assert "Superseded, not shown: f-1 (by f-2)." in rendered
+    assert "Superseded, not shown" not in rendered
+    assert "Rechecked, not shown: f-1 (by f-2)." in rendered
+
+
+def test_rechecked_and_superseded_findings_get_their_own_lines(tmp_path: Path) -> None:
+    path = tmp_path / "findings.jsonl"
+    rechecked = _finding(path, "Old result, no lineage on the row.", [])
+    superseded = _finding(path, "Superseded statement.", [])
+    current = _finding(path, "Current result.", [])
+    records.append_status(path, rechecked, "rechecked_by", "recheck", NOW, replacement=current)
+    records.append_status(path, superseded, "superseded_by", "superseded", NOW, replacement=current)
+    rendered = knowledge_map.render(records.verified_rows(path))
+    assert "Superseded, not shown: f-2 (by f-3)." in rendered
+    assert "Rechecked, not shown: f-1 (by f-3)." in rendered
+    assert "Rechecked, not shown: f-1 (by f-3), f-2" not in rendered
+    assert "Superseded, not shown: f-1" not in rendered
 
 
 def test_supersession_needs_a_later_current_replacement(tmp_path: Path) -> None:
