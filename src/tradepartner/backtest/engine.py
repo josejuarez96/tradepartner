@@ -59,9 +59,8 @@ merger row is the single acquiree row whose `effective_date` falls in
 [`end_session`, `end_session` + the version's window]. A confirmed
 `performance_failure` or `bankruptcy` exit, and under `severe_v1` an `unknown` exit
 with no merger row, is sold at the marked value times `1 + shock` for its exchange (an
-exchange the version does not shock keeps its last close, #3856); a
-`merger_acquisition` exit with a matched row is sold at shares x (`cash_per_share` +
-`share_ratio` x the acquirer's raw close),
+exchange outside the map fails the trial); a `merger_acquisition` exit with a matched
+row is sold at shares x (`cash_per_share` + `share_ratio` x the acquirer's raw close),
 else at the last close (counted). Ordinary costs apply to the sale value, and a short
 delisting exit raises. Every booked delisting exit, under every policy, is recorded in
 the result's `delisting_exits`.
@@ -669,8 +668,8 @@ def _policy_value(
     """The sale value of `sid`'s delisting exit under `context`'s policy (plan T328c),
     from its marked last-close `value` and its `shares`, counting the outcome in
     `counts`. The rule is `delisting_value.delisting_exit_valuation`. Raises for a short
-    exit; a failed exit on an exchange the version does not shock keeps its last close
-    (#3856)."""
+    exit and for a shock on an exchange outside the version's map (a failed trial, never
+    0%)."""
     terms = context.terms
     assert terms is not None
     if value < 0:
@@ -686,6 +685,7 @@ def _policy_value(
         context.merger_rows.get(sid, ()),
         final,
         terms,
+        context.policy,
         counts,
     )
     if valuation.per_share is not None:

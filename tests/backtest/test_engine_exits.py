@@ -690,19 +690,16 @@ class TestDelistingPolicy:
         assert self._sold_for(ours, base) == pytest.approx(self._marked(base), rel=1e-9)
         assert _row(ours, T0).counts["n_failure_shocks"] == 0
 
-    @pytest.mark.parametrize(
-        "reasons",
-        [(), (("bankruptcy", session_close(date(2024, 2, 20))),)],
-        ids=["unknown", "bankruptcy"],
-    )
-    def test_an_unmapped_exchange_keeps_the_last_close(
-        self, reasons: Sequence[tuple[str, datetime]]
-    ) -> None:
-        # #3856: an exchange no version shocks is the `none` convention, never a refusal
-        ours, base = self._pair("severe_v1", exchange="NYSE_ARCA", reasons=reasons)
-        assert self._sold_for(ours, base) == pytest.approx(self._marked(base), rel=1e-9)
-        counts = _row(ours, T0).counts
-        assert counts["n_failure_shocks"] == 0
+    def test_an_unmapped_exchange_fails_the_trial_naming_it(self) -> None:
+        provider = self._provider(
+            exchange="NYSE_ARCA", reasons=[("bankruptcy", session_close(date(2024, 2, 20)))]
+        )
+        with pytest.raises(ValueError, match=r"X: listing exchange 'NYSE_ARCA' is outside"):
+            self._run(provider, "failure_v1")
+
+    def test_an_unknown_unmapped_exit_under_severe_fails_too(self) -> None:
+        with pytest.raises(ValueError, match=r"'NYSE_ARCA' is outside"):
+            self._run(self._provider(exchange="NYSE_ARCA"), "severe_v1")
 
     def test_merger_consideration_reads_the_raw_acquirer_close(self) -> None:
         # The acquirer A is held and marked in the frame at another (adjusted) price; the

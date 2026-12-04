@@ -450,6 +450,7 @@ class _ExitValues:
                 mergers,
                 final if isinstance(final, date) else None,
                 self.terms,
+                self.policy,
                 self.counts,
             )
         except ValueError as err:

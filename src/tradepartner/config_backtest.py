@@ -604,9 +604,7 @@ class DelistingPolicy:
     confirmed `performance_failure` or `bankruptcy` exit (an exchange outside the map
     refuses the policy, never 0%), whether an `unknown` non-merger, non-transfer exit is
     shocked too, and the merger match window in trading sessions after `end_session`.
-    A policy without a shock for an exchange leaves that exit at its last close (the
-    `none` convention), which an `all_other` comparison can reach after the last event
-    closed; `merger_acquisition` takes no shock and `voluntary_other` is 0% in every version."""
+    `merger_acquisition` takes no shock and `voluntary_other` is 0% in every version."""
 
     shocks: Mapping[str, float]
     shock_unknown: bool

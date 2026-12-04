@@ -1046,17 +1046,13 @@ def test_the_policy_none_is_the_last_close(store: duckdb.DuckDBPyConnection) -> 
     assert r.mean_event == pytest.approx(1.5 / 8)
 
 
-def test_an_exchange_neither_policy_shocks_keeps_the_last_close(
+def test_a_shock_on_an_exchange_outside_the_policy_map_is_refused(
     store: duckdb.DuckDBPyConnection,
 ) -> None:
-    # #3856: a refusal here hid the other policy's comparison change whenever the event
-    # window closed first; the last close is what `none` already means for that exchange
     store.execute("UPDATE listings SET exchange = 'OTC' WHERE security_id = 'SEC_C'")
     _delist_c(store, "performance_failure", exchange="OTC")
-    r = _run(store, _q(BELOW, ALL_OTHER)).rows[0]
-    assert r.delisted == 3
-    assert r.mean_event == pytest.approx(1.5 / 8)
-    assert r.mean_event_other == pytest.approx(1.5 / 8)
+    with pytest.raises(QuestionError, match="OTC"):
+        _run(store, _q(BELOW))
 
 
 def test_a_name_whose_bars_stop_with_no_delisting_record_is_not_valued_as_delisted(
@@ -1213,11 +1209,8 @@ def test_a_value_no_outcome_reads_never_refuses_the_question(
     # vol_change never reads the delisting value
     vol = _q(BELOW).replace("[outcome]", "[outcome]\nkind = 'vol_change'")
     assert _run(store, vol).rows[0].events > 0
-    # horizon 5 crosses the last bar: C is valued, and no version shocks OTC, so the last
-    # close stands under both policies (#3856: this is not a refusal)
-    r = _run(store, _q(BELOW)).rows[0]
-    assert r.delisted == 3 and r.mean_event == pytest.approx(1.5 / 8)
-    assert r.mean_event_other == pytest.approx(1.5 / 8)
+    with pytest.raises(QuestionError, match="OTC"):
+        _run(store, _q(BELOW))  # horizon 5 crosses the last bar: refused, as before
 
 
 def test_the_delisting_policy_is_part_of_the_look(tmp_path: Path) -> None:
@@ -1434,8 +1427,8 @@ def test_an_exit_only_the_other_policy_cannot_value_keeps_its_last_close_there(
     store: duckdb.DuckDBPyConnection,
 ) -> None:
     """Configured `severe_v1`, other `failure_v1`: on NYSE the other policy does not shock
-    an `unknown` exit. That caveat is never a refusal (the configured policy already
-    valued the look), and its comparison is printed (#3856)."""
+    an `unknown` exit (its last close). The caveat still reports, names nothing refused,
+    and prints the comparison under it (#3856)."""
     from tradepartner.explore.log import format_result
 
     _delist_c(store, "unknown")
@@ -1447,5 +1440,5 @@ def test_an_exit_only_the_other_policy_cannot_value_keeps_its_last_close_there(
     assert r.mean_event_other == pytest.approx(1.5 / 8)
     assert r.mean_comparison_other is not None and r.mean_comparison is not None
     assert r.mean_comparison_other != r.mean_comparison
-    assert not any("could not value" in n for n in res.other_policy_notes)
+    assert not any("cannot value an exit" in n for n in res.other_policy_notes)
     assert "comparison under failure_v1: mean" in format_result(res, prior_runs=0, cost_bp=None)

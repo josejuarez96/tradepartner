@@ -67,6 +67,7 @@ def _value(
         mergers,
         final,
         terms,
+        "p",
         counts,  # type: ignore[arg-type]
     )
     return valuation, counts
@@ -122,15 +123,13 @@ def test_a_reason_row_for_another_exchange_or_filing_does_not_match() -> None:
     assert valuation == dv.ExitValuation() and counts["n_unknown_exits"] == 1
 
 
-def test_an_exchange_missing_from_the_shock_map_keeps_the_last_close() -> None:
-    # #3856: an exchange no version shocks is not a refusal; it is the `none` convention
+def test_a_missing_exchange_in_the_shock_map_raises() -> None:
     odd = {**LISTING, "exchange": "OTC"}
-    valuation, counts = _value([_reason("bankruptcy", "OTC")], [], listing=odd)
-    assert valuation == dv.ExitValuation() and counts["n_failure_shocks"] == 0
+    with pytest.raises(ValueError, match=r"X: listing exchange 'OTC' is outside.*'p'"):
+        _value([_reason("bankruptcy", "OTC")], [], listing=odd)
     none_listing = {"delisting_form": "25-NSE", "delisting_filed_at": FILED}
-    assert dv.delisting_exit_valuation("X", none_listing, [], [], END, SEVERE, _counts()) == (
-        dv.ExitValuation()
-    )
+    with pytest.raises(ValueError, match="outside"):
+        dv.delisting_exit_valuation("X", none_listing, [], [], END, SEVERE, "severe_v1", _counts())
 
 
 def test_the_unmapped_exchange_is_only_checked_on_the_shocked_branch() -> None:
