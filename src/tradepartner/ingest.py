@@ -2503,6 +2503,105 @@ def _propose_index(
     )
 
 
+def _write_index_tables(
+    conn: duckdb.DuckDBPyConnection,
+    proposal: Any,
+    files: Sequence[tuple[str, datetime, int, str]],
+    run_id: str,
+) -> None:
+    """Write the pending rows, filers and file cursors with a fixed number of
+    set-based statements (#3959). `edgar_filers` holds every CIK ever seen, so a
+    row-at-a-time upsert of all of them cost more every quarter; only the new or
+    changed filers are written now. The stored rows are those the row loop wrote."""
+    import pyarrow as pa
+
+    desired = {(row.cik, row.accession): row for row in proposal.pending}
+    pending_schema = pa.schema(
+        [
+            ("cik", pa.string()),
+            ("accession", pa.string()),
+            ("form", pa.string()),
+            ("company_name", pa.string()),
+            ("filed_on", pa.date32()),
+            ("listed_on", pa.date32()),
+            ("list_position", pa.int32()),
+        ]
+    )
+    pending = pa.Table.from_pylist(
+        [
+            {
+                "cik": row.cik,
+                "accession": row.accession,
+                "form": row.form,
+                "company_name": row.company_name,
+                "filed_on": row.filed_on,
+                "listed_on": row.listed_on,
+                "list_position": row.list_position,
+            }
+            for row in desired.values()
+        ],
+        schema=pending_schema,
+    )
+    filers = pa.table(
+        {
+            "cik": pa.array(list(proposal.filers), type=pa.string()),
+            "first_quarter": pa.array(
+                [f"{first[0]}Q{first[1]}" for first, _ in proposal.filers.values()],
+                type=pa.string(),
+            ),
+            "last_quarter": pa.array(
+                [f"{last[0]}Q{last[1]}" for _, last in proposal.filers.values()],
+                type=pa.string(),
+            ),
+        }
+    )
+    latest_files = {item[0]: item for item in files}.values()
+    cursor_files = pa.Table.from_pylist(
+        [
+            {"path": path, "last_modified": modified, "size": size, "sha256": digest}
+            for path, modified, size, digest in latest_files
+        ],
+        schema=pa.schema(
+            [
+                ("path", pa.string()),
+                ("last_modified", pa.timestamp("us", tz="UTC")),
+                ("size", pa.int64()),
+                ("sha256", pa.string()),
+            ]
+        ),
+    )
+    names = ("_t3959_pending", "_t3959_filers", "_t3959_files")
+    for name, table in zip(names, (pending, filers, cursor_files), strict=True):
+        conn.register(name, table)
+    try:
+        conn.execute(
+            "DELETE FROM filing_index_pending p WHERE NOT EXISTS ("
+            "SELECT 1 FROM _t3959_pending t WHERE t.cik = p.cik AND t.accession = p.accession)"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO filing_index_pending "
+            "(cik, accession, form, company_name, filed_on, listed_on, list_position) "
+            "SELECT cik, accession, form, company_name, filed_on, listed_on, list_position "
+            "FROM _t3959_pending"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO edgar_filers (cik, first_quarter, last_quarter) "
+            "SELECT t.cik, t.first_quarter, t.last_quarter FROM _t3959_filers t "
+            "LEFT JOIN edgar_filers e ON e.cik = t.cik "
+            "WHERE e.cik IS NULL OR e.first_quarter IS DISTINCT FROM t.first_quarter "
+            "OR e.last_quarter IS DISTINCT FROM t.last_quarter"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO edgar_index_files "
+            "(path, last_modified, size, sha256, run_id) "
+            "SELECT path, last_modified, size, sha256, ? FROM _t3959_files",
+            [run_id],
+        )
+    finally:
+        for name in names:
+            conn.unregister(name)
+
+
 def _write_index_state(
     conn: duckdb.DuckDBPyConnection,
     batch: _IndexBatch,
@@ -2520,39 +2619,7 @@ def _write_index_state(
     if batch.provenance is not None:
         batch.provenance.mark(conn, proposal.listings)
     counts = _insert_index_listings(conn, proposal.listings, now)
-    desired = {(row.cik, row.accession): row for row in proposal.pending}
-    old_keys = set(conn.execute("SELECT cik, accession FROM filing_index_pending").fetchall())
-    for cik, accession in old_keys - desired.keys():
-        conn.execute(
-            "DELETE FROM filing_index_pending WHERE cik = ? AND accession = ?", [cik, accession]
-        )
-    for row in desired.values():
-        conn.execute(
-            "INSERT OR REPLACE INTO filing_index_pending "
-            "(cik, accession, form, company_name, filed_on, listed_on, list_position) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [
-                row.cik,
-                row.accession,
-                row.form,
-                row.company_name,
-                row.filed_on,
-                row.listed_on,
-                row.list_position,
-            ],
-        )
-    for cik, (first, last) in proposal.filers.items():
-        conn.execute(
-            "INSERT OR REPLACE INTO edgar_filers (cik, first_quarter, last_quarter) "
-            "VALUES (?, ?, ?)",
-            [cik, f"{first[0]}Q{first[1]}", f"{last[0]}Q{last[1]}"],
-        )
-    for path, modified, size, digest in batch.files:
-        conn.execute(
-            "INSERT OR REPLACE INTO edgar_index_files "
-            "(path, last_modified, size, sha256, run_id) VALUES (?, ?, ?, ?, ?)",
-            [path, modified, size, digest, run_id],
-        )
+    _write_index_tables(conn, proposal, batch.files, run_id)
     numbers = dict(proposal.counts)
     numbers.update(
         index_added=counts.added,
