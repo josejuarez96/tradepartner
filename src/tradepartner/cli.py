@@ -445,9 +445,11 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import re
 import subprocess
 import sys
+import traceback
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
@@ -463,6 +465,7 @@ import polars as pl
 import typer
 
 from tradepartner import heartbeat, research_tools
+from tradepartner import ops_health as ops_health_module
 from tradepartner.action_retract import retract_action
 from tradepartner.adapters import alpaca_raw, edgar_raw, fred_raw
 from tradepartner.adapters.alpaca_prices import AlpacaPriceSource, FetchBars
@@ -511,7 +514,7 @@ from tradepartner.backtest.metrics import METRIC_KEYS
 from tradepartner.backtest.run import RunOutcome, run_hypothesis
 from tradepartner.calendar import is_session as _is_session
 from tradepartner.calendar import session_close as _session_close
-from tradepartner.cli_record import _configured_secrets, scrub_text
+from tradepartner.cli_record import SCRUBBED, _configured_secrets, scrub_text
 from tradepartner.close_gap import close_gaps
 from tradepartner.config import Cadence, Settings, clean_message, get_settings
 from tradepartner.corpus import departure_fetch
@@ -565,6 +568,7 @@ from tradepartner.health import (
     health_verdict,
 )
 from tradepartner.ingest import (
+    SEC_FORMS_SOURCE,
     SOURCES,
     AssetsImport,
     IngestResult,
@@ -592,6 +596,7 @@ from tradepartner.picks import ledger_cmd as picks_ledger
 from tradepartner.picks import manage as picks_manage
 from tradepartner.picks import pack_cmd as picks_pack_module
 from tradepartner.picks import shadow_cmd as picks_shadow
+from tradepartner.picks.rules import PicksConfig
 from tradepartner.picks.rules import Refused as PicksRefused
 from tradepartner.repair import (
     HeaderLookup,
@@ -1504,6 +1509,58 @@ def _describe_failure(exc: BaseException, *, scheduled: bool = False) -> str:
     return f"{_describe(exc)}\n{plain.failure_hint(exc, scheduled=scheduled)}"
 
 
+def _crash_scrubbed(text: str, secrets: Sequence[str]) -> str:
+    """`text`, a crash's failure line or traceback, through the `cli_record` scrub and
+    the wider masking a crash needs.
+
+    A traceback prints `repr()` text and every chained cause, so on top of the
+    `cli_record` scrub each of `secrets` is also masked in any case and in its
+    repr-escaped form, as the Alerter does for a delivery error, and in its
+    JSON-escaped and bytes-repr forms (#3697): a request body or a raw payload in an
+    error prints the secret that way. With no `secrets` only the scrub's patterns
+    apply (emails, key-shaped tokens, credential header lines)."""
+    text = scrub_text(text, secrets=secrets)[0]
+    forms = {
+        form
+        for secret in secrets
+        for form in (
+            secret,
+            repr(secret)[1:-1],
+            json.dumps(secret)[1:-1],
+            repr(secret.encode())[2:-1],
+        )
+        if form
+    }
+    for form in sorted(forms, key=len, reverse=True):
+        text = re.sub(re.escape(form), SCRUBBED, text, flags=re.IGNORECASE)
+    return text
+
+
+def _echo_traceback(exc: BaseException, settings: Settings) -> None:
+    """Print the scrubbed traceback of a crash to stderr, after its failure line
+    (#3621): the frames, the chain of causes and contexts, and any notes; source
+    lines of code, never locals. Crash sites only; a refusal prints no traceback.
+    Masked as `_crash_scrubbed` describes."""
+    text = "".join(traceback.format_exception(exc))
+    typer.echo(_crash_scrubbed(text, _configured_secrets(settings)), err=True)
+
+
+def _echo_escaped(exc: Exception) -> None:
+    """Print the failure line and the scrubbed traceback of an exception no command
+    caught (#3697) to stderr, in place of Python's default handler, which scrubs
+    nothing; a scheduled job's stderr is a log file.
+
+    Settings are loaded here for their secrets. They may be what failed to load, so
+    when they cannot be built the pattern-only scrub is used: no configured secret is
+    known then, and the config models keep input values out of their own errors."""
+    try:
+        secrets = _configured_secrets(get_settings())
+    except Exception:
+        secrets = []
+    typer.echo(_crash_scrubbed(f"failed: {_describe(exc)}", secrets), err=True)
+    typer.echo(_crash_scrubbed("".join(traceback.format_exception(exc)), secrets), err=True)
+
+
 def _echo_scrubbed(text: str, settings: Settings) -> None:
     """Print `text` through the `cli_record` fixture scrub (every lab command's output)."""
     typer.echo(_scrubbed(text, settings))
@@ -2212,7 +2269,9 @@ def _paper_call[T](settings: Settings, call: Callable[[], T]) -> T:
     except window.KillWriteFailed as exc:
         message, code = f"failed: {exc}", WRITE_FAILED_EXIT_CODE
     except Exception as exc:
-        message, code = f"failed: {_describe_failure(exc)}", CRASH_EXIT_CODE
+        failure = _fail(_scrubbed(f"failed: {_describe_failure(exc)}", settings), CRASH_EXIT_CODE)
+        _echo_traceback(exc, settings)
+        raise failure from exc
     raise _fail(_scrubbed(message, settings), code)
 
 
@@ -3251,7 +3310,12 @@ def make_app(
             result = backfill(
                 s, prices=prices, filings=filings, since=start, source=source, clock=clock
             )
-            if source == "all" and result.ok and all_rates is not None:
+            # The final sec_forms chunk never gates FRED (#3949, #3888 part a).
+            if (
+                source == "all"
+                and IngestResult(tuple(r for r in result.runs if r.source != SEC_FORMS_SOURCE)).ok
+                and all_rates is not None
+            ):
                 fred = ingest_rates(s, all_rates, since=start, clock=clock)
                 result = IngestResult(result.runs + fred.runs)
         else:
@@ -4192,7 +4256,18 @@ def make_app(
     @app.command()
     def health(
         check: Annotated[
-            bool, typer.Option(help="exit non-zero if any integrity rule fails")
+            bool, typer.Option(help="exit non-zero if any integrity or operations rule fails")
+        ] = False,
+        data_only: Annotated[
+            bool,
+            typer.Option(
+                "--data-only",
+                help=(
+                    "with --check, gate on the data rules only (a data sitting's gate); the "
+                    "operations rules (open_alerts, nightly_not_ok, pick_switch_engaged) "
+                    "are still printed"
+                ),
+            ),
         ] = False,
         jumps_before: Annotated[
             str | None,
@@ -4233,6 +4308,7 @@ def make_app(
                 report = health_report(
                     conn, t, s, jumps_before=cutoff, with_coverage_reference=coverage
                 )
+                ops = ops_health_module.ops_health(conn, t, s)
         except StoreLockedError as exc:
             raise _fail(_scrubbed(f"store busy: {exc}", s), 1) from None
         except (duckdb.CatalogException, duckdb.BinderException) as exc:
@@ -4251,6 +4327,9 @@ def make_app(
         )
         typer.echo(health_verdict(report, expected_warnings))
         _print_report(report)
+        typer.echo("\nOperations (#3940):")
+        for line in ops.lines:
+            _echo_scrubbed(line, s)
         warnings = 0
         if (count := _quarantined(report)) > 0:
             warnings += 1
@@ -4291,7 +4370,7 @@ def make_app(
             warnings += 1
             typer.echo(f"warning: {disk_warning}", err=True)
         if check:
-            failed = report.check_failures
+            failed = (*report.check_failures, *(() if data_only else ops.failures))
             failures = len(failed)
             if failures:
                 typer.echo(f"health check failed: {', '.join(failed)}", err=True)
@@ -5993,7 +6072,7 @@ def make_app(
     @discovery_app.command("nightly")
     def discovery_nightly_cmd() -> None:
         """Resolve ledgers, read guards, back up the JSONL records; one failing step alerts and
-        the rest still run. Exit 1 if any step failed."""
+        the rest still run. Exit 1 if any step failed or needs attention (an engaged switch)."""
         s = settings()
         results = discovery_nightly.nightly(s, clock, typer.echo)
         raise typer.Exit(0 if all(r.ok for r in results) else 1)
@@ -6019,6 +6098,23 @@ def make_app(
         if job not in discovery_nightly.JOBS:
             raise _fail(f"unknown heartbeat job {job!r}", 2)
         discovery_nightly.ping(settings(), job, ok=not fail)
+
+    @discovery_app.command("alert")
+    def discovery_alert_cmd(
+        job: Annotated[str, typer.Argument(help="the failed job: desk, note or discovery")],
+        message: Annotated[str, typer.Option(help="what failed (exit code, run id)")],
+        book: Annotated[str, typer.Option(help="the book the run was for, if any")] = "",
+    ) -> None:
+        """Raise one `run_failed` alert for a scheduled job's failed run (#3940): journaled
+        and delivered, or delivered without the store when it is busy. Exit 1 when it could
+        not be delivered at all."""
+        if job not in discovery_nightly.JOBS:
+            raise _fail(f"unknown job {job!r}", 2)
+        s = settings()
+        line = discovery_nightly.alert_job(s, clock, job, book, message)
+        _echo_scrubbed(f"alert: {line}", s)
+        if line.startswith("not delivered"):
+            raise typer.Exit(1)
 
     @discovery_app.command("findings")
     def discovery_findings() -> None:
@@ -6249,17 +6345,26 @@ def make_app(
         section: Annotated[
             str, typer.Option(help="mdna, risk, 8k (an 8-K's items) or all")
         ] = "all",
+        exhibit: Annotated[
+            str | None, typer.Option(help="99.x exhibit number, or list for filing documents")
+        ] = None,
         max_chars: Annotated[int, typer.Option(help="most characters to print")] = 20_000,
         run_id: _ResearchRunOpt = None,
         json_out: _ResearchJsonOpt = False,
     ) -> None:
-        """Print one filing's main document as plain text (read-only; third-party text)."""
+        """Print a filing's main document or indexed exhibit as plain text."""
         _research_tool(
             "filing",
-            {"accession": accession, "ticker": ticker, "section": section, "max_chars": max_chars},
+            {
+                "accession": accession,
+                "ticker": ticker,
+                "section": section,
+                "exhibit": exhibit,
+                "max_chars": max_chars,
+            },
             run_id,
             json_out,
-            lambda s: research_tools.filing(s, accession, ticker, section, max_chars),
+            lambda s: research_tools.filing(s, accession, ticker, section, max_chars, exhibit),
         )
 
     @analyst_app.command("search")
@@ -6854,10 +6959,12 @@ def make_app(
                 )
             except Exception as exc:
                 heartbeat.ping(s, "paper", ok=False)
-                raise _fail(
+                failure = _fail(
                     _scrubbed(f"paper run: failed: {_describe_failure(exc, scheduled=True)}", s),
                     CRASH_EXIT_CODE,
-                ) from exc
+                )
+                _echo_traceback(exc, s)
+                raise failure from exc
             for entry in runs:
                 # The line before books for `paper.book_id` alone; any other book is named.
                 alone = len(runs) == 1 and entry.book_id == s.paper.book_id
@@ -6872,6 +6979,8 @@ def make_app(
                     else:
                         detail = f"failed: {_describe_failure(entry.error, scheduled=True)}"
                     typer.echo(_scrubbed(f"{prefix}: {detail}", s), err=True)
+                    if not isinstance(entry.error, SystemExit):
+                        _echo_traceback(entry.error, s)
                     continue
                 _run_lines(prefix, entry.outcome, s)
             codes = [entry.exit_code for entry in runs]
@@ -6892,10 +7001,12 @@ def make_app(
             raise
         except Exception as exc:
             heartbeat.ping(s, "paper", ok=False)
-            raise _fail(
+            failure = _fail(
                 _scrubbed(f"paper run: failed: {_describe_failure(exc, scheduled=True)}", s),
                 CRASH_EXIT_CODE,
-            ) from exc
+            )
+            _echo_traceback(exc, s)
+            raise failure from exc
         _run_lines("paper run", outcome, s)
         if not outcome.healthy:
             # A `--book` run only ever turns the check red: it cannot see the other
@@ -7955,10 +8066,16 @@ def make_app(
         """Print each book's headline line and numbers, as the Desk page shows them."""
         s = settings()
         views: list[picks_desk.BookView] = []
+        pending: list[tuple[str, date]] = []
         if Path(s.store.path).exists():
             with open_read_only(s) as conn:
                 views = picks_desk.build_desk(conn, s, clock(), book)
-        for line in picks_desk.summary_lines(views):
+                base = PicksConfig()
+                pending = picks_desk.pending_books(
+                    conn, s, picks_commands.picks_dir(s, base), base.book_id,
+                    [v.book_id for v in views], clock(), book,
+                )  # fmt: skip
+        for line in picks_desk.summary_lines(views, pending):
             typer.echo(line)
 
     @picks_app.command("pack")
@@ -8053,9 +8170,33 @@ def make_app(
     return app
 
 
+#: The umask `main` sets (#3652): owner-only. A fixed security default, not a tunable,
+#: so it is not a config value: the store, its backups, the raw archive and the
+#: research records hold positions, orders and broker account data.
+_PRIVATE_UMASK = 0o077
+
+
 def main() -> None:
-    """Console-script entry point (`[project.scripts] tradepartner`)."""
-    make_app()()
+    """Console-script entry point (`[project.scripts] tradepartner`).
+
+    Sets the process umask to `_PRIVATE_UMASK` first (#3652): every file and
+    directory this process creates is owner-only (`0600`, `0700`). Files and
+    directories that already exist keep their mode; nothing is re-moded. Child
+    processes (the dashboard and its children, the scheduled jobs' children)
+    inherit the umask. Only here: `make_app` and the import leave it alone.
+
+    An exception no command caught prints one failure line and its scrubbed traceback
+    to stderr and exits 1 (#3697). Click turns its own usage errors, aborts and a
+    command's `typer.Exit` into `SystemExit` before they reach here, so their output
+    and exit codes are untouched."""
+    os.umask(_PRIVATE_UMASK)
+    try:
+        make_app()()
+    except (typer.Exit, typer.Abort):
+        raise
+    except Exception as exc:
+        _echo_escaped(exc)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

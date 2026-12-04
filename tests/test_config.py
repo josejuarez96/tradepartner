@@ -1081,6 +1081,7 @@ def test_hypotheses_families_default() -> None:
         "filing_delay",
         "spinoff",
         "irrx",
+        "external",
     ]
 
 
@@ -1567,6 +1568,7 @@ def test_family_parents_derives_without_oracle_at_today_s_values() -> None:
         "filing_delay": None,
         "spinoff": None,
         "irrx": None,
+        "external": None,
     }
 
 
@@ -1576,11 +1578,12 @@ def test_family_signal_sections_derives_without_oracle_at_today_s_values() -> No
         "profitability": "profitability",
         "combined": "combined",
         "irrx": "irrx",
+        "external": "external",
     }
 
 
 def test_engine_families_derives_at_today_s_value() -> None:
-    assert ENGINE_FAMILIES == ("momentum", "oracle", "profitability", "combined")
+    assert ENGINE_FAMILIES == ("momentum", "oracle", "profitability", "combined", "external")
 
 
 def test_paper_families_derives_at_today_s_value() -> None:
@@ -2853,6 +2856,55 @@ def test_research_claude_https_and_thinking_validation() -> None:
         assert raised.value.errors()[0]["loc"] == (field,)
 
 
+# --- the model base URLs name their vendor's host only (#3654) ---------------
+
+
+def _other_host_urls(host: str) -> list[str]:
+    return [
+        "https://example.test/v1",
+        f"https://{host}.example.test/v1",
+        f"https://user@{host}/v1",
+        f"https://{host}:8443/v1",
+    ]
+
+
+@pytest.mark.parametrize("url", _other_host_urls("api.typesafe.ai"))
+def test_labeling_api_base_url_refuses_any_host_but_the_vendors(url: str) -> None:
+    """#3654: the labeling key is only ever sent to its vendor: another host, a
+    look-alike suffix, userinfo and a non-443 port are refused at settings load."""
+    with pytest.raises(ValidationError) as raised:
+        Settings(_env_file=None, research={"labeling": {"api_base_url": url}})
+    text = str(raised.value)
+    assert "research.labeling.api_base_url" in text
+    assert url not in text and "example.test" not in text
+
+
+@pytest.mark.parametrize("url", _other_host_urls("api.anthropic.com"))
+def test_claude_api_base_url_refuses_any_host_but_the_vendors(url: str) -> None:
+    with pytest.raises(ValidationError) as raised:
+        Settings(_env_file=None, research={"claude": {"api_base_url": url}})
+    text = str(raised.value)
+    assert "research.claude.api_base_url" in text
+    assert url not in text and "example.test" not in text
+
+
+def test_the_default_model_base_urls_are_accepted() -> None:
+    """The defaults load; the path stays free, the host is compared in lower case and
+    an explicit port 443 is the same server."""
+    Settings(_env_file=None)
+    for url in (
+        "https://api.typesafe.ai/v2",
+        "https://API.TYPESAFE.AI/v1",
+        "https://api.typesafe.ai:443/v1",
+    ):
+        loaded = Settings(_env_file=None, research={"labeling": {"api_base_url": url}})
+        assert loaded.research.labeling.api_base_url == url
+    claude = Settings(
+        _env_file=None, research={"claude": {"api_base_url": "https://API.anthropic.com/"}}
+    )
+    assert claude.research.claude.api_base_url == "https://API.anthropic.com/"
+
+
 # --- the health section's session-hole share (#1575, #1550 part c) ----------
 
 
@@ -3417,6 +3469,9 @@ def test_portfolio_defaults() -> None:
         assert p.net_exposure == pytest.approx(1.0)
         assert p.short_min_price == pytest.approx(5.0)
         assert p.short_cover_weight == pytest.approx(0.10)
+        assert p.max_weight == 0.0
+        assert p.sizing == "equal"
+        assert p.vol_lookback_sessions == 63
     assert set(get_args(PortfolioConfig.model_fields["side"].annotation)) == {
         "long_only",
         "long_short",
@@ -3435,6 +3490,7 @@ def test_portfolio_is_a_settings_section() -> None:
         {"net_exposure": 0.5},
         {"short_min_price": 3.0},
         {"short_cover_weight": 0.2},
+        {"max_weight": 0.1, "sizing": "inverse_vol", "vol_lookback_sessions": 20},
     ],
 )
 def test_portfolio_accepts_each_valid_non_default_after_t223(override: dict[str, object]) -> None:
@@ -3457,6 +3513,10 @@ def test_portfolio_accepts_each_valid_non_default_after_t223(override: dict[str,
         {"short_min_price": -1.0},
         {"short_cover_weight": 0.0},
         {"short_cover_weight": 1.5},
+        {"max_weight": -0.1},
+        {"max_weight": 1.5},
+        {"sizing": "risk_parity"},
+        {"vol_lookback_sessions": 1},
     ],
 )
 def test_portfolio_rejects_out_of_range_values(override: dict[str, object]) -> None:

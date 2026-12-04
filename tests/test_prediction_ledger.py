@@ -1023,6 +1023,26 @@ def _store_lists(tmp_path: Path, book_dir: str, lists: list[tuple[str, datetime]
         record.store_list(d, parse_pick_file(text), at, 130, weekly=False)
 
 
+def test_a_predict_rerun_prints_what_it_appended_not_the_file_count(
+    settings: Settings, tmp_path: Path
+) -> None:
+    _store(settings, SECTOR)
+    text = HEAD + (
+        "ticker,weight,reason,probability,source\n"
+        "AAA,0,passed,0.6,analyst_pass\nBBB,0,passed,0.5,analyst_pass\n"
+        "CCC,0,cut,0.4,skeptic_cut\n"
+    )
+    first = _predict(settings, tmp_path, text)
+    assert first.exit_code == 0, first.output
+    assert "recorded 3 predictions for 2026-12-04" in first.output
+    assert "already recorded" not in first.output
+    again = _predict(settings, tmp_path, text)
+    assert again.exit_code == 0, again.output
+    assert "recorded 0 predictions for 2026-12-04" in again.output
+    assert "(3 already recorded)" in again.output
+    assert len(lg.predictions(_dir(tmp_path))) == 3
+
+
 def test_backfill_backfills_known_at_the_store_time_and_is_idempotent(
     settings: Settings, tmp_path: Path
 ) -> None:

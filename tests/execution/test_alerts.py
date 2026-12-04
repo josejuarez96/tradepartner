@@ -58,6 +58,7 @@ SPEC_KINDS = (
     "skipped",  # T202, 2026-10-18 (paper spec amendment items 2 and 11, ADR 0023 D2)
     "pending_unresolved",  # T202b, 2026-10-18 (paper spec amendment items 4 and 11)
     "reconcile_break",  # T284, 2026-10-26 (paper spec amendment #2266, items 4 and 12)
+    "pick_guard",  # #3940, 2026-12-04 (owner's word): pick-book guard events
 )
 
 
@@ -174,7 +175,7 @@ def test_every_spec_kind_is_accepted_by_its_path(
     alerter = _alerter(conn, _settings())
     if kind == "kill_switch_write_failed":
         alerter.deliver_without_store(kind, "the switch row could not be written")
-    elif kind in ("locked", "no_window"):
+    elif kind in ("locked", "no_window", "pick_guard"):
         assert alerter.write(kind, None, _SESSION, "m") is not None
     else:
         assert alerter.write(kind, 7, _SESSION, "m") is not None
@@ -200,6 +201,25 @@ def test_each_path_refuses_the_other_paths_kinds(conn: duckdb.DuckDBPyConnection
         alerter.write("halted", None, _SESSION, "m")
     with pytest.raises(ValueError, match="run"):
         alerter.write("no_window", 7, _SESSION, "m")
+
+
+def test_an_event_kind_has_no_run_and_is_never_deduped(conn: duckdb.DuckDBPyConnection) -> None:
+    """#3940: each pick-guard event is its own alert, even twice on one day and book."""
+    alerter = _alerter(conn, _settings())
+    with pytest.raises(ValueError, match="no run"):
+        alerter.write("pick_guard", 7, _SESSION, "m")
+    first = alerter.write("pick_guard", None, _SESSION, "engaged", book_id="picksfast")
+    second = alerter.write("pick_guard", None, _SESSION, "engaged", book_id="picksfast")
+    assert first != second
+    assert conn.execute("SELECT COUNT(*) FROM alerts").fetchone() == (2,)
+
+
+def test_only_the_fallback_kinds_may_skip_the_store(conn: duckdb.DuckDBPyConnection) -> None:
+    alerter = _alerter(conn, _settings(["store", "macos"]))
+    assert [d.channel for d in alerter.deliver_without_store("pick_guard", "m")] == ["macos"]
+    with pytest.raises(ValueError, match="bypass the store"):
+        alerter.deliver_without_store("drawdown", "m")
+    assert conn.execute("SELECT COUNT(*) FROM alerts").fetchone() == (0,)
 
 
 # --- ordering and dedupe ---------------------------------------------------------------------

@@ -13,10 +13,10 @@ the management rule differs:
   sessions (the same count as the book's `aged_out`); it stays out while lists keep naming
   it. A pick with no stated `hold_days` keeps the real rule.
 - `stated_exit`: a name is closed at the open after the close at which its written sell
-  condition (the journal's parser on the reason's `sell:` segment, as the journal reads
-  it) was met; it stays out while lists keep naming it. Only the previous session's close
-  is read, never a later one, and a split since the list (known by then) leaves the price
-  clause unchecked, as in the journal.
+  condition (the journal's parser on the reason's `sell:` segment, given the pick's own
+  `hold_days` as the journal gives it, #3927) was met; it stays out while lists keep
+  naming it. Only the previous session's close is read, never a later one, and a split
+  since the list (known by then) leaves the price clause unchecked, as in the journal.
 
 Between lists an exit only sells the exited name (`Rebalance.close_only`); the other
 holdings keep their shares, so the exit variants differ from the real rule by the exit
@@ -141,7 +141,11 @@ def build_plans(
                 aged.add(ticker)
             if previous is None or previous < entered[ticker] or ticker in held_out:
                 continue
-            condition = journal_exec.parse_condition(journal_exec.sell_text(pick.reason))
+            # the pick's own `hold_days`, as the real book checks it, so the desk's
+            # `close below X, or at hold_days` parses (#3927) and the variant exits on it
+            condition = journal_exec.parse_condition(
+                journal_exec.sell_text(pick.reason), journal_exec.hold_days(pick.reason)
+            )
             close = market.closes.get(ticker, {}).get(previous)
             # the written prices are on the list date's share basis
             if any(

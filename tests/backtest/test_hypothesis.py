@@ -51,6 +51,7 @@ FROZEN_SECTIONS = (
     "metrics",
     "portfolio",
     "irrx",
+    "external",
 )
 FROZEN_SINGLE_KEYS = ("execution.fill_price", "benchmarks", "alpaca.historical_feed")
 #: T210's post-registration `costs.*` keys (#1792): frozen, never required of a file.
@@ -224,7 +225,9 @@ def test_frozen_set_is_exactly_the_spec_key_list(settings: Settings) -> None:
     # A momentum registration stores no `profitability.*` key (amendment #720, T85) and
     # no `combined.*` key (an unlisted section is inert, ADR 0014 point 2).
     assert set(frozen) == {
-        k for k in _spec_frozen_keys() if not k.startswith(("profitability.", "combined.", "irrx."))
+        k
+        for k in _spec_frozen_keys()
+        if not k.startswith(("profitability.", "combined.", "irrx.", "external."))
     }
     assert set(hypothesis.frozen_keys()) == _spec_frozen_keys()
     for key in (
@@ -587,7 +590,9 @@ def test_profitability_file_registers_without_strategy_keys(
     ).fetchone()
     assert stored is not None and '"strategy.' not in stored[0]
     assert set(record.params) == {
-        k for k in _spec_frozen_keys() if not k.startswith(("strategy.", "combined.", "irrx."))
+        k
+        for k in _spec_frozen_keys()
+        if not k.startswith(("strategy.", "combined.", "irrx.", "external."))
     }
 
 
@@ -656,7 +661,7 @@ def test_combined_file_names_and_freezes_both_sub_signal_keys(
         if k.startswith(("combined.", "strategy.", "profitability.", "costs."))
     } - frozen.POST_REGISTRATION_OWN_KEYS - LATE_COST_KEYS <= required
     assert required <= set(parsed.file_params)
-    assert frozen.inert_sections("combined") == {"irrx"}  # only the later family's section
+    assert frozen.inert_sections("combined") == {"irrx", "external"}  # later families' sections
     record = _register(conn, COMBINED_FIXTURE, settings)
     assert record.family == "combined"
     assert record.params["combined.top_fraction"] == 0.2
@@ -1416,6 +1421,9 @@ def test_a_registration_stored_before_the_entry_still_matches_and_is_returned(
         "portfolio.net_exposure",
         "portfolio.short_min_price",
         "portfolio.short_cover_weight",
+        "portfolio.max_weight",
+        "portfolio.sizing",
+        "portfolio.vol_lookback_sessions",
         "costs.borrow_bps_per_year",
         "costs.borrow_sensitivity_bps",
     )

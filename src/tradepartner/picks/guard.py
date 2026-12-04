@@ -15,6 +15,12 @@ by more than `hard_loss_line` (default 0.20). The reference capital is `start_ca
 configured, else the first equity the guard saw; a `resume` resets it and the high-water mark
 to the equity it records, so a resume is a deliberate fresh start. On a hard loss the next
 run plans only a full liquidation (`liquidation_orders`): sell every long, cover every short.
+
+**Alerts (#3940).** `append(..., alert_to=settings)` raises a `pick_guard` alert after an
+`engage`, `stop`, `resume` or `liq_capped` row is written (`notify`), and `_liquidate` calls
+`notify` for a real run's liquidation orders once they were sent or refused. The row is
+always written first and the alert never raises: a store or channel failure is a log line,
+never a blocked guard action.
 """
 
 from __future__ import annotations
@@ -22,17 +28,20 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import logging
 import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from tradepartner.adapters.broker import OrderRequest, PositionIntent, Side
-from tradepartner.config import RiskConfig
+from tradepartner.config import RiskConfig, Settings
+from tradepartner.execution.alerts import raise_alert
 from tradepartner.execution.risk import round_down
 from tradepartner.picks import journal
 from tradepartner.picks.reconcile import Break
@@ -47,6 +56,14 @@ RECONCILE_BREAK = "reconcile_break"
 MANUAL = "manual"
 CRASHED = "run_crashed"
 
+#: The guard rows that raise an alert when `append` is given `alert_to` (#3940).
+ALERTED = ("engage", "stop", "resume", "liq_capped")
+#: The alert kind every guard event uses (`execution.alerts.EVENT_KINDS`).
+ALERT_KIND = "pick_guard"
+
+_log = logging.getLogger(__name__)
+_NEW_YORK = ZoneInfo("America/New_York")
+
 
 class GuardConfig(BaseSettings):
     """Guard thresholds, from `PICKS_GUARD_*` env vars."""
@@ -57,6 +74,9 @@ class GuardConfig(BaseSettings):
     hard_loss_line: float = Field(default=0.20, gt=0, le=1)
     start_capital: float | None = Field(default=None, gt=0)
     quantity_tolerance: float = Field(default=1e-6, ge=0)
+    #: how long a guard alert waits for the store's write lock before it is delivered
+    #: through the other channels only (#3940); short, so a busy store never delays a stop
+    alert_store_wait_seconds: int = Field(default=5, ge=0, le=60)
 
     def drawdown_limit(self, risk: RiskConfig) -> float:
         """The configured drawdown limit, else the strategy books' `max_drawdown`."""
@@ -95,10 +115,19 @@ def _lines(directory: Path) -> list[dict[str, object]]:
     return [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln]
 
 
-def append(directory: Path, book: str, kind: str, at: datetime, **fields: object) -> None:
+def append(
+    directory: Path,
+    book: str,
+    kind: str,
+    at: datetime,
+    *,
+    alert_to: Settings | None = None,
+    **fields: object,
+) -> None:
     """Append one hash-chained row for `book` (each row hashes the one before it, as the
     list records do). `at` must be tz-aware. Reads only the last row's hash, so a stop works
-    even on a record that no longer verifies."""
+    even on a record that no longer verifies. With `alert_to`, an `ALERTED` row then raises
+    a `pick_guard` alert through that store and its channels (`notify`, never raises)."""
     if at.tzinfo is None or at.utcoffset() is None:
         raise ValueError("at must be tz-aware")
     directory.mkdir(parents=True, exist_ok=True)
@@ -113,6 +142,57 @@ def append(directory: Path, book: str, kind: str, at: datetime, **fields: object
             fh.write(json.dumps(row, sort_keys=True) + "\n")
     # the management journal keeps a row per guard action (never raises: records only)
     journal.note_guard(directory, book, kind, at, fields)
+    if alert_to is not None and kind in ALERTED:
+        notify(alert_to, book, at, event_message(book, kind, fields))
+
+
+def event_message(book: str, kind: str, fields: Mapping[str, object]) -> str:
+    """The alert text for one guard row (pure)."""
+    reason = str(fields.get("reason", "")).strip()
+    why = f": {reason}" if reason else ""
+    if kind == "engage":
+        return (
+            f"pick book {book}: kill switch ENGAGED ({fields.get('cause')}){why}; "
+            "`picks run` submits nothing until `picks resume`"
+        )
+    if kind == "stop":
+        return f"pick book {book}: stopped by hand{why}"
+    if kind == "resume":
+        return (
+            f"pick book {book}: resumed ({fields.get('released')} released){why}; "
+            f"reference reset to {fields.get('equity')}"
+        )
+    if kind == "liq_capped":
+        return (
+            f"pick book {book}: liquidation of {fields.get('symbol')} skipped after "
+            f"{fields.get('attempts')} attempts; check it by hand, then `picks resume`"
+        )
+    return f"pick book {book}: guard {kind}{why}"
+
+
+def alert_book_id(book: str) -> str:
+    """The `alerts.book_id` token of a pick book's guard alerts (`picks<book>`)."""
+    return "picks" + "".join(c for c in book if c.isalnum())
+
+
+def notify(s: Settings, book: str, at: datetime, message: str) -> str:
+    """Raise one `pick_guard` alert for `book` (#3940). Never raises: a failure is logged
+    and returned as the line, so no alert problem can block a guard action."""
+    try:
+        line = raise_alert(
+            s,
+            ALERT_KIND,
+            message,
+            session=at.astimezone(_NEW_YORK).date(),
+            book_id=alert_book_id(book),
+            clock=lambda: at,
+            store_wait_seconds=GuardConfig().alert_store_wait_seconds,
+        )
+    except Exception as exc:  # raise_alert never raises; a bad PICKS_GUARD_* value can
+        line = f"not delivered ({type(exc).__name__})"
+    if line != "stored":
+        _log.warning("pick book %s guard alert: %s", book, line)
+    return line
 
 
 def rows(directory: Path, book: str) -> list[dict[str, object]]:
@@ -240,13 +320,21 @@ def liquidation_orders(
     return out
 
 
-def engage_on_breaks(directory: Path, book: str, breaks: list[Break], at: datetime) -> None:
-    """Append the engage row for a reconciliation break."""
+def engage_on_breaks(
+    directory: Path,
+    book: str,
+    breaks: list[Break],
+    at: datetime,
+    *,
+    alert_to: Settings | None = None,
+) -> None:
+    """Append the engage row for a reconciliation break (alerting through `alert_to`)."""
     append(
         directory,
         book,
         "engage",
         at,
+        alert_to=alert_to,
         cause=RECONCILE_BREAK,
         reason="; ".join(f"{b.kind} {b.symbol}: {b.detail}" for b in breaks),
     )

@@ -133,7 +133,14 @@ def render(conn: duckdb.DuckDBPyConnection, settings: Settings | None = None) ->
         now,
     )
     if not views:
-        st.text("No pick lists yet. Nothing to score until the first list is stored.")
+        base = PicksConfig()
+        pending = desk_data.pending_books(
+            conn, settings, picks_dir(settings, base), base.book_id, [], now
+        )
+        st.text(
+            "\n".join(desk_data.states(pending))
+            or "No pick lists yet. Nothing to score until the first list is stored."
+        )
         return
     st.text("\n".join(desk_data.sentence(v) for v in views))
     palette = theme.palette()
