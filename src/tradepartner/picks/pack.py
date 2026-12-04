@@ -309,8 +309,11 @@ def summary(
     events: str = "",
     screens: str = "",
     memory: str = "",
+    holds_unknown: bool = False,
 ) -> str:
-    """The markdown summary: data age per source, coverage, and the book's holdings."""
+    """The markdown summary: data age per source, coverage, and the book's holdings. With
+    `holds_unknown` the fills record exists but cannot be read: the section says so and is
+    not split into held and not yet filled, which would read the book as flat (#3956)."""
     edgar = edgar_known_at.astimezone(UTC).date().isoformat() if edgar_known_at else "none"
     stmts = facts_known_at.astimezone(UTC).date().isoformat() if facts_known_at else "none"
     lines = [
@@ -349,6 +352,9 @@ def summary(
     if memory:
         lines += ["", *memory.rstrip("\n").splitlines()]
     lines += ["", "## Current pick-book holdings"]
+    if holds_unknown:
+        lines.append("fills record unreadable: holdings unknown")
+        return "\n".join(lines) + "\n"
     unfilled = [h for h in held if not h.filled]
     held = [h for h in held if h.filled]
     if held:

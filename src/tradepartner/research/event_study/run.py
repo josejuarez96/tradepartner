@@ -314,9 +314,12 @@ def summarise_study(
     }
     # A windowed line (`entry_start`) never stands in for its side's full-window line.
     by_side: dict[str, dict[str, Any]] = {}
+    side_line_name: dict[str, str] = {}
+    killed_by_line: dict[str, float] = {}
     for line in design["kill"]:
         if "entry_start" not in line:
             by_side.setdefault(str(line["side"]), kills[str(line["name"])])
+            side_line_name.setdefault(str(line["side"]), str(line["name"]))
     fallback = {
         "readings": ["raw"],
         "metric": "net_bp",
@@ -398,7 +401,13 @@ def summarise_study(
             readings,
         )
         summary["kill"][str(line["name"])] = result
-        summary["secondary"][f"kill_{line['name']}"] = float(result["killed"])
+        killed_by_line[str(line["name"])] = float(result["killed"])
+        summary["secondary"][f"kill_{line['name']}"] = killed_by_line[str(line["name"])]
+    # `summarise`'s kill_long / kill_short judge the max horizon, the first treated
+    # group and the primary cost: the line's own figures only for a line named so. A
+    # side's flag comes from the line `by_side` stood in for, whatever it is called (#3681).
+    for side, name in side_line_name.items():
+        summary["secondary"][f"kill_{side}"] = killed_by_line[name]
     return summary
 
 
@@ -532,7 +541,35 @@ def run_study(
         if not eligible:
             drop(group, "no_mcap")
             continue
-        mcap = float(str(eligible[-1]["value"])) * float(prior_raw["close"])
+        latest = eligible[-1]
+        latest_date = latest["as_of_date"]
+        assert isinstance(latest_date, date)  # `eligible` holds dated facts only
+        # Universe rule 8 (#3681): the raw close is post-split, so a share count dated
+        # before a split is carried over the splits known at the read time.
+        by_date: dict[date, tuple[float, datetime]] = {}
+        for fact in facts:  # sorted by (as_of_date, known_at): the last revision per date wins
+            fact_day, fact_value, fact_known = (
+                fact.get("as_of_date"),
+                fact.get("value"),
+                fact.get("known_at"),
+            )
+            if (
+                isinstance(fact_day, date)
+                and fact_day <= latest_date
+                and isinstance(fact_value, (int, float))
+                and fact_value > 0
+                and isinstance(fact_known, datetime)
+            ):
+                by_date[fact_day] = (float(fact_value), fact_known)
+        shares = float(str(latest["value"])) * reader.split_factor(
+            sid,
+            known_at,
+            as_of=latest_date,
+            through=prior,
+            facts_read=str(design["facts_read"]),
+            history=[(day, *by_date[day]) for day in sorted(by_date)],
+        )
+        mcap = shares * float(prior_raw["close"])
         beta = _beta(
             sid,
             entry_i,
@@ -608,6 +645,9 @@ def run_study(
             "slug": run.slug,
             "max_read_t": reader.max_read_t,
             "matching": matching,
+            # #3701: the live setting changes the market cap, so the artifact records it
+            # (only when on, so every earlier artifact keeps its bytes).
+            **({"shares_split_dating": True} if cfg.universe.shares_split_dating else {}),
         },
         "events": processed,
         "summary": summary,
