@@ -235,6 +235,8 @@ from tradepartner.adapters.broker import (
     Order,
     OrderNotOpenError,
     OrderRequest,
+    PositionIntent,
+    Side,
     UnknownOrderError,
     canonical_symbol,
 )
@@ -288,13 +290,14 @@ from tradepartner.execution.risk import (
     check_phase,
     open_sold,
     order_shape_violation,
+    round_down,
     skip_cap,
     unfilled_sells,
 )
 from tradepartner.execution.symbols import broker_symbol
-from tradepartner.ingest import MODE as INGEST_MODE
-from tradepartner.ingest import OK as INGEST_OK
-from tradepartner.ingest import PRICE_SOURCE
+from tradepartner.ingest_status import MODE as INGEST_MODE
+from tradepartner.ingest_status import OK as INGEST_OK
+from tradepartner.ingest_status import PRICE_SOURCE
 from tradepartner.store.asof import listings_as_of, live_actions_as_of
 from tradepartner.store.db import utc_now
 from tradepartner.store.delistings import DELISTED, listing_ends_as_of
@@ -2731,3 +2734,93 @@ def last_ok_price_ingest(
 def _last_ok_ingest(conn: duckdb.DuckDBPyConnection) -> datetime | None:
     """The clock pre-check's floor: `last_ok_price_ingest` at any time."""
     return last_ok_price_ingest(conn)
+
+
+#: Supplied orders go closes first (a long sold, then a short covered), then opens.
+_SUPPLIED_RANK: dict[PositionIntent, int] = {
+    PositionIntent.SELL_TO_CLOSE: 0,
+    PositionIntent.BUY_TO_CLOSE: 1,
+    PositionIntent.SELL_TO_OPEN: 2,
+    PositionIntent.BUY_TO_OPEN: 3,
+}
+
+
+class SuppliedOrderError(ValueError):
+    """A supplied batch breaks a rule; nothing was sent."""
+
+
+def submit_supplied_orders(
+    broker: Broker,
+    requests: Sequence[OrderRequest],
+    *,
+    positions: Mapping[str, float],
+    max_orders: int,
+    quantity_decimals: int,
+    before_submit: Callable[[OrderRequest], None] | None = None,
+    allow_short: bool = False,
+) -> list[tuple[OrderRequest, bool]]:
+    """Send a book's already-sized orders, for a book whose targets are supplied (the pick
+    book, spike #3767) and that keeps no journal window. Strategy books never use it.
+
+    Every rule is checked before the first submit, and a break raises `SuppliedOrderError`
+    with nothing sent: a paper broker only; at most `max_orders`; one order per name and
+    side; a sell by quantity, never above the held `positions` rounded down to
+    `quantity_decimals` (no short unless `allow_short`); a buy by notional. With
+    `allow_short` (a pick book that may sell short) a `sell_to_open` is a whole number of
+    shares sold from no long holding, and a `buy_to_close` a quantity within the short held
+    (`positions` is negative for a short); nothing else changes. Orders go sells first. A
+    client order id the broker already knows (`get_order`, or `DuplicateClientOrderIdError`)
+    is not sent again. `before_submit`, when given, runs just before each order that is
+    actually sent, never for a refused batch or an order already placed. A cap below one
+    refuses every order. Any other broker error propagates and stops the batch.
+
+    Returns each request with whether this call sent it."""
+    if broker.paper is not True:
+        raise SuppliedOrderError("the broker is not a paper broker")
+    if len(requests) > max_orders:
+        raise SuppliedOrderError(f"{len(requests)} orders exceed the cap of {max_orders}")
+    seen: set[tuple[str, Side]] = set()
+    for request in requests:
+        key = (request.symbol, request.side)
+        if key in seen:
+            raise SuppliedOrderError(f"more than one {request.side.value} of {request.symbol}")
+        seen.add(key)
+        held_qty = positions.get(request.symbol, 0.0)
+        intent = request.position_intent
+        if intent is PositionIntent.SELL_TO_OPEN:
+            if not allow_short or held_qty > 0:
+                raise SuppliedOrderError(f"short sale of {request.symbol} is not allowed")
+            if request.quantity is None or not float(request.quantity).is_integer():
+                raise SuppliedOrderError(f"short sale of {request.symbol} must be whole shares")
+        elif intent is PositionIntent.BUY_TO_CLOSE:
+            if not allow_short or held_qty >= 0:
+                raise SuppliedOrderError(f"cover of {request.symbol} is not allowed")
+            if request.quantity is None or request.quantity > -held_qty:
+                raise SuppliedOrderError(f"cover of {request.symbol} is not within the short")
+        elif request.side is Side.SELL:
+            held = round_down(held_qty, quantity_decimals)
+            if request.quantity is None or request.quantity > held:
+                raise SuppliedOrderError(f"sell of {request.symbol} is not within the holding")
+        elif request.notional is None:
+            raise SuppliedOrderError(f"buy of {request.symbol} must be by notional")
+        elif held_qty < 0:
+            raise SuppliedOrderError(f"buy of {request.symbol} on a short must be a cover")
+    ordered = sorted(requests, key=lambda r: _SUPPLIED_RANK[r.position_intent])
+    result: list[tuple[OrderRequest, bool]] = []
+    for request in ordered:
+        try:
+            broker.get_order(request.client_order_id)
+        except UnknownOrderError:
+            pass
+        else:
+            result.append((request, False))
+            continue
+        if before_submit is not None:
+            before_submit(request)  # only for an order about to be sent
+        try:
+            broker.submit(request)
+        except DuplicateClientOrderIdError:
+            result.append((request, False))
+            continue
+        result.append((request, True))
+    return result

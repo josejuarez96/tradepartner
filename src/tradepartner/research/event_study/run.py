@@ -47,7 +47,7 @@ PRE_MATCH_DROP_REASONS = (
     "no_mcap",
     "no_beta",
 )
-MATCH_DROP_REASONS = ("small_size_group", "no_peers")
+MATCH_DROP_REASONS = ("entry_after_open", "small_size_group", "no_peers")
 
 
 @dataclass(frozen=True)
@@ -160,8 +160,9 @@ def match_events(
     """Size buckets and matched peers over built event rows (pure).
 
     Returns the rows with their buckets and peer spreads, and the counts this
-    stage derives (`n_dropped_small_size_group_*`, `n_dropped_no_peers_*`,
-    `n_traded_*`), which the caller adds to the earlier stages' counts.
+    stage derives (`n_dropped_entry_after_open_*`, `n_dropped_small_size_group_*`,
+    `n_dropped_no_peers_*`, `n_traded_*`), which the caller adds to the earlier
+    stages' counts.
     """
     derived: dict[str, int] = defaultdict(int)
     # Default cuts and peer pools are re-evaluated at the treated event's entry.
@@ -214,7 +215,13 @@ def match_events(
                     min_bucket_events=int(design["min_bucket_events"]),
                 )
             pool = bucket_cache[cache_key]
-            event = next(row for row in pool if row["event_id"] == event["event_id"])
+            # #3876: an event known after its own entry open is not visible to
+            # itself in the causal pool; skip it and count it rather than raise.
+            current = next((row for row in pool if row["event_id"] == event["event_id"]), None)
+            if current is None:
+                derived[f"n_dropped_entry_after_open_{event['group']}"] += 1
+                continue
+            event = current
         else:
             pool = peer_index.get(
                 (*tuple(event[key] for key in design["peer_by"]), event["bucket"]), []

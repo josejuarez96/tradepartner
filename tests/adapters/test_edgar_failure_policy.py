@@ -558,7 +558,9 @@ def _ingest_with_store(tmp_path: Path, *, accepted: bool) -> str:
         Settings(
             _env_file=None,
             store={"path": str(tmp_path / "store.duckdb"), "lock_retry_seconds": 1},
-            edgar=settings.edgar.model_dump(exclude={"requests_per_second"}),
+            # #3550: a filing rule fences by default; this tests the refusal (fence off).
+            edgar=settings.edgar.model_dump(exclude={"requests_per_second"})
+            | {"fence_failed_filings": False},
             sec_edgar_user_agent=settings.sec_edgar_user_agent,
         )
     )

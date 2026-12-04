@@ -276,6 +276,9 @@ derived at `t`, as the data is read.
 - `bars_on_sessions`: every `prices_daily.session` is an XNYS session in the
   configured calendar range.
 - `no_duplicate_bars`: no two bars share `(security_id, session, known_at)`.
+- `listing_ticker_characters`: count every raw `listings` row whose ticker
+  contains a character outside `[A-Z0-9.-]`, grouped by ticker. Like the
+  other row-level rules, this checks all stored rows regardless of `known_at`.
 - `non_overlapping_listings`: per security, ordered by `valid_from`, no two
   listings start on the same session, and no listing ended by a Form 25 was
   filed on more than `master.transfer_window_sessions` sessions after the next
@@ -515,7 +518,6 @@ from tradepartner.adapters.rates import rate_known_at
 from tradepartner.backfill import BACKFILL
 from tradepartner.calendar import (
     all_sessions,
-    is_session,
     last_completed_session,
     last_session_of_month,
     previous_session,
@@ -539,6 +541,7 @@ from tradepartner.store.asof import (
     _traded,
     _validate_t,
     borrow_status_as_of,
+    count_clock_suspect_sec_forms,
     filing_events_as_of,
     form4_date_plausibility_sql,
     listings_as_of,
@@ -604,6 +607,10 @@ from tradepartner.store.schema import (
     TABLE_PROVENANCE_VALUES,
     has_retracted,
 )
+from tradepartner.store.sec_clock import (
+    EDGAR_FILING_DATE_CUTOFF as EDGAR_FILING_DATE_CUTOFF,
+)
+from tradepartner.store.sec_clock import clock_suspect as clock_suspect
 from tradepartner.store.successor_reviews import reviewed_chains
 from tradepartner.timeutil import ensure_tz_aware_utc
 from tradepartner.universe import (
@@ -643,6 +650,7 @@ PROVENANCE_ALLOWED = "provenance_allowed"
 FILENAME_LISTING_VALID_FROM = "filename_listing_valid_from"
 BARS_ON_SESSIONS = "bars_on_sessions"
 NO_DUPLICATE_BARS = "no_duplicate_bars"
+LISTING_TICKER_CHARACTERS = "listing_ticker_characters"
 NON_OVERLAPPING_LISTINGS = "non_overlapping_listings"
 NO_BARS_AFTER_DELISTING = "no_bars_after_delisting"
 OLD_ID_BARS_AFTER_SUCCESSOR = "old_id_bars_after_successor"
@@ -739,6 +747,7 @@ INTEGRITY_RULES: tuple[str, ...] = (
     FILENAME_LISTING_VALID_FROM,
     BARS_ON_SESSIONS,
     NO_DUPLICATE_BARS,
+    LISTING_TICKER_CHARACTERS,
     NON_OVERLAPPING_LISTINGS,
     NO_BARS_AFTER_DELISTING,
     OLD_ID_BARS_AFTER_SUCCESSOR,
@@ -785,11 +794,6 @@ INTEGRITY_RULES: tuple[str, ...] = (
     CHAIN_PREDECESSOR_NO_BAR_AFTER_HANDOVER,
 )
 
-#: EDGAR's filing-date rule: a submission accepted on a business day after
-#: 17:30 New York is dated the next business day, one before it that day
-#: (#1358, "The clock"; T164's count found the cutoff holds for 8-Ks). A
-#: rule of the source, not a tunable threshold.
-EDGAR_FILING_DATE_CUTOFF = time(17, 30)
 _NEW_YORK = ZoneInfo("America/New_York")
 
 _FACT_TABLES: tuple[str, ...] = tuple(TABLE_PROVENANCE_VALUES)
@@ -2578,6 +2582,9 @@ class HealthReport:
     filename_listings: FilenameListings
     successor_chains: SuccessorChains
     integrity: tuple[IntegrityCheck, ...]
+    #: Stored Form 4 / ownership-filing rows read later than `accepted_at` because their
+    #: stamp is clock-suspect (#3864), per table. Informational, never a warning.
+    clock_suspect_sec_forms: dict[str, int] = field(default_factory=dict)
     #: `None` when the block was not computed ("not computed", never a pass).
     coverage_reference: CoverageReference | None = None
     #: The incremental EDGAR ingest's warnings (#2629).
@@ -2793,6 +2800,7 @@ def health_report(
                 or (0,)
             )[0]
         ),
+        clock_suspect_sec_forms=count_clock_suspect_sec_forms(conn),
         filename_listings=_filename_listings(conn, t, listings),
         successor_chains=successor_chains(conn, t, settings, chain_candidates),
         integrity=_integrity_checks(conn, t, settings, listings, overlaps, dividends),
@@ -3003,20 +3011,6 @@ def filing_event_counts(message: str | None) -> dict[str, int]:
     if not message:
         return {}
     return {name: int(n) for name, n in _EVENT_COUNT.findall(message)}
-
-
-def clock_suspect(accepted_at: datetime, filed: date) -> bool:
-    """The clock detector (#1358, "The clock"): whether a stamp fits only a
-    moved clock, given the submissions payload's filing date. Early: accepted
-    on a session before `EDGAR_FILING_DATE_CUTOFF` New York and dated a later
-    day. Late: accepted on a New York date after its filing date. A health
-    finding, never a repair; it catches only the moves that cross the
-    filing-date rule."""
-    local = ensure_tz_aware_utc(accepted_at, field_name="accepted_at").astimezone(_NEW_YORK)
-    day = local.date()
-    if day > filed:
-        return True
-    return is_session(day) and local.time() < EDGAR_FILING_DATE_CUTOFF and filed > day
 
 
 def _filing_events_report(
@@ -3904,6 +3898,7 @@ def _integrity_checks(
         FILENAME_LISTING_VALID_FROM: _filename_listing_valid_from(listings, settings),
         BARS_ON_SESSIONS: _bars_off_sessions(conn),
         NO_DUPLICATE_BARS: _duplicate_bars(conn),
+        LISTING_TICKER_CHARACTERS: _bad_listing_tickers(conn),
         NON_OVERLAPPING_LISTINGS: overlaps,
         NO_BARS_AFTER_DELISTING: _bars_after_delisting(conn, t, listings, window),
         OLD_ID_BARS_AFTER_SUCCESSOR: _old_id_bars_after_successor(conn, t, listings),
@@ -4189,6 +4184,16 @@ def _count_per_table(conn: duckdb.DuckDBPyConnection, condition: str) -> pl.Data
         if count:
             rows.append({"table": table, "rows": count})
     return pl.DataFrame(rows, schema=_TABLE_COUNT_SCHEMA)
+
+
+def _bad_listing_tickers(conn: duckdb.DuckDBPyConnection) -> pl.DataFrame:
+    """Count every stored listing ticker outside the allowed ASCII alphabet."""
+    rows = conn.execute(
+        """SELECT ticker, count(*) AS rows FROM listings
+        WHERE ticker IS NULL OR NOT regexp_full_match(ticker, '[A-Z0-9.-]+')
+        GROUP BY ticker ORDER BY ticker NULLS FIRST"""
+    ).fetchall()
+    return pl.DataFrame(rows, schema={"ticker": pl.Utf8, "rows": pl.Int64}, orient="row")
 
 
 def _bad_provenance(conn: duckdb.DuckDBPyConnection) -> pl.DataFrame:

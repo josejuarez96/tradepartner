@@ -52,12 +52,30 @@ CLASS_A_PREFIXES = (
 #: the family registry (`FAMILIES`, `FAMILY_PARENTS`), whose root-or-child call for a
 #: new family is the owner's (strategy-lab spec open question 11; #3126), and the exam
 #: ledger, whose entries and `budget` / `budget_adr` are the owner's word (ADR 0016
-#: amendment 2026-11-07, rule 3; #3147). CLAUDE.md rule 1 is to be amended by the owner
-#: to match.
-CLASS_B_PATHS = ("src/tradepartner/config_backtest.py", ready_pr.EXAM_LEDGER)
+#: amendment 2026-11-07, rule 3; #3147); and the order path that unattended agents now
+#: trade through: the one broker submit and its risk gate (`execution/wrapper.py`) and
+#: the pick books' guard and commands (owner, 2026-12-03; #3620); and the paper/live
+#: boundary and risk files: raw submit and paper-only guard, broker adapter, record CLI,
+#: risk rules, kill switch and pick rules (owner, 2026-12-04; #3620). This tuple is the one
+#: list; CLAUDE.md rule 1 and git-workflow rule 7 name every entry, which a test holds.
+CLASS_B_PATHS = (
+    "src/tradepartner/config_backtest.py",
+    ready_pr.EXAM_LEDGER,
+    "src/tradepartner/execution/wrapper.py",
+    "src/tradepartner/picks/guard.py",
+    "src/tradepartner/picks/commands.py",
+    "src/tradepartner/adapters/alpaca_trading_raw.py",
+    "src/tradepartner/adapters/alpaca_broker.py",
+    "src/tradepartner/cli_record.py",
+    "src/tradepartner/execution/risk.py",
+    "src/tradepartner/execution/switch.py",
+    "src/tradepartner/picks/rules.py",
+)
 #: Files that never ride a train, even with `owner-ok`: the exam ledger lands only by
 #: the owner's own merge, "never in an orchestrator train" (ADR 0016 rule 3; #3147).
 NEVER_TRAIN_PATHS = (ready_pr.EXAM_LEDGER,)
+#: The label, and the first line of the owner-approval comment, for a class-B PR (#3320).
+OWNER_OK = "owner-ok"
 #: Every train comment's first line starts with this.
 COMMENT_PREFIX = "merge-train:"
 OUTCOMES = (
@@ -185,6 +203,10 @@ class PullRequest:
     # #3318, req 1 (i2): the required reviewers whose `reviewed at` commit no longer covers
     # `head`, read at build time. None means never read, which is ineligible (fail closed).
     stale_reviews: tuple[str, ...] | None = None
+    # #3320, req 1 (k): the class-B paths whose own change differs between the head the
+    # latest `owner-ok` comment names and `head`, read at build time. None means never
+    # read, which refuses a class-B PR whose approval names an older head (fail closed).
+    owner_ok_changes: tuple[str, ...] | None = None
 
     @property
     def owner(self) -> str:
@@ -211,6 +233,25 @@ def _head_line(body: str) -> str | None:
     """The SHA on a comment's exact `head <sha>` line, if it has one."""
     match = re.search(r"^head (\S+)$", body, re.MULTILINE)
     return match[1] if match else None
+
+
+_FULL_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def owner_ok_head(bodies: Sequence[str]) -> str | None:
+    """The head the owner's word covers: the `head <sha>` line of the latest owner comment
+    whose first line is exactly `owner-ok` (#3320). None when there is no such comment or
+    its head is not a full 40-character SHA; an abbreviation is never trusted."""
+    for body in reversed(bodies):
+        if body.split("\n", 1)[0].strip() == OWNER_OK:
+            head = _head_line(body.replace("\r\n", "\n"))
+            return head if head is not None and _FULL_SHA.fullmatch(head) else None
+    return None
+
+
+def class_b_paths(diff_paths: Sequence[str]) -> list[str]:
+    """The paths that make a PR class B (CLAUDE.md rule 1), in diff order."""
+    return [p for p in diff_paths if p in CLASS_B_PATHS or not p.startswith(CLASS_A_PREFIXES)]
 
 
 def eligibility(
@@ -269,9 +310,27 @@ def eligibility(
         return f"(j) {pr.unresolved_threads} unresolved review thread{plural}"
     if never := [p for p in diff_paths if p in NEVER_TRAIN_PATHS]:
         return f"(k) {never[0]} never rides a train, owner-ok or not (ADR 0016 rule 3)"
-    class_b = [p for p in diff_paths if p in CLASS_B_PATHS or not p.startswith(CLASS_A_PREFIXES)]
-    if class_b and "owner-ok" not in labels:
+    class_b = class_b_paths(diff_paths)
+    if not class_b:
+        return None
+    if OWNER_OK not in labels:
         return f"(k) class B ({class_b[0]}): needs the owner-ok label (the owner's word)"
+    approved = owner_ok_head(bodies)
+    if approved is None:
+        return (
+            f"(k) class B ({class_b[0]}): owner-ok needs an `owner-ok` comment with a "
+            "`head <sha>` line naming the commit the owner's word covers"
+        )
+    if approved == pr.head:
+        return None
+    if pr.owner_ok_changes is None:
+        return f"(k) owner-ok names head {approved[:7]}; the changes since were not read"
+    if pr.owner_ok_changes:
+        return (
+            f"(k) owner-ok names head {approved[:7]}, and class-B path "
+            f"{pr.owner_ok_changes[0]} changed since (or that head left the PR's history): "
+            "the owner's word does not cover it"
+        )
     return None
 
 
@@ -1559,8 +1618,30 @@ class ShellRunner:
             fragment_texts=texts,
             unresolved_threads=self._unresolved_threads(number),
             stale_reviews=tuple(stale),
+            owner_ok_changes=self._owner_ok_changes(pr, owner_bodies(comments, pr.owner), paths),
         )
         return PrData(pr, comments, self._head_checks(number), paths)
+
+    def _owner_ok_changes(
+        self, pr: PullRequest, bodies: Sequence[str], paths: Sequence[str]
+    ) -> tuple[str, ...]:
+        """The class-B paths whose own change differs between the head the owner's word
+        names and `pr.head` (#3320). A main merge, or a change to class-A paths only, keeps
+        the approval; an approved head this clone cannot see, or one that is not an
+        ancestor of `pr.head`, voids it for every class-B path (fail closed). So does a
+        class-B path git still C-quotes in `--name-only` output (a `"`, `\\`, tab or newline
+        in the name): `own_changes_since` reads raw `-z` names and could not match it."""
+        approved = owner_ok_head(bodies)
+        class_b = class_b_paths(paths)
+        if approved is None or approved == pr.head or not class_b:
+            return ()
+        git = _RootGit(self)
+        if any(p.startswith('"') for p in class_b) or not git.git_ok(
+            "merge-base", "--is-ancestor", approved, pr.head
+        ):
+            return tuple(class_b)
+        changed = ready_pr.own_changes_since(git, "origin/main", approved, paths, pr.head)
+        return tuple(p for p in class_b if p in changed)
 
     def _unresolved_threads(self, number: int) -> int:
         """How many of PR `number`'s review threads are unresolved, every page (#731).
