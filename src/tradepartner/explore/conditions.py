@@ -241,14 +241,14 @@ def _quarter_growth(facts: pl.DataFrame, fact: str) -> pl.DataFrame:
                     pairs.pop(end, None)
             for end in changed - known.keys():
                 pairs.pop(end, None)
-            if not pairs:
-                continue
-            best = pairs[max(pairs, key=lambda e: (pairs[e][0], e))]
+            # no pair left: say so from this moment on (g and ka null), so the figure
+            # shown before is not kept until max_age_days runs out (#3942)
+            best = pairs[max(pairs, key=lambda e: (pairs[e][0], e))] if pairs else None
             if best != last:
                 out["security_id"].append(sid)
                 out["at"].append(at)
-                out["ka"].append(best[0])
-                out["g"].append(best[1])
+                out["ka"].append(best[0] if best else None)
+                out["g"].append(best[1] if best else None)
                 last = best
     ts = pl.Datetime("us", "UTC")
     return pl.DataFrame(
