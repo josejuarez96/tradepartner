@@ -27,7 +27,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from tradepartner.discovery.records import _append, verified_rows
+from tradepartner.discovery.records import append, verified_rows
 from tradepartner.picks.reconcile import NEW_YORK, RecordedFill, _split_factor
 from tradepartner.picks.record import RecordError
 
@@ -83,7 +83,7 @@ def append_row(
             raise _Duplicate
 
     try:
-        return _append(journal_path(directory), body, check)
+        return append(journal_path(directory), body, check)
     except _Duplicate:
         return None
 

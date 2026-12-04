@@ -245,6 +245,84 @@ def test_a_failed_state_write_is_a_failed_result_an_alert_and_a_fail_ping(
     assert pings == [URL + "/fail"]
 
 
+# --- the nightly tells the truth (#3940) ---------------------------------------
+
+
+def _stop_fast(tmp_path: Path) -> None:
+    from tradepartner.picks import guard
+
+    guard.append(tmp_path / "data" / "picks" / "fast", "fast", "stop", NOW, reason="drill")
+
+
+def test_an_engaged_switch_makes_the_guard_step_attention_and_the_nightly_not_ok(
+    tmp_path: Path, pings: list[str]
+) -> None:
+    s = _hb(tmp_path, alert_heartbeat_url_discovery=URL)
+    _store(s)
+    _stop_fast(tmp_path)
+    out: list[str] = []
+    res = nt.nightly(s, lambda: NOW, out.append)
+    by_name = {r.name: r for r in res}
+    fast = by_name["guard fast"]
+    assert fast.attention and not fast.ok and "ENGAGED (manual)" in fast.detail
+    assert by_name["guard slow"].ok and not by_name["guard slow"].attention
+    assert any(line.startswith("ATTN guard fast:") for line in out)
+    state = json.loads((tmp_path / "data" / nt.STATE_NAME).read_text())
+    assert state["attention"] == ["guard fast"] and state["failed"] == []
+    assert pings == [URL + "/fail"]
+    assert _alert_count(s, "guard fast") == 0  # the stop alerted when it was written
+    healthy, line = nt.status_line(s, lambda: NOW)
+    assert not healthy and line.startswith("discovery ATTENTION")
+    assert "ATTENTION (guard fast)" in line and "ATTENTION fast: kill switch ENGAGED" in line
+
+
+def test_the_nightly_command_exits_1_on_an_engaged_switch(tmp_path: Path, pings: list[str]) -> None:
+    s = _hb(tmp_path)
+    _store(s)
+    _stop_fast(tmp_path)
+    app = cli.make_app(settings=lambda: s, clock=lambda: NOW)
+    result = CliRunner().invoke(app, ["discovery", "nightly"])
+    assert result.exit_code == 1 and "ATTN guard fast" in result.output
+
+
+def test_a_step_whose_records_failed_is_failed_not_ok(tmp_path: Path, pings: list[str]) -> None:
+    s = _hb(tmp_path)
+    _store(s)
+
+    def swallowed() -> str:
+        raise RuntimeError("fast: snapshot written; execution rows not recorded (IOException)")
+
+    res = nt.nightly(s, lambda: NOW, lambda _: None, steps=[("journal fast", swallowed)])
+    assert not res[0].ok and not res[0].attention
+    healthy, line = nt.status_line(s, lambda: NOW)
+    assert not healthy and "FAILED (journal fast)" in line
+
+
+def test_desk_alert_command_writes_one_run_failed_alert_per_day(
+    tmp_path: Path, pings: list[str]
+) -> None:
+    s = _hb(tmp_path)
+    _store(s)
+    app = cli.make_app(settings=lambda: s, clock=lambda: NOW)
+    runner = CliRunner()
+    args = ["discovery", "alert", "desk", "--book", "fast", "--message", "exited 1"]
+    first = runner.invoke(app, args)
+    assert first.exit_code == 0 and "alert: stored" in first.output, first.output
+    assert runner.invoke(app, args).exit_code == 0
+    with duckdb.connect(s.store.path, read_only=True) as conn:
+        rows = alerts_for(conn, kind="run_failed", session=SESSION, book_id="deskfast")
+    assert len(rows) == 1 and rows[0].message == "desk run failed (book fast): exited 1"
+    assert runner.invoke(app, ["discovery", "alert", "paper", "--message", "x"]).exit_code == 2
+
+
+def test_desk_alert_without_a_store_still_delivers(tmp_path: Path, pings: list[str]) -> None:
+    s = _hb(tmp_path)  # no store file
+    app = cli.make_app(settings=lambda: s, clock=lambda: NOW)
+    result = CliRunner().invoke(app, ["discovery", "alert", "desk", "--message", "x"])
+    assert result.exit_code == 0 and "delivered without the store" in result.output
+    assert not Path(s.store.path).exists()
+
+
 # --- screens (#3837): every configured screen runs for the latest session -----------------
 
 CLOSES = {

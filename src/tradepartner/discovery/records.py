@@ -39,6 +39,7 @@ __all__ = [
     "AlreadySuperseded",
     "LookAlreadyRecorded",
     "RecordError",
+    "append",
     "append_data_flaw",
     "append_finding",
     "append_metadata",
@@ -120,7 +121,7 @@ def _clean(x: object) -> object:
     return x
 
 
-def _append(
+def append(
     path: Path,
     body: dict[str, object],
     check: Callable[[list[dict[str, object]]], None] | None = None,
@@ -172,7 +173,7 @@ def append_finding(path: Path, row: dict[str, object]) -> dict[str, object]:
         if again:
             raise LookAlreadyRecorded(f"look {again[0]} already has a finding")
 
-    return _append(path, {"row": "finding", **_clean(row), "data_use": data_use}, one_per_look)  # type: ignore[dict-item]
+    return append(path, {"row": "finding", **_clean(row), "data_use": data_use}, one_per_look)  # type: ignore[dict-item]
 
 
 def derive_status(rows: list[dict[str, object]], finding_id: str) -> str:
@@ -332,7 +333,7 @@ def append_metadata(
         ):
             raise AlreadyAnnotated(f"{finding_id} already has metadata")
 
-    return _append(
+    return append(
         path,
         {"row": "metadata", "finding_id": finding_id, "fields": fields, "known_at": _utc(known_at)},
         check,
@@ -346,7 +347,7 @@ def append_data_flaw(
     _validate_metadata({"inputs": [input_name]})
     if not reason.strip():
         raise RecordError("data flaw needs a reason")
-    return _append(
+    return append(
         path,
         {"row": "data_flaw", "input": input_name, "reason": reason, "known_at": _utc(known_at)},
     )
@@ -424,7 +425,7 @@ def append_status(
                     f"{finding_id} does not clear the promotion bar: " + "; ".join(why)
                 )
 
-    return _append(
+    return append(
         path,
         {
             "row": "status",

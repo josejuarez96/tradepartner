@@ -469,6 +469,26 @@ def test_a_broken_store_is_a_line_never_a_stopped_nightly(settings: Settings) ->
     assert line.startswith("execution rows not recorded (")
 
 
+def test_execution_rows_that_could_not_be_recorded_fail_the_nightly_step(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3940 (C4): a store lock error while writing the execution rows is a FAILED journal
+    step, never an ok line that hides it."""
+    import duckdb
+
+    _book(settings)
+
+    def locked(*a: object, **k: object) -> tuple[int, list[str]]:
+        raise duckdb.IOException('IO Error: Could not set lock on file "store.duckdb"')
+
+    monkeypatch.setattr(journal_exec_cmd, "write_execution_rows", locked)
+    at = datetime(2026, 12, 9, 22, tzinfo=UTC)
+    with pytest.raises(RuntimeError, match="execution rows not recorded \\(IOException"):
+        journal_cmd.snapshot_step(settings, lambda: at, BOOK)
+    # the snapshot was written before the step failed: a rerun finds it
+    assert "already written" in journal_cmd.write_snapshot(settings, BOOK, at)[1]
+
+
 @pytest.mark.parametrize(
     ("revised_known", "kind"),
     [

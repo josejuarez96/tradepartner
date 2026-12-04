@@ -6,14 +6,17 @@ through `discovery screen` (#3837), read each book's guard and last reconcile, a
 append-only JSONL records to
 the backup folder (`records_backup.py`). A step that raises is caught, its failure is
 alerted through `execution/alerts.py` (kind `run_failed`, no run, one alert per day and
-step) and the remaining steps still run. The off-Mac heartbeat `discovery` is pinged ok only
-when every step passed. A rerun on the same day writes no new record, backup file or alert.
-A book whose last reconcile carries a damaged `fills.jsonl` (#3836) is an ATTENTION item on
-`status` and the nightly's output, naming the book.
+step) and the remaining steps still run. A step that raises `StepAttention` ran but found
+something the owner must act on (an engaged kill switch, #3940): it is ATTENTION, not ok, and
+alerts nothing (the guard alerted when it engaged). The off-Mac heartbeat `discovery` is
+pinged ok, and the command exits 0, only when every step passed. A rerun on the same day
+writes no new record, backup file or alert. A book whose last reconcile carries a damaged
+`fills.jsonl` (#3836) is an ATTENTION item on `status` and the nightly's output, naming the book.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -32,7 +35,7 @@ from tradepartner.cli_record import _configured_secrets, scrub_text
 from tradepartner.config import Settings
 from tradepartner.discovery import records_backup, screens
 from tradepartner.discovery.commands import run_screen
-from tradepartner.execution.alerts import Alerter
+from tradepartner.execution.alerts import Alerter, raise_alert
 from tradepartner.picks import guard, journal_cmd, reconcile
 from tradepartner.picks import ledger_cmd as picks_ledger
 from tradepartner.picks.commands import picks_dir
@@ -41,6 +44,7 @@ from tradepartner.store.db import open_for_write
 
 NEW_YORK = ZoneInfo("America/New_York")
 STATE_NAME = "discovery_nightly.json"
+STREAK_NAME = "shadow_streak.json"
 DEFAULT_SCREEN = "docs/research/screens/decline-63-seed.toml"
 
 
@@ -56,18 +60,30 @@ class DiscoveryConfig(BaseSettings):
     explore_log: str = "exploration_log.jsonl"
     #: a nightly older than this many days makes `status` say ATTENTION
     max_nightly_age_days: int = Field(default=3, ge=1)
+    #: how many straight nightly runs a book's shadow step must fail before it sends one
+    #: `run_failed` alert (a success resets the count); #3957
+    shadow_max_consecutive_failures: int = Field(default=3, ge=1)
+    #: how long `discovery alert` waits for the store's write lock before it delivers
+    #: through the other channels only (#3940)
+    alert_store_wait_seconds: int = Field(default=30, ge=0, le=600)
     #: the screen files the nightly runs for the latest session (`discovery screen <file>`),
     #: relative to the working directory or absolute; empty runs none
     screens: list[str] = Field(default_factory=lambda: [DEFAULT_SCREEN])
 
 
+class StepAttention(Exception):
+    """A step ran but found something that needs the owner (#3940)."""
+
+
 @dataclass(frozen=True)
 class StepResult:
-    """One step's outcome: `detail` is a short line, the failure text when not ok."""
+    """One step's outcome: `detail` is a short line, the failure text when not ok.
+    `attention` marks a step that ran but needs the owner; it is never `ok`."""
 
     name: str
     ok: bool
     detail: str
+    attention: bool = False
 
 
 Step = tuple[str, Callable[[], str]]
@@ -104,6 +120,27 @@ def alert_failure(s: Settings, clock: Callable[[], datetime], step: str, message
     return True
 
 
+def alert_job(s: Settings, clock: Callable[[], datetime], job: str, book: str, message: str) -> str:
+    """`discovery alert`: one `run_failed` alert for a scheduled job's failed run (#3940;
+    the desk runner calls it on any non-zero exit). Book token `<job><book>`, so one alert
+    per job, book and day. Never raises; returns what happened (`raise_alert`)."""
+    token = "".join(c for c in f"{job}{book}" if c.isalnum()) or "job"
+    try:
+        wait = DiscoveryConfig().alert_store_wait_seconds
+    except Exception:  # a bad DISCOVERY_* value must not lose the alert
+        wait = 0
+    text = f"{job} run failed{f' (book {book})' if book else ''}: {message.strip()}"
+    return raise_alert(
+        s,
+        "run_failed",
+        text[:2000],
+        session=_session_date(clock()),
+        book_id=token,
+        clock=clock,
+        store_wait_seconds=wait,
+    )
+
+
 def run_steps(
     steps: Sequence[Step],
     *,
@@ -117,6 +154,10 @@ def run_steps(
             detail = fn()
             results.append(StepResult(name, True, detail))
             out(f"ok   {name}: {detail}")
+        except StepAttention as exc:
+            text = str(exc) or type(exc).__name__
+            results.append(StepResult(name, False, text, attention=True))
+            out(f"ATTN {name}: {text}")
         except Exception as exc:
             text = str(exc) or type(exc).__name__
             results.append(StepResult(name, False, text))
@@ -164,7 +205,8 @@ def _screens_step(s: Settings, clock: Callable[[], datetime], files: Sequence[st
 
 def _guard_step(s: Settings, book: str) -> str:
     """The book's switch and reconcile line; raises on a reconcile break or a torn fills
-    store (the latter needs a hand: it stops attribution's fills, so the nightly alerts)."""
+    store (the latter needs a hand: it stops attribution's fills, so the nightly alerts),
+    and `StepAttention` when the switch is engaged and nothing else is wrong (#3940)."""
     torn = reconcile.fills_file_problem(picks_dir(s, PicksConfig().select(book)), book)
     try:
         line = _guard_line(s, book)
@@ -172,7 +214,14 @@ def _guard_step(s: Settings, book: str) -> str:
         raise RuntimeError(f"{exc}; {book}: {torn}" if torn else str(exc)) from None
     if torn:
         raise RuntimeError(f"{line}; {book}: {torn}")
+    if _engaged(s, book):
+        raise StepAttention(line)
     return line
+
+
+def _engaged(s: Settings, book: str) -> bool:
+    directory = picks_dir(s, PicksConfig().select(book))
+    return guard.derive(guard.rows(directory, book), guard.GuardConfig()).engaged
 
 
 def _guard_line(s: Settings, book: str) -> str:
@@ -275,15 +324,84 @@ def _backup_step(s: Settings, clock: Callable[[], datetime], dcfg: DiscoveryConf
     return f"{result.files} file(s) held, {len(result.copied)} copied now{note}"
 
 
+def _shadow_streak_path(s: Settings) -> Path:
+    return store_folder(s) / "data" / STREAK_NAME
+
+
+def _read_streak(s: Settings) -> dict[str, dict[str, object]]:
+    """The straight-failure count and last session per book's shadow step; an unreadable
+    file reads as none."""
+    path = _shadow_streak_path(s)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): v for k, v in data.items() if isinstance(v, dict)}
+
+
+def _write_streak(s: Settings, counts: dict[str, dict[str, object]]) -> None:
+    path = _shadow_streak_path(s)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(counts, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _note_shadow(
+    s: Settings, clock: Callable[[], datetime], book: str, ok: bool, detail: str
+) -> str:
+    """Record the shadow step's outcome for `book` and alert once when its straight
+    failures reach `DiscoveryConfig.shadow_max_consecutive_failures`. A success resets the
+    count; a second run on the same nightly session does not count twice, so the alert fires
+    once per streak. Returns the step's line."""
+    counts = _read_streak(s)
+    session = _session_date(clock()).isoformat()
+    prev = counts.get(book)
+    if ok:
+        if prev is not None:
+            counts.pop(book, None)
+            with contextlib.suppress(OSError):
+                _write_streak(s, counts)
+        return detail
+    try:
+        streak = 1 if prev is None else int(str(prev["count"]))
+    except (KeyError, ValueError):
+        prev, streak = None, 1  # a damaged entry starts the streak again
+    alerted = prev is not None and bool(prev.get("alerted"))
+    if prev is not None and prev.get("session") != session:
+        streak += 1  # a new nightly session on a still-failing step
+    threshold = DiscoveryConfig().shadow_max_consecutive_failures
+    if streak >= threshold and not alerted:
+        # one alert per streak; an alert that could not be written is tried again next night
+        alerted = alert_failure(
+            s,
+            clock,
+            f"shadow {book}",
+            f"{book}: shadow failed {streak} straight nightly run(s): {detail}",
+        )
+    counts[book] = {"count": streak, "session": session, "alerted": alerted}
+    # a streak that cannot be stored must not fail the nightly either
+    with contextlib.suppress(OSError):
+        _write_streak(s, counts)
+    return detail
+
+
 def _shadow_step(s: Settings, clock: Callable[[], datetime], book: str) -> str:
     """The book's shadow management books (#3894): records only, so any failure, an import
-    failure included, is one line and never a failed nightly."""
+    failure included, is one line and never a failed nightly. After
+    `shadow_max_consecutive_failures` straight failures it sends one `run_failed` alert
+    (#3957)."""
     try:
         from tradepartner.picks import shadow_cmd
 
-        return shadow_cmd.nightly_step(s, clock, book)
+        detail = shadow_cmd.nightly_step(s, clock, book)
+        ok = ": shadow skipped" not in detail
     except Exception as exc:
-        return f"{book}: shadow skipped ({type(exc).__name__})"
+        detail = f"{book}: shadow skipped ({type(exc).__name__})"
+        ok = False
+    return _note_shadow(s, clock, book, ok, detail)
 
 
 def default_steps(
@@ -301,10 +419,10 @@ def default_steps(
     return steps
 
 
-def _write_state(s: Settings, session: date, failed: list[str]) -> None:
+def _write_state(s: Settings, session: date, failed: list[str], attention: list[str]) -> None:
     """The last nightly's outcome by day, rewritten only when it changes."""
     path = store_folder(s) / "data" / STATE_NAME
-    body = {"session": session.isoformat(), "failed": failed}
+    body = {"session": session.isoformat(), "failed": failed, "attention": attention}
     if path.is_file():
         try:
             if json.loads(path.read_text(encoding="utf-8")) == body:
@@ -343,16 +461,17 @@ def nightly(
         on_failure("state file", "the last-nightly state file is unreadable; it is rewritten")
     for line in fills_attention(s):
         safe_out(line)
-    failed = [r.name for r in results if not r.ok]
+    failed = [r.name for r in results if not r.ok and not r.attention]
+    attention = [r.name for r in results if r.attention]
     try:
-        _write_state(s, _session_date(clock()), failed)
+        _write_state(s, _session_date(clock()), failed, attention)
     except OSError as exc:
         text = f"could not record the outcome: {type(exc).__name__}"
         results.append(StepResult("record outcome", False, text))
         failed.append("record outcome")
         safe_out(f"FAIL record outcome: {text}")
         on_failure("record outcome", text)
-    heartbeat.ping(s, "discovery", ok=not failed)
+    heartbeat.ping(s, "discovery", ok=not failed and not attention)
     return results
 
 
@@ -371,8 +490,9 @@ def status_line(s: Settings, clock: Callable[[], datetime]) -> tuple[bool, str]:
             state = json.loads(state_path.read_text(encoding="utf-8"))
             age = (today - date.fromisoformat(state["session"])).days
             failed_steps = list(state["failed"])
-        except (ValueError, KeyError, TypeError):
-            state, age, failed_steps = None, 0, []
+            attention_steps = list(state.get("attention", []))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            state, age, failed_steps, attention_steps = None, 0, [], []
             healthy = False
             parts.append("nightly state file unreadable")
         if state is None:
@@ -380,6 +500,9 @@ def status_line(s: Settings, clock: Callable[[], datetime]) -> tuple[bool, str]:
         elif failed_steps:
             healthy = False
             parts.append(f"nightly {state['session']} FAILED ({', '.join(failed_steps)})")
+        elif attention_steps:
+            healthy = False
+            parts.append(f"nightly {state['session']} ATTENTION ({', '.join(attention_steps)})")
         elif age > dcfg.max_nightly_age_days:
             healthy = False
             parts.append(f"nightly {state['session']} is {age} days old")
@@ -392,6 +515,9 @@ def status_line(s: Settings, clock: Callable[[], datetime]) -> tuple[bool, str]:
     for book in PicksConfig().books:
         try:
             parts.append(_guard_step(s, book))
+        except StepAttention as exc:  # an engaged switch is never healthy
+            healthy = False
+            parts.append(f"ATTENTION {exc}")
         except Exception as exc:  # a broken chain or a reconcile break is a finding, not a crash
             healthy = False
             parts.append(f"{book}: {exc}")
@@ -426,8 +552,10 @@ def ping(s: Settings, job: str, *, ok: bool) -> bool:
 __all__ = [
     "JOBS",
     "DiscoveryConfig",
+    "StepAttention",
     "StepResult",
     "alert_failure",
+    "alert_job",
     "default_steps",
     "fills_attention",
     "nightly",

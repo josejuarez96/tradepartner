@@ -258,7 +258,9 @@ def guarded_run(
             except Exception as err:
                 # a failed liquidation keeps its hard_loss cause; it is retried next run
                 if not guard.derive(guard.rows(directory, book), guard.GuardConfig()).engaged:
-                    _engage_failed(directory, book, clock(), dry_run, f"guard check failed: {err}")
+                    _engage_failed(
+                        directory, book, clock(), dry_run, f"guard check failed: {err}", alert_to=s
+                    )
                 raise
             run_id = f"{book}-{clock().astimezone(UTC):%Y%m%dT%H%M%S%f}"
             if not dry_run:
@@ -282,7 +284,7 @@ def guarded_run(
                     # refused before the list was stored or any order went: no switch (a busy
                     # store after the list is stored is raised as a plain `Refused`)
                     raise
-                _engage_failed(directory, book, clock(), dry_run, f"run {run_id}: {err}")
+                _engage_failed(directory, book, clock(), dry_run, f"run {run_id}: {err}", s)
                 if isinstance(err, Refused) and not dry_run:
                     raise Refused(
                         *err.lines, "kill switch engaged (run_failed); release with `picks resume`"
@@ -308,10 +310,14 @@ def _refusal_code(err: Refused, default: str) -> str:
     return journal.REFUSED_STORE_BUSY if isinstance(err, StoreBusy) else default
 
 
-def _engage_failed(directory: Path, book: str, at: datetime, dry_run: bool, why: str) -> None:
+def _engage_failed(
+    directory: Path, book: str, at: datetime, dry_run: bool, why: str, alert_to: Settings
+) -> None:
     """A real run that fails or is refused engages the switch (a dry run never does)."""
     if not dry_run:
-        guard.append(directory, book, "engage", at, cause=guard.RUN_FAILED, reason=why)
+        guard.append(
+            directory, book, "engage", at, alert_to=alert_to, cause=guard.RUN_FAILED, reason=why
+        )
 
 
 def store_splits(
@@ -374,7 +380,9 @@ def _gate(
         if _hard_loss_while_stopped(b, state, gcfg, risk):
             reason = f"equity below the hard loss line while stopped ({guard.explain(state)})"
             if not dry_run:
-                guard.append(directory, book, "engage", now, cause=guard.HARD_LOSS, reason=reason)
+                guard.append(
+                    directory, book, "engage", now, alert_to=s, cause=guard.HARD_LOSS, reason=reason
+                )
             out("hard loss line crossed while stopped; liquidating, nothing else")
             _liquidate(s, directory, cfg, b, now, dry_run, out)
             return True
@@ -384,7 +392,7 @@ def _gate(
     guard.append(directory, book, "equity", now, equity=equity)
     if cause is not None:
         reason = f"equity {equity:,.2f}, reference {state.reference}, high-water {state.high_water}"
-        guard.append(directory, book, "engage", now, cause=cause, reason=reason)
+        guard.append(directory, book, "engage", now, alert_to=s, cause=cause, reason=reason)
         if cause == guard.HARD_LOSS:
             out(f"hard loss line crossed ({reason}); liquidating, nothing else")
             _liquidate(s, directory, cfg, b, now, dry_run, out)
@@ -393,7 +401,7 @@ def _gate(
     _refuse_unlogged_holdings(directory, cfg, b)
     breaks = reconcile_now(s, directory, cfg, b, now)
     if breaks:
-        guard.engage_on_breaks(directory, book, breaks, now)
+        guard.engage_on_breaks(directory, book, breaks, now, alert_to=s)
         raise Refused(
             *[f"BREAK {x.kind} {x.symbol}: {x.detail}" for x in breaks],
             "kill switch engaged (reconcile_break); nothing submitted",
@@ -510,7 +518,9 @@ def _liquidate(
             "not retried, check by hand"
         )
         if not dry_run:
-            guard.append(directory, book, "liq_capped", now, symbol=sym, attempts=attempts[sym])
+            guard.append(
+                directory, book, "liq_capped", now, alert_to=s, symbol=sym, attempts=attempts[sym]
+            )
         del held[sym], attempts[sym]
     requests = guard.liquidation_orders(held, now.date(), book, decimals, attempts)
     if not requests:
@@ -537,6 +547,7 @@ def _liquidate(
             f"liq:{r.client_order_id}", symbol=r.symbol, side=r.side.value, quantity=r.quantity,
             store_checked=store_checked,
         )  # fmt: skip
+    outcome = "not sent (the run failed)"
     try:
         submit_supplied_orders(
             b,
@@ -547,8 +558,20 @@ def _liquidate(
             before_submit=remember,
             allow_short=True,  # only closes are sent: sell_to_close and buy_to_close
         )
+        outcome = "sent"
     except SuppliedOrderError as err:
+        outcome = f"refused ({err})"
         raise Refused(f"refused: {err}") from None
+    finally:  # after the orders, so an alert never delays them (#3940)
+        guard.notify(
+            s,
+            book,
+            now,
+            f"pick book {book}: liquidation {outcome}, {len(requests)} order(s): "
+            + "; ".join(
+                f"{r.side.value} {r.symbol} {r.quantity} [{r.client_order_id}]" for r in requests
+            ),
+        )
 
 
 ATTEMPT_CAP = 20
