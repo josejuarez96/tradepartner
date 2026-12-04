@@ -492,7 +492,7 @@ def _other_sources(
                     Form4Row(
                         r["filer_cik"], r["transaction_code"], r["acquired_disposed"],
                         float(r["shares"]), None if r["price"] is None else float(r["price"]),
-                        r["transaction_date"], r["officer_title"],
+                        r["transaction_date"], r.get("officer_title"),
                     )
                 )  # fmt: skip
         for cik, rows in f4.items():

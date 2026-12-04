@@ -100,6 +100,7 @@ from tradepartner.adapters.form4_archive import (
 )
 from tradepartner.adapters.form4_bulk_route import BULK_READER_VERSION
 from tradepartner.config import Settings
+from tradepartner.config_data import FORM4_UNCOMPARED_FIELDS
 from tradepartner.ingest import SourceRun, write_run
 from tradepartner.repair import REPAIR, REPAIRED, release_refusal
 from tradepartner.store import raw_archive
@@ -113,7 +114,11 @@ from tradepartner.store.restamp_precheck import (
 from tradepartner.timeutil import ensure_tz_aware_utc
 
 FORM4_TABLE = "sec_form4_transactions"
-_FORM4_FIELDS = tuple(f.name for f in fields(Form4Transaction))
+#: The title is metadata outside the compare and the row digest (#3973): a stored NULL
+#: against a re-parsed title is not a correction.
+_FORM4_FIELDS = tuple(
+    f.name for f in fields(Form4Transaction) if f.name not in FORM4_UNCOMPARED_FIELDS
+)
 #: A daily row's parser-derived columns. `list_position` is not one: ingest keeps the
 #: first listing's position on a revision on purpose (`edgar_source`), so it is no
 #: parser mistake to correct.

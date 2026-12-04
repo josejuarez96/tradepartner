@@ -187,6 +187,7 @@ def test_cached_xml_backfill_changes_only_title(settings: Settings, tmp_path: Pa
         if name not in ("officer_title", "ingested_at")
     }
     assert after[0][columns.index("officer_title")] == "CEO"
+    assert after[0][columns.index("ingested_at")] > known
 
 
 def _buy(filer: str, title: str | None) -> Form4Row:
@@ -273,3 +274,9 @@ def test_version_50_migrates_a_version_49_store_keeping_rows(settings: Settings)
         assert conn.execute(
             "SELECT count(*) FROM schema_version WHERE version = 50"
         ).fetchone() == (1,)
+
+
+def test_rederive_ignores_the_title_column() -> None:
+    from tradepartner.store import raw_rederive
+
+    assert "officer_title" not in raw_rederive._FORM4_FIELDS
