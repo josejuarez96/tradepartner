@@ -227,11 +227,13 @@ def forecast(r):
     try:
         p, h = float(r[3]), int(r[4].strip())
     except ValueError: return None
-    if not (0.0 <= p <= 1.0) or not (1 <= h <= 60) or r[5].strip() != "SPY": return None
+    if not (0.0 <= p <= 1.0) or not (1 <= h <= 60) or r[5].strip() != "SPY": return None  # LedgerConfig.max_horizon_sessions; test pins it
     return [r[3].strip(), str(h), "SPY"]
 fc = {t: forecast(drafted[t]) for t in tick}
-attach = bool(fc) and all(v is not None for v in fc.values())
-if not attach: print("desk: kept picks' forecasts not attached to the final (missing or invalid in the draft)", file=sys.stderr)
+# a forecast is the analyst's for the drafted side: a side the skeptic flipped drops them all
+flipped = [r[0].strip().upper() for r in kept if side(r) != side(drafted[r[0].strip().upper()])]
+attach = bool(fc) and all(v is not None for v in fc.values()) and not flipped
+if not attach: print("desk: kept picks' forecasts not attached to the final (missing, invalid or side flipped)", file=sys.stderr)
 out = io.StringIO(); w = csv.writer(out, lineterminator="\n")
 w.writerow(["ticker", "weight", "reason"] + (["probability", "horizon", "comparison"] if attach else []))
 for r in kept: # the reason is the analyst's, by ticker; the skeptic only cuts or flips a side

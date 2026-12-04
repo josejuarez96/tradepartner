@@ -1262,3 +1262,17 @@ def test_picks_run_refuses_an_untraded_row(settings: Settings, tmp_path: Path) -
     )
     assert r.exit_code != 0 and "nonzero" in r.output, r.output
     assert not (_dir(tmp_path) / lg.PREDICTIONS).exists()
+
+
+def test_paired_difference_never_mixes_horizons_or_runs() -> None:
+    d = date(2026, 12, 4)
+
+    def mk(src: str, x: float, h: int, run: str) -> lg.Scored:
+        return lg.Scored(_pred(source=src, asof=d, horizon=h, run_id=run), x)
+
+    keeps = [mk("analyst", 0.1, 5, "r2")]
+    cuts = [mk("skeptic_cut", -0.5, 40, "r2"), mk("skeptic_cut", -0.5, 5, "r1")]
+    assert lg.paired_difference(keeps, cuts)[2] == 0
+    cuts.append(mk("skeptic_cut", 0.0, 5, "r2"))
+    diff, _, dates, na, nb = lg.paired_difference(keeps, cuts)
+    assert (dates, na, nb) == (1, 1, 1) and diff == pytest.approx(0.1)

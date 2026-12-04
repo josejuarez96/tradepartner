@@ -297,3 +297,39 @@ def test_review_numbers_compare_as_numbers() -> None:
     )
     text = untraded_file(draft, final, notes, "slow")
     assert "BBB,0,meh,0.4,analyst_pass,3,SPY,long" in text
+
+
+def test_a_side_the_skeptic_flipped_drops_the_forecasts(tmp_path: Path) -> None:
+    draft = (
+        DRAFT_HEAD + "ticker,weight,reason,probability,horizon,comparison\n"
+        'AAA,0.05,"r1",0.7,1,SPY\nBBB,0.05,"r2",0.6,1,SPY\n'
+    )
+    final = _stamp(tmp_path, draft, "ticker,weight,reason\nAAA,0.05,x\nBBB,-0.05,y\n", "fast")
+    assert "probability" not in final
+    assert [o[:2] for o in _orders(final)] == [("AAA", "0.05"), ("BBB", "-0.05")]
+
+
+def test_stamp_horizon_bound_matches_the_ledger() -> None:
+    from tradepartner.picks.ledger import COMPARISONS, LedgerConfig
+
+    script = SCRIPT.read_text()
+    assert f"not (1 <= h <= {LedgerConfig().max_horizon_sessions})" in script
+    assert "SPY" in COMPARISONS
+
+
+def test_reviewed_reason_is_one_bounded_line() -> None:
+    from tradepartner.picks.desk_records import untraded_file
+
+    draft = (
+        DRAFT_HEAD + "ticker,weight,reason,probability,horizon,comparison\n"
+        "AAA,0.05,keep,0.7,3,SPY\n"
+    )
+    notes = (
+        "=== REVIEWED ===\nticker,status,probability,horizon,comparison,reason\n"
+        'AAA,pick,0.7,3,SPY,keep\nBBB,reject,,,,"line one\nline two ' + "x" * 900 + '"\n'
+        "=== END REVIEWED ===\n"
+    )
+    text = untraded_file(draft, draft, notes, "slow")
+    row = next(r for r in csv.DictReader(io.StringIO(text.split("data_use: own\n", 1)[1])))
+    assert row["ticker"] == "BBB" and row["source"] == "candidate"
+    assert "\n" not in row["reason"] and len(row["reason"]) <= 300

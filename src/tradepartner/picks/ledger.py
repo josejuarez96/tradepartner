@@ -436,16 +436,22 @@ def stat(rows: Sequence[Scored]) -> Stat:
 def paired_difference(
     a: Sequence[Scored], b: Sequence[Scored]
 ) -> tuple[float | None, float | None, int, int, int]:
-    """Mean excess of `a` minus `b` over the same (screen, entry date) cells: a date's value
-    is the mean over its cells of (mean a - mean b); the SE clusters those date values in
-    blocks one horizon wide (as `cluster_labels` does). Returns (difference, se, dates,
-    a rows used, b rows used)."""
-    cells_a: dict[tuple[str, date], list[float]] = defaultdict(list)
-    cells_b: dict[tuple[str, date], list[float]] = defaultdict(list)
+    """Mean excess of `a` minus `b` over the same (screen, entry date, run, horizon,
+    comparison) cells, so excess over different spans or from different attempts is never
+    subtracted: a date's value is the mean over its cells of (mean a - mean b); the SE
+    clusters those date values in blocks one horizon wide (as `cluster_labels` does).
+    Returns (difference, se, dates, a rows used, b rows used)."""
+    Cell = tuple[str, date, str, int, str]
+    cells_a: dict[Cell, list[float]] = defaultdict(list)
+    cells_b: dict[Cell, list[float]] = defaultdict(list)
+
+    def cell(p: Prediction) -> Cell:
+        return (p.screen, p.asof, p.run_id, p.horizon, p.comparison)
+
     for r in a:
-        cells_a[(r.pred.screen, r.pred.asof)].append(r.excess)
+        cells_a[cell(r.pred)].append(r.excess)
     for r in b:
-        cells_b[(r.pred.screen, r.pred.asof)].append(r.excess)
+        cells_b[cell(r.pred)].append(r.excess)
     both = sorted(set(cells_a) & set(cells_b))
     by_date: dict[date, list[float]] = defaultdict(list)
     for key in both:

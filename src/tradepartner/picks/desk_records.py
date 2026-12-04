@@ -35,6 +35,11 @@ def journal_under_minimum(
     )
 
 
+def _flat(text: str | None) -> str:
+    """Model-written reason text as one bounded line (it is data, never a command)."""
+    return " ".join(str(text or "").split())[: journal.MAX_LINE_CHARS]
+
+
 def _reviewed(notes: str) -> dict[str, dict[str, str]] | None:
     """The analyst's REVIEWED block by ticker, or None when the notes carry none."""
     _, sep, rest = notes.partition("=== REVIEWED ===\n")
@@ -120,7 +125,7 @@ def untraded_file(draft_text: str, final_text: str, notes: str, book: str, run_i
         if source == "analyst_pass" and not probability:
             raise ValueError(f"{ticker}: untraded forecast needs probability")
         rows.append(
-            [ticker, "0", r["reason"].strip(), probability, source, r["horizon"].strip(),
+            [ticker, "0", _flat(r["reason"]), probability, source, r["horizon"].strip(),
              r["comparison"].strip(), "long"]
         )  # fmt: skip
     output = io.StringIO()
