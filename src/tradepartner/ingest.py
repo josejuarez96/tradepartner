@@ -2136,14 +2136,50 @@ def _index_state(
     )
 
 
-def _quarter_last_modified(path: Path) -> datetime:
-    """Read the validator bound to a cached quarterly file."""
-    from email.utils import parsedate_to_datetime
+def _quarter_last_modified(path: Path) -> datetime | None:
+    """The `Last-Modified` a cached quarterly file's sidecar validates it with,
+    or `None` when the sidecar is absent, unreadable, or it does not bind to
+    `path` by size and mtime: #3908, an unknown validator, so the caller
+    refetches rather than crash or treat the file as fresh."""
+    from tradepartner.adapters import edgar_raw
 
-    sidecar = path.with_name(f"{path.name}.validators.json")
-    payload = json.loads(sidecar.read_text())
-    stamp = parsedate_to_datetime(payload["last_modified"])
-    return ensure_tz_aware_utc(stamp, field_name="quarter Last-Modified")
+    try:
+        stat = path.stat()
+        sidecar = json.loads(edgar_raw._validators_path(path).read_text())
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None
+    if (
+        not isinstance(sidecar, dict)
+        or sidecar.get("size") != stat.st_size
+        or sidecar.get("mtime_ns") != stat.st_mtime_ns
+        or not isinstance(sidecar.get("last_modified"), str)
+    ):
+        return None
+    built = edgar_raw.bulk_built_at(path)
+    return built
+
+
+def _quarter_last_modified_or_fetch(
+    settings: Settings, source: Any, quarter: tuple[int, int]
+) -> datetime:
+    """`_quarter_last_modified` for a settled quarter, refetching it through the
+    same conditional GET the fetch path uses when its cache carries no usable
+    sidecar (#3908)."""
+    from tradepartner.adapters import edgar_raw
+
+    path = Path(settings.edgar.cache_dir) / "index" / f"{quarter[0]}-QTR{quarter[1]}.idx.gz"
+    modified = _quarter_last_modified(path) if path.is_file() else None
+    if modified is not None:
+        return modified
+    # No usable sidecar sends no validator, so this requests the whole file
+    # again and writes a fresh sidecar beside it.
+    path, _changed = edgar_raw.cached_quarterly_index(
+        quarter[0], quarter[1], settings=settings, client=source._client
+    )
+    modified = _quarter_last_modified(path)
+    if modified is None:
+        raise ValueError(f"quarterly index {path.name} is cached without a usable validator")
+    return modified
 
 
 def _daily_cursor(file: Any) -> Any:
@@ -2247,6 +2283,10 @@ def _propose_index(
                     year, number, settings=settings, client=source._client
                 )
                 modified = _quarter_last_modified(path)
+                if modified is None:
+                    raise ValueError(
+                        f"quarterly index {path.name} is cached without a usable validator"
+                    )
                 listed = quarterly_listed_on(modified)
                 settled_days[(year, number)] = listed
                 if changed or quarter_filter is not None:
@@ -2281,8 +2321,10 @@ def _propose_index(
                 if q in quarterly:
                     continue
                 path = Path(settings.edgar.cache_dir) / "index" / f"{q[0]}-QTR{q[1]}.idx.gz"
-                body = gzip.decompress(path.read_bytes())
                 modified = _quarter_last_modified(path)
+                if modified is None:
+                    modified = _quarter_last_modified_or_fetch(settings, source, q)
+                body = gzip.decompress(path.read_bytes())
                 listed = quarterly_listed_on(modified)
                 quarterly[q] = body.decode("utf-8"), listed
                 quarterly_files.append(
@@ -2301,7 +2343,9 @@ def _propose_index(
                 continue
             path = Path(settings.edgar.cache_dir) / "index" / f"{year}-QTR{number}.idx.gz"
             if path.is_file():
-                settled_days[quarter] = quarterly_listed_on(_quarter_last_modified(path))
+                settled_days[quarter] = quarterly_listed_on(
+                    _quarter_last_modified_or_fetch(settings, source, quarter)
+                )
     candidate_accessions: frozenset[str] | None = None
     candidate_ciks: frozenset[str] = frozenset()
     if isinstance(source, EdgarFilingSource):
@@ -2401,7 +2445,7 @@ def _propose_index(
                 read_files.append(
                     (
                         f"full-index/{year}/QTR{number}/form.idx",
-                        _quarter_last_modified(path),
+                        _quarter_last_modified_or_fetch(settings, source, quarter),
                         len(body),
                         hashlib.sha256(body).hexdigest(),
                     )

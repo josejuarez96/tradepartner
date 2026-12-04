@@ -2101,8 +2101,15 @@ def test_rebuild_settled_quarter_preserves_stored_revision(
     path = tmp_path / "edgar-cache/index/2024-QTR1.idx.gz"
     path.parent.mkdir(parents=True)
     path.write_bytes(gzip.compress(text.encode()))
+    stat = path.stat()
     path.with_name(f"{path.name}.validators.json").write_text(
-        json.dumps({"last_modified": "Wed, 01 May 2024 14:00:00 GMT"})
+        json.dumps(
+            {
+                "size": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns,
+                "last_modified": "Wed, 01 May 2024 14:00:00 GMT",
+            }
+        )
     )
     monkeypatch.setattr(edgar_raw, "cached_quarterly_index", lambda *_a, **_k: (path, True))
     source = EdgarFilingSource(configured, clock=lambda: run_at)
@@ -2114,6 +2121,75 @@ def test_rebuild_settled_quarter_preserves_stored_revision(
         added, _ = ingest_module._write_index_state(conn, batch, run_at, "rebuild-revision")
         assert added == 0
         assert conn.execute("SELECT count(*) FROM filing_index").fetchone() == (2,)
+
+
+_QUARTERLY_BODY = b"6\t999\t2026-01-02\t0000009999\tNew Corp\t10-K\t2026-01-02\n"
+
+
+def _quarterly_rebuild_source(
+    configured: Settings, monkeypatch: pytest.MonkeyPatch, run_at: datetime
+) -> tuple[EdgarFilingSource, list[int]]:
+    """An EDGAR source over a settled quarterly cache, its real conditional GET
+    answered offline by a mock transport that records each request."""
+    from tradepartner.adapters import edgar_raw
+
+    (Path(configured.edgar.cache_dir) / "index").mkdir(parents=True, exist_ok=True)
+    calls: list[int] = []
+
+    def handle(_request: httpx.Request) -> httpx.Response:
+        calls.append(len(calls) + 1)
+        return httpx.Response(
+            200,
+            content=_QUARTERLY_BODY,
+            headers={"ETag": '"one"', "Last-Modified": "Mon, 01 Jun 2026 12:00:00 GMT"},
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handle))
+    source = EdgarFilingSource(configured, client=client, clock=lambda: run_at)
+    monkeypatch.setattr(
+        edgar_raw, "daily_index_listing", lambda *_a, **_k: {"directory": {"item": []}}
+    )
+    monkeypatch.setattr(source, "_incremental_stamps", lambda _rows: {})
+    return source, calls
+
+
+def test_rebuild_refetches_a_settled_quarter_cached_without_a_sidecar(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3908: a cached quarterly file with no `.validators.json` is an unknown
+    validator, so a rebuild chunk refetches it (conditional GET) instead of
+    crashing; its fetched body and sidecar are what the chunk reads."""
+    run_at = datetime(2026, 6, 1, tzinfo=UTC)
+    edgar = settings.edgar.model_copy(
+        update={"index_first_year": 2026, "cache_dir": str(tmp_path / "edgar-cache")}
+    )
+    configured = settings.model_copy(
+        update={
+            "edgar": edgar,
+            "sec_edgar_user_agent": SecretStr("TradePartner test-agent test@example.com"),
+        }
+    )
+    with open_for_write(configured) as conn:
+        init_schema(conn)
+    source, calls = _quarterly_rebuild_source(configured, monkeypatch, run_at)
+    path = Path(configured.edgar.cache_dir) / "index/2026-QTR1.idx.gz"
+    path.write_bytes(gzip.compress(b"stale body with no sidecar", mtime=0))
+    assert not path.with_name(f"{path.name}.validators.json").exists()
+    batch = ingest_module._prepare_index(configured, source, run_at, quarter_filter=(2026, 1))
+    assert calls == [1]
+    [file] = [item for item in batch.files if item[0].endswith("form.idx")]
+    assert file[2] == len(_QUARTERLY_BODY)
+    assert gzip.decompress(path.read_bytes()) == _QUARTERLY_BODY
+    assert path.with_name(f"{path.name}.validators.json").is_file()
+
+
+def test_quarter_last_modified_is_none_without_a_sidecar(tmp_path: Path) -> None:
+    """`_quarter_last_modified` never raises on an absent or unreadable sidecar."""
+    path = tmp_path / "2026-QTR1.idx.gz"
+    path.write_bytes(gzip.compress(b"body", mtime=0))
+    assert ingest_module._quarter_last_modified(path) is None
+    path.with_name(f"{path.name}.validators.json").write_text("{not json")
+    assert ingest_module._quarter_last_modified(path) is None
 
 
 def test_incremental_snapshot_rename_confirms_on_second_night(
