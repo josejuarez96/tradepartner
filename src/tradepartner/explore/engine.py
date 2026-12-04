@@ -631,15 +631,24 @@ def _late_bar_keys(
 
     Requiring a prior revision excludes an initial bulk load, even when its
     import stamped every historical row at the load time.
+
+    Keys are mapped through the chain known at `t`, as `prices_as_of` keys
+    them: a correction stored under a predecessor is the successor's bar
+    (#3872).
     """
     if not sessions:
         return set()
     rows = conn.execute(
-        "SELECT security_id, session, arg_max(ingested_at, known_at) AS stored, "
-        "count(*) AS revisions "
-        "FROM prices_daily WHERE known_at <= ? AND session <= ? "
-        "GROUP BY security_id, session HAVING count(*) > 1",
-        [t, sessions[-1]],
+        "SELECT COALESCE(c.successor_id, p.security_id) AS security_id, p.session, "
+        "arg_max(p.ingested_at, p.known_at) AS stored, count(*) AS revisions "
+        "FROM prices_daily p LEFT JOIN successor_chains c "
+        "ON c.predecessor_id = p.security_id AND NOT c.retracted "
+        "AND c.known_at <= ? AND NOT EXISTS ("
+        "SELECT 1 FROM successor_chains n WHERE n.successor_id = c.successor_id "
+        "AND n.ingested_at > c.ingested_at) "
+        "WHERE p.known_at <= ? AND p.session <= ? "
+        "GROUP BY 1, 2 HAVING count(*) > 1",
+        [t, t, sessions[-1]],
     ).fetchall()
     index = {day: i for i, day in enumerate(sessions)}
     return {
