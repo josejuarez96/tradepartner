@@ -376,8 +376,12 @@ def _validate_study(
             raise ExperimentFileError(f"{path}: study.kill.readings names an unavailable reading")
         for key in ("metric", "t_metric"):
             _require_enum(f"study.kill.{key}", line[key], ("gross_spread_bp", "net_bp"), path)
-        if line["t"] != "min" and line["t"] not in study["cluster_by"]:
-            raise ExperimentFileError(f"{path}: study.kill.t names an unavailable clustering")
+        if line["t"] != "min":
+            # #3704: the runner computes one t per line, the `se_method` statistic; a
+            # clustering kind would be that same number under another name.
+            raise ExperimentFileError(
+                f'{path}: study.kill.t must be "min" (the one t of the study\'s se_method)'
+            )
         for key in ("floor", "t_floor"):
             value = line[key]
             if (
