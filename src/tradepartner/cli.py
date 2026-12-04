@@ -519,6 +519,7 @@ from tradepartner.dashboard import desk_data as picks_desk
 from tradepartner.discovery import attribution_cmd as discovery_attribution
 from tradepartner.discovery import commands as discovery_commands
 from tradepartner.discovery import nightly as discovery_nightly
+from tradepartner.discovery import note_cmd as discovery_note
 from tradepartner.discovery import records as discovery_records
 from tradepartner.diskfloor import ingest_floor_refusal, low_disk_warning
 from tradepartner.execution import (
@@ -1030,6 +1031,11 @@ def _print_report(report: HealthReport) -> None:
         f"{report.gaps.missing_sessions} missing sessions"
     )
     _print_session_holes(report)
+    if report.clock_suspect_sec_forms:
+        echo(
+            "clock-suspect ownership rows (read at the filing-date close, #3864): "
+            + ", ".join(f"{k} {v}" for k, v in report.clock_suspect_sec_forms.items())
+        )
     gap = report.survivorship
     echo(
         f"survivorship gap: {gap.missing.height} names missing, "
@@ -5940,6 +5946,26 @@ def make_app(
             raise _fail(_scrubbed(str(exc), s), 1) from None
         _echo_scrubbed(report, s)
 
+    @explore_app.command("frame")
+    def explore_frame(
+        file: Annotated[
+            Path, typer.Argument(help="a TOML question file (event, universe, horizons)")
+        ],
+    ) -> None:
+        """Write the question's event frame (one parquet row per event) under discovery/frames/."""
+        s = settings()
+        if (missing := _store_missing(s)) is not None:
+            raise missing
+        try:
+            report = explore_runner.frame_file(file, s, clock())
+        except (explore_spec.QuestionError, OSError) as exc:
+            raise _fail(_scrubbed(f"explore: {exc}", s), 1) from None
+        except StoreLockedError as exc:
+            raise _fail(_scrubbed(f"store busy: {exc}", s), 1) from None
+        except schema.SchemaVersionError as exc:
+            raise _fail(_scrubbed(str(exc), s), 1) from None
+        _echo_scrubbed(report, s)
+
     @explore_app.command("log")
     def explore_log() -> None:
         """Print the exploration log with its count."""
@@ -6107,7 +6133,9 @@ def make_app(
         ticker: Annotated[
             str | None, typer.Option(help="the issuer, when an agent filed it")
         ] = None,
-        section: Annotated[str, typer.Option(help="mdna, risk or all")] = "all",
+        section: Annotated[
+            str, typer.Option(help="mdna, risk, 8k (an 8-K's items) or all")
+        ] = "all",
         max_chars: Annotated[int, typer.Option(help="most characters to print")] = 20_000,
         run_id: _ResearchRunOpt = None,
         json_out: _ResearchJsonOpt = False,
@@ -7708,16 +7736,33 @@ def make_app(
 
     @picks_app.command("predict")
     def picks_predict(
-        file: Annotated[Path, typer.Option(help="the pick file, with horizon and comparison")],
+        file: Annotated[
+            Path | None, typer.Option(help="the pick file, with horizon and comparison")
+        ] = None,
         book: Annotated[
             str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
         ] = "slow",
+        backfill: Annotated[
+            bool,
+            typer.Option(
+                "--backfill",
+                help="record the book's already stored lists (no file); stored rows are skipped",
+            ),
+        ] = False,
     ) -> None:
         """Validate a pick file as dated predictions and append them to the book's ledger."""
         try:
-            picks_ledger.predict_file(
-                file, settings=settings, clock=clock, out=typer.echo, book=book
-            )
+            if backfill == (file is not None):
+                raise PicksRefused("refused: give exactly one of --file and --backfill")
+            if backfill:
+                picks_ledger.predict_stored(
+                    settings=settings, clock=clock, out=typer.echo, book=book
+                )
+            else:
+                assert file is not None
+                picks_ledger.predict_file(
+                    file, settings=settings, clock=clock, out=typer.echo, book=book
+                )
         except PicksRefused as err:
             raise picks_refusal(err) from None
 
@@ -7854,6 +7899,16 @@ def make_app(
             )
         except PicksRefused as err:
             raise picks_refusal(err) from None
+
+    @discovery_app.command("weekly-note")
+    def discovery_weekly_note_cmd() -> None:
+        """Write the week's plain-English note (code-computed, no LLM) under the discovery
+        folder: ledger, findings, attribution, nightly status and the books' scoreboard."""
+        s = settings()
+        try:
+            discovery_note.weekly_note(settings=settings, clock=clock, out=typer.echo)
+        except (PicksRefused, ValueError, OSError) as exc:
+            raise _fail(_scrubbed(f"weekly-note: {exc}", s), 1) from None
 
     return app
 

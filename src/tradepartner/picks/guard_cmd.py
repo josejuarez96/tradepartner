@@ -96,12 +96,17 @@ def reconcile_book(
                 guard.engage_on_breaks(directory, book, breaks, now)
     except LockHeld as err:
         raise Refused(f"refused: {err}") from None
+    problem = reconcile.fills_file_problem(directory, book)
+    note = [f"ATTENTION fills store: {problem}"] if problem else []
     if not breaks:
         out(f"book {book}: reconciled, no breaks")
+        for line in note:
+            out(line)
         return
     raise Refused(
         *[f"BREAK {b.kind} {b.symbol}: {b.detail}" for b in breaks],
         f"book {book}: {len(breaks)} break(s); kill switch engaged",
+        *note,
     )
 
 

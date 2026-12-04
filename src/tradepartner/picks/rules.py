@@ -49,6 +49,11 @@ class Refused(Exception):
         self.lines = lines
 
 
+class LedgerRefused(Refused):
+    """The prediction ledger refuses the list. Raised before the list is stored or any order
+    goes, so it is a plain refusal: nothing was sent, and the kill switch stays as it was."""
+
+
 class BookProfile(BaseModel):
     """One pick book's rules. A book is one weekly or daily list of signed weights on one
     Alpaca paper account (`account` is the `ALPACA_PAPER_BOOKS__<TOKEN>__*` token, or `main`
@@ -78,6 +83,10 @@ class BookProfile(BaseModel):
     event_section: bool = False
     #: `screen`: `picks run` takes only the list a recorded screen produces (the control book)
     list_source: Literal["any", "screen"] = "any"
+    #: the horizon (sessions) and comparison `picks run` records for a pick that states none
+    #: (#3842); a pick file's own `horizon:` / `comparison:` lines win
+    prediction_horizon_sessions: int = Field(default=5, gt=0)
+    prediction_comparison: Literal["sector", "SPY", "same_screen"] = "SPY"
 
 
 def _default_books() -> dict[str, BookProfile]:
@@ -100,6 +109,7 @@ def _default_books() -> dict[str, BookProfile]:
             max_hold_sessions=5,
             cost_bp=15.0,
             max_lists=130,
+            prediction_horizon_sessions=1,
             subdir="fast",
             event_section=True,
         ),
@@ -114,6 +124,7 @@ def _default_books() -> dict[str, BookProfile]:
             max_lists=130,
             subdir="control",
             list_source="screen",
+            prediction_horizon_sessions=1,  # the same as the fast book it shadows
         ),
     }
 
@@ -162,6 +173,20 @@ class PicksConfig(BaseSettings):
             if old in os.environ:
                 raise Refused(f"{old} is no longer read: {new}")
         super().__init__(**kwargs)
+
+    @model_validator(mode="after")
+    def _prediction_terms_fit_the_ledger(self) -> PicksConfig:
+        """A horizon the ledger would refuse must fail at load, never in a real run."""
+        from tradepartner.picks.ledger import LedgerConfig
+
+        most = LedgerConfig().max_horizon_sessions
+        for name, prof in self.books.items():
+            if prof.prediction_horizon_sessions > most:
+                raise ValueError(
+                    f"book {name!r}: prediction_horizon_sessions {prof.prediction_horizon_sessions}"
+                    f" is above the ledger's most ({most})"
+                )
+        return self
 
     @model_validator(mode="after")
     def _books_are_separate(self) -> PicksConfig:

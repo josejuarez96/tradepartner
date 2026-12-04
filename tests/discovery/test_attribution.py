@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from pathlib import Path
 
 import duckdb
@@ -328,3 +329,176 @@ def test_note_fills_holds_a_lock_across_the_read_and_the_append(
     monkeypatch.setattr(reconcile.fcntl, "flock", spy)
     _picks_fill(tmp_path, 51.0, NOW)
     assert True in held  # an exclusive lock was taken around the read-then-append
+
+
+def _store_two_revisions(tmp_path: Path) -> tuple[Path, FakeBroker]:
+    directory = tmp_path / "data" / "picks"
+    req = OrderRequest("o1", "AAA", Side.BUY, notional=1000.0)
+    reconcile.note_sent(directory, "slow", req, NOW)
+    broker = FakeBroker(
+        clock=lambda: NOW, price_of=lambda s: 50.0, paper=True,
+        assets=FakeBroker.active_assets("AAA"),
+    )  # fmt: skip
+    broker.submit(req)
+    reconcile.reconcile(broker, directory, "slow", NOW, 0.01)
+    return directory, broker
+
+
+def test_a_broker_fill_corrected_after_storage_is_a_new_revision_read_as_of_the_read_time(
+    tmp_path: Path,
+) -> None:
+    directory, broker = _store_two_revisions(tmp_path)
+    (first,) = broker._fills
+    broker._fills[0] = dataclasses.replace(first, quantity=first.quantity - 3, price=50.5)
+    again = NOW + timedelta(days=1)
+    reconcile.reconcile(broker, directory, "slow", again, 0.01)
+    reconcile.reconcile(broker, directory, "slow", again + timedelta(days=1), 0.01)  # unchanged
+    assert len((directory / reconcile.FILLS).read_text().splitlines()) == 2  # old row kept
+    before = reconcile.recorded_fills(directory, "slow", NOW + timedelta(hours=1))["o1"]
+    after = reconcile.recorded_fills(directory, "slow", again)["o1"]
+    assert [(f.quantity, f.price) for f in before] == [(first.quantity, first.price)]
+    assert [(f.quantity, f.price) for f in after] == [(first.quantity - 3, 50.5)]  # replaces it
+
+
+def test_a_correction_that_flips_back_is_stored_again(tmp_path: Path) -> None:
+    directory, broker = _store_two_revisions(tmp_path)
+    (first,) = broker._fills
+    broker._fills[0] = dataclasses.replace(first, price=51.0)
+    reconcile.reconcile(broker, directory, "slow", NOW + timedelta(days=1), 0.01)
+    broker._fills[0] = first
+    reconcile.reconcile(broker, directory, "slow", NOW + timedelta(days=2), 0.01)
+    got = reconcile.recorded_fills(directory, "slow", NOW + timedelta(days=3))["o1"]
+    assert [f.price for f in got] == [first.price]
+
+
+def test_rerun_dedupes_against_the_same_fills_and_skips_other_orders_fills(
+    tmp_path: Path,
+) -> None:
+    directory, broker = _store_two_revisions(tmp_path)
+    other = OrderRequest("zz", "AAA", Side.BUY, notional=500.0)  # never logged by this book
+    broker.submit(other)
+    reconcile.reconcile(broker, directory, "slow", NOW + timedelta(days=1), 0.01)
+    rows = (directory / reconcile.FILLS).read_text().splitlines()
+    assert len(rows) == 1 and '"zz"' not in rows[0]
+
+
+def test_a_torn_fills_store_is_an_attention_item_in_status_and_fails_the_nightly_step(
+    tmp_path: Path,
+) -> None:
+    from tradepartner.discovery import nightly as nt
+
+    s = Settings(_env_file=None, store={"path": str(tmp_path / "store.duckdb")})
+    directory = tmp_path / "data" / "picks"
+    cfg = PicksConfig().select("slow")
+    assert directory == nt.picks_dir(s, cfg)
+    reconcile.note_sent(directory, "slow", OrderRequest("o1", "AAA", Side.BUY, notional=1.0), NOW)
+    (directory / reconcile.FILLS).write_text('{"book": "slow", "client_order_id": "o1", "sy')
+    with pytest.raises(RuntimeError, match=r"fills\.jsonl is torn"):
+        nt._guard_step(s, "slow")
+    results = nt.nightly(
+        s, lambda: NOW, lambda _: None, steps=[("guard slow", partial(nt._guard_step, s, "slow"))]
+    )
+    assert not results[0].ok
+    healthy, line = nt.status_line(s, lambda: NOW)
+    assert not healthy and line.startswith("discovery ATTENTION") and "torn" in line
+
+
+def test_picks_reconcile_names_a_torn_fills_store(tmp_path: Path) -> None:
+    from tradepartner.picks.guard_cmd import reconcile_book
+
+    s = Settings(_env_file=None, store={"path": str(tmp_path / "store.duckdb")})
+    directory, _ = _store_two_revisions(tmp_path)
+    (directory / reconcile.FILLS).write_text('{"book": "slow", "cli')
+    lines: list[str] = []
+    broker = FakeBroker(
+        clock=lambda: NOW, price_of=lambda x: 50.0, paper=True,
+        assets=FakeBroker.active_assets("AAA"),
+    )  # fmt: skip
+    broker.submit(OrderRequest("o1", "AAA", Side.BUY, notional=1000.0))
+    reconcile_book(
+        "slow", settings=lambda: s, clock=lambda: NOW + timedelta(days=1),
+        broker=lambda *_a: broker, out=lines.append,
+    )  # fmt: skip
+    assert any("ATTENTION fills store" in ln and "torn" in ln for ln in lines)
+
+
+def test_the_fills_lock_spans_the_read_through_the_append(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl
+
+    events: list[str] = []
+    real_flock, real_rows, real_append = fcntl.flock, reconcile._fill_rows, reconcile._append
+
+    def spy_flock(fd: int, op: int) -> None:
+        events.append("lock" if op == fcntl.LOCK_EX else "unlock")
+        real_flock(fd, op)
+
+    def spy_rows(path: Path, book: str):  # type: ignore[no-untyped-def]
+        events.append("read")
+        return real_rows(path, book)
+
+    def spy_append(path: Path, row: dict[str, object]) -> None:
+        events.append("append")
+        real_append(path, row)
+
+    monkeypatch.setattr(reconcile.fcntl, "flock", spy_flock)
+    monkeypatch.setattr(reconcile, "_fill_rows", spy_rows)
+    monkeypatch.setattr(reconcile, "_append", spy_append)
+    _store_two_revisions(tmp_path)
+    fill_events = events[events.index("lock") :]
+    assert fill_events.index("lock") < fill_events.index("read") < fill_events.index("append")
+    assert fill_events.index("append") < fill_events.index("unlock")
+
+
+def test_a_row_with_an_unparseable_value_is_torn_and_reconcile_still_completes(
+    tmp_path: Path,
+) -> None:
+    directory, broker = _store_two_revisions(tmp_path)
+    path = directory / reconcile.FILLS
+    path.write_text(path.read_text().replace('"quantity": 20.0', '"quantity": "n/a"'))
+    assert "torn" in reconcile.fills_file_problem(directory, "slow")
+    reconcile.reconcile(broker, directory, "slow", NOW + timedelta(days=1), 0.01)  # no raise
+    last = reconcile.last_result(directory, "slow")
+    assert last is not None and "torn" in str(last["fills_store"])
+
+
+def test_an_unreadable_fills_store_is_reported_after_the_reconcile_result(
+    tmp_path: Path,
+) -> None:
+    from tradepartner.picks.guard_cmd import reconcile_book
+
+    s = Settings(_env_file=None, store={"path": str(tmp_path / "store.duckdb")})
+    directory, _ = _store_two_revisions(tmp_path)
+    (directory / reconcile.FILLS).unlink()
+    (directory / reconcile.FILLS).mkdir()  # exists but cannot be read as a file
+    assert "cannot be read" in reconcile.fills_file_problem(directory, "slow")  # no raise
+    lines: list[str] = []
+    broker = FakeBroker(
+        clock=lambda: NOW, price_of=lambda x: 50.0, paper=True,
+        assets=FakeBroker.active_assets("AAA"),
+    )  # fmt: skip
+    broker.submit(OrderRequest("o1", "AAA", Side.BUY, notional=1000.0))
+    reconcile_book(
+        "slow", settings=lambda: s, clock=lambda: NOW + timedelta(days=1),
+        broker=lambda *_a: broker, out=lines.append,
+    )  # fmt: skip
+    assert "reconciled, no breaks" in lines[0]
+    assert "ATTENTION fills store" in lines[1]
+
+
+def test_breaks_print_before_the_fills_store_note(tmp_path: Path) -> None:
+    from tradepartner.picks.guard_cmd import reconcile_book
+    from tradepartner.picks.rules import Refused
+
+    s = Settings(_env_file=None, store={"path": str(tmp_path / "store.duckdb")})
+    directory, _ = _store_two_revisions(tmp_path)
+    (directory / reconcile.FILLS).write_text('{"book": "slow", "cli')
+    empty = FakeBroker(clock=lambda: NOW, price_of=lambda x: 50.0, paper=True)  # order unknown
+    with pytest.raises(Refused) as err:
+        reconcile_book(
+            "slow", settings=lambda: s, clock=lambda: NOW + timedelta(days=1),
+            broker=lambda *_a: empty, out=lambda _l: None,
+        )  # fmt: skip
+    lines = err.value.lines
+    assert lines[0].startswith("BREAK") and "ATTENTION fills store" in lines[-1]

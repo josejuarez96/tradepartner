@@ -24,7 +24,7 @@ from tradepartner.picks.commands import (
     resolve_ids,
 )
 from tradepartner.picks.record import RecordError
-from tradepartner.picks.rules import PickList, PicksConfig, Refused
+from tradepartner.picks.rules import LedgerRefused, PickList, PicksConfig, Refused, aged_out
 from tradepartner.picks.score import Market, Rebalance, simulate
 
 
@@ -69,12 +69,14 @@ def build_rows(
     run_id: str,
     orders: dict[str, list[str]] | None,
     aged: frozenset[str] = frozenset(),
+    require_orders: bool = False,
 ) -> tuple[list[lg.Prediction], list[str]]:
     """The predictions a pick file states, plus the lines refusing it. `orders` (ticker ->
     client order ids) means the file is being traded: a nonzero pick is `traded`, a missing
-    horizon or comparison takes the config default; with None (`picks predict`) both must be
+    horizon or comparison takes the book profile's default; with None (`picks predict`) both must be
     stated, per row or as a file-level line. A pick in `aged` is only closed by the hold limit,
-    so it is not a traded keep."""
+    so it is not a traded keep. With `require_orders` a pick is `traded` only when `orders`
+    holds an order id for it (a backfill, which cannot know a held keep)."""
     problems: list[str] = []
     out: list[lg.Prediction] = []
     pick_names = {p.ticker for p in picks.picks}
@@ -91,8 +93,8 @@ def build_rows(
         horizon = picks.horizon if horizon is None else horizon
         comparison = getattr(row, "comparison", None) or picks.comparison
         if orders is not None:
-            horizon = lcfg.default_horizon_sessions if horizon is None else horizon
-            comparison = comparison or lcfg.default_comparison
+            horizon = cfg.profile.prediction_horizon_sessions if horizon is None else horizon
+            comparison = comparison or cfg.profile.prediction_comparison
         if horizon is None:
             problems.append(f"{ticker}: no horizon (a `horizon` column or a `horizon:` line)")
         if not comparison:
@@ -107,6 +109,8 @@ def build_rows(
             problems.append(f"{ticker}: comparison sector, but the store has no sector for it")
             return
         traded = orders is not None and weight != 0 and ticker not in aged
+        if require_orders and not (orders or {}).get(ticker):
+            traded = False
         out.append(
             lg.Prediction(
                 run_id=run_id,
@@ -133,7 +137,8 @@ def build_rows(
 
     for pk in picks.picks:
         direction = pk.direction or ("short" if pk.weight < 0 else "long")
-        source = pk.source or "analyst"
+        # the control book's list is a screen's, written by no analyst
+        source = pk.source or ("mechanical" if cfg.profile.list_source == "screen" else "analyst")
         if source not in ("analyst", "human", "mechanical"):
             problems.append(f"{pk.ticker}: a pick row cannot be source {lg.inert(source, 20)}")
             continue
@@ -273,6 +278,79 @@ def _predict_file(
     )
 
 
+def predict_backfill(
+    s: Settings,
+    cfg: PicksConfig,
+    now: datetime,
+    out: Callable[[str], None],
+) -> None:
+    """Backfill the ledger from the lists already stored (#3842). Each list is recorded as
+    `picks run` would have: known at the list's own store time (so before its entry session's
+    open, never later), the book profile's horizon and comparison, traded unless the hold
+    limit closed the name. Rows already in the ledger are skipped, so a rerun adds nothing."""
+    from tradepartner.picks.record import stored_lists
+
+    lcfg = lg.LedgerConfig()
+    directory = picks_dir(s, cfg)
+    lists = stored_lists(directory)
+    if not lists:
+        raise Refused("no stored lists for this book")
+    if not Path(s.store.path).exists():
+        raise Refused(f"no store at {s.store.path}")
+    from tradepartner.calendar import session_open
+    from tradepartner.picks.reconcile import sent_orders
+
+    sent = sent_orders(directory, cfg.book)
+    problems: list[str] = []
+    total = 0
+    for i, lst in enumerate(lists):
+        at = lst.known_at
+        if at is None:
+            problems.append(f"{lst.list_date}: the stored list has no known_at")
+            continue
+        try:
+            aged = frozenset(
+                aged_out(lists[:i], lst, next_session(lst.list_date), cfg.profile.max_hold_sessions)
+            )
+        except ValueError as err:
+            problems.append(f"{lst.list_date}: {err}")
+            continue
+        # the orders the run logged between storing the list and the entry session's open
+        opens = session_open(next_session(lst.list_date))
+        orders: dict[str, list[str]] = {}
+        for o in sent:
+            if at <= o.at < opens:
+                orders.setdefault(o.symbol, []).append(o.client_order_id)
+        with duckdb.connect(s.store.path, read_only=True) as conn:
+            rows, bad = build_rows(
+                conn, lst, book=cfg.book, cfg=cfg, lcfg=lcfg, known_at=at,
+                run_id=f"stored-{cfg.book}-{lst.list_date}", orders=orders, aged=aged,
+                require_orders=True,
+            )  # fmt: skip
+        if not bad:
+            # a list already recorded under other terms (its own horizon, or an older default)
+            # has a different id: match on the pick (date and ticker, whatever its source: the
+            # control book's old rows are `analyst`), never record a list twice. A stored
+            # random control is not a pick and never blocks one.
+            have = {
+                (p.asof, p.ticker)
+                for p in lg.predictions(directory)
+                if p.source != "random_control"
+            }
+            dropped = {
+                r.id for r in rows if r.source != "random_control" and (r.asof, r.ticker) in have
+            }
+            rows = [r for r in rows if r.id not in dropped and r.control_for not in dropped]
+            bad = _append_rows(
+                directory, rows, lcfg, at, skip_existing=True, require_probability=False
+            )
+        problems += [f"{lst.list_date}: {b}" for b in bad]
+        total += 0 if bad else len(rows)
+    out(f"checked {len(lists)} stored lists; {total} predictions offered, stored ones skipped")
+    if problems:
+        raise Refused(*[f"refused: {p}" for p in problems])
+
+
 def record_run(
     s: Settings,
     cfg: PicksConfig,
@@ -306,7 +384,9 @@ def record_run(
             require_probability=uses_ledger_fields(picks),
         )
     if problems:
-        raise Refused(*[f"refused: {p}" for p in problems])
+        lines = [f"refused: {p}" for p in problems]
+        # the check before the list is stored is a plain refusal (nothing sent, no switch)
+        raise (Refused if write else LedgerRefused)(*lines)
     out(f"  ledger: {'recorded' if write else 'would record'} {len(rows)} predictions")
 
 
@@ -639,6 +719,19 @@ def predict_file(
             lambda: _predict_file(file, settings=settings, clock=clock, out=out, book=book)
         ),
     )
+
+
+def predict_stored(
+    *,
+    settings: Callable[[], Settings],
+    clock: Callable[[], datetime],
+    out: Callable[[str], None],
+    book: str,
+) -> None:
+    """`picks predict --backfill`: backfill the ledger (holds the run lock)."""
+    cfg = PicksConfig().select(book)
+    s = settings()
+    _locked(s, cfg, lambda: _guard(lambda: predict_backfill(s, cfg, clock(), out)))
 
 
 def resolve_book(
