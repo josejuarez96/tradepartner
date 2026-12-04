@@ -496,7 +496,7 @@ def test_the_secret_scan_fails_closed_on_a_checksum_mismatch(tmp_path: Path) -> 
 def _job_names() -> list[str]:
     text = CI.read_text()
     jobs = text[text.index("\njobs:\n") :]
-    return re.findall(r"^  ([a-z][a-z-]*):$", jobs, flags=re.M)
+    return re.findall(r"^  ([A-Za-z_][A-Za-z0-9_-]*):$", jobs, flags=re.M)
 
 
 def test_every_job_has_a_timeout() -> None:
