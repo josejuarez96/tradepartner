@@ -470,10 +470,12 @@ class StoreProvider:
         previous_t, t = check_t(previous_t), check_t(t)
         return marking_changed_ids_as_of(self._at(t), previous_t, t, _ids(ids))
 
-    def raw_prices(self, t: datetime, ids: Sequence[str]) -> pl.DataFrame:
+    def raw_prices(
+        self, t: datetime, ids: Sequence[str], sessions_from: date | None = None
+    ) -> pl.DataFrame:
         t, wanted = check_t(t), _ids(ids)
         self._refuse_forks_at(t, wanted)
-        return prices_as_of(self._at(t), t, wanted, traded_only=True)
+        return prices_as_of(self._at(t), t, wanted, traded_only=True, sessions_from=sessions_from)
 
     def listing_ends(self, t: datetime, ids: Sequence[str]) -> pl.DataFrame:
         t, wanted = check_t(t), _ids(ids)

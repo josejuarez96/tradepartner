@@ -1953,7 +1953,7 @@ TWIN_CALL_METHODS = {
     "late_splits",
 }
 TWIN_N_CALLS = 45
-TWIN_CALL_LOG_SHA256 = "a2cf056104ff5167b445aaecd8d36d719b1b1fc845f2ad5aac260116df76d56c"
+TWIN_CALL_LOG_SHA256 = "61de13b33ea719316cae9f7052298895f945f77dbf0a6340044606dc02089cd7"
 #: Per cost level: a SHA-256 over the equity, rebalance (counts included), weight and
 #: target rows, floats rounded to nine places.
 TWIN_RUN_DIGESTS = {
