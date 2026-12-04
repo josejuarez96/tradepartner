@@ -154,3 +154,15 @@ def test_config_refuses_a_cap_too_small_to_hold_the_header(n: int) -> None:
 
     with pytest.raises(ValidationError):
         PicksConfig(memory_max_lines=n)
+
+
+def test_flaws_and_metadata_dated_after_the_cut_are_unknown(tmp_path: Path) -> None:
+    p = tmp_path / "findings.jsonl"
+    fid = _finding(p, "FLAWABLE", inputs=["x.y.z"])
+    late = CUT + timedelta(hours=1)
+    records.append_data_flaw(p, "x.y.z", "found later", late)
+    records.append_metadata(p, fid, {"strength": "weak"}, late)
+    out = _section(p)
+    assert f"- {fid} [lead]" in out  # neither the later flaw nor the later weak mark applies
+    after = _section(p, t=late + timedelta(hours=1))
+    assert "FLAWABLE" not in after

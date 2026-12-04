@@ -39,9 +39,9 @@ def _horizons(row: dict[str, object]) -> str:
     return ",".join(x for x in got if x)
 
 
-def _order(row: dict[str, object]) -> tuple[str, int]:
+def _order(row: dict[str, object]) -> tuple[datetime, int]:
     num = str(row["id"]).rsplit("-", 1)[-1]
-    return str(row["known_at"]), int(num) if num.isdigit() else 0
+    return datetime.fromisoformat(str(row["known_at"])), int(num) if num.isdigit() else 0
 
 
 def known_by(rows: list[dict[str, object]], t: datetime) -> list[dict[str, object]]:

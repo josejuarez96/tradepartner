@@ -278,8 +278,11 @@ def _write_pack(
         memory=memory,
     )  # fmt: skip
     path.with_suffix(".md").write_text(md, encoding="utf-8")
+    memory_file = path.with_suffix(".memory.md")
     if memory:  # the exact section text, for the desk manifest's memory_sha256
-        path.with_suffix(".memory.md").write_text(memory, encoding="utf-8")
+        memory_file.write_text(memory, encoding="utf-8")
+    else:  # a leftover from an earlier run with the section on must not be hashed
+        memory_file.unlink(missing_ok=True)
     echo(f"{len(rows)} securities -> {path}\n{path.with_suffix('.md')}")
     echo(md)
 
