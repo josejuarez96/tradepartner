@@ -1,0 +1,1 @@
+- Refuse backtests with a delisting failure-return policy when Form 25 episodes are known but no reason rows are known at the run cutoff; health reports the empty reason table (#3525)

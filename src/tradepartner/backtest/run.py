@@ -442,6 +442,10 @@ def run_hypothesis(
     month, before any trial exists: a forward holdout is never spent before its months
     are complete (#3328).
 
+    A non-`none` delisting failure-return policy also refuses before opening a
+    trial when Form 25 episodes are known at the data cutoff but no reason row
+    is known then.
+
     The results keep no step's marking frame unless `keep_marking_frames` (#1417:
     nothing written reads them, and over a long daily run they grow without bound);
     only the `bt` oracle, through `BacktestResult.stitched_returns`, asks for them.
@@ -519,8 +523,8 @@ def run_hypothesis(
                     raise ValueError(
                         f"{slug}: refused_delisting_reasons: at data cutoff {cutoff.isoformat()}, "
                         f"{episodes} Form 25 episodes have 0 delisting_reasons rows; "
-                        "populate them via the EDGAR ingest switch "
-                        "(edgar.delisting_reasons_enabled) before running "
+                        "populate delisting_reasons via the EDGAR ingest switch "
+                        "for delisting reasons before running "
                         f"backtest.delisting_failure_return={params.backtest.delisting_failure_return!r}"
                     )
         refused = decision.outcome not in ("run", "needs_gap")

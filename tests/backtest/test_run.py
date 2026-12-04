@@ -1623,11 +1623,24 @@ def _register_failure_policy(path: Path, policy: str = "failure_v1") -> None:
 def test_a_failure_return_policy_refuses_an_empty_reasons_table(store: Path) -> None:
     _register_failure_policy(store)
     with open_read_only(_store(store)) as conn:
-        before = conn.execute("SELECT count(*) FROM trials").fetchone()
-    with pytest.raises(ValueError, match=r"refused_delisting_reasons.*2019-05-31.*episodes.*EDGAR"):
+        before = tuple(
+            conn.execute(f"SELECT count(*) FROM {table}").fetchone()
+            for table in ("trials", "trial_results", "owner_decisions")
+        )
+    with pytest.raises(
+        ValueError,
+        match=r"refused_delisting_reasons.*2019-05-31.*7 Form 25 episodes have 0 "
+        r"delisting_reasons rows.*EDGAR.*backtest.delisting_failure_return='failure_v1'",
+    ):
         run_hypothesis("h-failure-policy", None, None, Flags(), store_path=store)
     with open_read_only(_store(store)) as conn:
-        assert conn.execute("SELECT count(*) FROM trials").fetchone() == before
+        assert (
+            tuple(
+                conn.execute(f"SELECT count(*) FROM {table}").fetchone()
+                for table in ("trials", "trial_results", "owner_decisions")
+            )
+            == before
+        )
 
 
 def test_a_failure_return_policy_refuses_reasons_known_only_after_cutoff(store: Path) -> None:
