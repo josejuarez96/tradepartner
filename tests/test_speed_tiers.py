@@ -7,6 +7,8 @@ is the quick part of the suite without a second list of slow files.
 
 from __future__ import annotations
 
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
@@ -56,3 +58,41 @@ def test_collection_marks_an_item_of_a_heavy_file() -> None:
     conftest.pytest_itemcollected(light)  # type: ignore[arg-type]
     assert heavy.marks == ["slow"]
     assert light.marks == []
+
+
+def _inner_pytest(tmp_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """Run pytest in a child against this repo's `[tool.pytest.ini_options]`."""
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", "-c", str(_ROOT_DIR / "pyproject.toml"), *args],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+
+
+def test_a_mistyped_marker_fails_collection(tmp_path: Path) -> None:
+    test_file = tmp_path / "test_typo.py"
+    test_file.write_text("import pytest\n\n@pytest.mark.slwo\ndef test_x():\n    pass\n")
+    done = _inner_pytest(
+        tmp_path, "--rootdir", str(tmp_path), "-p", "no:cacheprovider", str(test_file)
+    )
+    assert done.returncode != 0, done.stdout
+    assert "'slwo' not found in `markers`" in done.stdout + done.stderr
+
+
+def test_not_slow_deselects_a_heavy_file_at_real_collection(tmp_path: Path) -> None:
+    done = _inner_pytest(
+        tmp_path,
+        "--rootdir",
+        str(_ROOT_DIR),
+        "-p",
+        "no:cacheprovider",
+        "--collect-only",
+        "-q",
+        "-m",
+        "not slow",
+        str(_ROOT_DIR / "tests" / "test_health.py"),
+    )
+    assert done.returncode == 5, done.stdout + done.stderr  # every item deselected
+    assert "deselected" in done.stdout
