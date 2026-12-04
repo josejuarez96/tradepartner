@@ -207,7 +207,7 @@ def test_statement_trend_uses_known_quarters_and_missing_facts_stay_blank(tmp_pa
     row, md = _run(st, tmp_path)
     assert float(row["revenue_qoq"]) == pytest.approx(0.2)
     assert float(row["operating_cash_flow_qoq_change"]) == -20.0
-    assert row["net_income_quarter"] == "" and row["eps_diluted_quarter"] == ""  # never 0
+    assert row["net_income_quarter"] == "" and row["eps_diluted_annual"] == ""  # never 0
     assert "net_income" in md.split("not in the store at all:")[1].splitlines()[0]
 
 
@@ -251,4 +251,8 @@ def test_quarter_trend_needs_two_abutting_quarters() -> None:
     gapped = q(date(2026, 9, 30), date(2026, 7, 15), 120.0)
     assert quarter_trend([a, gapped], "revenue") is None
     assert quarter_trend([a], "revenue") is None
+    older = q(date(2026, 3, 31), date(2026, 1, 1), 90.0)
+    assert (
+        quarter_trend([older, a, q(date(2026, 9, 30), date(2026, 7, 1), None)], "revenue") is None
+    )
     assert quarter_trend([a, q(date(2026, 9, 30), date(2026, 7, 1), None)], "revenue") is None

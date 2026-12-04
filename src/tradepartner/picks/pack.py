@@ -27,8 +27,8 @@ FACTS: tuple[str, ...] = (
     "revenue", "net_income", "total_assets", "book_equity", "gross_profit",
     "operating_cash_flow", "operating_income", "eps_diluted", "cash", "long_term_debt",
 )  # fmt: skip
-#: Balance-sheet facts (an instant); per-share EPS has no trailing sum (a sum of per-share
-#: figures over changing share counts is not an EPS).
+#: Balance-sheet facts (an instant). EPS keeps only the reported year: a sum or difference of
+#: per-share figures over changing share counts is not an EPS.
 INSTANT_FACTS = ("total_assets", "book_equity", "cash", "long_term_debt")
 #: The bases each fact is printed on (#3914): flows as the latest discrete quarter, the
 #: latest trailing twelve months and the latest reported year; balance-sheet values as
@@ -36,7 +36,7 @@ INSTANT_FACTS = ("total_assets", "book_equity", "cash", "long_term_debt")
 FACT_BASES: dict[str, tuple[str, ...]] = {
     n: ("instant",)
     if n in INSTANT_FACTS
-    else ("quarter", "annual")
+    else ("annual",)
     if n == "eps_diluted"
     else ("quarter", "ttm", "annual")
     for n in FACTS
@@ -190,15 +190,16 @@ def quarter_trend(derived: Sequence[DerivedFact], name: str) -> tuple[float, flo
     """(latest quarter, the quarter just before it) of `name` from the discrete quarters
     known at the as-of; none unless both have a value and abut (a gap is not a trend)."""
     qs = sorted(
-        (d for d in derived if d.name == name and d.basis == "quarter" and d.value is not None),
+        (d for d in derived if d.name == name and d.basis == "quarter"),
         key=lambda d: d.period_end,
     )
     if len(qs) < 2:
         return None
-    last, prev = qs[-1], qs[-2]
-    if last.period_start is None or (last.period_start - prev.period_end).days != 1:
+    last, prev = qs[-1], qs[-2]  # the latest quarter even when null: no older trend stands in
+    if last.value is None or prev.value is None or last.period_start is None:
         return None
-    assert last.value is not None and prev.value is not None
+    if (last.period_start - prev.period_end).days != 1:
+        return None
     return last.value, prev.value
 
 
