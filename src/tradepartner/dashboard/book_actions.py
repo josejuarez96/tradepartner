@@ -140,6 +140,24 @@ def live_settings() -> Settings:
     return _LiveSettings(**source)
 
 
+def page_store_path(settings: Settings, book: str | None = None) -> tuple[Path | None, str | None]:
+    """The page's store path made absolute by expanding a leading `~`, or
+    (None, one refused sentence) when the home directory is unknown: an unexpanded
+    `~user` allows nothing, so no reader of the page's store path has to raise.
+    `book` names the desk command for the Book page; `None` for a page that never
+    kills (the Lab), whose refusal says only that nothing runs."""
+    try:
+        return Path(settings.store.path).expanduser().resolve(), None
+    except RuntimeError:  # an unknown `~user`: the home directory cannot be found
+        detail = "so nothing runs."
+        if book is not None:
+            detail = f"so it cannot stop a book. At the desk, run `{desk_command(book)}`."
+        return (
+            None,
+            f"This page's store path cannot be expanded ({settings.store.path!r}), {detail}",
+        )
+
+
 def live_store_path(live: Settings | None = None) -> Path:
     """The live store (`live_settings`' `store.path`), with a leading `~` expanded
     and a relative path resolved under `PROJECT_ROOT`."""
@@ -160,7 +178,9 @@ def store_refusal(
     """None when the page reads the live store and no backup manifest sits
     beside it; otherwise one plain sentence saying why, with the desk command
     for `book`."""
-    page = Path(settings.store.path).expanduser().resolve()
+    page, refused = page_store_path(settings, book)
+    if page is None or refused is not None:
+        return refused
     try:
         live_path = live_store_path(live)
     except (ValueError, OSError, RuntimeError):  # the live config does not load
@@ -244,7 +264,7 @@ def kill(settings: Settings, book: str, reason: str) -> KillResult:
         )
     dropped = (_STORE_PATH_VAR, _ENV_FILE_VAR, "STORE")
     env = {k: v for k, v in os.environ.items() if k.upper() not in dropped}
-    env[_STORE_PATH_VAR] = str(Path(settings.store.path).expanduser().resolve())
+    env[_STORE_PATH_VAR] = str(page_store_path(settings)[0])
     argv = [
         sys.executable,
         str(entry),

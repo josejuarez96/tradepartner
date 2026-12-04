@@ -68,6 +68,7 @@ from tradepartner.config_backtest import BacktestConfig as BacktestConfig
 from tradepartner.config_backtest import Cadence as Cadence
 from tradepartner.config_backtest import CombinedConfig as CombinedConfig
 from tradepartner.config_backtest import CostsConfig as CostsConfig
+from tradepartner.config_backtest import DelistingFailureReturn
 from tradepartner.config_backtest import FamilySpec as FamilySpec
 from tradepartner.config_backtest import FilingDelayConfig as FilingDelayConfig
 from tradepartner.config_backtest import HoldoutConfig as HoldoutConfig
@@ -1288,6 +1289,52 @@ def check_cache_relative_path(value: str, key: str) -> str:
     return value
 
 
+_DEPRECATED_EXPLORE_KEYS: dict[str, str] = {
+    "pass_min_abs_t": "use explore.promote_min_abs_t",
+    "pass_min_independent": "use explore.promote_min_independent",
+    "max_looks_per_question": "looks per question are counted and printed, never capped",
+    "max_followups_per_question": "follow-ups per question are counted and printed, never capped",
+}
+
+
+_WARNED_EXPLORE_KEYS: set[str] = set()
+
+# Fixed subject vocabulary for the append-only discovery register.
+DISCOVERY_DOMAINS: dict[str, tuple[str, ...]] = {
+    "Corporate financial condition": (
+        "operating_cash_flow",
+        "revenue_growth",
+        "share_issuance",
+        "deterioration",
+    ),
+    "Market behaviour": (
+        "stock_specific_decline",
+        "market_relative",
+        "future_volatility",
+        "recovery",
+    ),
+    "Economic application": (
+        "avoidance",
+        "risk_estimation",
+        "portfolio_construction",
+        "capital_preservation",
+    ),
+    "Information environment": ("disclosure_timing", "attention", "expectations"),
+    "Market participants": ("ownership", "flows", "short_interest"),
+    "Market structure": ("liquidity", "price_impact", "own_fills"),
+    "System dynamics": ("common_vs_specific_risk", "stress", "drift"),
+}
+DISCOVERY_METHODS = (
+    "pre-registered hypothesis",
+    "subgroup search",
+    "ML ladder",
+    "portfolio test",
+    "agent-proposed",
+    "recheck",
+)
+DISCOVERY_VALUE_DIMENSIONS = ("predictive", "incremental", "risk", "decision", "economic")
+
+
 class ExploreConfig(_ClosedConfig):
     """The discovery engine's event looks (#3784 PR 1; ADR-free, not frozen, part of no
     hypothesis).
@@ -1296,12 +1343,25 @@ class ExploreConfig(_ClosedConfig):
     earlier of it and `MIN(hypotheses.holdout_start)` and refuses when neither exists
     (`None` here turns the config fence off, leaving only a registered holdout).
     `eras` are the inclusive date ranges whose same-date effects must share one sign.
-    The pass rule for an event look is `pass_min_abs_t` (same-date |t|),
-    `pass_min_independent` (independent events per horizon) and a same sign in every
-    era. `max_looks_per_question` bounds the plan rows under one `question_id` and
-    `max_followups_per_question` those among them that carry `prompted_by`.
+    Two tiers (#3784 amendment B): exploration has no bar. A look reports a cluster-robust
+    interval at `interval_level` and a label; `label_min_independent` is the independent
+    events per horizon below which it reads "too few independent events" (a printing
+    floor, not evidence). Promotion to a paper screen needs same-date |t| of at least
+    `promote_min_abs_t`, `promote_min_independent` independent events per horizon and the
+    same sign in more than `promote_min_era_share` of the eras. Both tiers read the
+    same-date t against t(G - 1), G its clusters, and need at least `min_clusters` of
+    them (#3891: a normal reference over-rejects with few clusters; the parked event-study
+    null harness of #3703 put the floor at 8). Looks per question and
+    follow-ups are counted and printed, never capped.
     `explore log` calls a plan with no result `running` for `running_grace_minutes`
     after its plan row, then `abandoned (no result)`.
+    `delisting_failure_return` is the frozen delisting policy version
+    (`config_backtest.DELISTING_POLICIES`) valuing an exit after a name's last bar: a
+    confirmed failure takes the version's shock for its exchange, a merger its
+    consideration, anything else the last close (`none` is the last close throughout).
+    `frame_insider_sessions` is how many sessions of Form 4 filings an event frame counts
+    back from each event's close and `frame_drop_fraction` the fall (from the entry open)
+    that sets an event frame's `drop_h*` flag (#3784 PR 8).
     """
 
     fence_date: date | None = date(2024, 1, 1)
@@ -1312,11 +1372,35 @@ class ExploreConfig(_ClosedConfig):
             (date(2022, 1, 1), date(2023, 12, 31)),
         ]
     )
-    pass_min_abs_t: float = Field(default=3.0, gt=0)
-    pass_min_independent: int = Field(default=100, ge=1)
-    max_looks_per_question: int = Field(default=12, ge=1)
-    max_followups_per_question: int = Field(default=5, ge=0)
+    interval_level: float = Field(default=0.90, gt=0, lt=1)
+    label_min_independent: int = Field(default=30, ge=1)
+    promote_min_abs_t: float = Field(default=2.0, gt=0)
+    promote_min_independent: int = Field(default=100, ge=1)
+    promote_min_era_share: float = Field(default=0.5, ge=0, lt=1)
+    min_clusters: int = Field(default=8, ge=2)
     running_grace_minutes: int = Field(default=60, ge=1)
+    late_bar_grace_sessions: int = Field(default=5, ge=0)
+    delisting_failure_return: DelistingFailureReturn = "failure_v1"
+    frame_insider_sessions: int = Field(default=63, ge=1, le=504)
+    frame_drop_fraction: float = Field(default=0.20, gt=0, lt=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_deprecated_keys(cls, data: object) -> object:
+        """Ignore the four keys the two tiers replaced, with one warning line each that
+        names the new key (never the value), so a leftover `EXPLORE__...` line in a `.env`
+        does not stop the app (#3791, #3852)."""
+        if not isinstance(data, dict):
+            return data
+        kept = {k: v for k, v in data.items() if k not in _DEPRECATED_EXPLORE_KEYS}
+        for old in sorted(set(data) - set(kept) - _WARNED_EXPLORE_KEYS):
+            _WARNED_EXPLORE_KEYS.add(old)  # one line per key per process, not per load
+            _log.warning(
+                "explore.%s is deprecated and ignored; %s (ignored)",
+                old,
+                _DEPRECATED_EXPLORE_KEYS[old],
+            )
+        return kept
 
     @model_validator(mode="after")
     def _eras_are_ordered(self) -> ExploreConfig:
@@ -1327,8 +1411,6 @@ class ExploreConfig(_ClosedConfig):
             prev = hi
         if not self.eras:
             raise ValueError("explore.eras needs at least one era")
-        if self.max_followups_per_question > self.max_looks_per_question:
-            raise ValueError("explore.max_followups_per_question exceeds the look budget")
         return self
 
 
@@ -1519,6 +1601,11 @@ class Settings(BaseSettings):
     # covers them. Env `ALERT_HEARTBEAT_URL_PAPER` / `ALERT_HEARTBEAT_URL_INGEST`.
     alert_heartbeat_url_paper: SecretStr | None = Field(default=None)
     alert_heartbeat_url_ingest: SecretStr | None = Field(default=None)
+    # The discovery engine's jobs (#3784 section 3): the nightly run, the desk run and the
+    # weekly note. A missing note ping is what the service alerts on.
+    alert_heartbeat_url_discovery: SecretStr | None = Field(default=None)
+    alert_heartbeat_url_desk: SecretStr | None = Field(default=None)
+    alert_heartbeat_url_note: SecretStr | None = Field(default=None)
     # Research labeling (docs/specs/research-labeling.md req 17): the vendor key, read
     # only by `research/models.py`, redacted by `secret_values`; with it absent the
     # real model client cannot be built (ADR 0013 point 3 (e)).

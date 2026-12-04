@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
 
 import polars as pl
 
@@ -31,6 +31,17 @@ class Ctx:
     ciks: pl.DataFrame  # security_id, cik
     f4: pl.DataFrame | None = None
     facts: pl.DataFrame | None = None
+    price_windows: PriceWindows | None = None
+
+
+class PriceWindows(Protocol):
+    """An in-memory event-vintage price evaluator, aligned to the panel."""
+
+    def evaluate(self, name: str, n: int, side: str, threshold: float = 0.0) -> pl.Series:
+        """Return a nullable Boolean flag per panel row."""
+
+    def rel_volume(self, n: int) -> pl.Series:
+        """Return each row's volume over its `n` prior bars' mean, on one split basis."""
 
 
 @dataclass(frozen=True)
@@ -57,15 +68,21 @@ def _sma(n: int) -> pl.Expr:
 
 
 def _price_vs_sma(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    if ctx.price_windows is not None:
+        return ctx.price_windows.evaluate("price_vs_sma", a["n"], a["side"])
     return _series(ctx, _side(pl.col("close"), _sma(a["n"]), a["side"]))
 
 
 def _ret(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    if ctx.price_windows is not None:
+        return ctx.price_windows.evaluate("return", a["n"], a["side"], a["threshold"])
     r = pl.col("close") / _over(pl.col("close").shift(a["n"])) - 1
     return _series(ctx, _side(r, pl.lit(a["threshold"]), a["side"]))
 
 
 def _extreme(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    if ctx.price_windows is not None:
+        return ctx.price_windows.evaluate("new_extreme", a["n"], a["side"])
     hi = a["side"] == "high"
     roll = pl.col("close").rolling_max if hi else pl.col("close").rolling_min
     ref = _over(roll(a["n"], min_samples=a["n"]))
@@ -73,7 +90,11 @@ def _extreme(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
 
 
 def _rel_volume(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
-    # the mean of the n bars before today, so today's volume is not in its own base
+    # the mean of the n bars before today, so today's volume is not in its own base; the
+    # engine's windows put the base on the split basis known at each event (#3869)
+    if ctx.price_windows is not None:
+        ratio = ctx.price_windows.rel_volume(a["n"])
+        return ratio >= float(a["multiple"])
     prior = _over(
         pl.col("volume").cast(pl.Float64).rolling_mean(a["n"], min_samples=a["n"]).shift(1)
     )
@@ -83,6 +104,14 @@ def _rel_volume(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
 def _spy_vs_sma(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
     if ctx.spy_id is None:
         raise ValueError("the market filter needs the SPY benchmark in the store")
+    if ctx.price_windows is not None:
+        flags = ctx.price_windows.evaluate("price_vs_sma", a["n"], a["side"])
+        spy = (
+            ctx.p.with_columns(flags.alias("f"))
+            .filter(pl.col("security_id") == ctx.spy_id)
+            .select("si", "f")
+        )
+        return ctx.p.select("si").join(spy, on="si", how="left")["f"]
     spy = ctx.p.filter(pl.col("security_id") == ctx.spy_id).select(
         "si", _side(pl.col("close"), _sma(a["n"]), a["side"]).alias("f")
     )
@@ -164,14 +193,19 @@ def _insider(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
     return out
 
 
-def _fundamental(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
-    """Year-over-year change of a stored fact, from the latest report known by the day."""
+def fundamental_yoy_asof(ctx: Ctx, fact: str, period: str, max_age_days: int) -> pl.DataFrame:
+    """Year-over-year change of a stored fact from the latest report known by each row's
+    close, as `rid, g, ka` in `ctx.p` row order (`ka`: that report's `known_at`, UTC).
+
+    `g` and `ka` are null when no report is known by then, the report is older than
+    `max_age_days`, or either side of the ratio is not positive.
+    """
     facts = ctx.facts
     if facts is None:
         raise ValueError("statement facts were not loaded")
-    lo, hi = (80, 100) if a["period"] == "quarter" else (350, 380)
+    lo, hi = (80, 100) if period == "quarter" else (350, 380)
     v = facts.filter(
-        (pl.col("fact_name") == a["fact"]) & pl.col("period_days").is_between(lo, hi)
+        (pl.col("fact_name") == fact) & pl.col("period_days").is_between(lo, hi)
     ).select(
         "security_id", "period_end", "value", "known_at"
     )  # non-positive reports stay: the latest report must win even when growth is undefined
@@ -208,12 +242,18 @@ def _fundamental(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
         strategy="backward",
         check_sortedness=False,
     )
+    fresh = (pl.col("cl") - pl.col("ka")).dt.total_days() <= max_age_days
     got = got.with_columns(
-        pl.when((pl.col("cl") - pl.col("ka")).dt.total_days() <= a["max_age_days"])
-        .then(pl.col("g"))
-        .alias("g")
+        pl.when(fresh).then(pl.col("g")).alias("g"),
+        pl.when(fresh).then(pl.col("ka")).alias("ka"),
     )
-    s = _aligned(ctx, got.select("rid", "g"), "g")
+    out: pl.DataFrame = ctx.p.select("rid").join(got.select("rid", "g", "ka"), on="rid", how="left")
+    return out
+
+
+def _fundamental(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    """Year-over-year change of a stored fact, from the latest report known by the day."""
+    s = fundamental_yoy_asof(ctx, a["fact"], a["period"], a["max_age_days"])["g"]
     out: pl.Series = s < a["threshold"] if a["side"] == "below" else s > a["threshold"]
     return out
 

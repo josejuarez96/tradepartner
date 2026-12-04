@@ -101,7 +101,6 @@ def live(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Settings:
     (root / ".env").write_text("STORE__PATH=data/live.duckdb\n")
     monkeypatch.setattr(book_actions, "PROJECT_ROOT", root)
     monkeypatch.delenv("STORE__PATH", raising=False)
-    monkeypatch.delenv("TRADEPARTNER_ENV_FILE", raising=False)
     return Settings(_env_file=None, store={"path": str(root / "data" / "live.duckdb")})
 
 
@@ -150,7 +149,6 @@ def test_a_home_named_page_store_is_expanded_so_the_kill_passes(
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr(book_actions, "PROJECT_ROOT", home)
     monkeypatch.delenv("STORE__PATH", raising=False)
-    monkeypatch.delenv("TRADEPARTNER_ENV_FILE", raising=False)
     (home / ".env").write_text("STORE__PATH=~/data/live.duckdb\n")
     named = Settings(_env_file=None, store={"path": "~/data/live.duckdb"})
     assert book_actions.live_store_path(named) == store
@@ -189,6 +187,16 @@ def test_an_unknown_home_name_in_the_live_config_refuses_instead_of_raising(
     refusal = book_actions.store_refusal(live, unknown, "main")
     assert refusal is not None and "tradepartner paper kill" in refusal
     assert lab_child.store_refusal(live, unknown) is not None
+
+
+def test_an_unknown_home_name_in_the_page_s_store_refuses_instead_of_raising(
+    live: Settings,
+) -> None:
+    page = Settings(_env_file=None, store={"path": "~no_such_user_3807/live.duckdb"})
+    refusal = book_actions.store_refusal(page, book="main")
+    assert refusal is not None and "tradepartner paper kill" in refusal
+    assert lab_child.store_refusal(page, live) is not None
+    assert lab_child.log_path(page) == Path("~no_such_user_3807/live.duckdb.lab-run.log")
 
 
 def test_an_outside_or_missing_path_refuses(live: Settings, tmp_path: Path) -> None:

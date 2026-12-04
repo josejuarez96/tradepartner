@@ -351,3 +351,51 @@ def test_an_isolated_cik_is_asked_again_by_the_next_incremental_run(tmp_path: Pa
     source._isolated("0000000007", _raise_status(502), kind="cik", base_form="")
     cursor = _touch_after_build(source._settings, source, {}, frozenset())
     assert "0000000007" in cursor["filename_incomplete"]
+
+
+def test_a_json_null_submissions_answer_is_a_failure_and_fenced(tmp_path: Path) -> None:
+    """Greptile P1 on #3825: `null` is not "no failure"."""
+    settings = edgar_settings(tmp_path / "cache", retry_max_attempts=1)
+    router = EdgarRouter()
+    router.add(f"https://data.sec.gov/submissions/CIK{CIK}.json", b"null")
+    source = es.EdgarFilingSource(settings, client=router.client(), clock=lambda: CLOCK)
+    memo = source._fetch_submissions(CIK, {"0001628280-26-065525"})
+    assert memo.empty
+    assert CIK in source.item_failed_ciks
+
+
+def test_a_json_null_companyfacts_answer_is_a_failure_and_fenced(tmp_path: Path) -> None:
+    router = _facts_router(**{APPLE: b"null"})
+    source = _source(_settings(tmp_path), router)
+    _seed_apple(source)
+    _shares(source, APPLE)
+    assert APPLE in source.item_failed_ciks
+
+
+def test_a_json_null_older_submissions_page_is_a_failure_and_fenced(tmp_path: Path) -> None:
+    settings = edgar_settings(tmp_path / "cache", retry_max_attempts=1)
+    router = EdgarRouter()
+    main = {
+        "cik": CIK,
+        "filings": {"recent": {}, "files": [{"name": f"CIK{CIK}-submissions-001.json"}]},
+    }
+    router.add(f"https://data.sec.gov/submissions/CIK{CIK}.json", main)
+    router.add(f"https://data.sec.gov/submissions/CIK{CIK}-submissions-001.json", b"null")
+    source = es.EdgarFilingSource(settings, client=router.client(), clock=lambda: CLOCK)
+    memo = source._fetch_submissions(CIK, {"0001628280-26-065525"})
+    assert memo.empty
+    assert CIK in source.item_failed_ciks
+
+
+def test_an_unwritable_list_is_never_tolerated(tmp_path: Path) -> None:
+    """Greptile P2 on #3825: tolerate only once the full list is on disk."""
+    blocker = tmp_path / "edgar"
+    blocker.write_text("a file where the directory should be")
+    failures = ValidationFailures(
+        blocker / "validation", lambda: es.datetime(2026, 1, 1, tzinfo=es.UTC)
+    )
+    for n in range(50):
+        failures.collect("companyfacts API", f"CIK{n:010d}.json", lambda: 1)
+    failures.collect("companyfacts API", f"CIK{99:010d}.json", _bad)
+    with pytest.raises(InputValidationError, match="not written"):
+        failures.raise_if_any(_settings(tmp_path), fenced=True)

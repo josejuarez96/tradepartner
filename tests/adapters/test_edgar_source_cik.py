@@ -2350,5 +2350,6 @@ def test_a_form_25_before_delisting_documents_since_is_not_fetched(tmp_path: Pat
     assert new in accessions
     assert old not in accessions
     assert source.pre_floor_delistings == 1
+    assert source._pre_floor_accessions == {old}
     assert not any("Archives/edgar/data/5555561" in u for u in router.urls)
     assert any("Archives/edgar/data/5555562" in u for u in router.urls)

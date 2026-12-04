@@ -3542,9 +3542,10 @@ def _default_fetch_mergers(start: date, end: date, *, settings: Settings) -> Map
 
 def _transient(exc: BaseException) -> bool:
     """Whether an error on a request to Alpaca is worth asking again (#1676,
-    #3631): a timeout, a dropped connection, or an API answer with a retry
-    status (429, 5xx). An API refusal with any other status (401, 403, 422),
-    one with no status, and any other local `OSError` are permanent."""
+    #3631): a timeout, a dropped connection (including one dropped mid-response,
+    `requests.exceptions.ChunkedEncodingError`, #3760), or an API answer with a
+    retry status (429, 5xx). An API refusal with any other status (401, 403,
+    422), one with no status, and any other local `OSError` are permanent."""
     import requests
     from alpaca.common.exceptions import APIError
 
@@ -3557,7 +3558,14 @@ def _transient(exc: BaseException) -> bool:
             return False
         return status is not None and status in RETRY_STATUS_CODES
     return isinstance(
-        exc, (requests.Timeout, requests.ConnectionError, ConnectionError, TimeoutError)
+        exc,
+        (
+            requests.Timeout,
+            requests.ConnectionError,
+            requests.exceptions.ChunkedEncodingError,  # #3760, not a ConnectionError
+            ConnectionError,
+            TimeoutError,
+        ),
     )
 
 

@@ -35,7 +35,7 @@ from tradepartner.execution.risk import round_down
 _TICKER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9./-]{0,11}$")
 _DATE_LINE = re.compile(r"^list_date:\s*(\d{4}-\d{2}-\d{2})\s*$")
 _META_LINE = re.compile(
-    r"^(model|prompt_version|screen|screen_version|candidates|cuts|horizon|comparison):\s*(.*?)\s*$"
+    r"^(model|prompt_version|screen|screen_version|candidates|cuts|horizon|comparison|data_use|run_id|archive_sha256):\s*(.*?)\s*$"
 )
 #: Optional pick-file columns after `ticker,weight,reason` (the prediction ledger's fields).
 EXTRA_COLUMNS = ("horizon", "comparison", "probability", "sell_condition", "source", "direction")
@@ -47,6 +47,11 @@ class Refused(Exception):
     def __init__(self, *lines: str) -> None:
         super().__init__("\n".join(lines))
         self.lines = lines
+
+
+class LedgerRefused(Refused):
+    """The prediction ledger refuses the list. Raised before the list is stored or any order
+    goes, so it is a plain refusal: nothing was sent, and the kill switch stays as it was."""
 
 
 class BookProfile(BaseModel):
@@ -76,11 +81,20 @@ class BookProfile(BaseModel):
     max_lists: int = Field(gt=0)
     subdir: str = ""
     event_section: bool = False
+    #: `screen`: `picks run` takes only the list a recorded screen produces (the control book)
+    list_source: Literal["any", "screen"] = "any"
+    #: the horizon (sessions) and comparison `picks run` records for a pick that states none
+    #: (#3842); a pick file's own `horizon:` / `comparison:` lines win
+    prediction_horizon_sessions: int = Field(default=5, gt=0)
+    prediction_comparison: Literal["sector", "SPY", "same_screen"] = "SPY"
 
 
 def _default_books() -> dict[str, BookProfile]:
     """`slow`: the weekly long-only book on the `daily` account (owner 2026-12-02). `fast`:
-    daily lists on the `main` account, shorts allowed (owner 2026-12-02)."""
+    daily lists on the `main` account, shorts allowed (owner 2026-12-02). `control`: the
+    mechanical comparison book (#3784): the top N of a recorded screen, equal weight, long
+    only, on its own `control` account token; it holds what the fast book may hold, minus
+    shorts, so the analyst's picks are compared with the screen's, not with a different risk."""
     return {
         "slow": BookProfile(account="daily", cadence="weekly", max_names=20, max_lists=26),
         "fast": BookProfile(
@@ -95,8 +109,22 @@ def _default_books() -> dict[str, BookProfile]:
             max_hold_sessions=5,
             cost_bp=15.0,
             max_lists=130,
+            prediction_horizon_sessions=1,
             subdir="fast",
             event_section=True,
+        ),
+        "control": BookProfile(
+            account="control",
+            cadence="daily",
+            max_names=20,
+            max_weight=0.05,
+            max_gross=1.0,
+            max_hold_sessions=5,
+            cost_bp=15.0,
+            max_lists=130,
+            subdir="control",
+            list_source="screen",
+            prediction_horizon_sessions=1,  # the same as the fast book it shadows
         ),
     }
 
@@ -125,6 +153,9 @@ class PicksConfig(BaseSettings):
     benchmarks: tuple[str, ...] = ("SPY", "QQQ")
     start_cash: float = Field(default=100_000.0, gt=0)
     cost_bp: float = Field(default=10.0, ge=0)
+    #: a screen is recorded only when the day's bars cover at least this share of the
+    #: previous session's names (a night whose ingest has not landed is not recorded)
+    screen_min_coverage: float = Field(default=0.9, gt=0, le=1)
     control_draws: int = Field(default=200, ge=0)
     control_seed: int = 0
     data_dir: str = "data/picks"
@@ -142,6 +173,20 @@ class PicksConfig(BaseSettings):
             if old in os.environ:
                 raise Refused(f"{old} is no longer read: {new}")
         super().__init__(**kwargs)
+
+    @model_validator(mode="after")
+    def _prediction_terms_fit_the_ledger(self) -> PicksConfig:
+        """A horizon the ledger would refuse must fail at load, never in a real run."""
+        from tradepartner.picks.ledger import LedgerConfig
+
+        most = LedgerConfig().max_horizon_sessions
+        for name, prof in self.books.items():
+            if prof.prediction_horizon_sessions > most:
+                raise ValueError(
+                    f"book {name!r}: prediction_horizon_sessions {prof.prediction_horizon_sessions}"
+                    f" is above the ledger's most ({most})"
+                )
+        return self
 
     @model_validator(mode="after")
     def _books_are_separate(self) -> PicksConfig:
@@ -240,6 +285,9 @@ class PickList:
     cuts: tuple[str, ...] = ()
     horizon: int | None = None
     comparison: str | None = None
+    data_use: str = "own"
+    run_id: str = ""
+    archive_sha256: str = ""
 
 
 def parse_pick_file(text: str) -> PickList:
@@ -319,6 +367,9 @@ def parse_pick_file(text: str) -> PickList:
         names("cuts"),
         file_horizon,
         meta.get("comparison") or None,
+        meta.get("data_use", "own"),
+        meta.get("run_id", ""),
+        meta.get("archive_sha256", ""),
     )
 
 

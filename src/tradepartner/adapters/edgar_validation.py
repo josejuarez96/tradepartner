@@ -167,11 +167,13 @@ class ValidationFailures:
             for f in self._failures
         ]
         counts = {name: n for name, n in (counted or {}).items() if n}
+        written = True
         try:
             where = str(self._write(failures, counts))
-        except OSError as error:  # the failures still fail the run, unlisted on disk
+        except OSError as error:
+            written = False  # the failures still fail the run, unlisted on disk
             where = clean_message(f"not written ({type(error).__name__}: {error})", settings)
-        if fenced and stopped_by is None and self._tolerable(settings):
+        if fenced and written and stopped_by is None and self._tolerable(settings):
             return
         by_input = Counter(f.input for f in failures)
         limit = settings.edgar.max_validation_listed
