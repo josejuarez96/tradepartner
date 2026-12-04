@@ -1114,8 +1114,13 @@ def test_real_git_c_quoted_touched_path_makes_the_review_stale(
     assert quoted == '"scripts/a\\"b.py"'  # git C-quotes a `"` even with quotePath=false
     runner = ready_pr.ShellRunner(tmp_path)
     assert ready_pr.own_changes_since(runner, "main", reviewed_sha, [quoted]) == [quoted]
-    unresolved = '"scripts/a\\"gone.py"'
+    unresolved = '"scripts/a\\12x.py"'  # malformed escape: cannot be resolved, fail closed
     assert ready_pr.own_changes_since(runner, "main", reviewed_sha, [unresolved]) == [unresolved]
+    # reviewed at head: a well-formed quoted path that did not change is not stale
+    head_sha = git("rev-parse", "HEAD")
+    assert ready_pr.own_changes_since(runner, "main", head_sha, [quoted]) == []
+    # duplicates in `touched` are reported once
+    assert ready_pr.own_changes_since(runner, "main", reviewed_sha, [quoted, quoted]) == [quoted]
 
 
 def test_a_quoted_path_gating_a_reviewer_is_stale_on_a_change_after_the_review(

@@ -1295,17 +1295,17 @@ def own_changes_since(
     A ``touched`` path may be C-quoted as in ``--name-only`` output (a ``"``, ``\\``, tab,
     newline or non-ASCII byte in the name; merge_train's ``pr_data`` reads them so, and
     so does ``review_covers_head``) while the raw ``-z`` diff lists it unquoted, so it is
-    unquoted here first; a quoted name that still does not match counts as changed, to
+    unquoted here first; a quoted name that cannot be decoded counts as changed, to
     fail closed (#3885). The result keeps each path as ``touched`` spells it, which is
     what callers match it by (``required_reviews``, ``path in changed``).
     """
     out: list[str] = []
     changed = r.git("diff", "--no-renames", "--name-only", "-z", f"{sha}..{head}").split("\0")
-    for path in touched:
+    for path in dict.fromkeys(touched):
         raw = _c_unquote(path)
         if raw not in changed:
-            if path.startswith('"'):
-                out.append(path)
+            if raw == path and path.startswith('"'):
+                out.append(path)  # a quoted name that could not be decoded: fail closed
             continue
         if r.git("ls-tree", sha, "--", raw) == r.git("ls-tree", head, "--", raw):
             continue
