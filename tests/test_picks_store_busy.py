@@ -166,3 +166,43 @@ def test_a_dry_run_under_a_lock_timeout_writes_no_journal_row(
         code, out = d.run(send=False)
     assert code == 1 and "the store is busy" in out
     assert store_busy_rows(d) == []
+
+
+def test_under_a_busy_store_a_name_below_the_books_own_quantity_is_not_sold(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tradepartner.adapters.fake_broker import SetPosition
+
+    # the book filled 100; an unseen 1:10 reverse split makes it 10, another book holds 50
+    d = desk(settings, tmp_path, monkeypatch, 1, PICKS_GUARD_START_CAPITAL="150000")
+    hold(d, "AAA", 100.0)
+    d.broker.apply_account(SetPosition("AAA", 60.0))
+    with store_locked(settings.store.path):
+        code, out = d.run()
+    assert code == 0 and "ATTENTION AAA: not liquidating while the store is busy" in out, out
+    assert d.broker.open_orders() == []
+
+
+def test_a_lock_timeout_after_the_list_is_stored_engages_run_failed(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tradepartner.picks import commands, ledger_cmd
+
+    d = desk(settings, tmp_path, monkeypatch, 1)
+    calls = {"n": 0}
+    real = commands.read_store
+
+    @contextmanager
+    def busy_on_second(s: Settings) -> Iterator[object]:
+        calls["n"] += 1
+        if calls["n"] == 2:  # the ledger's write pass, after the list is stored
+            raise commands.StoreBusy("refused: the store is busy: test")
+        with real(s) as conn:
+            yield conn
+
+    monkeypatch.setattr(ledger_cmd, "read_store", busy_on_second)
+    code, out = d.run()
+    assert calls["n"] == 2
+    assert code == 1 and "run_failed" in out, out
+    assert guard.derive(d.rows(), guard.GuardConfig()).cause == guard.RUN_FAILED
+    assert d.broker.open_orders() == []

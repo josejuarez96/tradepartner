@@ -421,8 +421,10 @@ def _liquidate(
     The store is read once, for the strategy book's open paper window and the stored splits.
     When another process holds it past `store.lock_retry_seconds` (#3939), the sells still go
     from the broker's positions and the book's own records, and that both checks were
-    unverified is printed and journaled: the cap at the book's own filled quantity keeps any
-    other book's shares, and without the splits that cap can only sell less, never more."""
+    unverified is printed and journaled. The cap at the book's own filled quantity keeps any
+    other book's shares; without the splits that cap is right after a forward split (it sells
+    less) but too high after an unseen reverse split, so a name whose broker quantity is below
+    the book's own unadjusted quantity is skipped until the store can be read."""
     book = cfg.book
     if not Path(s.store.path).exists():
         raise Refused(f"refused: no store at {s.store.path}; cannot check for an open window")
@@ -457,6 +459,12 @@ def _liquidate(
             out(f"  not liquidating {sym}: the pick book never opened it")
         elif mine_q == 0 or (q > 0) != (mine_q > 0):
             out(f"  not liquidating {sym}: the book holds {mine_q:g}, the broker {q:g}")
+        elif not store_checked and abs(q) < abs(mine_q):
+            # maybe a reverse split the unread store knows: the book's share is not knowable
+            out(
+                f"  ATTENTION {sym}: not liquidating while the store is busy: the broker holds "
+                f"{q:g}, under the book's {mine_q:g} before splits; retried next run"
+            )
         elif capped != q:
             out(f"  {sym}: liquidating {capped:g} of {q:g}; the rest is not the book's")
             held[sym] = capped
