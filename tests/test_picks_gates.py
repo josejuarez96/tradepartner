@@ -102,6 +102,9 @@ KNOWN = {
     "cli_record.py": "fixture recorder (refuses a non-flat account)",
     # the guarded pick path: run_picks -> _gate -> _run -> send_orders / _liquidate
     "picks/commands.py": "the guarded pick run",
+    # the exits-only run (#3941): `manage_book` -> `guarded_run` -> `_manage` -> send_orders,
+    # full closes only, under the same guard and run lock as `picks run`
+    "picks/manage.py": "the guarded exits-only run",
     # a local `submit` that appends an override row to the store; no broker is involved
     "dashboard/override_page.py": "override row writer, no broker",
 }
@@ -126,7 +129,7 @@ def test_only_known_modules_can_send_an_order() -> None:
 def test_the_pick_modules_send_only_from_commands() -> None:
     # guard_cmd (stop/resume/reconcile), pack_cmd and the dashboard never send
     pick_callers = {c for c in _callers() if c.startswith("picks/")}
-    assert pick_callers == {"picks/commands.py"}
+    assert pick_callers == {"picks/commands.py", "picks/manage.py"}
 
 
 def test_commands_sends_only_through_the_guarded_run() -> None:
@@ -140,9 +143,38 @@ def test_commands_sends_only_through_the_guarded_run() -> None:
                 if name in {"send_orders", "submit_supplied_orders", "_run", "_liquidate"}:
                     callers.setdefault(name, set()).add(fn.name)
     assert callers["send_orders"] == {"_run"}
-    assert callers["_run"] == {"run_picks"}
+    # `_run` is called only by the `body` that `run_picks` hands to `guarded_run`
+    assert callers["_run"] == {"run_picks", "body"}
+    assert _passes_body_to_guarded_run(tree, "run_picks")
     assert callers["_liquidate"] == {"_gate"}
     assert callers["submit_supplied_orders"] == {"_liquidate", "send_orders"}
+
+
+def _passes_body_to_guarded_run(tree: ast.Module, outer: str) -> bool:
+    """`outer` defines a nested `body` and its only call that takes it is `guarded_run`."""
+    fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == outer)
+    nested = {n.name for n in fn.body if isinstance(n, ast.FunctionDef)}
+    takers = {
+        getattr(n.func, "id", getattr(n.func, "attr", ""))
+        for n in ast.walk(fn)
+        if isinstance(n, ast.Call) and any(isinstance(a, ast.Name) and a.id == "body"
+                                           for a in n.args)
+    }  # fmt: skip
+    return nested == {"body"} and takers == {"guarded_run"}
+
+
+def test_manage_sends_only_through_the_guarded_run() -> None:
+    tree = ast.parse((SRC / "picks" / "manage.py").read_text(encoding="utf-8"))
+    callers: dict[str, set[str]] = {}
+    for fn in (n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)):
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Call):
+                f = node.func
+                name = f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "")
+                if name in SENDERS | {"_manage"}:
+                    callers.setdefault(name, set()).add(fn.name)
+    assert callers == {"send_orders": {"_manage"}, "_manage": {"manage_book", "body"}}
+    assert _passes_body_to_guarded_run(tree, "manage_book")
 
 
 def _send(tmp_path: Path, run_id: str) -> None:
