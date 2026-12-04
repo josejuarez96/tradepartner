@@ -1785,7 +1785,7 @@ def test_health_warns_about_implausible_form4_dates(
     accepted = datetime(2020, 6, 29, 14, tzinfo=UTC)
     with open_for_write(settings) as conn:
         conn.execute(
-            "INSERT INTO sec_form4_transactions VALUES (" + ", ".join(["?"] * 23) + ")",
+            "INSERT INTO sec_form4_transactions VALUES (" + ", ".join(["?"] * 24) + ")",
             [
                 "implausible",
                 "issuer",
@@ -1810,6 +1810,7 @@ def test_health_warns_about_implausible_form4_dates(
                 accepted,
                 "edgar",
                 "filing",
+                None,
             ],
         )
     result = _invoke(settings, ["health", "--check"], clock=lambda: T_END)

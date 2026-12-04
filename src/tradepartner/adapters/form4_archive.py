@@ -54,8 +54,10 @@ WRITER_SOURCES = frozenset({"edgar", "sec_forms"})
 XML_SOURCE = "sec_form4_xml"
 BULK_SOURCE = "sec_insider_bulk"
 ROW_SOURCES = frozenset({XML_SOURCE, BULK_SOURCE})
-#: Columns left out of the row digest: the commit stamp only.
-DIGEST_EXCLUDED = frozenset({"ingested_at"})
+#: Columns left out of the row digest: the commit stamp, and the filed officer title
+#: (#3973), whose NULL on every pre-v50 row and later backfill would otherwise change
+#: every stored row's digest and orphan it from its T348 manifest entry.
+DIGEST_EXCLUDED = frozenset({"ingested_at", "officer_title"})
 #: Each table's unique key (`store/schema.py`), in column order.
 TABLE_KEYS: Mapping[str, tuple[str, ...]] = {
     "sec_filing_events": ("accession", "subject_cik", "filer_cik"),

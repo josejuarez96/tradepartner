@@ -35,7 +35,7 @@ def test_sec_form_reads_gate_and_after_close() -> None:
         ],
     )
     conn.execute(
-        "INSERT INTO sec_form4_transactions VALUES (" + ", ".join(["?"] * 23) + ")",
+        "INSERT INTO sec_form4_transactions VALUES (" + ", ".join(["?"] * 24) + ")",
         [
             "0001",
             "issuer",
@@ -60,6 +60,7 @@ def test_sec_form_reads_gate_and_after_close() -> None:
             accepted,
             "edgar",
             "filing",
+            None,
         ],
     )
     with pytest.raises(PermissionError):
@@ -86,7 +87,7 @@ def test_sec_reads_agree_with_truncated_store() -> None:
             [accession, stamp, stamp, stamp],
         )
     full.execute(
-        "INSERT INTO sec_form4_transactions VALUES (" + ", ".join(["?"] * 23) + ")",
+        "INSERT INTO sec_form4_transactions VALUES (" + ", ".join(["?"] * 24) + ")",
         [
             "future_form4",
             "issuer",
@@ -111,6 +112,7 @@ def test_sec_reads_agree_with_truncated_store() -> None:
             late,
             "edgar",
             "filing",
+            None,
         ],
     )
     truncated.execute(
@@ -124,7 +126,7 @@ def test_sec_reads_agree_with_truncated_store() -> None:
     )
     for conn in (full, truncated):
         conn.execute(
-            "INSERT INTO sec_form4_transactions VALUES (" + ", ".join(["?"] * 23) + ")",
+            "INSERT INTO sec_form4_transactions VALUES (" + ", ".join(["?"] * 24) + ")",
             [
                 "form4",
                 "issuer",
@@ -149,6 +151,7 @@ def test_sec_reads_agree_with_truncated_store() -> None:
                 early,
                 "edgar",
                 "filing",
+                None,
             ],
         )
     assert asof.sec_form4_transactions_as_of(full, early, settings=settings).equals(
@@ -167,7 +170,7 @@ def test_form4_date_plausibility_uses_own_acceptance_and_reports_exclusions() ->
         (date(2026, 10, 27), date(1999, 12, 31), date(2026, 10, 28))
     ):
         conn.execute(
-            "INSERT INTO sec_form4_transactions VALUES (" + ", ".join(["?"] * 23) + ")",
+            "INSERT INTO sec_form4_transactions VALUES (" + ", ".join(["?"] * 24) + ")",
             [
                 "0002",
                 "issuer",
@@ -192,6 +195,7 @@ def test_form4_date_plausibility_uses_own_acceptance_and_reports_exclusions() ->
                 accepted,
                 "edgar",
                 "filing",
+                None,
             ],
         )
     settings = Settings(_env_file=None, events=EventsConfig(sec_forms_read_enabled=True))
@@ -218,10 +222,11 @@ def _insert_form4(
     conn: duckdb.DuckDBPyConnection, line: int, day: date, accepted: datetime
 ) -> None:
     conn.execute(
-        "INSERT INTO sec_form4_transactions VALUES (" + ", ".join(["?"] * 23) + ")",
+        "INSERT INTO sec_form4_transactions VALUES (" + ", ".join(["?"] * 24) + ")",
         [
             "0003", "issuer", "owner", line, False, True, False, False, day, None, "P", "A",
             10, 2, 10, "D", "Common", None, accepted, accepted, accepted, "edgar", "filing",
+None,
         ],
     )  # fmt: skip
 

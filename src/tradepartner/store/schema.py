@@ -638,7 +638,11 @@ registry; #83 took version 2 first, so the registry is version 3):
   migration creates the table and changes no row; a read-only version-48
   store opens and simply has no retraction (`store.retracted_rows` reads
   nothing there).
-- **A later DDL change goes to version 50**, with its own migration and a
+- **Version 50** (#3973): nullable `sec_form4_transactions.officer_title`, the
+  filed Form 4 officer title (free text, NULL where unfiled or not yet backfilled).
+  The migration is a bare `ADD COLUMN` (no rewrite) and changes no row; a read-only
+  version-49 store opens and simply has no titles.
+- **A later DDL change goes to version 51**, with its own migration and a
   note here, never a silent edit of the DDL below.
 
 Registry tables are not fact tables: like `ingestion_runs` they carry no
@@ -1010,6 +1014,8 @@ _PRE_ISSUER_CLASS_VERSION = 47
 #: `classifications.issuer_class` version. Named, never `CURRENT_SCHEMA_VERSION - 1`.
 _PRE_RETRACTED_ROWS_VERSION = 48
 
+#: Last version without `sec_form4_transactions.officer_title` (#3973, version 50).
+#: Named, never `CURRENT_SCHEMA_VERSION - 1`.
 _PRE_FORM4_OFFICER_TITLE_VERSION = 49
 
 #: Last version without the owner-entered Form 8937 allocation table.
@@ -3611,6 +3617,7 @@ def _check_read_only(conn: duckdb.DuckDBPyConnection) -> None:
         _PRE_RESUME_BOOK_VERSION,
         _PRE_ISSUER_CLASS_VERSION,
         _PRE_RETRACTED_ROWS_VERSION,
+        _PRE_FORM4_OFFICER_TITLE_VERSION,
         CURRENT_SCHEMA_VERSION,
     ):
         # Version 4 serves fact and registry reads; versions 5 to 8 every journal

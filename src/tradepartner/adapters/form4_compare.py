@@ -28,6 +28,7 @@ from tradepartner.adapters.form4_route import DERA_ROUNDING
 from tradepartner.config_data import (
     FORM4_COMPARE_FIELDS,
     FORM4_TOLERANCE_FIELDS,
+    FORM4_UNCOMPARED_FIELDS,
     EventsConfig,
 )
 
@@ -55,7 +56,9 @@ class Declaration:
     def __post_init__(self) -> None:
         if set(self.rules) != set(FORM4_COMPARE_FIELDS):
             raise ValueError("a declaration must name every compared field, once")
-        if {f.name for f in fields(Form4Transaction)} != set(FORM4_COMPARE_FIELDS):
+        if {f.name for f in fields(Form4Transaction)} - set(FORM4_UNCOMPARED_FIELDS) != set(
+            FORM4_COMPARE_FIELDS
+        ):
             raise ValueError("the compared fields differ from Form4Transaction")
         for name, rule in self.rules.items():
             if rule.tolerance < 0 or (rule.tolerance != 0 and name not in FORM4_TOLERANCE_FIELDS):

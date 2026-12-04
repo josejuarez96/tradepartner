@@ -71,7 +71,7 @@ def test_the_row_digest_fields_and_serialization_are_pinned() -> None:
         '{"accession":"0000320193-26-000123","deemed_execution_date":null,'
         '"filer_cik":"0001214128","is_director":true,"line_no":0,"price":"12.5"}'
     )
-    assert frozenset({"ingested_at"}) == fa.DIGEST_EXCLUDED
+    assert frozenset({"ingested_at", "officer_title"}) == fa.DIGEST_EXCLUDED
 
 
 def test_the_row_digest_is_stable_across_store_round_trips() -> None:

@@ -306,6 +306,7 @@ def test_every_contract_field_is_compared() -> None:
     assert set(changes) == {f.name for f in dataclasses.fields(Form4Transaction)} - {
         "filer_cik",
         "line_no",
+        "officer_title",  # free-text metadata, outside the compare (#3973)
     }
     for name, value in changes.items():
         assert not r.rows_agree([base], [dataclasses.replace(base, **{name: value})]), name
