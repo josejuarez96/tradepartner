@@ -52,9 +52,17 @@ CLASS_A_PREFIXES = (
 #: the family registry (`FAMILIES`, `FAMILY_PARENTS`), whose root-or-child call for a
 #: new family is the owner's (strategy-lab spec open question 11; #3126), and the exam
 #: ledger, whose entries and `budget` / `budget_adr` are the owner's word (ADR 0016
-#: amendment 2026-11-07, rule 3; #3147). CLAUDE.md rule 1 is to be amended by the owner
-#: to match.
-CLASS_B_PATHS = ("src/tradepartner/config_backtest.py", ready_pr.EXAM_LEDGER)
+#: amendment 2026-11-07, rule 3; #3147); and the order path that unattended agents now
+#: trade through: the one broker submit and its risk gate (`execution/wrapper.py`) and
+#: the pick books' guard and commands (owner, 2026-12-03; #3620). This tuple is the one
+#: list; CLAUDE.md rule 1 and git-workflow rule 7 name every entry, which a test holds.
+CLASS_B_PATHS = (
+    "src/tradepartner/config_backtest.py",
+    ready_pr.EXAM_LEDGER,
+    "src/tradepartner/execution/wrapper.py",
+    "src/tradepartner/picks/guard.py",
+    "src/tradepartner/picks/commands.py",
+)
 #: Files that never ride a train, even with `owner-ok`: the exam ledger lands only by
 #: the owner's own merge, "never in an orchestrator train" (ADR 0016 rule 3; #3147).
 NEVER_TRAIN_PATHS = (ready_pr.EXAM_LEDGER,)
