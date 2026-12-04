@@ -194,3 +194,21 @@ def test_the_scan_fails_on_a_planted_unfiltered_read() -> None:
     assert unfiltered_readers(variable) == ["read"]
     join = 'def read(c):\n    return c.execute("SELECT * FROM x JOIN statement_facts f ON 1")\n'
     assert unfiltered_readers(join) == ["read"]
+
+
+def test_no_scanned_module_uses_the_total_debt_reader() -> None:
+    """#3808: `store.total_debt` reads two new names, so a trial or research
+    module may not import or call it until the vintage rule is widened."""
+    for path in _scanned():
+        tree = ast.parse(path.read_text())
+        used = {
+            n.id if isinstance(n, ast.Name) else n.attr
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Name | ast.Attribute)
+        } | {
+            a.name
+            for n in ast.walk(tree)
+            if isinstance(n, ast.ImportFrom | ast.Import)
+            for a in n.names
+        }
+        assert not used & {"total_debt", "total_debt_as_of"}, path.name
