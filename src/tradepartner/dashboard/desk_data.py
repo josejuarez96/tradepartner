@@ -186,7 +186,7 @@ def _view(
     for name, bs in bench.items():
         if bs is not None:
             series[name] = [(d, bs.equity[d] / cfg.start_cash * 100) for d in sorted(bs.equity)]
-    held = pack_cmd._holdings(conn, settings, cfg, days[-1], now)
+    held, _ = pack_cmd._holdings(conn, settings, cfg, days[-1], now)
     entered = [x for x in lists if x.list_date < days[-1]]
     buys, sells = _changes(lists)
     return BookView(
