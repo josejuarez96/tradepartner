@@ -111,9 +111,38 @@ def test_anything_else_is_unchecked_never_guessed(text: str) -> None:
     )
 
 
+#: the desk's real NTSK pick (data/picks/fast/archive/desk-fast-2026-12-03-*/final.csv), cut down
+_NTSK_REASON = (
+    "facts: 8-K 0001193125-26-485197 (filed 2026-12-02, accepted 21:10Z after the close) "
+    "Item 2.02 results | sell: close below 33.00, or at hold_days | hold_days: 3 | "
+    "event: Q3 FY27 results after close 2026-12-02"
+)
+
+
+def test_real_desk_sell_condition_is_checked() -> None:
+    text = journal_exec.sell_text(_NTSK_REASON)
+    assert text == "close below 33.00, or at hold_days"
+    c = journal_exec.parse_condition(text)
+    assert (c.checked, c.below, c.above, c.sessions) == (True, 33.0, None, None)
+    entry, day = date(2026, 12, 3), date(2026, 12, 4)
+    assert journal_exec.condition_state(c, entry, day, 32.5) == "met"
+    assert journal_exec.condition_state(c, entry, day, 36.0) == "not_met"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "at hold_days",
+        "close below 33 or at hold_days or on bad news",
+        "close below 33 at hold_days",
+    ],
+)
+def test_hold_days_clause_alone_or_with_junk_stays_unchecked(text: str) -> None:
+    assert journal_exec.parse_condition(text).checked is False
+
+
 def test_sell_text_is_the_sell_segment_and_hold_days_is_not_part_of_it() -> None:
-    reason = "facts: x (0001) | sell: close below 33 | hold_days: 5 | event: y"
-    assert journal_exec.sell_text(reason) == "close below 33"
+    assert journal_exec.sell_text(_NTSK_REASON) == "close below 33.00, or at hold_days"
     assert journal_exec.sell_text("facts: x | hold_days: 5") == ""
 
 
