@@ -159,7 +159,8 @@ def check_promotion(finding: dict[str, object], rule: PromotionRule) -> list[str
     horizon), `intervals` (each horizon's clusters G), `same_date_effect` (its sign is the
     sign to hold) and `era_signs`. The |t| bar is on the normal scale: |t| is read against
     t(G - 1) first (`normal_scale_t`, #3891), and G must reach `min_clusters`. A row with
-    no cluster count (written before #3891) cannot be promoted until its look is re-run.
+    no cluster count (written before #3891) cannot be promoted until its question is run
+    again as a new look.
     """
     why: list[str] = []
     heads = finding.get("by_horizon")
@@ -181,7 +182,10 @@ def check_promotion(finding: dict[str, object], rule: PromotionRule) -> list[str
         t, name = h.get("same_date_t"), f"h{h.get('horizon')}"
         g = clusters_of.get(h.get("horizon"))
         if not isinstance(g, int) or isinstance(g, bool):
-            why.append(f"{name}: no cluster count recorded (re-run the look)")
+            why.append(
+                f"{name}: no cluster count recorded (a look from before #3891: "
+                "run the question again as a new look)"
+            )
         elif g < rule.min_clusters:
             why.append(f"{name}: fewer than {rule.min_clusters} clusters ({g})")
         elif (
