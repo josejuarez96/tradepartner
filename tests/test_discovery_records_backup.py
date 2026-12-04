@@ -135,3 +135,28 @@ def test_mirror_copies_every_file_type_replaces_changes_and_keeps_vanished(tmp_p
     f.unlink()
     res = rb.backup_records(root, SOURCES, dest, now=NOW, mirror=["picks"])
     assert res.ok and (dest / "files/picks/fast/final.csv").read_text() == "b\n"
+
+
+def test_mirror_skips_links_and_secrets_refuses_sealed_changes_and_bad_paths(
+    tmp_path: Path,
+) -> None:
+    root, dest = _tree(tmp_path)
+    arch = root / "picks" / "fast" / "archive" / "run-1"
+    arch.mkdir(parents=True)
+    (arch / "manifest.json").write_text("sealed")
+    (root / "secret.txt").write_text("KEY=1")
+    (root / "picks" / "fast" / "link.txt").symlink_to(root / "secret.txt")
+    (root / "picks" / "fast" / ".env.local").write_text("KEY=2")
+    res = rb.backup_records(root, SOURCES, dest, now=NOW, mirror=["picks"])
+    assert res.ok and not (dest / "files/picks/fast/link.txt").exists()
+    assert not (dest / "files/picks/fast/.env.local").exists()
+    (arch / "manifest.json").write_text("edited")
+    res = rb.backup_records(root, SOURCES, dest, now=NOW, mirror=["picks"])
+    assert (
+        not res.ok
+        and (dest / "files/picks/fast/archive/run-1/manifest.json").read_text() == "sealed"
+    )
+    (arch / "manifest.json").unlink()
+    assert not rb.backup_records(root, SOURCES, dest, now=NOW, mirror=["picks"]).ok
+    with pytest.raises(ValueError, match="inside the store folder"):
+        rb.backup_records(root, SOURCES, dest, now=NOW, mirror=["../.."])

@@ -36,6 +36,7 @@ from pathlib import Path
 MANIFEST = "manifest.json"
 LOCK = ".lock"
 LOCK_TIMEOUT_SECONDS = 120.0
+SEALED = "archive"  # a mirrored folder of this name is write-once: a change or loss is refused
 
 
 @dataclass(frozen=True)
@@ -118,13 +119,18 @@ def _mirror_sources(root: Path, sources: Sequence[str], dest: Path) -> list[Path
     dest_real = dest.resolve()
     for name in sources:
         p = root / name
+        if ".." in Path(name).parts or Path(name).is_absolute():
+            raise ValueError(f"mirror source {name!r} must stay inside the store folder")
         if p.is_dir() and (p.resolve() == dest_real or p.resolve() in dest_real.parents):
             raise ValueError(f"source {name!r} contains the backup folder {dest}")
         if p.is_dir():
             found.update(
                 f
                 for f in p.rglob("*")
-                if f.is_file() and f.suffix not in (".partial", ".lock", ".tmp")
+                if f.is_file()
+                and not f.is_symlink()  # a link could point at a secret
+                and f.suffix not in (".partial", ".lock", ".tmp")
+                and not any(part.startswith(".env") for part in f.relative_to(root).parts)
             )
     return sorted(found)
 
@@ -158,7 +164,8 @@ def backup_records(
     if now.tzinfo is None:
         raise ValueError("now must be tz-aware")
     found = _sources(root, sources, dest)
-    mirrored = [p for p in _mirror_sources(root, mirror, dest) if p not in set(found)]
+    taken = set(found)
+    mirrored = [p for p in _mirror_sources(root, mirror, dest) if p not in taken]
     with _locked(dest, lock_timeout):
         return _backup_locked(root, found, dest, now, mirrored)
 
@@ -191,18 +198,29 @@ def _backup_locked(
     for src in mirrored or []:
         rel = src.relative_to(root).as_posix()
         seen.add(rel)
-        data = src.read_bytes()
+        try:
+            data = src.read_bytes()
+        except FileNotFoundError:  # vanished since the walk: its copy stays
+            if rel in previous:
+                table[rel] = previous[rel]
+            continue
         target = dest / "files" / rel
         old = target.read_bytes() if target.is_file() else None
-        if old != data:
+        if old is not None and old != data and SEALED in src.relative_to(root).parts:
+            refused.append(f"{rel}: a sealed archive file changed (kept the copy)")
+            table[rel] = {"bytes": len(old), "sha256": _digest(old), "mirror": True}
+        elif old != data:
             _write_atomic(target, data)
             copied.append(rel)
+            table[rel] = {"bytes": len(data), "sha256": _digest(data), "mirror": True}
         else:
             unchanged += 1
-        table[rel] = {"bytes": len(data), "sha256": _digest(data), "mirror": True}
+            table[rel] = {"bytes": len(data), "sha256": _digest(data), "mirror": True}
     for rel in sorted(set(previous) - seen):
         if previous[rel].get("mirror"):
             table[rel] = previous[rel]  # a mirrored file that vanished keeps its copy
+            if SEALED in Path(rel).parts:
+                refused.append(f"{rel}: sealed archive file is gone (kept the copy)")
             continue
         refused.append(f"{rel}: source file is gone (kept the copy)")
         table[rel] = previous[rel]

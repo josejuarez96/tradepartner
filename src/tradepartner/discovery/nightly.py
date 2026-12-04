@@ -189,6 +189,8 @@ def desk_sources() -> list[str]:
     out: list[str] = []
     for name in PicksConfig().books:
         sub = PicksConfig().select(name).profile.subdir
+        if ".." in Path(sub).parts or Path(sub).is_absolute():
+            raise RuntimeError(f"book {name}: subdir {sub!r} must stay inside the picks folder")
         out.append(f"picks/{sub}".rstrip("/"))
     return list(dict.fromkeys(out))
 
