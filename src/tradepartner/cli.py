@@ -565,6 +565,7 @@ from tradepartner.health import (
     health_verdict,
 )
 from tradepartner.ingest import (
+    SEC_FORMS_SOURCE,
     SOURCES,
     AssetsImport,
     IngestResult,
@@ -3241,7 +3242,12 @@ def make_app(
             result = backfill(
                 s, prices=prices, filings=filings, since=start, source=source, clock=clock
             )
-            if source == "all" and result.ok and all_rates is not None:
+            # The final sec_forms chunk never gates FRED (#3949, #3888 part a).
+            if (
+                source == "all"
+                and IngestResult(tuple(r for r in result.runs if r.source != SEC_FORMS_SOURCE)).ok
+                and all_rates is not None
+            ):
                 fred = ingest_rates(s, all_rates, since=start, clock=clock)
                 result = IngestResult(result.runs + fred.runs)
         else:
