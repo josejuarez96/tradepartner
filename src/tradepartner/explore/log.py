@@ -46,6 +46,9 @@ def _headline(r: Row) -> dict[str, object]:
         "mean_event_other": r.mean_event_other,
         "median_event_other": r.median_event_other,
         "mean_comparison_other": r.mean_comparison_other,
+        "median_comparison_other": r.median_comparison_other,
+        "diff_other": r.diff_other,
+        "t_other": r.t_other,
         "same_date_diff_other": r.same_date_diff_other,
         "same_date_t_other": r.same_date_t_other,
     }
@@ -227,6 +230,15 @@ def format_result(
                 f"  comparison (n {r.comparison_n}): mean {fmt(r.mean_comparison)}  "
                 f"median {fmt(r.median_comparison)}"
             )
+            if r.other_policy is not None:
+                other_cmp = (
+                    f"  comparison under {r.other_policy}: mean "
+                    f"{fmt(r.mean_comparison_other)}  median {fmt(r.median_comparison_other)}"
+                )
+                if r.diff_other is not None and r.t_other is not None:
+                    t = "n/a" if r.t_other != r.t_other else f"{r.t_other:.2f}"
+                    other_cmp += f"  difference {fmt(r.diff_other)}  t {t}"
+                lines.append(other_cmp)
         if r.diff is not None:
             what = "difference" if r.comparison_n else "mean vs zero"
             lines.append(

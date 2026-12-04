@@ -100,6 +100,10 @@ class Row:
     mean_event_other: float | None = None
     median_event_other: float | None = None
     mean_comparison_other: float | None = None
+    median_comparison_other: float | None = None
+    # the difference and its t computed under the other policy (None without a comparison)
+    diff_other: float | None = None
+    t_other: float | None = None
     same_date_diff_other: float | None = None
     same_date_t_other: float | None = None
 
@@ -406,8 +410,11 @@ class _ExitValues:
 
     def factor(self, sid: str) -> float:
         """The factor on `sid`'s last close for an exit after its last bar."""
-        if sid in self._memo:
-            return self._memo[sid]
+        if sid not in self._memo:
+            self._memo[sid] = self._factor(sid)  # one valuation per name: the counts add up
+        return self._memo[sid]
+
+    def _factor(self, sid: str) -> float:
         listing = self.reads.ended[sid]
         reasons = _latest_by(
             self.reads.reasons.get(sid, []),
@@ -433,7 +440,6 @@ class _ExitValues:
                 mergers,
                 final if isinstance(final, date) else None,
                 self.terms,
-                self.policy,
                 self.counts,
             )
         except ValueError as err:
@@ -686,6 +692,7 @@ def run_question(
     # plan row, and the event set and the pass still use the configured policy above.
     other = _other_delisting_policy(primary)
     other_notes: list[str] = []
+    other_rows: list[Row] | None = None
     if other is not None and q.outcome != "vol_change":
         try:
             other_values = _ExitValues(stop_reads, settings, other)
@@ -702,7 +709,12 @@ def run_question(
                     other_policy=other,
                     mean_event_other=o.mean_event,
                     median_event_other=o.median_event,
+                    # #3856: a policy can move the comparison while the events stand, so
+                    # the other policy's comparison comes from its own `other_rows`
                     mean_comparison_other=o.mean_comparison,
+                    median_comparison_other=o.median_comparison,
+                    diff_other=o.diff,
+                    t_other=o.t,
                     same_date_diff_other=o.same_date_diff,
                     same_date_t_other=o.same_date_t,
                 )
@@ -718,7 +730,10 @@ def run_question(
         "per-event-day read is not available here."
     )
     notes += _exit_notes(rows, primary, dict(values.counts))
-    notes += other_notes
+    if other_rows is not None:
+        notes += _other_policy_notes(other_rows, other or "", dict(other_values.counts))
+    else:
+        notes += other_notes
     if revisions is not None:
         notes.append(
             "events with no classification known at the event close are not common stock and "
@@ -799,12 +814,12 @@ def _t(x: float | None) -> str:
 
 
 def _other_policy_notes(rows: list[Row], policy: str, counts: dict[str, int]) -> list[str]:
-    """The caveat lines for the same look valued under the other delisting policy (#3831)."""
-    heads = "; ".join(
-        f"h{r.horizon} mean {_bp(r.mean_event)} same-date difference "
-        f"{_bp(r.same_date_diff)} t {_t(r.same_date_t)}"
-        for r in rows
-    )
+    """The caveat lines for the same look valued under the other delisting policy (#3831).
+
+    The comparison and the difference are listed too: with `all_other` a comparison name
+    can delist after the last event finished, so the policy moves them while the event
+    mean stands still; hiding them would hide the only thing the policy changed."""
+    heads = "; ".join(_other_policy_head(r) for r in rows)
     out = [
         f"the same look valued under the other delisting policy ({policy}), as a caveat "
         f"(same units as the table): {heads}; the events, the counts above and the pass use "
@@ -816,6 +831,18 @@ def _other_policy_notes(rows: list[Row], policy: str, counts: dict[str, int]) ->
             + ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
         )
     return out
+
+
+def _other_policy_head(r: Row) -> str:
+    """One horizon's line under the other policy: the event, the comparison and the diff."""
+    if r.comparison_n:
+        out = (
+            f"h{r.horizon} event mean {_bp(r.mean_event)} comparison mean "
+            f"{_bp(r.mean_comparison)} difference {_bp(r.diff)} t {_t(r.t)}"
+        )
+    else:
+        out = f"h{r.horizon} mean {_bp(r.mean_event)}"
+    return f"{out} same-date difference {_bp(r.same_date_diff)} t {_t(r.same_date_t)}"
 
 
 def _row(

@@ -100,7 +100,6 @@ def delisting_exit_valuation(
     merger_rows: Sequence[Mapping[str, object]],
     final: date | None,
     terms: DelistingPolicy,
-    policy: str,
     counts: dict[str, int],
 ) -> ExitValuation:
     """The valuation of `sid`'s delisting exit under the policy `terms` (plan T328c).
@@ -109,8 +108,8 @@ def delisting_exit_valuation(
     security's rows read at the cutoff, `final` its final session. The reason is the
     single reason row matching the listing's form, filing and exchange, else `unknown`;
     the merger row is the single row with `final <= effective_date <=` the window end.
-    The outcome is counted in `counts`. Raises for a shock on an exchange outside the
-    terms' map (a failed trial, never 0%)."""
+    The outcome is counted in `counts`. A failed exit whose exchange the terms do not
+    shock (the `none` convention for that exchange) keeps its last close."""
     key = (listing.get("delisting_form"), listing.get("delisting_filed_at"))
     matched = [
         row
@@ -152,11 +151,10 @@ def delisting_exit_valuation(
         return ExitValuation()
     exchange = listing.get("exchange")
     if exchange not in terms.shocks:
-        raise ValueError(
-            f"{sid}: listing exchange {exchange!r} is outside "
-            f"backtest.delisting_failure_return {policy!r}'s exchange map "
-            f"({', '.join(sorted(terms.shocks))}); the policy cannot value this exit"
-        )
+        # #3856: an exchange the terms do not shock is never a refusal. With `none` the
+        # pair's other policy leaves it at its last close; failing here would hide that
+        # comparison-only change the look reports, so it is that last close under both.
+        return ExitValuation()
     counts["n_failure_shocks"] += 1
     return ExitValuation(multiplier=1 + terms.shocks[cast(str, exchange)])
 
