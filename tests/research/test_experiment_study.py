@@ -257,3 +257,21 @@ def test_c1b_study_declares_every_dropped_count_key(tmp_path: Path) -> None:
     for group in result.study["groups"]:
         for reason in (*PRE_MATCH_DROP_REASONS, *MATCH_DROP_REASONS):
             assert f"n_dropped_{reason}_{group}" in declared
+
+
+@pytest.mark.parametrize("kind", ["event_date", "month", "quarter"])
+def test_kill_line_t_must_be_min_because_every_kind_reads_the_one_statistic(
+    tmp_path: Path, kind: str
+) -> None:
+    """#3704: the runner computes one t per line (the `se_method` statistic); a kind that
+    names a different clustering would be a label on that same number, so it is refused."""
+    source = FIXTURE.read_text().replace('t = "min"', f't = "{kind}"', 1)
+    assert f't = "{kind}"' in source
+    with pytest.raises(ExperimentFileError, match=r"study\.kill\.t must be \"min\""):
+        _parse(tmp_path, source)
+    for method in ("hansen_hodrick", "quarter_cluster_t"):
+        explicit = source.replace(
+            'matching = "ex_post"\n', f'matching = "ex_post"\nse_method = "{method}"\n'
+        )
+        with pytest.raises(ExperimentFileError, match=r"study\.kill\.t must be \"min\""):
+            _parse(tmp_path / method, explicit)
