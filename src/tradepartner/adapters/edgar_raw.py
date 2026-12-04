@@ -289,6 +289,14 @@ class _RateLimitBlock:
 _RATE_LIMIT_BLOCK = _RateLimitBlock()
 
 
+class RateLimitRefusedError(httpx.HTTPStatusError):
+    """`_wait_to_send`'s refusal (#3205): the request was NOT sent because
+    another thread is waiting SEC's block out. An `httpx.HTTPStatusError`
+    (a `403`), so every caller handles it as a block; a caller that runs its
+    own fetch pool can tell it from a real `403` and ask again once the
+    wait is over (#3931)."""
+
+
 def _wait_to_send(min_interval_seconds: float, method: str, url: str) -> None:
     """`_LIMITER`'s wait, then the block check every send makes (#3205): while
     another request waits SEC's block out, raise the block's `403` as an
@@ -298,7 +306,7 @@ def _wait_to_send(min_interval_seconds: float, method: str, url: str) -> None:
     _LIMITER.wait(min_interval_seconds)
     if _RATE_LIMIT_BLOCK.in_cooldown():
         request = httpx.Request(method, url)
-        raise httpx.HTTPStatusError(
+        raise RateLimitRefusedError(
             f"not sent: SEC's rate-limit block is being waited out ({method} {url})",
             request=request,
             response=httpx.Response(_RATE_LIMIT_STATUS_CODE, request=request),
