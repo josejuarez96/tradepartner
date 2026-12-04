@@ -4,6 +4,7 @@ No I/O; the store is read at the edge (`pack_cmd.py`) through the as-of readers.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -82,9 +83,28 @@ class Form4Row:
 OPEN_MARKET = ("P", "S")
 
 
+_CEO_TITLES = frozenset({"ceo", "chief executive officer"})
+_CFO_TITLES = frozenset({"cfo", "chief financial officer"})
+_TITLE_SPLIT = re.compile(r"\s*(?:&|/|;|,|\band\b)\s*")
+
+
+def _title_is(title: str | None, wanted: frozenset[str]) -> bool:
+    """Whether a filed officer title names the role, conservatively: periods dropped,
+    case and spacing folded, then split on `&`, `/`, `;`, `,` and `and`; one whole part
+    must equal a wanted name. "Former CEO", "Interim CEO", "Co-CEO" and "CEO of X" are
+    not counted; an unknown (NULL) title is never a match."""
+    if not title:
+        return False
+    parts = _TITLE_SPLIT.split(" ".join(title.replace(".", "").casefold().split()))
+    return any(part in wanted for part in parts)
+
+
 def insider_net(rows: Sequence[Form4Row], as_of: date) -> dict[str, float]:
     """Net open-market insider shares and dollars over the last 30 and 90 days (buys
-    positive), and the distinct insiders trading in the last 90."""
+    positive), and the distinct insiders trading in the last 90. `ceo_buys_90d` and
+    `cfo_buys_90d` count distinct filers whose filed title names the role; filers who
+    bought with no stored title are `untitled_buys_90d`, so a nonzero value means the
+    CEO and CFO counts are lower bounds (a title is NULL until filed or backfilled)."""
     out: dict[str, float] = {}
     for days in (30, 90):
         cut = as_of - timedelta(days=days)
@@ -96,17 +116,12 @@ def insider_net(rows: Sequence[Form4Row], as_of: date) -> dict[str, float]:
             out["insiders_90d"] = float(len({r.filer for r in use}))
             buys = [r for r in use if r.acquired_disposed == "A"]
             out["ceo_buys_90d"] = float(
-                sum(
-                    (r.officer_title or "").casefold() in {"ceo", "chief executive officer"}
-                    for r in buys
-                )
+                len({r.filer for r in buys if _title_is(r.officer_title, _CEO_TITLES)})
             )
             out["cfo_buys_90d"] = float(
-                sum(
-                    (r.officer_title or "").casefold() in {"cfo", "chief financial officer"}
-                    for r in buys
-                )
+                len({r.filer for r in buys if _title_is(r.officer_title, _CFO_TITLES)})
             )
+            out["untitled_buys_90d"] = float(len({r.filer for r in buys if not r.officer_title}))
     return out
 
 

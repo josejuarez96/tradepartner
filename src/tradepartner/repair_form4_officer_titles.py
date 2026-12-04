@@ -40,6 +40,7 @@ def _source_rows(path: Path, accession: str | None) -> dict[tuple[str, str, int]
     return {
         (number, row.filer_cik, row.line_no): row.officer_title
         for number, filing in read_insider_bulk(path).accessions.items()
+        if len({row.filer_cik for row in filing.transactions}) == 1
         for row in filing.transactions
     }
 
@@ -137,28 +138,33 @@ def repair_form4_officer_titles(
         raise OfficerTitleRepairRefused("manifest count differs from --expect-rows")
     verified: dict[tuple[str, str | None], dict[tuple[str, str, int], str | None]] = {}
     seen: set[tuple[str, str, int]] = set()
+    planned: list[tuple[str, tuple[str, str, int], dict[str, Any]]] = []
+    # Hash and parse every distinct source before the store opens: no write lock is held
+    # while a large zip is read.
+    for entry in entries:
+        key = tuple(entry["key"])
+        if len(key) != 3 or key in seen or not isinstance(key[2], int):
+            raise OfficerTitleRepairRefused(f"invalid or repeated key {key}")
+        seen.add(key)
+        path = Path(entry["path"])
+        name = str(path.resolve())
+        xml_accession = key[0] if entry["source"] == "sec_form4_xml" else None
+        source_key = (name, xml_accession)
+        if source_key not in verified:
+            if name != entry["path"] or sha_file(path) != entry["sha256"]:
+                raise OfficerTitleRepairRefused(f"cached source changed: {name}")
+            verified[source_key] = _source_rows(path, xml_accession)
+        title = verified[source_key].get(key)
+        if title is None or title != entry["title"]:
+            raise OfficerTitleRepairRefused(f"cached title differs for {key}")
+        planned.append((title, key, entry))
     context = open_for_write(settings) if apply else open_read_only(settings)
     with context as conn:
         refusal = release_refusal(conn, release)
         if refusal is not None:
             raise OfficerTitleRepairRefused(refusal)
         changes: list[tuple[str, tuple[str, str, int], datetime]] = []
-        for entry in entries:
-            key = tuple(entry["key"])
-            if len(key) != 3 or key in seen or not isinstance(key[2], int):
-                raise OfficerTitleRepairRefused(f"invalid or repeated key {key}")
-            seen.add(key)
-            path = Path(entry["path"])
-            name = str(path.resolve())
-            if name != entry["path"] or sha_file(path) != entry["sha256"]:
-                raise OfficerTitleRepairRefused(f"cached source changed: {name}")
-            xml_accession = key[0] if entry["source"] == "sec_form4_xml" else None
-            source_key = (name, xml_accession)
-            if source_key not in verified:
-                verified[source_key] = _source_rows(path, xml_accession)
-            title = verified[source_key].get(key)
-            if title is None or title != entry["title"]:
-                raise OfficerTitleRepairRefused(f"cached title differs for {key}")
+        for title, key, entry in planned:
             cursor = conn.execute(
                 "SELECT * FROM sec_form4_transactions "
                 "WHERE accession = ? AND filer_cik = ? AND line_no = ?",
@@ -180,14 +186,14 @@ def repair_form4_officer_titles(
                 refuse_inside_open_window(conn, known_dates(row[2] for row in changes))
             except RepairRefused as exc:
                 raise OfficerTitleRepairRefused(str(exc)) from exc
+            now = utc_now()
             for title, key, _ in changes:
                 conn.execute(
-                    "UPDATE sec_form4_transactions SET officer_title = ? "
+                    "UPDATE sec_form4_transactions SET officer_title = ?, ingested_at = ? "
                     "WHERE accession = ? AND filer_cik = ? AND line_no = ? "
                     "AND officer_title IS NULL",
-                    [title, *key],
+                    [title, now, *key],
                 )
-            now = utc_now()
             write_run(
                 conn,
                 uuid.uuid4().hex,

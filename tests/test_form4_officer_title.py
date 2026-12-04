@@ -180,10 +180,96 @@ def test_cached_xml_backfill_changes_only_title(settings: Settings, tmp_path: Pa
     assert {
         name: value
         for name, value in zip(columns, after[0], strict=True)
-        if name != "officer_title"
+        if name not in ("officer_title", "ingested_at")
     } == {
         name: value
         for name, value in zip(columns, before[0], strict=True)
-        if name != "officer_title"
+        if name not in ("officer_title", "ingested_at")
     }
     assert after[0][columns.index("officer_title")] == "CEO"
+
+
+def _buy(filer: str, title: str | None) -> Form4Row:
+    return Form4Row(filer, "P", "A", 10, 2, date(2025, 3, 3), title)
+
+
+def test_title_matching_is_conservative() -> None:
+    cases = {
+        "Chief Executive Officer": 1,
+        "CEO": 1,
+        "ceo": 1,
+        "C.E.O.": 1,
+        "President & CEO": 1,
+        "Chief  Executive  Officer, Director": 1,
+        "Chief Executive Officer and President": 1,
+        "Co-CEO": 0,
+        "Former CEO": 0,
+        "Interim CEO": 0,
+        "CEO of Subsidiary X": 0,
+        "Assistant to the CEO": 0,
+        "Principal Financial Officer": 0,
+        "": 0,
+        None: 0,
+    }
+    for title, expected in cases.items():
+        result = insider_net([_buy("a", title)], date(2025, 3, 5))
+        assert result["ceo_buys_90d"] == expected, title
+    for title, expected in {"EVP & CFO": 1, "Chief Financial Officer and Treasurer": 1}.items():
+        assert insider_net([_buy("a", title)], date(2025, 3, 5))["cfo_buys_90d"] == expected
+
+
+def test_counts_distinct_buyers_and_flags_untitled() -> None:
+    rows = [_buy("a", "CEO"), _buy("a", "CEO"), _buy("b", None), _buy("c", "")]
+    result = insider_net(rows, date(2025, 3, 5))
+    assert result["ceo_buys_90d"] == 1
+    assert result["untitled_buys_90d"] == 2
+
+
+def test_title_is_outside_compare_and_digest() -> None:
+    from dataclasses import replace
+
+    from tradepartner.adapters.form4_archive import row_digest
+    from tradepartner.adapters.form4_route import rows_agree
+
+    row = parse_form4(XML).transactions[0]
+    assert rows_agree([row], [replace(row, officer_title=None)])
+    stored = {"a": 1, "ingested_at": 1}
+    assert row_digest(stored) == row_digest({**stored, "officer_title": None})
+    assert row_digest(stored) == row_digest({**stored, "officer_title": "CEO"})
+
+
+def test_version_50_migrates_a_version_49_store_keeping_rows(settings: Settings) -> None:
+    from tradepartner.store import schema
+
+    known = datetime(2025, 3, 5, tzinfo=UTC)
+    transaction = parse_form4(XML).transactions[0]
+    with open_for_write(settings) as conn:
+        init_schema(conn)
+        insert_row(
+            conn,
+            "sec_form4_transactions",
+            {
+                "accession": "0000000001-25-000001",
+                **asdict(transaction),
+                "officer_title": None,
+                "accepted_at": known,
+                "known_at": known,
+                "ingested_at": known,
+                "source": "sec_form4_xml",
+                "provenance": "filing",
+            },
+        )
+        conn.execute("ALTER TABLE sec_form4_transactions DROP COLUMN officer_title")
+        conn.execute("DELETE FROM schema_version")
+        conn.execute("INSERT INTO schema_version VALUES (49, TIMESTAMPTZ '2026-12-01 00:00:00+00')")
+        before = conn.execute("SELECT * FROM sec_form4_transactions").fetchall()
+        assert schema.stored_version(conn) == schema._PRE_FORM4_OFFICER_TITLE_VERSION == 49
+        init_schema(conn)
+        init_schema(conn)
+        after = conn.execute("SELECT * FROM sec_form4_transactions").fetchall()
+        assert [row[:-1] for row in after] == before
+        assert after[0][-1] is None
+        assert conn.execute("SELECT max(version) FROM schema_version").fetchone() == (50,)
+        assert conn.execute(
+            "SELECT count(*) FROM schema_version WHERE version = 50"
+        ).fetchone() == (1,)
