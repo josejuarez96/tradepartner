@@ -46,7 +46,7 @@ _CONFIG_TOML = Path(__file__).resolve().parents[2] / ".streamlit" / "config.toml
 
 _DASHBOARD_DIR = Path(_APP_PATH).parent
 
-_TOP_TITLES = ["Home", "Research", "Lab", "Books"]
+_TOP_TITLES = ["Home", "Desk", "Research", "Lab", "Books"]
 _DETAIL_TITLES = [
     "Data health",
     "Backtest",
@@ -83,6 +83,21 @@ def test_open_store_connection_no_store(settings: Settings) -> None:
     assert not Path(settings.store.path).exists()
     with open_store_connection(settings) as store:
         assert store == StoreUnavailable(StoreState.NO_STORE)
+
+
+def test_open_store_connection_finds_a_home_named_store(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    home = tmp_path / "home"
+    (home / "data").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    named = Settings(_env_file=None, store={"path": "~/data/live.duckdb"})
+    with open_for_write(
+        Settings(_env_file=None, store={"path": str(home / "data/live.duckdb")})
+    ) as conn:
+        schema.init_schema(conn)
+    with open_store_connection(named) as store:
+        assert isinstance(store, duckdb.DuckDBPyConnection)
 
 
 def test_open_store_connection_does_not_create_the_file(settings: Settings) -> None:
@@ -293,7 +308,7 @@ def test_bottom_bar_has_one_link_per_top_nav_page_and_the_top_nav_stays(
     labels = re.findall(r"<a [^>]*>([^<]+)</a>", markup)
     assert labels == _TOP_TITLES
     hrefs = re.findall(r'href="([^"]*)"', markup)
-    assert hrefs == ["/", "/research", "/lab", "/books"]
+    assert hrefs == ["/", "/desk", "/research", "/lab", "/books"]
     assert 'target="_self"' in markup
     # desktop keeps the top nav
     [(_pages, kwargs)] = nav_calls
@@ -451,22 +466,57 @@ def test_config_toml_pins_localhost_and_no_telemetry() -> None:
 
 
 @pytest.mark.parametrize(
-    ("address", "gather_usage_stats", "expected"),
+    ("address", "gather_usage_stats", "allowed_hosts", "expected"),
     [
-        ("localhost", False, True),
-        ("127.0.0.1", False, True),
-        ("0.0.0.0", False, False),
-        (None, False, False),
-        ("localhost", True, False),
-        ("localhost", None, False),
+        ("localhost", False, ["localhost"], True),
+        ("127.0.0.1", False, ["localhost", "127.0.0.1"], True),
+        ("localhost", False, ["LOCALHOST"], True),
+        ("0.0.0.0", False, ["localhost"], False),
+        (None, False, ["localhost"], False),
+        ("localhost", True, ["localhost"], False),
+        ("localhost", None, ["localhost"], False),
+        ("localhost", False, [], False),
+        ("localhost", False, ["*"], False),
+        ("localhost", False, ["evil.example"], False),
+        ("localhost", False, ["localhost", "*"], False),
+        ("localhost", False, ["*.x"], False),
+        ("localhost", False, None, False),
     ],
 )
 def test_server_options_ok(
-    address: str | None, gather_usage_stats: bool | None, expected: bool
+    address: str | None,
+    gather_usage_stats: bool | None,
+    allowed_hosts: list[str] | None,
+    expected: bool,
 ) -> None:
-    ok, message = _server_options_ok(address, gather_usage_stats)
+    ok, message = _server_options_ok(address, gather_usage_stats, allowed_hosts)
     assert ok is expected
     assert bool(message) is not expected
+
+
+def test_render_app_refuses_without_allowed_hosts(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    nav_calls: list[NavCall],
+) -> None:
+    """An empty Host allow-list accepts any Host (a DNS-rebound name), so the shell
+    shows only the refusal and never builds its navigation (#3588)."""
+    store_path = tmp_path / "ok.duckdb"
+    settings = Settings(_env_file=None, store={"path": str(store_path)})
+    with open_for_write(settings) as conn:
+        schema.init_schema(conn)
+
+    real_get_option = st.get_option
+    monkeypatch.setattr(
+        st,
+        "get_option",
+        lambda key: [] if key == "server.allowedHosts" else real_get_option(key),
+    )
+    at = _run_app(monkeypatch, store_path)
+
+    assert not at.exception
+    assert any("server.allowedhosts" in e.value.lower() for e in at.error)
+    assert nav_calls == []
 
 
 def test_render_app_refuses_when_server_options_differ(

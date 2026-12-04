@@ -24,7 +24,7 @@ from tradepartner.config_base import _PHASE3_MODEL_CONFIG, _ClosedConfig
 # reviewed code change here. `oracle` is refused on the real store (registry, T31b). A
 # test pins `get_args(HypothesisFamily) == tuple(FAMILIES)` (ADR 0014 point 2).
 HypothesisFamily = Literal[
-    "momentum", "oracle", "profitability", "combined", "filing_delay", "spinoff", "irrx"
+    "momentum", "oracle", "profitability", "combined", "filing_delay", "spinoff", "irrx", "external"
 ]
 
 # Cadence and signal anchor (strategy-lab spec, "Config keys"; ADR 0012, superseding
@@ -179,6 +179,18 @@ class CombinedConfig(BaseModel):
     weighting: Literal["equal"] = "equal"
 
 
+class ExternalConfig(BaseModel):
+    """File-backed selections for an external backtest hypothesis."""
+
+    model_config = _PHASE3_MODEL_CONFIG
+
+    path: str = ""
+    sha256: str = ""
+    row_count: int = Field(default=0, ge=0)
+    top_fraction: float = Field(default=1.0, gt=0, le=1)
+    weighting: Literal["equal"] = "equal"
+
+
 class IrrxConfig(BaseModel):
     """The `irrx` family's signal keys (backtest spec amendment 2026-11-16, #3504, item
     11): announcement-adjusted, industry-relative one-month reversal, long/short. Frozen
@@ -243,6 +255,17 @@ class PortfolioConfig(_ClosedConfig):
     price floor in dollars (item 3; Alpaca's own $5 maintenance line), and
     `short_cover_weight` the drift cover's short-value share of equity (item 7).
 
+    `max_weight` is the opt-in per-name cap, a fraction of the book in `[0, 1]`: 0.0 (the
+    default) is no cap. The excess over the cap goes pro rata to the uncapped names; a
+    book that cannot meet the cap (fewer names than 1 / cap) is refused (#3961).
+    `sizing` is `equal` (the default) or `inverse_vol`: weights proportional to 1 / sigma,
+    sigma the sample standard deviation of the last `vol_lookback_sessions` daily
+    total-return closes-to-closes ending at the read session. A name without a full
+    window of bars, or with sigma 0, leaves the book and is counted
+    (`n_excluded_vol_history`, `n_excluded_vol_zero`). Both apply to a long-only `equal`
+    book only; the engine refuses them under `long_short`, `hold` weighting or the
+    buy/hold buffer.
+
     The section is listed by no family and is a post-registration section under the
     2026-10-09 and #1792 rules, so every key is left out of the canonical set and the
     fingerprint at its default and no stored registration moves.
@@ -253,6 +276,9 @@ class PortfolioConfig(_ClosedConfig):
     net_exposure: float = Field(default=1.0, ge=-1.0, le=1.0)
     short_min_price: float = Field(default=5.0, gt=0)
     short_cover_weight: float = Field(default=0.10, gt=0, le=1.0)
+    max_weight: float = Field(default=0.0, ge=0, le=1.0)
+    sizing: Literal["equal", "inverse_vol"] = "equal"
+    vol_lookback_sessions: int = Field(default=63, ge=2)
 
     @model_validator(mode="after")
     def _validate_exposures(self) -> PortfolioConfig:
@@ -498,6 +524,17 @@ FAMILIES: dict[HypothesisFamily, FamilySpec] = {
             "n_adjusted",
             "n_dropped_sessions",
         ),
+        benchmark=None,
+        sweepable_keys=(),
+    ),
+    "external": FamilySpec(
+        sections=("external",),
+        params_model=ExternalConfig,
+        parent=None,
+        engine_ready=True,
+        paper_ready=False,
+        exclusion_reasons=("not_in_universe", "unresolved_ticker", "no_t0_bar"),
+        count_names=("n_unresolved_tickers", "n_outside_universe"),
         benchmark=None,
         sweepable_keys=(),
     ),

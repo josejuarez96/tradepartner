@@ -463,9 +463,10 @@ import httpx
 import polars as pl
 import typer
 
-from tradepartner import heartbeat
+from tradepartner import heartbeat, research_tools
+from tradepartner import ops_health as ops_health_module
 from tradepartner.action_retract import retract_action
-from tradepartner.adapters import alpaca_raw, edgar_raw
+from tradepartner.adapters import alpaca_raw, edgar_raw, fred_raw
 from tradepartner.adapters.alpaca_prices import AlpacaPriceSource, FetchBars
 from tradepartner.adapters.broker import Broker
 from tradepartner.adapters.edgar import parse_sgml_header
@@ -479,6 +480,7 @@ from tradepartner.adapters.filings import FilingHeader
 from tradepartner.adapters.form4_bulk_route import RequestBudgetStopped
 from tradepartner.adapters.fred_rates import FredRateSource
 from tradepartner.adapters.prices import (
+    ActionsReport,
     Bar,
     CorporateAction,
     Merger,
@@ -515,6 +517,13 @@ from tradepartner.cli_record import _configured_secrets, scrub_text
 from tradepartner.close_gap import close_gaps
 from tradepartner.config import Cadence, Settings, clean_message, get_settings
 from tradepartner.corpus import departure_fetch
+from tradepartner.dashboard import desk_data as picks_desk
+from tradepartner.discovery import attribution_cmd as discovery_attribution
+from tradepartner.discovery import commands as discovery_commands
+from tradepartner.discovery import knowledge_map as discovery_map
+from tradepartner.discovery import nightly as discovery_nightly
+from tradepartner.discovery import note_cmd as discovery_note
+from tradepartner.discovery import records as discovery_records
 from tradepartner.diskfloor import ingest_floor_refusal, low_disk_warning
 from tradepartner.execution import (
     book_stats,
@@ -544,6 +553,8 @@ from tradepartner.execution.reconcile import BREAKS as RECONCILE_BREAKS
 from tradepartner.execution.reconcile import FILLS_LAGGING as RECONCILE_FILLS_LAGGING
 from tradepartner.execution.reconcile import OK as RECONCILE_OK
 from tradepartner.execution.wrapper import CRASH_EXIT_CODE, WRITE_FAILED_EXIT_CODE
+from tradepartner.explore import runner as explore_runner
+from tradepartner.explore import spec as explore_spec
 from tradepartner.health import (
     COVERAGE_REFERENCE_NAMES,
     FIGI_TYPES_DISAGREEMENTS,
@@ -556,6 +567,7 @@ from tradepartner.health import (
     health_verdict,
 )
 from tradepartner.ingest import (
+    SEC_FORMS_SOURCE,
     SOURCES,
     AssetsImport,
     IngestResult,
@@ -576,6 +588,14 @@ from tradepartner.ingest import (
     show_ingest_progress,
     statement_backfill_refusal,
 )
+from tradepartner.netwait import wait_for_hosts
+from tradepartner.picks import commands as picks_commands
+from tradepartner.picks import guard_cmd as picks_guard_cmd
+from tradepartner.picks import ledger_cmd as picks_ledger
+from tradepartner.picks import manage as picks_manage
+from tradepartner.picks import pack_cmd as picks_pack_module
+from tradepartner.picks import shadow_cmd as picks_shadow
+from tradepartner.picks.rules import Refused as PicksRefused
 from tradepartner.repair import (
     HeaderLookup,
     RepairRefused,
@@ -683,10 +703,18 @@ from tradepartner.store.release_coverage import (
 from tradepartner.timeutil import ensure_tz_aware_utc
 
 USAGE_ERROR = 2
+_ResearchJsonOpt = Annotated[bool, typer.Option("--json", help="print JSON instead of text")]
+_ResearchRunOpt = Annotated[str | None, typer.Option(help="tie this read to a run (a slug)")]
 DASHBOARD_APP = Path(__file__).resolve().parent / "dashboard" / "app.py"
 #: The review page (C10) `research gold` and `research review` launch: a path, never
 #: an import, since importing a Streamlit script runs it.
 REVIEW_PAGE = Path(__file__).resolve().parent / "research" / "labeling" / "review_page.py"
+#: Hosts a Streamlit page may be served under; passed as repeated `--server.allowedHosts`
+#: so a rebound hostname is refused (#3588).
+_LOOPBACK_HOSTS = ("localhost", "127.0.0.1")
+_LOOPBACK_HOST_FLAGS = tuple(
+    part for host in _LOOPBACK_HOSTS for part in ("--server.allowedHosts", host)
+)
 #: Relative path-shaped settings resolve against the project root (config.py).
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -766,8 +794,10 @@ class StorePriceSource(PriceSource):
         """`AlpacaPriceSource.mergers` over the store's listings (#1762)."""
         return self._source().mergers(start, end)
 
+    # Read-only on purpose: the report always comes from the inner source,
+    # so the base's writable attribute is narrowed to a property (#3631).
     @property
-    def last_actions_report(self) -> Any:
+    def last_actions_report(self) -> ActionsReport | None:  # type: ignore[override]
         """The inner source's latest actions report, `None` before a fetch."""
         return None if self._inner is None else self._inner.last_actions_report
 
@@ -1007,6 +1037,11 @@ def _print_report(report: HealthReport) -> None:
         f"{report.gaps.missing_sessions} missing sessions"
     )
     _print_session_holes(report)
+    if report.clock_suspect_sec_forms:
+        echo(
+            "clock-suspect ownership rows (read at the filing-date close, #3864): "
+            + ", ".join(f"{k} {v}" for k, v in report.clock_suspect_sec_forms.items())
+        )
     gap = report.survivorship
     echo(
         f"survivorship gap: {gap.missing.height} names missing, "
@@ -1887,6 +1922,9 @@ def _page_argv(session: Path, *page_args: str) -> list[str]:
         "localhost",
         "--browser.gatherUsageStats",
         "false",
+        *_LOOPBACK_HOST_FLAGS,
+        "--client.showErrorDetails",
+        "none",
         "--",
         "--session",
         str(session),
@@ -3048,6 +3086,14 @@ def make_app(
             if scheduled_ingest:
                 heartbeat.ping(s, "ingest", ok=False)  # same shape as the scheduled job (#2155)
             raise _fail(refusal, 1)
+        if scheduled_ingest and (
+            unreachable := wait_for_hosts(
+                s.ingest.network_wait_hosts,
+                max_wait_seconds=s.ingest.network_wait_seconds,
+                initial_delay_seconds=s.ingest.network_wait_initial_delay_seconds,
+            )
+        ):
+            typer.echo(unreachable, err=True)  # #3551: go on; the sources fail with their rows
         if sec_forms_only and not s.events.sec_forms_enabled:
             raise _fail("--sec-forms-only needs events.sec_forms_enabled", USAGE_ERROR)
         if source == "openfigi" and not s.openfigi.enabled:
@@ -3198,7 +3244,12 @@ def make_app(
             result = backfill(
                 s, prices=prices, filings=filings, since=start, source=source, clock=clock
             )
-            if source == "all" and result.ok and all_rates is not None:
+            # The final sec_forms chunk never gates FRED (#3949, #3888 part a).
+            if (
+                source == "all"
+                and IngestResult(tuple(r for r in result.runs if r.source != SEC_FORMS_SOURCE)).ok
+                and all_rates is not None
+            ):
                 fred = ingest_rates(s, all_rates, since=start, clock=clock)
                 result = IngestResult(result.runs + fred.runs)
         else:
@@ -4139,7 +4190,18 @@ def make_app(
     @app.command()
     def health(
         check: Annotated[
-            bool, typer.Option(help="exit non-zero if any integrity rule fails")
+            bool, typer.Option(help="exit non-zero if any integrity or operations rule fails")
+        ] = False,
+        data_only: Annotated[
+            bool,
+            typer.Option(
+                "--data-only",
+                help=(
+                    "with --check, gate on the data rules only (a data sitting's gate); the "
+                    "operations rules (open_alerts, nightly_not_ok, pick_switch_engaged) "
+                    "are still printed"
+                ),
+            ),
         ] = False,
         jumps_before: Annotated[
             str | None,
@@ -4180,6 +4242,7 @@ def make_app(
                 report = health_report(
                     conn, t, s, jumps_before=cutoff, with_coverage_reference=coverage
                 )
+                ops = ops_health_module.ops_health(conn, t, s)
         except StoreLockedError as exc:
             raise _fail(_scrubbed(f"store busy: {exc}", s), 1) from None
         except (duckdb.CatalogException, duckdb.BinderException) as exc:
@@ -4198,6 +4261,9 @@ def make_app(
         )
         typer.echo(health_verdict(report, expected_warnings))
         _print_report(report)
+        typer.echo("\nOperations (#3940):")
+        for line in ops.lines:
+            _echo_scrubbed(line, s)
         warnings = 0
         if (count := _quarantined(report)) > 0:
             warnings += 1
@@ -4238,7 +4304,7 @@ def make_app(
             warnings += 1
             typer.echo(f"warning: {disk_warning}", err=True)
         if check:
-            failed = report.check_failures
+            failed = (*report.check_failures, *(() if data_only else ops.failures))
             failures = len(failed)
             if failures:
                 typer.echo(f"health check failed: {', '.join(failed)}", err=True)
@@ -4263,6 +4329,9 @@ def make_app(
             "localhost",
             "--browser.gatherUsageStats",
             "false",
+            *_LOOPBACK_HOST_FLAGS,
+            "--client.showErrorDetails",
+            "none",
         ]
         raise typer.Exit(launcher(argv))
 
@@ -5877,10 +5946,414 @@ def make_app(
         _echo_scrubbed(f"  counts {result.counts_path}", s)
         typer.echo("  " + ", ".join(f"{k} {v}" for k, v in counts.items()))
 
+    explore_app = typer.Typer(
+        no_args_is_help=True, help="Exploratory event questions (reads only, registers nothing)."
+    )
+    app.add_typer(explore_app, name="explore")
+
+    @explore_app.command("run")
+    def explore_run(
+        file: Annotated[Path, typer.Argument(help="a TOML question file")],
+        cost_bp: Annotated[
+            float | None, typer.Option("--cost-bp", help="round-trip cost in bp, off by default")
+        ] = None,
+    ) -> None:
+        """Answer a question file from the as-of readers; never writes to the store."""
+        s = settings()
+        if (missing := _store_missing(s)) is not None:
+            raise missing
+        try:
+            report = explore_runner.run_file(file, s, clock(), cost_bp)
+        except (explore_spec.QuestionError, discovery_records.RecordError, OSError) as exc:
+            raise _fail(_scrubbed(f"explore: {exc}", s), 1) from None
+        except StoreLockedError as exc:
+            raise _fail(_scrubbed(f"store busy: {exc}", s), 1) from None
+        except schema.SchemaVersionError as exc:
+            raise _fail(_scrubbed(str(exc), s), 1) from None
+        _echo_scrubbed(report, s)
+
+    @explore_app.command("frame")
+    def explore_frame(
+        file: Annotated[
+            Path, typer.Argument(help="a TOML question file (event, universe, horizons)")
+        ],
+    ) -> None:
+        """Write the question's event frame (one parquet row per event) under discovery/frames/."""
+        s = settings()
+        if (missing := _store_missing(s)) is not None:
+            raise missing
+        try:
+            report = explore_runner.frame_file(file, s, clock())
+        except (explore_spec.QuestionError, OSError) as exc:
+            raise _fail(_scrubbed(f"explore: {exc}", s), 1) from None
+        except StoreLockedError as exc:
+            raise _fail(_scrubbed(f"store busy: {exc}", s), 1) from None
+        except schema.SchemaVersionError as exc:
+            raise _fail(_scrubbed(str(exc), s), 1) from None
+        _echo_scrubbed(report, s)
+
+    @explore_app.command("log")
+    def explore_log() -> None:
+        """Print the exploration log with its count."""
+        _echo_scrubbed(explore_runner.format_log(settings()), settings())
+
+    discovery_app = typer.Typer(
+        no_args_is_help=True,
+        help="The discovery engine: records (findings; reads no store) and scheduled jobs (#3784).",
+    )
+    app.add_typer(discovery_app, name="discovery")
+
+    @discovery_app.command("nightly")
+    def discovery_nightly_cmd() -> None:
+        """Resolve ledgers, read guards, back up the JSONL records; one failing step alerts and
+        the rest still run. Exit 1 if any step failed or needs attention (an engaged switch)."""
+        s = settings()
+        results = discovery_nightly.nightly(s, clock, typer.echo)
+        raise typer.Exit(0 if all(r.ok for r in results) else 1)
+
+    @discovery_app.command("status")
+    def discovery_status_cmd() -> None:
+        """One-line health: last nightly, each book's switch and reconcile, records backup."""
+        healthy, line = discovery_nightly.status_line(settings(), clock)
+        typer.echo(line)
+        raise typer.Exit(0 if healthy else 1)
+
+    @discovery_app.command("trading-day")
+    def discovery_trading_day_cmd() -> None:
+        """Exit 0 on a trading day (US Eastern), 3 on a non-trading day; used by the desk plists."""
+        raise typer.Exit(0 if discovery_nightly.is_trading_day(clock) else 3)
+
+    @discovery_app.command("ping")
+    def discovery_ping_cmd(
+        job: Annotated[str, typer.Argument(help="discovery, desk or note")],
+        fail: Annotated[bool, typer.Option("--fail", help="ping the /fail URL")] = False,
+    ) -> None:
+        """Ping a job's off-Mac heartbeat (what the desk and note launchd jobs call)."""
+        if job not in discovery_nightly.JOBS:
+            raise _fail(f"unknown heartbeat job {job!r}", 2)
+        discovery_nightly.ping(settings(), job, ok=not fail)
+
+    @discovery_app.command("alert")
+    def discovery_alert_cmd(
+        job: Annotated[str, typer.Argument(help="the failed job: desk, note or discovery")],
+        message: Annotated[str, typer.Option(help="what failed (exit code, run id)")],
+        book: Annotated[str, typer.Option(help="the book the run was for, if any")] = "",
+    ) -> None:
+        """Raise one `run_failed` alert for a scheduled job's failed run (#3940): journaled
+        and delivered, or delivered without the store when it is busy. Exit 1 when it could
+        not be delivered at all."""
+        if job not in discovery_nightly.JOBS:
+            raise _fail(f"unknown job {job!r}", 2)
+        s = settings()
+        line = discovery_nightly.alert_job(s, clock, job, book, message)
+        _echo_scrubbed(f"alert: {line}", s)
+        if line.startswith("not delivered"):
+            raise typer.Exit(1)
+
+    @discovery_app.command("findings")
+    def discovery_findings() -> None:
+        """List every finding with its derived status; refuses if the chain is broken."""
+        s = settings()
+        try:
+            rows = discovery_records.verified_rows(discovery_records.findings_path(s.store.path))
+        except (discovery_records.RecordError, OSError) as exc:
+            raise _fail(_scrubbed(f"discovery: {exc}", s), 1) from None
+        _echo_scrubbed(discovery_records.format_findings(rows), s)
+
+    @discovery_app.command("map")
+    def discovery_map_cmd(
+        gaps: Annotated[
+            bool, typer.Option("--gaps", help="open questions and untested explanations")
+        ] = False,
+    ) -> None:
+        """Render current findings by domain and subject."""
+        s = settings()
+        try:
+            rows = discovery_records.verified_rows(discovery_records.findings_path(s.store.path))
+            output = discovery_map.render(rows, gaps=gaps)
+        except (discovery_records.RecordError, OSError) as exc:
+            raise _fail(_scrubbed(f"discovery: {exc}", s), 1) from None
+        _echo_scrubbed(output, s)
+
+    @discovery_app.command("map-backfill")
+    def discovery_map_backfill() -> None:
+        """Append checked-in metadata for historical f-1 through f-30 where present."""
+        s = settings()
+        try:
+            seed = discovery_map.seed()
+            count = discovery_map.backfill(
+                discovery_records.findings_path(s.store.path),
+                seed["findings"],
+                clock(),
+                seed["pins"],
+            )
+            linked = discovery_map.backfill_rechecks(
+                discovery_records.findings_path(s.store.path),
+                seed["replacements"],
+                clock(),
+                seed["pins"],
+            )
+        except (discovery_records.RecordError, OSError) as exc:
+            raise _fail(_scrubbed(f"discovery: {exc}", s), 1) from None
+        typer.echo(f"appended {count} metadata row(s) and {linked} supersession row(s)")
+
+    @discovery_app.command("data-flaw")
+    def discovery_data_flaw(
+        input_name: Annotated[str, typer.Argument(help="source.table.column")],
+        reason: Annotated[str, typer.Option("--reason")],
+    ) -> None:
+        """Append an input flaw; dependent findings become suspect."""
+        s = settings()
+        try:
+            discovery_records.append_data_flaw(
+                discovery_records.findings_path(s.store.path), input_name, reason, clock()
+            )
+        except (discovery_records.RecordError, OSError) as exc:
+            raise _fail(_scrubbed(f"discovery: {exc}", s), 1) from None
+        _echo_scrubbed(f"recorded data flaw for {input_name}", s)
+
+    @discovery_app.command("finding-status")
+    def discovery_finding_status(
+        finding_id: Annotated[str, typer.Argument()],
+        event: Annotated[str, typer.Option("--event")],
+        reason: Annotated[str, typer.Option("--reason")],
+        replacement: Annotated[str | None, typer.Option("--replacement")] = None,
+    ) -> None:
+        """Append suspect, superseded_by or rechecked_by for a finding."""
+        if event not in ("suspect", "superseded_by", "rechecked_by"):
+            raise _fail("discovery: invalid finding-status event", 2)
+        s = settings()
+        try:
+            discovery_records.append_status(
+                discovery_records.findings_path(s.store.path),
+                finding_id,
+                event,
+                reason,
+                clock(),
+                replacement=replacement,
+            )
+        except (discovery_records.RecordError, OSError) as exc:
+            raise _fail(_scrubbed(f"discovery: {exc}", s), 1) from None
+        typer.echo(f"recorded {event} for {finding_id}")
+
+    @discovery_app.command("record-campaign")
+    def discovery_record_campaign(
+        folder: Annotated[Path, typer.Argument(help="the campaign folder (has LOOKLOG.txt)")],
+        question_id: Annotated[str, typer.Option("--question-id")],
+        statement: Annotated[str, typer.Option("--statement", help="one aggregate sentence")],
+        kind: Annotated[str, typer.Option("--kind", help="effect, information_value or null")],
+        target: Annotated[str, typer.Option("--target", help="return, risk or business")],
+        window_start: Annotated[str, typer.Option("--window-start")],
+        window_end: Annotated[str, typer.Option("--window-end")],
+        n_events: Annotated[int, typer.Option("--n-events")],
+        n_independent: Annotated[int, typer.Option("--n-independent")],
+        looks_in_question: Annotated[int, typer.Option("--looks-in-question")],
+        looks_total: Annotated[int, typer.Option("--looks-total")],
+        effect: Annotated[float | None, typer.Option("--effect")] = None,
+        t: Annotated[float | None, typer.Option("--t")] = None,
+        era_sign: Annotated[
+            list[int] | None, typer.Option("--era-sign", help="+1, -1 or 0, once per era")
+        ] = None,
+        data_gap: Annotated[list[str] | None, typer.Option("--data-gap")] = None,
+        topic: Annotated[list[str] | None, typer.Option("--topic")] = None,
+        inform: Annotated[list[str] | None, typer.Option("--inform")] = None,
+        method: Annotated[str | None, typer.Option("--method")] = None,
+        input_name: Annotated[list[str] | None, typer.Option("--input")] = None,
+        population: Annotated[str | None, typer.Option("--population")] = None,
+        market_state: Annotated[str | None, typer.Option("--market-state")] = None,
+        market_state_known_at: Annotated[
+            str | None, typer.Option("--market-state-known-at")
+        ] = None,
+        question_resolution: Annotated[str | None, typer.Option("--question-resolution")] = None,
+        data_use: Annotated[str, typer.Option("--data-use")] = "research_only:unspecified",
+    ) -> None:
+        """Enter an outside campaign's aggregates, its folder path and its LOOKLOG hash."""
+        s = settings()
+        try:
+            row = discovery_records.record_campaign(
+                discovery_records.findings_path(s.store.path),
+                known_at=clock(),
+                folder=folder,
+                question_id=question_id,
+                statement=statement,
+                kind=kind,
+                target=target,
+                window=(window_start, window_end),
+                effect=effect,
+                t=t,
+                n_events=n_events,
+                n_independent=n_independent,
+                era_signs=era_sign or [],
+                looks_in_question=looks_in_question,
+                looks_total=looks_total,
+                data_gaps=data_gap,
+                topics=topic,
+                informs=inform,
+                method=method,
+                inputs=input_name,
+                population=population,
+                question_resolution=question_resolution,
+                market_state=market_state,
+                market_state_known_at=(
+                    datetime.fromisoformat(market_state_known_at)
+                    if market_state_known_at is not None
+                    else None
+                ),
+                data_use=data_use,
+            )
+        except (discovery_records.RecordError, OSError, ValueError) as exc:
+            raise _fail(_scrubbed(f"discovery: {exc}", s), 1) from None
+        typer.echo(f"recorded {row['id']} ({kind}, {target}) from {folder}")
+
     research_app = typer.Typer(
         no_args_is_help=True, help="Research labeling under ADR 0013 (run by the owner)."
     )
     app.add_typer(research_app, name="research")
+
+    analyst_app = typer.Typer(
+        no_args_is_help=True,
+        help="Read-only primary-source lookups for an analyst agent (data keys only).",
+    )
+    app.add_typer(analyst_app, name="analyst")
+
+    def _research_tool(
+        command: str,
+        args: dict[str, Any],
+        run_id: str | None,
+        as_json: bool,
+        call: Callable[[Settings], research_tools.ToolResult],
+    ) -> None:
+        """One read-only research command: load settings here (the caller never sees a
+        key), run it, print the marked output, append one line to the research log."""
+        s = settings()
+        status, out = 0, ""
+        try:
+            research_tools.validate_run_id(run_id)
+            result = call(s)
+            status, out = result.status, research_tools.render(result, as_json=as_json)
+        except research_tools.ResearchToolError as exc:
+            status, out = exc.status, f"research {command} failed: {exc}"
+        except (alpaca_raw.AlpacaCredentialsError, fred_raw.FredCredentialsError) as exc:
+            out = f"research {command} failed: {exc}"
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            out = f"research {command} failed: EDGAR or data host answered HTTP {status}"
+        except (httpx.HTTPError, OSError, ValueError, RuntimeError, KeyError) as exc:
+            out = f"research {command} failed: {type(exc).__name__}"
+        out = _scrubbed(out, s)
+        research_tools.append_log_quietly(
+            research_tools.log_path(s),
+            command=command,
+            args={k: _scrubbed(str(v), s) if isinstance(v, str) else v for k, v in args.items()},
+            run_id=None if run_id is None else _scrubbed(run_id, s),
+            status=status,
+            text=out,
+        )
+        if out.startswith(f"research {command} failed"):
+            raise _fail(out, 1)
+        typer.echo(out)
+
+    @analyst_app.command("filings")
+    def research_filings(
+        ticker: Annotated[str, typer.Option(help="ticker symbol")],
+        form: Annotated[str, typer.Option(help="comma list of form types")] = "10-K,10-Q,8-K",
+        limit: Annotated[int, typer.Option(help="most filings to list")] = 10,
+        run_id: _ResearchRunOpt = None,
+        json_out: _ResearchJsonOpt = False,
+    ) -> None:
+        """List a company's recent EDGAR filings (read-only; third-party text)."""
+        _research_tool(
+            "filings",
+            {"ticker": ticker, "form": form, "limit": limit},
+            run_id,
+            json_out,
+            lambda s: research_tools.filings(s, ticker, form, limit),
+        )
+
+    @analyst_app.command("filing")
+    def research_filing(
+        accession: Annotated[str, typer.Option(help="accession number, 0000320193-24-000123")],
+        ticker: Annotated[
+            str | None, typer.Option(help="the issuer, when an agent filed it")
+        ] = None,
+        section: Annotated[
+            str, typer.Option(help="mdna, risk, 8k (an 8-K's items) or all")
+        ] = "all",
+        max_chars: Annotated[int, typer.Option(help="most characters to print")] = 20_000,
+        run_id: _ResearchRunOpt = None,
+        json_out: _ResearchJsonOpt = False,
+    ) -> None:
+        """Print one filing's main document as plain text (read-only; third-party text)."""
+        _research_tool(
+            "filing",
+            {"accession": accession, "ticker": ticker, "section": section, "max_chars": max_chars},
+            run_id,
+            json_out,
+            lambda s: research_tools.filing(s, accession, ticker, section, max_chars),
+        )
+
+    @analyst_app.command("search")
+    def research_search(
+        query: Annotated[str, typer.Option(help="words to find in filings")],
+        ticker: Annotated[str | None, typer.Option(help="limit to one company")] = None,
+        since: Annotated[str | None, typer.Option(help="earliest filing date, YYYY-MM-DD")] = None,
+        limit: Annotated[int, typer.Option(help="most hits to list")] = 10,
+        run_id: _ResearchRunOpt = None,
+        json_out: _ResearchJsonOpt = False,
+    ) -> None:
+        """EDGAR full-text search over filings (read-only; third-party text)."""
+        _research_tool(
+            "search",
+            {"query": query, "ticker": ticker, "since": since, "limit": limit},
+            run_id,
+            json_out,
+            lambda s: research_tools.search(s, query, ticker, since, limit),
+        )
+
+    @analyst_app.command("news")
+    def research_news(
+        ticker: Annotated[str, typer.Option(help="ticker symbol")],
+        since: Annotated[str | None, typer.Option(help="earliest date, YYYY-MM-DD")] = None,
+        limit: Annotated[int, typer.Option(help="most items to list")] = 10,
+        run_id: _ResearchRunOpt = None,
+        json_out: _ResearchJsonOpt = False,
+    ) -> None:
+        """Recent Alpaca news for a ticker (read-only; third-party text)."""
+        _research_tool(
+            "news",
+            {"ticker": ticker, "since": since, "limit": limit},
+            run_id,
+            json_out,
+            lambda s: research_tools.news(s, ticker, since, limit),
+        )
+
+    @analyst_app.command("quote")
+    def research_quote(
+        ticker: Annotated[str, typer.Option(help="ticker symbol")],
+        run_id: _ResearchRunOpt = None,
+        json_out: _ResearchJsonOpt = False,
+    ) -> None:
+        """Latest daily bar and trade from Alpaca data (read-only)."""
+        _research_tool(
+            "quote", {"ticker": ticker}, run_id, json_out, lambda s: research_tools.quote(s, ticker)
+        )
+
+    @analyst_app.command("series")
+    def research_series(
+        series_id: Annotated[str, typer.Option("--id", help="FRED series id, e.g. DTB3")],
+        since: Annotated[str | None, typer.Option(help="earliest date, YYYY-MM-DD")] = None,
+        run_id: _ResearchRunOpt = None,
+        json_out: _ResearchJsonOpt = False,
+    ) -> None:
+        """A FRED series (read-only)."""
+        _research_tool(
+            "series",
+            {"id": series_id, "since": since},
+            run_id,
+            json_out,
+            lambda s: research_tools.series(s, series_id, since),
+        )
+
     frame_app = typer.Typer(no_args_is_help=True, help="Build research frames.")
     research_app.add_typer(frame_app, name="frame")
     frame_build_app = typer.Typer(no_args_is_help=True, help="Build one frame.")
@@ -7307,6 +7780,305 @@ def make_app(
             )
         if gaps.height:
             raise typer.Exit(1)
+
+    picks_app = typer.Typer(no_args_is_help=True, help="The weekly pick-list paper book.")
+    app.add_typer(picks_app, name="picks")
+
+    def picks_refusal(err: PicksRefused) -> typer.Exit:
+        for line in err.lines:
+            typer.echo(line, err=True)
+        return typer.Exit(1)
+
+    @picks_app.command("run")
+    def picks_run(
+        file: Annotated[Path, typer.Option(help="the pick file")],
+        dry_run: Annotated[
+            bool, typer.Option("--dry-run/--no-dry-run", help="print orders, send none")
+        ] = True,
+        book: Annotated[
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
+    ) -> None:
+        """Validate a pick list and send (or with --dry-run only print) its orders."""
+        try:
+            picks_commands.run_picks(
+                file,
+                dry_run,
+                settings=settings,
+                clock=clock,
+                broker=broker,
+                out=typer.echo,
+                book=book,
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("manage")
+    def picks_manage_cmd(
+        book: Annotated[str, typer.Option(help="pick book: slow (weekly) or fast (daily)")],
+        dry_run: Annotated[
+            bool, typer.Option("--dry-run/--no-dry-run", help="print orders, send none")
+        ] = True,
+    ) -> None:
+        """Exits only, no list: close held names past the profile's hold limit, past the
+        pick's stated hold_days, or at its sell condition. Safe to schedule daily."""
+        try:
+            picks_manage.manage_book(
+                dry_run, settings=settings, clock=clock, broker=broker, out=typer.echo, book=book
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("stop")
+    def picks_stop(
+        reason: Annotated[str, typer.Option(help="why the book is stopped")],
+        book: Annotated[str, typer.Option(help="pick book: slow (weekly) or fast (daily)")],
+    ) -> None:
+        """Engage the book's kill switch by hand; `picks run` then submits nothing."""
+        try:
+            picks_guard_cmd.stop_book(book, reason, settings=settings, clock=clock, out=typer.echo)
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("resume")
+    def picks_resume(
+        reason: Annotated[str, typer.Option(help="why it is safe to trade again")],
+        book: Annotated[str, typer.Option(help="pick book: slow (weekly) or fast (daily)")],
+    ) -> None:
+        """Release the kill switch (the only way), recording the reason."""
+        try:
+            picks_guard_cmd.resume_book(
+                book, reason, settings=settings, clock=clock, broker=broker, out=typer.echo
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("reconcile")
+    def picks_reconcile(
+        book: Annotated[
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
+    ) -> None:
+        """Compare the book's orders with the broker; a break engages the switch."""
+        try:
+            picks_guard_cmd.reconcile_book(
+                book, settings=settings, clock=clock, broker=broker, out=typer.echo
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("status")
+    def picks_status(
+        book: Annotated[
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
+    ) -> None:
+        """Positions, cash, switch state and cause, last reconcile, last run."""
+        try:
+            picks_guard_cmd.status_book(
+                book, settings=settings, clock=clock, broker=broker, out=typer.echo
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("report")
+    def picks_report(
+        book: Annotated[
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
+    ) -> None:
+        """Score the stored lists from stored prices against SPY, QQQ and a random control."""
+        try:
+            picks_commands.report_picks(settings=settings, clock=clock, out=typer.echo, book=book)
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("shadow")
+    def picks_shadow_command(
+        book: Annotated[str, typer.Option(help="pick book id")],
+        report: Annotated[bool, typer.Option("--report", help="paired daily differences")] = False,
+    ) -> None:
+        """Update the book's shadow records, optionally reporting every paired variant."""
+        try:
+            typer.echo(picks_shadow.run_book(settings(), book, clock(), report=report))
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("predict")
+    def picks_predict(
+        file: Annotated[
+            Path | None, typer.Option(help="the pick file, with horizon and comparison")
+        ] = None,
+        book: Annotated[
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
+        backfill: Annotated[
+            bool,
+            typer.Option(
+                "--backfill",
+                help="record the book's already stored lists (no file); stored rows are skipped",
+            ),
+        ] = False,
+    ) -> None:
+        """Validate a pick file as dated predictions and append them to the book's ledger."""
+        try:
+            if backfill == (file is not None):
+                raise PicksRefused("refused: give exactly one of --file and --backfill")
+            if backfill:
+                picks_ledger.predict_stored(
+                    settings=settings, clock=clock, out=typer.echo, book=book
+                )
+            else:
+                assert file is not None
+                picks_ledger.predict_file(
+                    file, settings=settings, clock=clock, out=typer.echo, book=book
+                )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("correct")
+    def picks_correct(
+        file: Annotated[Path, typer.Option(help="a pick file with the one corrected row")],
+        id: Annotated[str, typer.Option(help="the prediction id to supersede")],
+        book: Annotated[
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
+    ) -> None:
+        """Append a corrected row that references the old one (both stay in the ledger)."""
+        try:
+            picks_ledger.correct_prediction(
+                file, id, settings=settings, clock=clock, out=typer.echo, book=book
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("resolve")
+    def picks_resolve(
+        book: Annotated[
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
+    ) -> None:
+        """Score every prediction whose horizon has ended and append its resolution."""
+        try:
+            picks_ledger.resolve_book(settings=settings, clock=clock, out=typer.echo, book=book)
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("ledger-report")
+    def picks_ledger_report(
+        book: Annotated[
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
+    ) -> None:
+        """Print the ledger's numbers by source and screen (no verdict)."""
+        try:
+            picks_ledger.report_book(settings=settings, clock=clock, out=typer.echo, book=book)
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @picks_app.command("summary")
+    def picks_summary(
+        book: Annotated[
+            list[str] | None, typer.Option("--book", help="a book id; default every book")
+        ] = None,
+    ) -> None:
+        """Print each book's headline line and numbers, as the Desk page shows them."""
+        s = settings()
+        views: list[picks_desk.BookView] = []
+        if Path(s.store.path).exists():
+            with open_read_only(s) as conn:
+                views = picks_desk.build_desk(conn, s, clock(), book)
+        for line in picks_desk.summary_lines(views):
+            typer.echo(line)
+
+    @picks_app.command("pack")
+    def picks_pack(
+        as_of: Annotated[
+            str | None, typer.Option(help="YYYY-MM-DD; default latest session")
+        ] = None,
+        out: Annotated[Path | None, typer.Option(help="CSV path; the .md goes beside it")] = None,
+        ticker: Annotated[str | None, typer.Option(help="print one company's detail")] = None,
+        book: Annotated[
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
+    ) -> None:
+        """Write the eligible universe's stored facts, or with --ticker one company's detail."""
+        try:
+            picks_pack_module.pack_picks(
+                settings=settings,
+                clock=clock,
+                as_of=as_of,
+                out=out,
+                ticker=ticker,
+                echo=typer.echo,
+                book=book,
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @discovery_app.command("screen")
+    def discovery_screen(
+        file: Annotated[Path, typer.Argument(help="a screen file (explore question + [screen])")],
+        as_of: Annotated[
+            str | None, typer.Option(help="YYYY-MM-DD; read-only preview, nothing is recorded")
+        ] = None,
+    ) -> None:
+        """Evaluate a screen for the latest completed session and record its list (append-only);
+        with --as-of, only print the list for that date."""
+        try:
+            day = date.fromisoformat(as_of) if as_of else None
+        except ValueError:
+            raise _fail("--as-of must be YYYY-MM-DD", USAGE_ERROR) from None
+        try:
+            _echo_scrubbed(
+                discovery_commands.run_screen(settings(), clock, file, day, save=day is None),
+                settings(),
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @discovery_app.command("control-list")
+    def discovery_control_list(
+        screen_id: Annotated[str, typer.Argument(help="the screen's id")],
+        on: Annotated[str | None, typer.Option("--date", help="default: its latest list")] = None,
+        out: Annotated[Path | None, typer.Option(help="write the pick file here")] = None,
+    ) -> None:
+        """The control book's pick file: the top names of a screen's recorded list."""
+        try:
+            day = date.fromisoformat(on) if on else None
+        except ValueError:
+            raise _fail("--date must be YYYY-MM-DD", USAGE_ERROR) from None
+        try:
+            _echo_scrubbed(
+                discovery_commands.control_list(settings(), screen_id, day, out), settings()
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @discovery_app.command("attribution")
+    def discovery_attribution_cmd(
+        book: Annotated[
+            str, typer.Option(help="pick book: slow (weekly) or fast (daily)")
+        ] = "slow",
+    ) -> None:
+        """Split resolved predictions' returns into market, sector, screen and pick parts
+        (read only; groups print at n >= 30)."""
+        try:
+            discovery_attribution.attribution_report(
+                settings=settings, clock=clock, out=typer.echo, book=book
+            )
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
+    @discovery_app.command("weekly-note")
+    def discovery_weekly_note_cmd() -> None:
+        """Write the week's plain-English note (code-computed, no LLM) under the discovery
+        folder: ledger, findings, attribution, nightly status and the books' scoreboard."""
+        s = settings()
+        try:
+            discovery_note.weekly_note(settings=settings, clock=clock, out=typer.echo)
+        except (PicksRefused, ValueError, OSError) as exc:
+            raise _fail(_scrubbed(f"weekly-note: {exc}", s), 1) from None
 
     return app
 

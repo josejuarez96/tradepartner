@@ -54,7 +54,28 @@ def _settings(tmp_path: Path, store: Path | None = None, **overrides: Any) -> Se
     return settings.model_copy(update={"edgar": fast})
 
 
+def _seed_fresh_sources(settings: Settings, clock: Any) -> None:
+    """Give a store with no `ok` EDGAR or FRED run one finished before `clock()`, so
+    `health --check` is not failing on the source staleness (#3553) these tests are not about."""
+    now = clock()
+    with open_for_write(settings) as conn:
+        for source in ("edgar", "fred"):
+            have = conn.execute(
+                "SELECT count(*) FROM ingestion_runs WHERE source = ? AND status = 'ok' "
+                "AND mode = 'session'",
+                [source],
+            ).fetchone()
+            if have is None or have[0]:
+                continue
+            conn.execute(
+                "INSERT INTO ingestion_runs VALUES (?, ?, ?, 'ok', ?, 'session', 0, NULL, NULL)",
+                [f"seed-{source}", now - timedelta(hours=3), now - timedelta(hours=2), source],
+            )
+
+
 def _invoke(settings: Settings, args: Sequence[str], **kwargs: Any) -> Any:  # click.testing.Result
+    if args[:1] == ["health"] and "--check" in args and Path(settings.store.path).exists():
+        _seed_fresh_sources(settings, kwargs.get("clock", lambda: NOW))
     app = cli.make_app(settings=lambda: settings, clock=kwargs.pop("clock", lambda: NOW), **kwargs)
     return CliRunner().invoke(app, list(args))
 
@@ -254,6 +275,27 @@ def test_all_backfill_appends_fred_run(
         ).fetchone() == (1,)
 
 
+def test_all_backfill_failed_sec_forms_chunk_does_not_skip_fred(
+    monkeypatch: pytest.MonkeyPatch, secrets_set: Settings
+) -> None:
+    """The final sec_forms chunk never gates FRED (#3949)."""
+    done = _ok("edgar", "alpaca")
+    failed = IngestResult((*done.runs, SourceRun("sec_forms", "failed", 0, "c", "boom")))
+    _patched(monkeypatch, "backfill", failed)
+    rates = FixtureRateSource([RateObservation("DTB3", date(2020, 6, 29), 0.1, date(2020, 6, 30))])
+    result = _invoke(
+        secrets_set,
+        ["ingest", "--backfill", "--since", "2020-06-29"],
+        rate_source=lambda _settings: rates,
+        clock=lambda: datetime(2020, 7, 3, 22, tzinfo=UTC),
+    )
+    assert result.exit_code == 1, result.output
+    with duckdb.connect(str(secrets_set.store.path), read_only=True) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM ingestion_runs WHERE source='fred'"
+        ).fetchone() == (1,)
+
+
 class _Recorder:
     """Stands in for `ingest_session`/`backfill`, recording its arguments."""
 
@@ -274,6 +316,54 @@ def _patched(monkeypatch: pytest.MonkeyPatch, name: str, result: IngestResult) -
     recorder = _Recorder(result)
     monkeypatch.setattr(cli, name, recorder)
     return recorder
+
+
+@pytest.fixture(autouse=True)
+def _no_dns_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A scheduled ingest waits on real DNS (#3551); tests never do."""
+    monkeypatch.setattr(cli, "wait_for_hosts", lambda *_a, **_k: None)
+
+
+def test_scheduled_ingest_waits_for_network_before_sources(
+    monkeypatch: pytest.MonkeyPatch, secrets_set: Settings
+) -> None:
+    order: list[str] = []
+
+    def wait(hosts: Sequence[str], **kwargs: Any) -> str | None:
+        order.append("wait")
+        assert list(hosts) == secrets_set.ingest.network_wait_hosts
+        assert kwargs["max_wait_seconds"] == secrets_set.ingest.network_wait_seconds
+        return None
+
+    def session(_settings: Settings, **_kwargs: Any) -> IngestResult:
+        order.append("ingest_session")
+        return _ok("edgar", "alpaca")
+
+    monkeypatch.setattr(cli, "wait_for_hosts", wait)
+    monkeypatch.setattr(cli, "ingest_session", session)
+    result = _invoke(secrets_set, ["ingest"])
+    assert result.exit_code == 0, result.output
+    assert order == ["wait", "ingest_session"]
+
+
+def test_scheduled_ingest_runs_anyway_after_a_network_timeout(
+    monkeypatch: pytest.MonkeyPatch, secrets_set: Settings
+) -> None:
+    monkeypatch.setattr(cli, "wait_for_hosts", lambda *_a, **_k: "network not ready: x")
+    session = _patched(monkeypatch, "ingest_session", _ok("edgar", "alpaca"))
+    result = _invoke(secrets_set, ["ingest"])
+    assert result.exit_code == 0, result.output
+    assert "network not ready: x" in result.output
+    assert len(session.calls) == 1
+
+
+def test_a_non_scheduled_ingest_makes_no_network_wait(
+    monkeypatch: pytest.MonkeyPatch, secrets_set: Settings
+) -> None:
+    monkeypatch.setattr(cli, "wait_for_hosts", lambda *_a, **_k: pytest.fail("waited"))
+    _patched(monkeypatch, "ingest_session", _ok("edgar"))
+    result = _invoke(secrets_set, ["ingest", "--source", "edgar"])
+    assert result.exit_code == 0, result.output
 
 
 @pytest.fixture
@@ -1780,9 +1870,11 @@ def test_dashboard_launches_streamlit_on_the_app_bound_to_localhost(tmp_path: Pa
     app_path = Path(argv[4])
     assert app_path.name == "app.py" and app_path.parent.name == "dashboard"
     assert app_path.is_file()
-    flags = dict(zip(argv[5::2], argv[6::2], strict=True))
-    assert flags["--server.address"] == "localhost"
-    assert flags["--browser.gatherUsageStats"] == "false"
+    pairs = list(zip(argv[5::2], argv[6::2], strict=True))
+    assert dict(pairs)["--server.address"] == "localhost"
+    assert dict(pairs)["--browser.gatherUsageStats"] == "false"
+    assert [v for k, v in pairs if k == "--server.allowedHosts"] == ["localhost", "127.0.0.1"]
+    assert ("--client.showErrorDetails", "none") in pairs
 
 
 def test_dashboard_exit_code_is_streamlits(tmp_path: Path) -> None:
