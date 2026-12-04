@@ -920,6 +920,8 @@ def settings(tmp_path: Path) -> Settings:
     return Settings(
         _env_file=None,
         store={"path": str(tmp_path / "store.duckdb"), "lock_retry_seconds": 1},
+        # On by default since T184h; these tests are about the other counts.
+        edgar={"filename_listings": False},
     )
 
 
