@@ -2123,25 +2123,41 @@ def test_rebuild_settled_quarter_preserves_stored_revision(
         assert conn.execute("SELECT count(*) FROM filing_index").fetchone() == (2,)
 
 
-_QUARTERLY_BODY = b"6\t999\t2026-01-02\t0000009999\tNew Corp\t10-K\t2026-01-02\n"
+_QUARTERLY_BODY = (
+    b"10-K" + b" " * 12 + b"New Corp" + b" " * 46 + b"999"
+    b"         2025-02-03  edgar/data/999/0000000999-25-000001.txt\n"
+)
+_STALE_QUARTERLY_BODY = b"stale body with no sidecar\n"
+_QUARTERLY_LAST_MODIFIED = "Wed, 01 Apr 2026 12:00:00 GMT"
 
 
-def _quarterly_rebuild_source(
+class _QuarterlyRequests:
+    """Counts each quarterly conditional GET."""
+
+    def __init__(self) -> None:
+        self.count = 0
+
+    def counted(self, _body: bytes) -> None:
+        self.count += 1
+
+
+def _quarterly_source(
     configured: Settings, monkeypatch: pytest.MonkeyPatch, run_at: datetime
-) -> tuple[EdgarFilingSource, list[int]]:
+) -> tuple[EdgarFilingSource, _QuarterlyRequests]:
     """An EDGAR source over a settled quarterly cache, its real conditional GET
-    answered offline by a mock transport that records each request."""
+    answered offline by a mock transport; `requests` counts each (no network)."""
     from tradepartner.adapters import edgar_raw
 
     (Path(configured.edgar.cache_dir) / "index").mkdir(parents=True, exist_ok=True)
-    calls: list[int] = []
+    requests = _QuarterlyRequests()
 
-    def handle(_request: httpx.Request) -> httpx.Response:
-        calls.append(len(calls) + 1)
+    def handle(request: httpx.Request) -> httpx.Response:
+        # The fetched body differs from the cached one for a pre-sidecar
+        # quarter; the chunk quarter's own body is inert (no rows).
+        requests.counted(len(request.content))
+        body = _QUARTERLY_BODY if "2025" in request.url.path else _STALE_QUARTERLY_BODY
         return httpx.Response(
-            200,
-            content=_QUARTERLY_BODY,
-            headers={"ETag": '"one"', "Last-Modified": "Mon, 01 Jun 2026 12:00:00 GMT"},
+            200, content=body, headers={"Last-Modified": _QUARTERLY_LAST_MODIFIED}
         )
 
     client = httpx.Client(transport=httpx.MockTransport(handle))
@@ -2150,46 +2166,131 @@ def _quarterly_rebuild_source(
         edgar_raw, "daily_index_listing", lambda *_a, **_k: {"directory": {"item": []}}
     )
     monkeypatch.setattr(source, "_incremental_stamps", lambda _rows: {})
-    return source, calls
+    return source, requests
 
 
-def test_rebuild_refetches_a_settled_quarter_cached_without_a_sidecar(
-    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """#3908: a cached quarterly file with no `.validators.json` is an unknown
-    validator, so a rebuild chunk refetches it (conditional GET) instead of
-    crashing; its fetched body and sidecar are what the chunk reads."""
-    run_at = datetime(2026, 6, 1, tzinfo=UTC)
+def _quarterly_settings(settings: Settings, tmp_path: Path, first_year: int) -> Settings:
     edgar = settings.edgar.model_copy(
-        update={"index_first_year": 2026, "cache_dir": str(tmp_path / "edgar-cache")}
+        update={"index_first_year": first_year, "cache_dir": str(tmp_path / "edgar-cache")}
     )
-    configured = settings.model_copy(
+    return settings.model_copy(
         update={
             "edgar": edgar,
             "sec_edgar_user_agent": SecretStr("TradePartner test-agent test@example.com"),
         }
     )
+
+
+def _write_quarterly(
+    settings: Settings, year: int, quarter: int, body: bytes, *, sidecar: bool
+) -> Path:
+    """A cached quarterly file, with its sidecar or (pre-sidecar) without one."""
+    path = Path(settings.edgar.cache_dir) / "index" / f"{year}-QTR{quarter}.idx.gz"
+    path.write_bytes(gzip.compress(body, mtime=0))
+    if sidecar:
+        stat = path.stat()
+        path.with_name(f"{path.name}.validators.json").write_text(
+            json.dumps(
+                {
+                    "size": stat.st_size,
+                    "mtime_ns": stat.st_mtime_ns,
+                    "last_modified": _QUARTERLY_LAST_MODIFIED,
+                }
+            )
+        )
+    return path
+
+
+def test_rebuild_refetches_a_settled_quarter_cached_without_a_sidecar(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3908: a rebuild chunk for (2026, 1) also walks every other settled cached
+    quarter to fill its listing dates. One cached without `.validators.json` is
+    an unknown validator: it is refetched and given a sidecar, never crashed on."""
+    run_at = datetime(2026, 5, 20, tzinfo=UTC)
+    configured = _quarterly_settings(settings, tmp_path, 2025)
     with open_for_write(configured) as conn:
         init_schema(conn)
-    source, calls = _quarterly_rebuild_source(configured, monkeypatch, run_at)
-    path = Path(configured.edgar.cache_dir) / "index/2026-QTR1.idx.gz"
-    path.write_bytes(gzip.compress(b"stale body with no sidecar", mtime=0))
-    assert not path.with_name(f"{path.name}.validators.json").exists()
+    source, requests = _quarterly_source(configured, monkeypatch, run_at)
+    # All but the chunk's own quarter carry sidecars (normal for the fetch
+    # path); 2025-Q1 predates them, as the issue reports, and is only reached
+    # through the settled-day walk, not as a chunk quarter.
+    without = _write_quarterly(configured, 2025, 1, _STALE_QUARTERLY_BODY, sidecar=False)
+    _write_quarterly(configured, 2025, 2, _STALE_QUARTERLY_BODY, sidecar=True)
+    _write_quarterly(configured, 2025, 3, _STALE_QUARTERLY_BODY, sidecar=True)
+    _write_quarterly(configured, 2025, 4, _STALE_QUARTERLY_BODY, sidecar=True)
+    assert not without.with_name(f"{without.name}.validators.json").exists()
+    # Stamp the laid-out body with known_at so its one listing reaches the
+    # chunk (the fetch path always stamps its rows; the column parser alone
+    # has no SEC submission stamp).
+    monkeypatch.setattr(
+        source,
+        "_incremental_stamps",
+        lambda rows: {
+            (cik, accession): _at(2025, 2, 3)
+            for cik, records in rows.items()
+            for accession in records
+        },
+    )
     batch = ingest_module._prepare_index(configured, source, run_at, quarter_filter=(2026, 1))
-    assert calls == [1]
-    [file] = [item for item in batch.files if item[0].endswith("form.idx")]
-    assert file[2] == len(_QUARTERLY_BODY)
-    assert gzip.decompress(path.read_bytes()) == _QUARTERLY_BODY
-    assert path.with_name(f"{path.name}.validators.json").is_file()
+    # The chunk's own quarter reaches its listing date through the fetch path it
+    # always used; the pre-sidecar quarter is fetched once more, by the walk,
+    # unconditionally (no validator to send), and given a sidecar.
+    assert requests.count == 2
+    assert without.with_name(f"{without.name}.validators.json").is_file()
+    assert gzip.decompress(without.read_bytes()) == _QUARTERLY_BODY
+    # The refetched (changed) quarter is reconciled, not only dated: the row of
+    # its new body is in the chunk that read it.
+    with open_for_write(configured) as conn:
+        ingest_module._write_index_state(conn, batch, run_at, "rebuild-no-sidecar")
+        assert conn.execute("SELECT cik, form FROM filing_index").fetchall() == [
+            ("0000000999", "10-K")
+        ]
 
 
-def test_quarter_last_modified_is_none_without_a_sidecar(tmp_path: Path) -> None:
-    """`_quarter_last_modified` never raises on an absent or unreadable sidecar."""
+def test_a_quarter_open_at_start_is_not_refetched_by_a_later_chunk(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3908: a chunk runs with a clock later than the night's `now`, so the
+    quarters it walks are `now`'s settled ones. A sidecar-less cache at 2026-Q1,
+    still open when the source started (and after `now`), is neither read nor
+    fetched: its listing date is left to the nightly that runs with that `now`."""
+    run_at = datetime(2026, 3, 20, tzinfo=UTC)
+    later = run_at + timedelta(days=30)
+    configured = _quarterly_settings(settings, tmp_path, 2025)
+    with open_for_write(configured) as conn:
+        init_schema(conn)
+    source, requests = _quarterly_source(configured, monkeypatch, run_at)
+    _write_quarterly(configured, 2025, 4, _STALE_QUARTERLY_BODY, sidecar=True)
+    open_quarter = _write_quarterly(configured, 2026, 1, _STALE_QUARTERLY_BODY, sidecar=False)
+    assert source._settled((2026, 1), later) and not source._settled_before_restart((2026, 1))
+    ingest_module._prepare_index(configured, source, later, quarter_filter=(2025, 4))
+    assert not open_quarter.with_name(f"{open_quarter.name}.validators.json").exists()
+    # 2025-Q4 (its chunk) and 2025-Q1..Q3 (the walk) are the only asks.
+    assert requests.count == 1
+
+
+def test_quarter_last_modified_is_none_without_a_usable_sidecar(tmp_path: Path) -> None:
+    """`_quarter_last_modified` never raises: an absent, unreadable, unbound or
+    unparseable sidecar all mean "unknown validator"."""
     path = tmp_path / "2026-QTR1.idx.gz"
     path.write_bytes(gzip.compress(b"body", mtime=0))
+    sidecar = path.with_name(f"{path.name}.validators.json")
     assert ingest_module._quarter_last_modified(path) is None
-    path.with_name(f"{path.name}.validators.json").write_text("{not json")
+    sidecar.write_text("{not json")
     assert ingest_module._quarter_last_modified(path) is None
+    stat = path.stat()
+    for last_modified in ("not a date", "Wed, 01 Apr 2026 12:00:00"):
+        sidecar.write_text(
+            json.dumps(
+                {
+                    "size": stat.st_size,
+                    "mtime_ns": stat.st_mtime_ns,
+                    "last_modified": last_modified,
+                }
+            )
+        )
+        assert ingest_module._quarter_last_modified(path) is None
 
 
 def test_incremental_snapshot_rename_confirms_on_second_night(
