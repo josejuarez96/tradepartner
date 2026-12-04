@@ -13,8 +13,14 @@ the management rule differs:
   sessions (the same count as the book's `aged_out`); it stays out while lists keep naming
   it. A pick with no stated `hold_days` keeps the real rule.
 - `stated_exit`: a name is closed at the open after the close at which its written sell
-  condition (the journal's parser, `journal_exec.parse_condition`) was met; it stays out
-  while lists keep naming it. Only the previous session's close is read, never a later one.
+  condition (the journal's parser on the reason's `sell:` segment, as the journal reads
+  it) was met; it stays out while lists keep naming it. Only the previous session's close
+  is read, never a later one, and a split since the list (known by then) leaves the price
+  clause unchecked, as in the journal.
+
+Between lists an exit only sells the exited name (`Rebalance.close_only`); the other
+holdings keep their shares, so the exit variants differ from the real rule by the exit
+alone, not by extra rebalancing.
 
 None of them is promoted by its record: the report gives every variant's paired daily
 difference with its standard error and never names a best book.
@@ -83,13 +89,21 @@ def build_plans(
     market: Market,
     days: Sequence[date],
     max_hold: int | None,
+    split_seen: Mapping[str, Mapping[date, date]] | None = None,
 ) -> dict[str, list[Rebalance]]:
     """Every variant's plan from the same lists and entry sessions (`days` sorted).
 
     An exit decided at a close changes the next session's open target. The decision for
     `day`'s open reads only the previous session's close. A condition without a checkable
-    form, or a pick without a stated hold, keeps the real rule's target.
+    form, or a pick without a stated hold, keeps the real rule's target. `split_seen` maps
+    ticker -> split ex-date -> the session by whose end the split was known (default: its
+    ex-date): a split counts for a decision only once it was known.
     """
+    seen = (
+        split_seen
+        if split_seen is not None
+        else {t: {ex: ex for ex in by_ex} for t, by_ex in market.splits.items()}
+    )
     plans: dict[str, list[Rebalance]] = {name: [] for name in VARIANTS}
     if not lists:
         return plans
@@ -127,12 +141,13 @@ def build_plans(
                 aged.add(ticker)
             if previous is None or previous < entered[ticker] or ticker in held_out:
                 continue
-            condition = journal_exec.parse_condition(
-                journal_exec.sell_text(pick.reason) or pick.sell_condition
-            )
+            condition = journal_exec.parse_condition(journal_exec.sell_text(pick.reason))
             close = market.closes.get(ticker, {}).get(previous)
             # the written prices are on the list date's share basis
-            if any(current.list_date < ex <= previous for ex in market.splits.get(ticker, {})):
+            if any(
+                current.list_date < ex <= previous and known <= previous
+                for ex, known in seen.get(ticker, {}).items()
+            ):
                 close = None
             state = journal_exec.condition_state(condition, entered[ticker], previous, close)
             if state == journal_exec.MET:
@@ -140,8 +155,10 @@ def build_plans(
         fixed = {t: w for t, w in active.items() if t not in aged}
         stated = {t: w for t, w in active.items() if t not in held_out}
         for name, weights in (("fixed_hold", fixed), ("stated_exit", stated)):
-            if changed or weights != plans[name][-1].weights:
+            if changed:
                 plans[name].append(Rebalance(day, weights))
+            elif weights != plans[name][-1].weights:
+                plans[name].append(Rebalance(day, weights, close_only=True))
         previous = day
     return plans
 

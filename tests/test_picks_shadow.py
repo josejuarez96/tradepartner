@@ -80,7 +80,7 @@ def test_no_look_ahead_a_later_close_never_changes_an_earlier_decision() -> None
         assert [r for r in before[name] if r.session <= days[3]] == [
             r for r in after[name] if r.session <= days[3]
         ]
-    assert after["stated_exit"][-1] == Rebalance(days[4], {})
+    assert after["stated_exit"][-1] == Rebalance(days[4], {}, close_only=True)
 
 
 def test_stated_condition_cannot_fire_on_a_close_before_entry() -> None:
@@ -181,34 +181,62 @@ def test_paired_report_uses_common_sessions_with_mean_and_standard_error() -> No
 # ---- the point-in-time edge -------------------------------------------------------------
 
 
-def test_point_in_time_market_reads_each_session_at_its_own_cutoff() -> None:
+def test_each_session_is_read_as_known_by_its_own_end() -> None:
     first, second = date(2026, 12, 2), date(2026, 12, 3)
-    seen: list[datetime] = []
-
-    def load(tickers: list[str], day: date, cutoff: datetime) -> Market:
-        seen.append(cutoff)
-        # a source returning the next session's close in the first read must not leak it
-        later = {day: 10.0, second: 999.0 if day == first else 99.0}
-        return Market({"AAA": later}, {"AAA": later}, {}, {}, {})
-
-    market = shadow_cmd.point_in_time_market(
-        [first, second],
-        {first: {"AAA"}, second: {"AAA"}},
-        datetime(2026, 12, 4, tzinfo=UTC),
-        load,
-    )
-    assert seen == [datetime(2026, 12, 3, 5, tzinfo=UTC), datetime(2026, 12, 4, tzinfo=UTC)]
-    assert market.closes["AAA"] == {first: 10.0, second: 99.0}
+    at = datetime(2026, 12, 10, tzinfo=UTC)
+    revisions = [
+        (first, 10.0, 10.0, datetime(2026, 12, 2, 21, 30, tzinfo=UTC)),
+        (first, 10.0, 1.0, datetime(2026, 12, 3, 21, 30, tzinfo=UTC)),  # a revision, too late
+        (second, 11.0, 12.0, datetime(2026, 12, 3, 21, 30, tzinfo=UTC)),
+        (second, 11.0, 13.0, datetime(2026, 12, 4, 4, 59, tzinfo=UTC)),  # 23:59 New York
+    ]
+    opens, closes = shadow_cmd.as_known_by_session(revisions, at)
+    assert closes == {first: 10.0, second: 13.0}
+    assert opens == {first: 10.0, second: 11.0}
+    early = datetime(2026, 12, 3, 22, tzinfo=UTC)  # a run before Dec 3's midnight
+    assert shadow_cmd.as_known_by_session(revisions, early)[1] == {first: 10.0, second: 12.0}
 
 
-def test_names_in_play_include_a_holding_on_the_day_it_is_sold() -> None:
-    a, b, c = date(2026, 12, 2), date(2026, 12, 3), date(2026, 12, 4)
-    plans = {"x": [Rebalance(a, {"AAA": 1.0}), Rebalance(b, {"BBB": 1.0})]}
-    assert shadow_cmd.names_by_day(plans, [a, b, c]) == {
-        a: {"AAA"},
-        b: {"AAA", "BBB"},
-        c: {"BBB"},
+def test_a_name_resolves_on_its_first_session_in_any_plan() -> None:
+    a, b = date(2026, 12, 2), date(2026, 12, 3)
+    plans = {
+        "x": [Rebalance(a, {"AAA": 1.0}), Rebalance(b, {"BBB": 1.0})],
+        "y": [Rebalance(b, {"AAA": 1.0, "CCC": 1.0})],
     }
+    assert shadow_cmd.first_sessions(plans) == {"AAA": a, "BBB": b, "CCC": b}
+
+
+def test_an_exit_between_lists_sells_only_the_exited_name() -> None:
+    days = [date(2026, 12, d) for d in (2, 3, 4)]
+    market = Market(
+        {"AAA": dict.fromkeys(days, 10.0), "BBB": {days[0]: 10.0, days[1]: 20.0, days[2]: 20.0}},
+        {"AAA": dict.fromkeys(days, 10.0), "BBB": {days[0]: 20.0, days[1]: 20.0, days[2]: 20.0}},
+        {},
+        {},
+        {},
+    )
+    plan = [
+        Rebalance(days[0], {"AAA": 0.5, "BBB": 0.5}),
+        Rebalance(days[1], {"BBB": 0.5}, close_only=True),
+    ]
+    sc = simulate(plan, market, days, 1000.0, 10.0)
+    assert sc.shares_by_day[days[1]]["BBB"] == sc.shares_by_day[days[0]]["BBB"]  # not resized
+    assert "AAA" not in sc.shares_by_day[days[1]]
+    sold = sc.shares_by_day[days[0]]["AAA"] * 10.0
+    assert sc.cash_by_day[days[1]] == pytest.approx(sc.cash_by_day[days[0]] + sold * (1 - 1e-3))
+
+
+def test_a_split_counts_for_a_decision_only_once_known() -> None:
+    days = [date(2026, 12, d) for d in (2, 3, 4, 7)]
+    market = _flat(days, "AAA", "BBB")
+    market.closes["AAA"][days[1]] = 5.0  # type: ignore[index]  # a 2:1 split went ex Dec 3
+    market.splits["AAA"] = {days[1]: 2.0}  # type: ignore[index]
+    listing = [_list(date(2026, 12, 1))]
+    known_late = shadow.build_plans(listing, {}, market, days, None, {"AAA": {days[1]: days[2]}})
+    known_then = shadow.build_plans(listing, {}, market, days, None, {"AAA": {days[1]: days[1]}})
+    # as the journal: the condition read at Dec 3's close did not know of the split yet
+    assert known_late["stated_exit"][-1] == Rebalance(days[2], {"BBB": 0.5}, close_only=True)
+    assert known_then["stated_exit"] == [Rebalance(days[0], {"AAA": 0.5, "BBB": 0.5})]
 
 
 def test_a_late_risk_row_cannot_change_entry_weights() -> None:
@@ -231,7 +259,7 @@ def test_a_late_risk_row_cannot_change_entry_weights() -> None:
 
 def test_state_file_is_the_variants_own_and_a_rerun_adds_nothing(tmp_path: Path) -> None:
     day, gap = date(2026, 12, 2), date(2026, 12, 3)
-    at = datetime(2026, 12, 4, tzinfo=UTC)
+    at = datetime(2026, 12, 4, 6, tzinfo=UTC)  # after Dec 3's midnight in New York
     market = Market({}, {"AAA": {day: 10.0}}, {}, {}, {})
     rest = (
         at,
@@ -257,7 +285,7 @@ def test_state_file_is_the_variants_own_and_a_rerun_adds_nothing(tmp_path: Path)
 # ---- end to end on a fixture store --------------------------------------------------------
 
 LIST_TEXT = "list_date: {day}\nmodel: m1\nprompt_version: p1\nticker,weight,reason\n{rows}\n"
-AT = datetime(2026, 12, 10, 23, 30, tzinfo=UTC)
+AT = datetime(2026, 12, 11, 6, tzinfo=UTC)  # after Dec 10's midnight in New York
 
 
 def _price(i: int, t: str) -> float:
@@ -368,6 +396,74 @@ def test_a_late_revision_never_reaches_the_shadow_books(settings: Settings) -> N
     with duckdb.connect(settings.store.path, read_only=True) as conn:
         sc = commands.prepare_scoring(conn, cfg, record.stored_lists(d), AT)
     assert sc.market.closes["AAA"][date(2026, 11, 24)] == 1.0
+
+
+def _execute(s: Settings, sql: str, *params: object) -> None:
+    with duckdb.connect(s.store.path) as conn:
+        conn.execute(sql, list(params))
+
+
+def test_a_split_stored_late_is_still_applied_to_the_shares(settings: Settings) -> None:
+    _store(settings)
+    d = _lists(settings)
+    known = datetime(2026, 11, 20, 21, tzinfo=UTC)  # three sessions after its ex-date
+    _execute(
+        settings,
+        "INSERT INTO corporate_actions (security_id, action_type, ex_date, ratio_or_amount, "
+        "known_at, ingested_at, source, provenance) "
+        "VALUES ('BBB', 'split', '2026-11-17', 2, ?, ?, 'x', 'action')",
+        known,
+        known,
+    )
+    shadow_cmd.run_book(settings, BOOK, AT)
+    before, after = _held(d, "equal", "2026-11-16"), _held(d, "equal", "2026-11-17")
+    assert after["BBB"] == pytest.approx(2 * before["BBB"])
+
+
+def test_a_reused_ticker_never_joins_another_issuers_prices(settings: Settings) -> None:
+    _store(settings)
+    d = _lists(settings)
+    shadow_cmd.run_book(settings, BOOK, AT)
+    clean = shadow_cmd.state_path(d, "equal").read_text()
+    shadow_cmd.state_path(d, "equal").unlink()
+    at = datetime(2020, 1, 1, tzinfo=UTC)
+    _execute(
+        settings,
+        "INSERT INTO listings (security_id, ticker, exchange, valid_from, known_at, "
+        "ingested_at, source, provenance) VALUES ('NEW', 'AAA', 'NYSE', '2026-11-23', ?, ?, "
+        "'x', 'snapshot')",
+        at,
+        at,
+    )
+    for day in ("2026-11-23", "2026-11-24", "2026-11-25"):
+        when = datetime.fromisoformat(day).replace(hour=21, minute=30, tzinfo=UTC)
+        _execute(
+            settings,
+            "INSERT INTO prices_daily (security_id, session, open, high, low, close, volume, "
+            "known_at, ingested_at, source, provenance) "
+            "VALUES ('NEW', ?, 999, 999, 999, 999, 1000000, ?, ?, 'x', 'bar')",
+            day,
+            when,
+            when,
+        )
+    shadow_cmd.run_book(settings, BOOK, AT)
+    assert shadow_cmd.state_path(d, "equal").read_text().count("999") == clean.count("999")
+    assert [json.loads(x)["equity"] for x in clean.splitlines()] == [
+        json.loads(x)["equity"] for x in shadow_cmd.state_path(d, "equal").read_text().splitlines()
+    ]
+
+
+def test_a_name_with_no_open_on_its_exit_day_keeps_its_prices(settings: Settings) -> None:
+    _store(settings)
+    d = _lists(settings)
+    _execute(settings, "DELETE FROM prices_daily WHERE security_id = 'AAA' "
+             "AND session = '2026-11-19'")  # fmt: skip
+    shadow_cmd.run_book(settings, BOOK, AT)
+    rows = [json.loads(x) for x in shadow_cmd.state_path(d, "fixed_hold").read_text().splitlines()]
+    by_day = {r["session"]: r for r in rows}
+    assert "AAA" in by_day["2026-11-19"]["positions"]  # could not be sold: kept, as the book
+    assert by_day["2026-11-19"]["unpriced"] == ["AAA"]
+    assert by_day["2026-11-20"]["unpriced"] == []  # prices still read after its exit day
 
 
 def test_report_gives_paired_differences_and_no_best_book(settings: Settings) -> None:

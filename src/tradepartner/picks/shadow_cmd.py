@@ -21,63 +21,90 @@ from tradepartner.calendar import all_sessions, last_completed_session, next_ses
 from tradepartner.config import Settings
 from tradepartner.discovery.records import _append, verified_rows
 from tradepartner.picks import journal, record, shadow
-from tradepartner.picks.commands import load_series, picks_dir
+from tradepartner.picks.commands import load_series, picks_dir, resolve_ids
 from tradepartner.picks.journal_exec_cmd import session_cutoff
 from tradepartner.picks.journal_risk import RISK
+from tradepartner.picks.reconcile import NEW_YORK
 from tradepartner.picks.record import RecordError
 from tradepartner.picks.rules import PickList, PicksConfig, Refused
 from tradepartner.picks.score import Market, Rebalance, simulate
+from tradepartner.store.asof import live_actions_as_of
 
 
-def names_by_day(
-    plans: Mapping[str, Sequence[Rebalance]], days: Sequence[date]
-) -> dict[date, set[str]]:
-    """The names any plan targets on each day or targeted at its last rebalance before it
-    (what a variant can hold or trade that day)."""
-    out: dict[date, set[str]] = {d: set() for d in days}
+def first_sessions(plans: Mapping[str, Sequence[Rebalance]]) -> dict[str, date]:
+    """Each name's first session in any plan: it is resolved to a security on that day only,
+    as the real score does, so a reused ticker never joins another issuer's prices."""
+    out: dict[str, date] = {}
     for plan in plans.values():
-        by_day = {r.session: set(r.weights) for r in plan}
-        held: set[str] = set()
-        for d in days:
-            out[d] |= held  # a holding sold at today's open needs today's open
-            held = by_day.get(d, held)
-            out[d] |= held
+        for rb in plan:
+            for t in rb.weights:
+                out[t] = min(out.get(t, rb.session), rb.session)
     return out
 
 
-def point_in_time_market(
-    days: Sequence[date],
-    names: Mapping[date, set[str]],
-    now: datetime,
-    load: Callable[[list[str], date, datetime], Market],
-) -> Market:
-    """Each session's facts from a read with that session's own cutoff, for the names in
-    play that session: a value for another session in a read is dropped, so no variant
-    sees a price before the session it belongs to has ended."""
+#: (session, open, close, known_at) revisions of one security's daily bars
+Revision = tuple[date, float | None, float | None, datetime]
+
+
+def as_known_by_session(
+    revisions: Sequence[Revision], at: datetime
+) -> tuple[dict[date, float], dict[date, float]]:
+    """Each session's open and close from the latest revision known by that session's own
+    cutoff (`session_cutoff`): a revision stored after the session ended never counts."""
+    best: dict[date, tuple[datetime, float | None, float | None]] = {}
+    for session, open_, close, known in revisions:
+        known = known if known.tzinfo is not None else known.replace(tzinfo=UTC)
+        if known > session_cutoff(session, at):
+            continue
+        if session not in best or known >= best[session][0]:
+            best[session] = (known, open_, close)
+    opens: dict[date, float] = {}
+    closes: dict[date, float] = {}
+    for session, (_, open_, close) in best.items():
+        if open_ is not None and math.isfinite(open_) and open_ > 0:
+            opens[session] = open_
+        if close is not None and math.isfinite(close) and close > 0:
+            closes[session] = close
+    return opens, closes
+
+
+def seen_session(known: datetime, sessions: Sequence[date]) -> date:
+    """The first session by whose end (midnight New York) a fact known at `known` was in."""
+    day = known.astimezone(NEW_YORK).date()
+    return day if day in sessions else next_session(day)
+
+
+def load_market(
+    conn: duckdb.DuckDBPyConnection, first: Mapping[str, date], since: date, at: datetime
+) -> tuple[Market, dict[str, dict[date, date]]]:
+    """The shadow books' prices for every name from `since`: opens and closes as known by
+    each session's end; dividends, splits and delistings as known at `at` (the accounting
+    the real score uses); and, for decisions, the session each split was first known by."""
+    names = sorted(first)
+    acct = load_series(conn, names, since, at, resolve_on=dict(first))
+    sessions = all_sessions()
     opens: dict[str, dict[date, float]] = {}
     closes: dict[str, dict[date, float]] = {}
-    dividends: dict[str, dict[date, float]] = {}
-    splits: dict[str, dict[date, float]] = {}
-    delisted: dict[str, tuple[date, bool]] = {}
-    for day in days:
-        tickers = sorted(names.get(day, ()))
-        if not tickers:
+    split_seen: dict[str, dict[date, date]] = {}
+    for t in names:
+        ids = resolve_ids(conn, t, first[t], at)
+        if not ids:
             continue
-        one = load(tickers, day, session_cutoff(day, now))
-        for t in tickers:
-            for source, dest in (
-                (one.opens, opens),
-                (one.closes, closes),
-                (one.dividends, dividends),
-                (one.splits, splits),
-            ):
-                value = source.get(t, {}).get(day)
-                if value is not None and math.isfinite(value) and value > 0:
-                    dest.setdefault(t, {})[day] = value
-            end = one.delisted.get(t)
-            if end is not None and end[0] <= day and t not in delisted:
-                delisted[t] = end
-    return Market(opens, closes, dividends, splits, delisted)
+        rows = conn.execute(
+            "SELECT session, open, close, known_at FROM prices_daily WHERE security_id = ? "
+            "AND known_at <= ? AND session >= ?",
+            [ids[0], at, since],
+        ).fetchall()
+        opens[t], closes[t] = as_known_by_session(rows, at)
+        for r in live_actions_as_of(conn, at, ids[:1]).iter_rows(named=True):
+            if r["action_type"] == "split" and r["ex_date"] >= since:
+                known = r["known_at"]
+                known = known if known.tzinfo is not None else known.replace(tzinfo=UTC)
+                split_seen.setdefault(t, {})[r["ex_date"]] = max(
+                    r["ex_date"], seen_session(known, sessions)
+                )
+    market = Market(opens, closes, acct.dividends, acct.splits, acct.delisted)
+    return market, split_seen
 
 
 def risk_by_list(
@@ -140,6 +167,9 @@ def state_path(directory: Path, variant: str) -> Path:
     return directory / f"shadow_{variant}.jsonl"
 
 
+_FAR = datetime(9999, 1, 1, tzinfo=UTC)
+
+
 class _AlreadyWritten(Exception):
     pass
 
@@ -154,10 +184,11 @@ def write_state(
     shares: Mapping[date, Mapping[str, float]],
     market: Market,
 ) -> int:
-    """Append the sessions absent from the variant's file (one lock per check and append;
-    a rerun adds nothing). A held name with no close known for the session is listed under
-    `unpriced` (carried at its last close). Raises `RecordError` for a damaged file or a row
-    of another book or variant."""
+    """Append the sessions absent from the variant's file whose day has ended in New York
+    (one lock per check and append; a rerun adds nothing; a session run before its
+    midnight is written by a later run, never early and frozen). A held name with no close
+    known for the session is listed under `unpriced` (carried at its last close). Raises
+    `RecordError` for a damaged file or a row of another book or variant."""
     path = state_path(directory, variant)
 
     def check(rows: list[dict[str, object]], session: str | None) -> None:
@@ -171,8 +202,8 @@ def write_state(
     existing = {str(r.get("session")) for r in prior}
     added = 0
     for day in sorted(scored_equity):
-        if day.isoformat() in existing:
-            continue
+        if day.isoformat() in existing or session_cutoff(day, at) < session_cutoff(day, _FAR):
+            continue  # written, or the session's evening (its bars) is not over yet
         held = dict(shares[day])
         row: dict[str, object] = {
             "row": "shadow_state",
@@ -245,17 +276,12 @@ def _run(
     rows = journal.rows(directory)
     risk = risk_by_list(rows, book, at)
     max_hold = cfg.profile.max_hold_sessions
-    # the names in play depend on the lists and exits; exits only drop names, so the
-    # price-free plans (no stated exit fires) name every one any variant can hold
+    # every name any variant can hold is on the price-free plans (exits only drop names)
     blank = Market({}, {}, {}, {}, {})
-    in_play = names_by_day(shadow.build_plans(lists, risk, blank, days, max_hold), days)
+    seen_first = first_sessions(shadow.build_plans(lists, risk, blank, days, max_hold))
     with duckdb.connect(s.store.path, read_only=True) as conn:
-
-        def load(tickers: list[str], day: date, cutoff: datetime) -> Market:
-            return load_series(conn, tickers, day, cutoff)
-
-        market = point_in_time_market(days, in_play, at, load)
-    plans = shadow.build_plans(lists, risk, market, days, max_hold)
+        market, split_seen = load_market(conn, seen_first, days[0], at)
+    plans = shadow.build_plans(lists, risk, market, days, max_hold, split_seen)
     real = real_equity(rows, through, at)
     with_risk = sum(1 for x in lists if x.list_date in risk)
     lines = [

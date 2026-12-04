@@ -33,10 +33,13 @@ Series = Mapping[str, Mapping[date, float]]
 
 @dataclass(frozen=True)
 class Rebalance:
-    """Target weights to hold from `session`'s open."""
+    """Target weights to hold from `session`'s open. With `close_only`, the holdings not
+    named in `weights` are sold at that open and every other holding keeps its shares (no
+    resizing): an exit between lists, not a rebalance."""
 
     session: date
     weights: Mapping[str, float]
+    close_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -121,7 +124,11 @@ def simulate(
             new: dict[str, float] = {}
             traded = 0.0
             kept = sum(abs(shares[t] * px[t]) for t in locked)  # a kept holding uses up its value
-            for _ in range(_COST_PASSES):  # size against the two-sided cost of the trade itself
+            if by_day[day].close_only:
+                new = {t: q for t, q in shares.items() if t in wanted or t in locked}
+                traded = sum(abs(q * px[t]) for t, q in shares.items() if t not in new)
+            for _ in range(0 if by_day[day].close_only else _COST_PASSES):
+                # size against the two-sided cost of the trade itself
                 want = {t: w * fit for t, w in free.items() if day in opens.get(t, {})}
                 room = max(fit - kept, 0.0)
                 gross_want = sum(abs(v) for v in want.values())
