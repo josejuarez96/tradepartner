@@ -1423,22 +1423,26 @@ def test_deprecated_explore_keys_in_an_env_file_warn_and_are_ignored(
     assert "pass_min_abs_t" in caplog.text and "max_looks_per_question" in caplog.text
 
 
-def test_an_exit_only_the_other_policy_cannot_value_keeps_its_last_close_there(
+def test_the_other_policy_that_cannot_value_an_exit_says_so_in_notes_and_stays_visible(
     store: duckdb.DuckDBPyConnection,
 ) -> None:
-    """Configured `severe_v1`, other `failure_v1`: on NYSE the other policy does not shock
-    an `unknown` exit (its last close). The caveat still reports, names nothing refused,
-    and prints the comparison under it (#3856)."""
+    """Configured `failure_v1`, other `severe_v1`: ARCA appears in no version's shock map,
+    so `severe_v1` cannot value C's event exits and keeps their last close. That caveat
+    is never a refusal, the line saying so is printed and logged, and `severe_v1`'s own
+    numbers are shown (#3856, quant-auditor rounds 2 and 3)."""
     from tradepartner.explore.log import format_result
 
-    _delist_c(store, "unknown")
-    s = Settings(_env_file=None, explore={"delisting_failure_return": "severe_v1"})
-    res = run_question(store, s, parse_question(_q(BELOW, ALL_OTHER)), NOW)
+    store.execute("UPDATE listings SET exchange = 'ARCA' WHERE security_id = 'SEC_C'")
+    _delist_c(store, "unknown", exchange="ARCA")
+    res = run_question(store, _settings(), parse_question(_q(BELOW, ALL_OTHER)), NOW)
     r = res.rows[0]
-    assert r.other_policy == "failure_v1"
-    assert r.mean_event == pytest.approx((1.5 - 0.55 * 3) / 8)
-    assert r.mean_event_other == pytest.approx(1.5 / 8)
-    assert r.mean_comparison_other is not None and r.mean_comparison is not None
-    assert r.mean_comparison_other != r.mean_comparison
-    assert not any("cannot value an exit" in n for n in res.other_policy_notes)
-    assert "comparison under failure_v1: mean" in format_result(res, prior_runs=0, cost_bp=None)
+    assert r.other_policy == "severe_v1"
+    assert r.delisted == 3 and r.mean_event == pytest.approx(1.5 / 8)  # failure_v1: no shock
+    assert r.mean_event_other == pytest.approx(1.5 / 8)  # severe_v1: the last close
+    assert any("cannot value every exit" in n and "ARCA" in n for n in res.other_policy_notes), (
+        res.other_policy_notes
+    )
+    text = format_result(res, prior_runs=0, cost_bp=None)
+    assert "cannot value every exit" in text  # the caveat is printed, not hidden
+    assert "  under severe_v1: mean" in text  # and the other policy's table line too
+    assert "comparison under severe_v1: mean" in text

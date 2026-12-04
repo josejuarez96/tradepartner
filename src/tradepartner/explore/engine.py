@@ -400,9 +400,11 @@ class _ExitValues:
         policy: DelistingFailureReturn | None = None,
         *,
         last_close_unshocked: bool = False,
+        notes: list[str] | None = None,
     ) -> None:
         # #3856: the other-policy caveat keeps the last close where its policy refuses
         self.last_close_unshocked = last_close_unshocked
+        self.notes = notes if notes is not None else []
         self.reads = reads
         self.policy: DelistingFailureReturn = (
             policy if policy is not None else settings.explore.delisting_failure_return
@@ -456,6 +458,8 @@ class _ExitValues:
         except ValueError as err:
             if self.last_close_unshocked:
                 self._memo[sid] = 1.0
+                if not any(sid in note for note in self.notes):
+                    self.notes.append(f"{sid} keeps its last close under {self.policy}: {err}")
                 return 1.0
             raise QuestionError(str(err)) from err
         out = delisting_exit_factor(valuation, float(self._rclose[sid]))
@@ -487,13 +491,12 @@ def valued_outcome(
             .unique()
         )
         if used.height:
-            fac = pl.DataFrame(
-                [
-                    {"security_id": sid, "factor": values.factor(sid)}
-                    for sid in sorted(used["security_id"].to_list())
-                ],
-                schema={"security_id": pl.Utf8, "factor": pl.Float64},
-            )
+            factors = []
+            for sid in sorted(used["security_id"].to_list()):
+                # `factor` is called here, not inside the DataFrame build, so a value its
+                # policy cannot read is a per-name refusal (`last_close_unshocked` sees it)
+                factors.append({"security_id": sid, "factor": values.factor(sid)})
+            fac = pl.DataFrame(factors, schema={"security_id": pl.Utf8, "factor": pl.Float64})
             y = _outcome(p, max_si, h, kind, spy_id, stops, fac)
     return y
 
@@ -933,38 +936,42 @@ def run_question(
     other_notes: list[str] = []
     other_rows: list[Row] | None = None
     if other is not None and q.outcome != "vol_change":
+        other_values = _ExitValues(stop_reads, settings, other)
         try:
-            other_values = _ExitValues(stop_reads, settings, other)
             other_rows = _rows_for(other_values)
         except QuestionError as err:
-            # #3856: the other policy is a caveat, never a refusal. An exit it cannot
-            # value keeps its last close there, so a comparison-only change is still seen;
-            # the configured policy above keeps main's refusal unchanged.
-            other_values = _ExitValues(stop_reads, settings, other, last_close_unshocked=True)
-            other_rows = _rows_for(other_values)
+            # #3856: the other policy is a caveat, never a refusal. An exit it cannot value
+            # keeps its last close there and (with the value of 8 it starts from) the
+            # displayed mean is a chance measure, so the line saying so is kept with the
+            # caveat's own lines.
             other_notes = [
-                f"the other delisting policy ({other}) could not value every exit, so its "
-                f"result is not reported: {err}"
+                f"the other delisting policy ({other}) cannot value every exit; an exit it "
+                f"cannot value keeps its last close under it: {err}"
             ]
-        else:
-            rows = [
-                replace(
-                    r,
-                    other_policy=other,
-                    mean_event_other=o.mean_event,
-                    median_event_other=o.median_event,
-                    # #3856: a policy can move the comparison while the events stand, so
-                    # the other policy's comparison comes from its own `other_rows`
-                    mean_comparison_other=o.mean_comparison,
-                    median_comparison_other=o.median_comparison,
-                    diff_other=o.diff,
-                    t_other=o.t,
-                    same_date_diff_other=o.same_date_diff,
-                    same_date_t_other=o.same_date_t,
-                )
-                for r, o in zip(rows, other_rows, strict=True)
-            ]
-            other_notes = _other_policy_notes(other_rows, other, dict(other_values.counts))
+            other_values = _ExitValues(
+                stop_reads, settings, other, last_close_unshocked=True, notes=other_notes
+            )
+            other_rows = _rows_for(other_values)
+        rows = [
+            replace(
+                r,
+                other_policy=other,
+                mean_event_other=o.mean_event,
+                median_event_other=o.median_event,
+                # #3856: a policy can move the comparison while the events stand, so
+                # the other policy's comparison comes from its own `other_rows`
+                mean_comparison_other=o.mean_comparison,
+                median_comparison_other=o.median_comparison,
+                diff_other=o.diff,
+                t_other=o.t,
+                same_date_diff_other=o.same_date_diff,
+                same_date_t_other=o.same_date_t,
+            )
+            for r, o in zip(rows, other_rows, strict=True)
+        ]
+        other_notes = other_notes + _other_policy_notes(
+            other_rows, other, dict(other_values.counts)
+        )
     notes = []
     notes.append(f"{edge[1]} {edge[0]} sets the limit; reads stop at the close of {cut}")
     notes.append(
@@ -974,10 +981,7 @@ def run_question(
         f"(more than {settings.explore.late_bar_grace_sessions} sessions after the bar)."
     )
     notes += _exit_notes(rows, primary, dict(values.counts))
-    if other_rows is not None:
-        notes += _other_policy_notes(other_rows, other or "", dict(other_values.counts))
-    else:
-        notes += other_notes
+    notes += other_notes  # the other policy's caveat lines (and any exit it could not value)
     if revisions is not None:
         notes.append(
             "events with no classification known at the event close are not common stock and "
