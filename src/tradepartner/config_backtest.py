@@ -24,7 +24,7 @@ from tradepartner.config_base import _PHASE3_MODEL_CONFIG, _ClosedConfig
 # reviewed code change here. `oracle` is refused on the real store (registry, T31b). A
 # test pins `get_args(HypothesisFamily) == tuple(FAMILIES)` (ADR 0014 point 2).
 HypothesisFamily = Literal[
-    "momentum", "oracle", "profitability", "combined", "filing_delay", "spinoff", "irrx"
+    "momentum", "oracle", "profitability", "combined", "filing_delay", "spinoff", "irrx", "external"
 ]
 
 # Cadence and signal anchor (strategy-lab spec, "Config keys"; ADR 0012, superseding
@@ -176,6 +176,18 @@ class CombinedConfig(BaseModel):
     model_config = _PHASE3_MODEL_CONFIG
 
     top_fraction: float = Field(default=0.10, gt=0, le=1)
+    weighting: Literal["equal"] = "equal"
+
+
+class ExternalConfig(BaseModel):
+    """File-backed selections for an external backtest hypothesis."""
+
+    model_config = _PHASE3_MODEL_CONFIG
+
+    path: str = ""
+    sha256: str = ""
+    row_count: int = Field(default=0, ge=0)
+    top_fraction: float = Field(default=1.0, gt=0, le=1)
     weighting: Literal["equal"] = "equal"
 
 
@@ -512,6 +524,17 @@ FAMILIES: dict[HypothesisFamily, FamilySpec] = {
             "n_adjusted",
             "n_dropped_sessions",
         ),
+        benchmark=None,
+        sweepable_keys=(),
+    ),
+    "external": FamilySpec(
+        sections=("external",),
+        params_model=ExternalConfig,
+        parent=None,
+        engine_ready=True,
+        paper_ready=False,
+        exclusion_reasons=("not_in_universe", "unresolved_ticker", "no_t0_bar"),
+        count_names=("n_unresolved_tickers", "n_outside_universe"),
         benchmark=None,
         sweepable_keys=(),
     ),

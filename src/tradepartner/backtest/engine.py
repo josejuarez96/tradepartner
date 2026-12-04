@@ -453,13 +453,43 @@ def _plan(
     construction = getattr(params, strategy.section)
     counts = dict(signal.counts)
     if (params.portfolio.sizing != "equal" or params.portfolio.max_weight != 0.0) and (
-        params.portfolio.side == "long_short" or construction.weighting == "hold"
+        params.portfolio.side == "long_short"
+        or construction.weighting == "hold"
+        or signal.targets is not None
     ):
         raise ValueError(
             "portfolio.sizing / portfolio.max_weight apply to a long-only 'equal' book, "
-            "not to portfolio.side = 'long_short' or weighting = 'hold'"
+            "not to portfolio.side = 'long_short', weighting = 'hold' or explicit weights"
         )
-    if params.portfolio.side == "long_short":
+    if signal.targets is not None:
+        # Explicit weights (the `external` family) pass through: placebo scores would
+        # not move them, so a placebo run over them is refused rather than run as a no-op.
+        if mode != "none":
+            raise ValueError(f"strategy.placebo = {mode!r} cannot shuffle explicit weights")
+        targets = dict(signal.targets)
+        if params.portfolio.side == "long_only" and any(value < 0 for value in targets.values()):
+            raise ValueError("external short weights require portfolio.side = 'long_short'")
+        shorts = [sid for sid, value in targets.items() if value < 0]
+        if shorts:
+            raw = provider.raw_prices(t, shorts)
+            closes = {
+                sid: close
+                for sid, day, close in raw.select("security_id", "session", "close").iter_rows()
+                if day == read
+            }
+            counts["n_short_below_price"] = sum(
+                sid in closes and closes[sid] < params.portfolio.short_min_price for sid in shorts
+            )
+            targets = {
+                sid: value
+                for sid, value in targets.items()
+                if value >= 0 or closes.get(sid, 0.0) >= params.portfolio.short_min_price
+            }
+        gross = sum(abs(value) for value in targets.values())
+        if gross > params.portfolio.gross_exposure:
+            scale = params.portfolio.gross_exposure / gross
+            targets = {sid: value * scale for sid, value in targets.items()}
+    elif params.portfolio.side == "long_short":
         raw = provider.raw_prices(t, sorted(scores))
         closes = {
             sid: close
@@ -1813,6 +1843,12 @@ class _SharedReads:
     def universe(self, t: datetime) -> Universe:
         return self._once(("universe", t), lambda: self._provider.universe(t))
 
+    def resolve_tickers(self, t: datetime, tickers: Sequence[str]) -> Mapping[str, str]:
+        return self._once(
+            ("resolve_tickers", t, tuple(tickers)),
+            lambda: self._provider.resolve_tickers(t, tickers),
+        )
+
     def chains(self, t: datetime) -> tuple[tuple[str, str], ...]:
         return self._once(("chains", t), lambda: self._provider.chains(t))
 
@@ -1925,6 +1961,9 @@ class _Requests:
 
     def universe(self, t: datetime) -> Universe:
         return self.view.universe(t)
+
+    def resolve_tickers(self, t: datetime, tickers: Sequence[str]) -> Mapping[str, str]:
+        return self.view.resolve_tickers(t, tickers)
 
     def chains(self, t: datetime) -> tuple[tuple[str, str], ...]:
         # Not a keyed read: the engine reads it once per step itself, never a

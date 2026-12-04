@@ -124,7 +124,9 @@ def test_the_setting_is_stored_sorted_and_refuses_an_unknown_class() -> None:
 
 
 def test_the_table_entry_is_pinned_and_reproduces_the_old_rule() -> None:
-    assert frozen.is_default(frozen.FROZEN_KEY_DEFAULTS[-19:-18], ((KEY, [], 48),))
+    assert frozen.is_default(
+        tuple(e for e in frozen.FROZEN_KEY_DEFAULTS if e[0] == KEY), ((KEY, [], 48),)
+    )
     assert KEY not in frozen.POST_REGISTRATION_OWN_KEYS  # universe is no family's own
 
 
