@@ -6333,17 +6333,26 @@ def make_app(
         section: Annotated[
             str, typer.Option(help="mdna, risk, 8k (an 8-K's items) or all")
         ] = "all",
+        exhibit: Annotated[
+            str | None, typer.Option(help="99.x exhibit number, or list for filing documents")
+        ] = None,
         max_chars: Annotated[int, typer.Option(help="most characters to print")] = 20_000,
         run_id: _ResearchRunOpt = None,
         json_out: _ResearchJsonOpt = False,
     ) -> None:
-        """Print one filing's main document as plain text (read-only; third-party text)."""
+        """Print a filing's main document or indexed exhibit as plain text."""
         _research_tool(
             "filing",
-            {"accession": accession, "ticker": ticker, "section": section, "max_chars": max_chars},
+            {
+                "accession": accession,
+                "ticker": ticker,
+                "section": section,
+                "exhibit": exhibit,
+                "max_chars": max_chars,
+            },
             run_id,
             json_out,
-            lambda s: research_tools.filing(s, accession, ticker, section, max_chars),
+            lambda s: research_tools.filing(s, accession, ticker, section, max_chars, exhibit),
         )
 
     @analyst_app.command("search")

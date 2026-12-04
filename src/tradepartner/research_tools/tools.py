@@ -10,7 +10,9 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from html.parser import HTMLParser
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -38,6 +40,10 @@ _SERIES = re.compile(r"[A-Za-z0-9_]{1,40}")
 _FORM = re.compile(r"[A-Za-z0-9/\-]{1,12}")
 _RUN_ID = re.compile(r"[A-Za-z0-9_.\-]{1,64}")
 _QUERY_MAX = 200
+_EXHIBIT = re.compile(r"99\.\d+", re.I)
+_EXHIBIT_TYPE = re.compile(r"EX-99\.\d+", re.I)
+_IXBRL_BADGE = re.compile(r"\s+iXBRL\s*$", re.I)
+_MAX_INDEX_ROWS = 200
 
 
 class ResearchToolError(Exception):
@@ -195,6 +201,135 @@ def _doc_url(cik: str, row: dict[str, str]) -> str:
     )
 
 
+@dataclass(frozen=True)
+class _FilingDocument:
+    description: str
+    filename: str
+    kind: str
+    size: str
+
+
+class _IndexTable(HTMLParser):
+    """Document rows from EDGAR's Document Format Files table."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.rows: list[list[tuple[str, str | None]]] = []
+        self._row: list[tuple[str, str | None]] | None = None
+        self._parts: list[str] | None = None
+        self._href: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "tr":
+            self._row = []
+        elif tag in ("td", "th") and self._row is not None:
+            self._parts, self._href = [], None
+        elif tag == "a" and self._parts is not None:
+            self._href = dict(attrs).get("href")
+
+    def handle_data(self, data: str) -> None:
+        if self._parts is not None:
+            self._parts.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("td", "th") and self._row is not None and self._parts is not None:
+            self._row.append(("".join(self._parts).strip(), self._href))
+            self._parts, self._href = None, None
+        elif tag == "tr" and self._row is not None:
+            self.rows.append(self._row)
+            self._row = None
+
+
+def _read_document(
+    cik: str, accession: str, filename: str, settings: Settings, client: httpx.Client | None
+) -> str:
+    seen: list[int] = []
+    raw = edgar_raw.filing_document_head(
+        cik,
+        accession,
+        filename,
+        max_bytes=MAX_DOCUMENT_BYTES,
+        on_status=seen.append,
+        settings=settings,
+        client=client,
+    )
+    if not seen or not 200 <= seen[-1] < 300:
+        code = seen[-1] if seen else 0
+        raise ResearchToolError(f"EDGAR document request answered HTTP {code}", code)
+    return t.html_to_text(raw.decode("utf-8", errors="replace"))
+
+
+def _filing_documents(
+    cik: str, accession: str, settings: Settings, client: httpx.Client | None
+) -> list[_FilingDocument]:
+    """Read the same accession's index; accept only filenames listed by index.json."""
+    names = edgar_raw.filing_index(cik, accession, settings=settings, client=client)
+    index_name = next(
+        (
+            name
+            for name in names
+            if name.lower() in (f"{accession}-index.htm", f"{accession}-index.html")
+        ),
+        None,
+    )
+    if index_name is None:
+        return []
+    seen: list[int] = []
+    raw = edgar_raw.filing_document_head(
+        cik,
+        accession,
+        index_name,
+        max_bytes=MAX_DOCUMENT_BYTES,
+        on_status=seen.append,
+        settings=settings,
+        client=client,
+    )
+    if not seen or not 200 <= seen[-1] < 300:
+        code = seen[-1] if seen else 0
+        raise ResearchToolError(f"EDGAR filing index answered HTTP {code}", code)
+    table = _IndexTable()
+    table.feed(raw.decode("utf-8", errors="replace"))
+    table.close()
+    allowed = set(names)
+    folder = f"/Archives/edgar/data/{int(cik)}/{accession.replace('-', '')}/"
+    documents: list[_FilingDocument] = []
+    for cells in table.rows:
+        if len(cells) < 5 or cells[0][0].lower() in ("seq", "sequence"):
+            continue
+        description, filename, kind, size = (cells[i][0] for i in (1, 2, 3, 4))
+        filename = _IXBRL_BADGE.sub("", filename)
+        href = cells[2][1]
+        if not filename or href is None:
+            continue
+        parsed = urlsplit(href)
+        viewer = (
+            not parsed.scheme
+            and not parsed.netloc
+            and parsed.path == "/ix"
+            and not parsed.fragment
+            and parsed.query in (f"doc={folder}{filename}", f"doc={folder}{filename}&xbrl=true")
+        )
+        safe_href = viewer or (
+            not parsed.query
+            and not parsed.fragment
+            and (
+                (not parsed.scheme and not parsed.netloc and parsed.path == filename)
+                or (
+                    parsed.scheme == "https"
+                    and parsed.netloc == "www.sec.gov"
+                    and parsed.path == folder + filename
+                )
+                or (not parsed.scheme and not parsed.netloc and parsed.path == folder + filename)
+            )
+        )
+        if not safe_href or filename not in allowed:
+            raise ResearchToolError(f"unsafe filing index link for {t.field(filename, 100)}")
+        documents.append(_FilingDocument(description, filename, kind, size))
+        if len(documents) >= _MAX_INDEX_ROWS:
+            break
+    return documents
+
+
 def filings(
     settings: Settings,
     ticker: str,
@@ -235,10 +370,11 @@ def filing(
     ticker: str | None = None,
     section: str = "all",
     max_chars: int = DEFAULT_FILING_CHARS,
+    exhibit: str | None = None,
     *,
     client: httpx.Client | None = None,
 ) -> ToolResult:
-    """One filing's primary document as plain text, one section or all, cut to `max_chars`.
+    """One filing's primary document or indexed exhibit as bounded plain text.
 
     The issuer is found from `ticker`, else from the accession's filer prefix; the
     primary document is read from that issuer's recent submissions, never from input.
@@ -251,6 +387,10 @@ def filing(
         raise ResearchToolError(f"--section must be one of {', '.join(t.SECTION_NAMES)}")
     if not 1 <= max_chars <= MAX_FILING_CHARS:
         raise ResearchToolError(f"--max-chars must be 1 to {MAX_FILING_CHARS}")
+    if exhibit is not None and exhibit != "list" and not _EXHIBIT.fullmatch(exhibit):
+        raise ResearchToolError("--exhibit must be list or a 99.x number, e.g. 99.1")
+    if exhibit is not None and section != "all":
+        raise ResearchToolError("--exhibit cannot be combined with --section")
     cik = _cik(_ticker(ticker), settings, client) if ticker else str(int(accession[:10]))
     row = _find_filing(cik, accession, settings, client)
     if row is None:
@@ -258,40 +398,80 @@ def filing(
             f"{accession} is not among CIK {cik}'s recent filings or newest {MAX_OLDER_PAGES} "
             "older pages; pass --ticker of the issuer if it was filed by an agent"
         )
-    seen: list[int] = []
-    raw = edgar_raw.filing_document_head(
-        cik,
-        accession,
-        row["primaryDocument"],
-        max_bytes=MAX_DOCUMENT_BYTES,
-        on_status=seen.append,
-        settings=settings,
-        client=client,
-    )
-    if not seen or not 200 <= seen[-1] < 300:
-        code = seen[-1] if seen else 0
-        raise ResearchToolError(f"EDGAR document request answered HTTP {code}", code)
-    document = t.html_to_text(raw.decode("utf-8", errors="replace"))
+    documents: list[_FilingDocument] = []
+    if exhibit:
+        try:
+            documents = _filing_documents(cik, accession, settings, client)
+        except ValueError as error:
+            raise ResearchToolError(
+                f"filing index unreadable: {t.field(str(error), 100)}"
+            ) from error
+    elif section == "8k":
+        try:  # the exhibit hint is optional: a failed index never fails the 8-K read
+            documents = _filing_documents(cik, accession, settings, client)
+        except (ResearchToolError, ValueError, httpx.HTTPError):
+            documents = []
+    accepted = t.field(row["acceptanceDateTime"], 30)
+    if exhibit == "list":
+        lines = [f"{row['form']} {accession} filed {row['filingDate']} accepted {accepted}"]
+        lines += [
+            f"{t.field(doc.kind, 30)}  {t.field(doc.description, FIELD_CHARS)}  "
+            f"{t.field(doc.size, 20)} bytes"
+            for doc in documents
+        ]
+        data: dict[str, Any] = {
+            "accession": accession,
+            "accepted": accepted,
+            "documents": [
+                {
+                    "type": t.field(doc.kind, 30),
+                    "description": t.field(doc.description, FIELD_CHARS),
+                    "size": t.field(doc.size, 20),
+                }
+                for doc in documents
+            ],
+        }
+        return ToolResult(data, lines)
+    filename = row["primaryDocument"]
+    exhibit_type: str | None = None
+    if exhibit is not None:
+        exhibit_type = f"EX-{exhibit.upper()}"
+        match = next((doc for doc in documents if doc.kind.upper() == exhibit_type), None)
+        if match is None:
+            raise ResearchToolError(f"exhibit {exhibit_type} is not in filing {accession}'s index")
+        filename = match.filename
+    document = _read_document(cik, accession, filename, settings, client)
     body = document
-    if section != "all":
+    if section != "all" and exhibit is None:
         found = t.extract_section(document, section)
         if found is None:
             raise ResearchToolError(f"section {section} not found; try --section all")
         body = found
     text, truncated = t.bound(body, max_chars)
+    selection = f"exhibit {exhibit_type}" if exhibit_type else f"section {section}"
     head = (
-        f"{row['form']} {accession} filed {row['filingDate']} "
-        f"({len(body)} chars, section {section})"
+        f"{row['form']} {accession} filed {row['filingDate']} accepted {accepted} "
+        f"({len(body)} chars, {selection})"
     )
     data = {
         "accession": accession,
         "form": row["form"],
         "filed": row["filingDate"],
+        "accepted": accepted,
         "section": section,
+        "exhibit": exhibit_type,
         "truncated": truncated,
         "text": text,
     }
-    return ToolResult(data, [head, "", text])
+    lines = [head, "", text]
+    if section == "8k":
+        exhibits = sorted(
+            {doc.kind.upper() for doc in documents if _EXHIBIT_TYPE.fullmatch(doc.kind)}
+        )
+        if exhibits:
+            lines.append(f"exhibits: {', '.join(exhibits)}; read with --exhibit 99.x")
+            data["exhibits"] = exhibits
+    return ToolResult(data, lines)
 
 
 def search(
