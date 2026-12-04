@@ -1071,7 +1071,7 @@ class AlertsConfig(BaseModel):
     model_config = _PHASE3_MODEL_CONFIG
 
     channels: list[AlertChannel] = Field(default_factory=lambda: list(_DEFAULT_ALERT_CHANNELS))
-    delivery_timeout_seconds: float = Field(default=10.0, gt=0)
+    delivery_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
     # The off-Mac heartbeat ping (#2155, `heartbeat.py`): bounds the one HTTP request
     # `paper run` and `ingest` make on completion, so a dead network cannot hold a run.
     heartbeat_timeout_seconds: float = Field(default=5.0, gt=0)

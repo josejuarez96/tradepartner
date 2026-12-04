@@ -971,3 +971,141 @@ def test_a_capped_name_and_a_reconcile_break_are_both_shown(
     with pytest.raises(RuntimeError) as err:
         nightly._guard_step(settings, "slow")
     assert "AAA" in str(err.value) and "1 break" in str(err.value)
+
+
+# --- guard events alert (#3940) ----------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def no_macos(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """No real macOS notification from any test here; the messages it would have shown."""
+    from tradepartner.execution.alerts import Alerter
+
+    shown: list[str] = []
+    monkeypatch.setattr(Alerter, "_macos", lambda self, kind, message: shown.append(message))
+    return shown
+
+
+def _guard_alerts(settings: Settings) -> list[tuple[str, str, str]]:
+    import duckdb
+
+    with duckdb.connect(settings.store.path, read_only=True) as conn:
+        return conn.execute(
+            "SELECT kind, book_id, message FROM alerts WHERE kind = 'pick_guard' ORDER BY alert_id"
+        ).fetchall()
+
+
+def _store_deliveries(settings: Settings) -> int:
+    import duckdb
+
+    with duckdb.connect(settings.store.path, read_only=True) as conn:
+        row = conn.execute(
+            "SELECT count(*) FROM alert_deliveries d JOIN alerts a USING (alert_id) "
+            "WHERE a.kind = 'pick_guard' AND d.channel = 'store' AND d.ok"
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+
+def test_a_drawdown_engage_writes_an_alert_and_a_store_delivery(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_macos: list[str]
+) -> None:
+    d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="100000")
+    guard.append(d.dir, "slow", "equity", NOW - timedelta(days=1), equity=200_000.0)
+    assert d.run()[0] == 1
+    alerts = _guard_alerts(settings)
+    assert len(alerts) == 1 and alerts[0][1] == "picksslow"
+    assert "kill switch ENGAGED (drawdown)" in alerts[0][2]
+    assert _store_deliveries(settings) == 1 and len(no_macos) == 1
+    assert d.run()[0] == 1 and len(_guard_alerts(settings)) == 1  # a refusal is no new engage
+
+
+def test_stop_and_resume_each_alert_and_a_second_engage_the_same_day_alerts_again(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_macos: list[str]
+) -> None:
+    d = make_desk(settings, tmp_path, monkeypatch)
+    assert d.do("stop", "--book", "slow", "--reason", "owner is away")[0] == 0
+    assert d.do("resume", "--book", "slow", "--reason", "back")[0] == 0
+    assert d.do("stop", "--book", "slow", "--reason", "again")[0] == 0
+    messages = [m for _, _, m in _guard_alerts(settings)]
+    assert len(messages) == 3, messages
+    assert "stopped by hand: owner is away" in messages[0]
+    assert "resumed (manual released): back" in messages[1]
+    assert "stopped by hand: again" in messages[2]
+
+
+def test_a_failed_real_run_engage_alerts_and_a_dry_run_does_not(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_macos: list[str]
+) -> None:
+    d = make_desk(settings, tmp_path, monkeypatch)
+    d.file.write_text(listing("ZZZ,0.05,x"))  # not tradable: the run is refused
+    assert d.run(send=False)[0] == 1 and _guard_alerts(settings) == []
+    assert d.run()[0] == 1
+    alerts = _guard_alerts(settings)
+    assert len(alerts) == 1 and "ENGAGED (run_failed)" in alerts[0][2]
+
+
+def test_a_hard_loss_alerts_the_engage_and_the_liquidation_but_a_dry_run_only_the_engage(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_macos: list[str]
+) -> None:
+    d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="150000")
+    hold(d, "AAA", 10.0)
+    assert d.run(send=False)[0] == 0
+    messages = [m for _, _, m in _guard_alerts(settings)]
+    assert len(messages) == 1 and "ENGAGED (hard_loss)" in messages[0]  # the row is real
+    assert d.run()[0] == 0
+    messages = [m for _, _, m in _guard_alerts(settings)]
+    assert len(messages) == 2 and "liquidation sent, 1 order(s): sell AAA 10.0" in messages[1]
+
+
+def test_an_alert_failure_never_blocks_a_stop_or_the_liquidation(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_macos: list[str]
+) -> None:
+    from tradepartner.execution import alerts
+
+    d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="150000")
+    hold(d, "AAA", 10.0)
+
+    def broken(*a: object, **k: object) -> str:
+        raise RuntimeError("alert path broken")
+
+    monkeypatch.setattr(guard, "raise_alert", broken)
+    monkeypatch.setattr(alerts.Alerter, "write", broken)
+    code, out = d.run()
+    assert code == 0 and "liquidate sell AAA 10.0" in out, out
+    assert {o.symbol for o in d.broker.open_orders()} == {"AAA"}
+    assert d.do("stop", "--book", "slow", "--reason", "x")[0] == 0
+    assert d.rows()[-1]["type"] == "stop"
+
+
+def test_a_missing_or_unmigrated_store_still_delivers_through_the_other_channels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_macos: list[str]
+) -> None:
+    s = Settings(_env_file=None, store={"path": str(tmp_path / "none.duckdb")})
+    line = guard.notify(s, "slow", NOW, "pick book slow: stopped by hand: x")
+    assert line.startswith("delivered without the store (no store file) via macos")
+    assert no_macos == ["pick book slow: stopped by hand: x"]
+    assert not (tmp_path / "none.duckdb").exists()  # never creates a store for an alert
+    import duckdb
+
+    duckdb.connect(str(tmp_path / "bare.duckdb")).close()  # a store with no journal tables
+    bare = Settings(_env_file=None, store={"path": str(tmp_path / "bare.duckdb")})
+    line = guard.notify(bare, "slow", NOW, "m")
+    assert line.startswith("delivered without the store (store write failed:"), line
+
+
+def test_the_liquidation_alert_comes_after_the_orders_are_sent(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = make_desk(settings, tmp_path, monkeypatch, PICKS_GUARD_START_CAPITAL="150000")
+    hold(d, "AAA", 10.0)
+    seen: list[tuple[str, int]] = []
+    real = guard.notify
+
+    def spy(s: Settings, book: str, at: datetime, message: str) -> str:
+        seen.append((message, len(d.broker.open_orders())))
+        return real(s, book, at, message)
+
+    monkeypatch.setattr(guard, "notify", spy)
+    assert d.run()[0] == 0
+    liq = [(m, n) for m, n in seen if "liquidation" in m]
+    assert len(liq) == 1 and liq[0][1] == 1 and "liquidation sent" in liq[0][0]

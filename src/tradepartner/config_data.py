@@ -379,6 +379,11 @@ class HealthConfig(_ClosedConfig):
     # well above `ingest.min_free_disk_gb` and `paper.min_free_disk_gb` so there is time
     # to act. 0 turns the warning off.
     warn_free_disk_gb: float = Field(default=15.0, ge=0)
+    # #3940: `health --check` fails on an alert raised in the last `open_alert_days` days
+    # that no `decision shakedown-note` has acknowledged, kinds in `open_alert_ignore_kinds`
+    # aside (the paper run's routine per-run notes). 0 turns the rule off.
+    open_alert_days: int = Field(default=3, ge=0, le=366)
+    open_alert_ignore_kinds: tuple[str, ...] = ("skipped", "missing_candidate_bar")
     # #3055: the shares cap-jump review list (`universe.shares_cap_jumps`). A shares
     # fact's implied cap (its value x the raw close of the last traded bar at most
     # `shares_cap_close_days` before its `as_of_date`) out of line with both its
@@ -393,6 +398,14 @@ class HealthConfig(_ClosedConfig):
     # across the months it was off the exchange (GPOR, CBL, WW); 5, so a
     # five-fold move across a gap is reviewed. Report-only, never frozen.
     splice_max_price_ratio: float = Field(default=5.0, gt=1, allow_inf_nan=False)
+
+    @field_validator("open_alert_ignore_kinds")
+    @classmethod
+    def _check_ignore_kinds(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        for kind in value:
+            if re.fullmatch(r"[a-z_]+", kind) is None:
+                raise ValueError(f"open_alert_ignore_kinds: {kind!r} is not an alert kind name")
+        return value
 
 
 class BorrowConfig(_ClosedConfig):
