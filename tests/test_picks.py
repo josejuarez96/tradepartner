@@ -2000,6 +2000,7 @@ def test_the_memory_section_is_off_by_default_and_changes_nothing(
     assert sha256_file(base / "pack-2026-12-10.memory.md") == memory.section_sha256(section)
     monkeypatch.delenv("PICKS_MEMORY_SECTION")
     assert _pack(settings, "slow") == off
+    assert not (base / "pack-2026-12-10.memory.md").exists()  # stale file removed
 
 
 def test_the_memory_section_with_no_register_is_an_empty_section(
