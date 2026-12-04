@@ -151,6 +151,10 @@ class DataProvider(Protocol):
         """`universe_as_of(t)`: members and exclusions at the session closing at `t`."""
         ...
 
+    def resolve_tickers(self, t: datetime, tickers: Sequence[str]) -> Mapping[str, str]:
+        """Unique security ids bearing each ticker as of the selection's known time."""
+        ...
+
     def chains(self, t: datetime) -> tuple[tuple[str, str], ...]:
         """The live successor chains known at `t` (#821, T187b), as
         `(predecessor_id, successor_id)` pairs. The engine renames its books,

@@ -156,8 +156,11 @@ from tradepartner.backtest.portfolio import (
     _selected_count,
     apply_rebalance_band,
     buffered_targets,
+    cap_weights,
+    daily_volatility,
     drifted_weights,
     hold_membership,
+    inverse_vol_weights,
     signed_target_weights,
     target_weights,
 )
@@ -449,7 +452,44 @@ def _plan(
         scores = (placebo.shuffle if mode == "shuffle" else placebo.random_entry)(scores, seed)
     construction = getattr(params, strategy.section)
     counts = dict(signal.counts)
-    if params.portfolio.side == "long_short":
+    if (params.portfolio.sizing != "equal" or params.portfolio.max_weight != 0.0) and (
+        params.portfolio.side == "long_short"
+        or construction.weighting == "hold"
+        or signal.targets is not None
+    ):
+        raise ValueError(
+            "portfolio.sizing / portfolio.max_weight apply to a long-only 'equal' book, "
+            "not to portfolio.side = 'long_short', weighting = 'hold' or explicit weights"
+        )
+    if signal.targets is not None:
+        # Explicit weights (the `external` family) pass through: placebo scores would
+        # not move them, so a placebo run over them is refused rather than run as a no-op.
+        if mode != "none":
+            raise ValueError(f"strategy.placebo = {mode!r} cannot shuffle explicit weights")
+        targets = dict(signal.targets)
+        if params.portfolio.side == "long_only" and any(value < 0 for value in targets.values()):
+            raise ValueError("external short weights require portfolio.side = 'long_short'")
+        shorts = [sid for sid, value in targets.items() if value < 0]
+        if shorts:
+            raw = provider.raw_prices(t, shorts)
+            closes = {
+                sid: close
+                for sid, day, close in raw.select("security_id", "session", "close").iter_rows()
+                if day == read
+            }
+            counts["n_short_below_price"] = sum(
+                sid in closes and closes[sid] < params.portfolio.short_min_price for sid in shorts
+            )
+            targets = {
+                sid: value
+                for sid, value in targets.items()
+                if value >= 0 or closes.get(sid, 0.0) >= params.portfolio.short_min_price
+            }
+        gross = sum(abs(value) for value in targets.values())
+        if gross > params.portfolio.gross_exposure:
+            scale = params.portfolio.gross_exposure / gross
+            targets = {sid: value * scale for sid, value in targets.items()}
+    elif params.portfolio.side == "long_short":
         raw = provider.raw_prices(t, sorted(scores))
         closes = {
             sid: close
@@ -475,6 +515,7 @@ def _plan(
         targets = _hold_candidates(scores, _construction(params, family))
     else:
         targets = target_weights(scores, construction.top_fraction, construction.weighting)
+        targets = _size_targets(provider, params, read, t, targets, counts)
     return Plan(
         session=session,
         fill_session=fill_session(session, cadence),
@@ -491,6 +532,72 @@ def _plan(
         n_assets_intersected=universe.n_assets_intersected,
         assets_intersection_skipped=universe.assets_intersection_skipped,
     )
+
+
+def _trailing_sigmas(
+    provider: DataProvider, t: datetime, read: date, ids: Sequence[str], lookback: int
+) -> dict[str, float | None]:
+    """Each name's trailing daily-return sigma over the `lookback` sessions ending at the
+    read session `read`, from adjusted closes (dividends included) known at `t`. A name
+    must have a bar on every one of those `lookback + 1` sessions (the trading calendar's
+    sessions, never weekdays) and none after `read`; otherwise it maps to `None` (too
+    little history). No bar after `read` is ever used."""
+    sessions = all_sessions()
+    end = bisect.bisect_right(sessions, read)
+    if end <= lookback:
+        return dict.fromkeys(ids)
+    window = sessions[end - lookback - 1 : end]
+    frame = provider.adjusted_prices(t, list(ids), True, sessions_from=window[0])
+    by_id: dict[str, dict[date, float]] = {}
+    for sid, day, close in frame.select("security_id", "session", "close").iter_rows():
+        if window[0] <= day <= read:
+            by_id.setdefault(sid, {})[day] = close
+    sigmas: dict[str, float | None] = {}
+    for sid in ids:
+        bars = by_id.get(sid, {})
+        sigmas[sid] = (
+            daily_volatility([bars[day] for day in window])
+            if all(day in bars for day in window)
+            else None
+        )
+    return sigmas
+
+
+def _size_targets(
+    provider: DataProvider,
+    params: Settings,
+    read: date,
+    t: datetime,
+    targets: dict[str, float],
+    counts: dict[str, int],
+) -> dict[str, float]:
+    """`targets` after the opt-in construction (#3961): inverse-volatility sizing, then
+    the per-name cap. At the defaults (`portfolio.sizing = "equal"`, `max_weight = 0`)
+    `targets` is returned as it came and `counts` is untouched, so every existing result
+    is unchanged. Refuses (`ValueError`) a book it cannot size: a signed book, `hold`
+    weighting or the buy/hold buffer; and a cap the names cannot meet. Under
+    `inverse_vol` a name without a full window of bars or with sigma 0 leaves the book
+    (counted `n_excluded_vol_history`, `n_excluded_vol_zero`); the rest keep the total
+    the equal book held."""
+    portfolio = params.portfolio
+    if portfolio.sizing == "equal" and portfolio.max_weight == 0.0:
+        return targets
+    if params.strategy.hold_top_fraction != 0.0:
+        raise ValueError(
+            "portfolio.sizing / portfolio.max_weight cannot be combined with "
+            "strategy.hold_top_fraction (the buy/hold buffer rebuilds the targets)"
+        )
+    if portfolio.sizing == "inverse_vol":
+        sigmas = _trailing_sigmas(
+            provider, t, read, sorted(targets), portfolio.vol_lookback_sessions
+        )
+        book = inverse_vol_weights(targets, sigmas, math.fsum(targets.values()))
+        counts["n_excluded_vol_history"] = len(book.no_history)
+        counts["n_excluded_vol_zero"] = len(book.zero_sigma)
+        targets = book.weights
+    if portfolio.max_weight > 0.0 and targets:
+        targets = cap_weights(targets, portfolio.max_weight)
+    return targets
 
 
 #: The `Plan.exclusions` key for a universe candidate with no bar at the read session
@@ -1736,6 +1843,12 @@ class _SharedReads:
     def universe(self, t: datetime) -> Universe:
         return self._once(("universe", t), lambda: self._provider.universe(t))
 
+    def resolve_tickers(self, t: datetime, tickers: Sequence[str]) -> Mapping[str, str]:
+        return self._once(
+            ("resolve_tickers", t, tuple(tickers)),
+            lambda: self._provider.resolve_tickers(t, tickers),
+        )
+
     def chains(self, t: datetime) -> tuple[tuple[str, str], ...]:
         return self._once(("chains", t), lambda: self._provider.chains(t))
 
@@ -1849,6 +1962,9 @@ class _Requests:
     def universe(self, t: datetime) -> Universe:
         return self.view.universe(t)
 
+    def resolve_tickers(self, t: datetime, tickers: Sequence[str]) -> Mapping[str, str]:
+        return self.view.resolve_tickers(t, tickers)
+
     def chains(self, t: datetime) -> tuple[tuple[str, str], ...]:
         # Not a keyed read: the engine reads it once per step itself, never a
         # signal reader (T187b).
@@ -1951,8 +2067,58 @@ class _Variant:
         return self.handle.trial_id
 
 
+#: Handles a run has consumed, keyed `(database, trial_id, started_at)`: one handle drives
+#: one run (#3533), so a trial cannot be recomputed under other params or dates.
+_CONSUMED_HANDLES: set[tuple[str | None, int, datetime]] = set()
+
+
+def _handle_key(handle: TrialHandle) -> tuple[str | None, int, datetime]:
+    return (handle.database, handle.trial_id, handle.started_at)
+
+
+def release_handle(handle: TrialHandle) -> None:
+    """Forget that `handle` ran, for a replay that recomputes a stored trial (#3533)."""
+    _CONSUMED_HANDLES.discard(_handle_key(handle))
+
+
+def _check_handle_binding(
+    variants: Sequence[tuple[Settings, TrialHandle]], start: date, end: date
+) -> None:
+    """Refuse a handle this computation is not the trial of (#3533): another window,
+    params that do not hash to the registration, an in-sample run reaching the holdout,
+    or a handle already used."""
+    # Imported here: `hypothesis` pulls the lab registry, which the execution window
+    # (that imports this module for `plan`) must not load.
+    from tradepartner.backtest.hypothesis import frozen_hash_matches
+
+    for params, handle in variants:
+        if (start, end) != (handle.start_session, handle.end_session):
+            raise ValueError(
+                f"refused_handle: trial {handle.trial_id} was opened for "
+                f"[{handle.start_session}, {handle.end_session}], not [{start}, {end}]"
+            )
+        if not frozen_hash_matches(params, handle.params_sha256, family=handle.family):
+            raise ValueError(
+                f"refused_handle: the params do not hash to trial {handle.trial_id}'s "
+                f"registered {handle.params_sha256}"
+            )
+        if handle.kind == "in_sample" and end >= handle.holdout_start:
+            raise ValueError(
+                f"refused_handle: in-sample trial {handle.trial_id} ends {end}, on or after "
+                f"its holdout start {handle.holdout_start}"
+            )
+        if _handle_key(handle) in _CONSUMED_HANDLES:
+            raise ValueError(
+                f"refused_handle: trial {handle.trial_id} was already run; open a new trial"
+            )
+
+
 def _check_variants(
-    variants: Sequence[tuple[Settings, TrialHandle]], cost_levels: Sequence[float], provider: object
+    variants: Sequence[tuple[Settings, TrialHandle]],
+    cost_levels: Sequence[float],
+    provider: object,
+    start: date,
+    end: date,
 ) -> list[float]:
     """Every refusal before any read; the checked cost levels."""
     if not variants:
@@ -1964,6 +2130,7 @@ def _check_variants(
     ids = [handle.trial_id for _, handle in variants]
     if len(set(ids)) != len(ids):
         raise ValueError(f"each variant needs its own trial, got trial ids {ids}")
+    _check_handle_binding(variants, start, end)
     for params, _ in variants:
         cash_rate = params.backtest.cash_rate
         if cash_rate == "store":
@@ -2093,11 +2260,12 @@ def run_many(
     `()` (#1448: a summary-level sweep writes neither). Nothing else changes.
     """
     signal_for(family)
-    levels = _check_variants(variants, cost_levels, provider)
+    levels = _check_variants(variants, cost_levels, provider, start, end)
     cadence = variants[0][0].schedule.rebalance_cadence
     sessions = rebalance_sessions(start, end, cadence)
     if len(sessions) < 2:
         raise ValueError(f"need at least two rebalance sessions in [{start}, {end}]")
+    _CONSUMED_HANDLES.update(_handle_key(handle) for _, handle in variants)
 
     out = RunManyResults()
     group = [
