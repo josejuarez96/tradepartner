@@ -122,23 +122,43 @@ _NTSK_REASON = (
 def test_real_desk_sell_condition_is_checked() -> None:
     text = journal_exec.sell_text(_NTSK_REASON)
     assert text == "close below 33.00, or at hold_days"
-    c = journal_exec.parse_condition(text)
-    assert (c.checked, c.below, c.above, c.sessions) == (True, 33.0, None, None)
-    entry, day = date(2026, 12, 3), date(2026, 12, 4)
-    assert journal_exec.condition_state(c, entry, day, 32.5) == "met"
-    assert journal_exec.condition_state(c, entry, day, 36.0) == "not_met"
+    assert journal_exec.hold_days(_NTSK_REASON) == 3
+    c = journal_exec.parse_condition(text, journal_exec.hold_days(_NTSK_REASON))
+    assert (c.checked, c.below, c.above, c.sessions) == (True, 33.0, None, 3)
+    entry = date(2026, 12, 3)
+    assert journal_exec.condition_state(c, entry, date(2026, 12, 4), 32.5) == "met"
+    assert journal_exec.condition_state(c, entry, date(2026, 12, 4), 36.0) == "not_met"
+    # the written time exit: three sessions after entry it is met even above 33
+    assert journal_exec.condition_state(c, entry, date(2026, 12, 8), 36.0) == "met"
 
 
 @pytest.mark.parametrize(
     "text",
     [
-        "at hold_days",
         "close below 33 or at hold_days or on bad news",
         "close below 33 at hold_days",
     ],
 )
-def test_hold_days_clause_alone_or_with_junk_stays_unchecked(text: str) -> None:
-    assert journal_exec.parse_condition(text).checked is False
+def test_hold_days_clause_with_junk_stays_unchecked(text: str) -> None:
+    assert journal_exec.parse_condition(text, 3).checked is False
+
+
+@pytest.mark.parametrize("hold", [None, 0, -2])
+def test_hold_days_clause_without_a_valid_hold_days_is_unchecked(hold: int | None) -> None:
+    assert journal_exec.parse_condition("close below 33.00, or at hold_days", hold).checked is False
+
+
+@pytest.mark.parametrize(
+    ("reason", "want"),
+    [
+        ("a | hold_days: 5 | b", 5),
+        ("a | hold_days: x", None),
+        ("a | hold_days: 0", None),
+        ("a", None),
+    ],
+)
+def test_hold_days_reads_the_picks_own_segment(reason: str, want: int | None) -> None:
+    assert journal_exec.hold_days(reason) == want
 
 
 def test_sell_text_is_the_sell_segment_and_hold_days_is_not_part_of_it() -> None:

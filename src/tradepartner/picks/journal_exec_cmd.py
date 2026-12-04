@@ -86,18 +86,24 @@ class _Ctx:
     fills: Mapping[str, Sequence[RecordedFill]]
 
 
-def _written(ctx: _Ctx, symbol: str, cutoff: datetime, on: date) -> tuple[str, date | None]:
+def _written(
+    ctx: _Ctx, symbol: str, cutoff: datetime, on: date
+) -> tuple[str, int | None, date | None]:
     """The sell condition in force at `on`'s close for `symbol`: from the latest list known
     by `cutoff` and dated before `on` that names it. A list dated `on` is drawn from that
     close, so its condition applies from the next session (judging `on` by it would let a
-    condition moved after the close hide a hit)."""
+    condition moved after the close hide a hit). Also the pick's `hold_days` on that list."""
     for listing in reversed(ctx.lists):
         if listing.known_at is None or listing.known_at > cutoff or listing.list_date >= on:
             continue
         for pick in listing.picks:
             if pick.ticker == symbol and pick.weight != 0:
-                return journal_exec.sell_text(pick.reason), listing.list_date
-    return "", None
+                return (
+                    journal_exec.sell_text(pick.reason),
+                    journal_exec.hold_days(pick.reason),
+                    listing.list_date,
+                )
+    return "", None, None
 
 
 def _close_on(
@@ -124,8 +130,8 @@ def _state(
     """The written condition for `symbol` as known by `cutoff`, and its state at `day`'s
     close using only bars known by `cutoff`: (condition, its list date, state, close,
     note)."""
-    text, list_date = _written(ctx, symbol, cutoff, day)
-    condition = journal_exec.parse_condition(text)
+    text, hold, list_date = _written(ctx, symbol, cutoff, day)
+    condition = journal_exec.parse_condition(text, hold)
     if not condition.checked:
         why = "no written sell condition" if not text else "not a checkable form"
         return condition, list_date, journal_exec.UNCHECKED, None, why

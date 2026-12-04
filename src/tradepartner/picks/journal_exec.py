@@ -30,7 +30,7 @@ UNKNOWN = "unknown"
 MET, NOT_MET, UNCHECKED, UNKNOWN_STATE = "met", "not_met", "unchecked", "unknown"
 
 _PRICE = re.compile(r"close\s+(below|above)\s+\$?(\d+(?:\.\d+)?)", re.IGNORECASE)
-#: the analyst's `or at hold_days` tail: the fast book's mechanical exit, not a condition
+#: the analyst's `or at hold_days` tail: a time exit at the pick's own `hold_days: N`
 _HOLD_DAYS = re.compile(r"(?:at|after|on|by)\s+hold_days", re.IGNORECASE)
 _AFTER = re.compile(r"after\s+(\d+)\s+(?:trading\s+)?sessions?", re.IGNORECASE)
 
@@ -56,24 +56,36 @@ def sell_text(reason: str) -> str:
     return ""
 
 
-def parse_condition(text: str) -> Condition:
+def hold_days(reason: str) -> int | None:
+    """The pick's own `hold_days: N` segment (a positive whole number), or None."""
+    for part in reason.split("|"):
+        head, sep, rest = part.partition(":")
+        if sep and head.strip().lower() == "hold_days":
+            value = rest.strip()
+            return int(value) if value.isdecimal() and int(value) > 0 else None
+    return None
+
+
+def parse_condition(text: str, hold: int | None = None) -> Condition:
     """Parse a written sell condition. Only these clauses are checkable, joined by `or`:
     `close below X`, `close above X` (a raw daily close; `$` allowed) and `after N sessions`
     (N completed sessions after the entry session). Anything else, including `and`, a
     repeated clause of the same kind or a non-positive number, leaves the condition
     unchecked: it is recorded as text and never guessed at. A fast book's `hold_days` is
-    not part of the condition (its exit is the mechanical `aged_out`), so an `or at hold_days`
-    clause is dropped and the rest parsed; if nothing checkable is left it stays unchecked."""
+    not a condition of its own, but the pick's own `hold_days: N` (`hold`) is a written time
+    exit: an `or at hold_days` clause reads as `after N sessions`. Without a valid `hold`
+    the clause cannot be read, so the condition stays unchecked."""
     text = text.strip().rstrip(".").strip()
     if not text:
         return Condition("")
     below = above = None
     sessions = None
     clauses = [c.strip() for c in re.split(r"\s*,?\s+or\s+", text, flags=re.IGNORECASE)]
-    kept = [c for c in clauses if not _HOLD_DAYS.fullmatch(c)]
-    if not kept:
-        return Condition(text)
-    for clause in kept:
+    if any(_HOLD_DAYS.fullmatch(c) for c in clauses):
+        if hold is None or hold <= 0:
+            return Condition(text)
+        clauses = [f"after {hold} sessions" if _HOLD_DAYS.fullmatch(c) else c for c in clauses]
+    for clause in clauses:
         price = _PRICE.fullmatch(clause)
         after = _AFTER.fullmatch(clause)
         if price:
