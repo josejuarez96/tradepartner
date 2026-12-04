@@ -488,3 +488,32 @@ def test_a_ledger_refusal_before_the_list_is_stored_is_journaled_once_without_th
     types = [r["type"] for r in guard.rows(d, BOOK)]
     assert "engage" not in types and types[-1] == "run_end"
     assert not guard.derive(guard.rows(d, BOOK), guard.GuardConfig()).engaged
+
+
+def test_snapshot_never_marks_with_a_close_from_before_the_entry(settings: Settings) -> None:
+    """The bar for the entry session is not in the store yet: the last close is the day
+    before the fill. The position is left unmarked with a note, not marked with that close."""
+    _store_with_bars(settings, ["AAA"])
+    d = _dir(settings)
+    guard.append(d, BOOK, "equity", datetime(2026, 12, 1, 14, 0, tzinfo=UTC), equity=10_000.0)
+    _buy(settings, "o1", "AAA", Side.BUY, 20.0, 49.0, datetime(2026, 12, 4, 14, 35, tzinfo=UTC))
+    with duckdb.connect(settings.store.path) as conn:
+        conn.execute("DELETE FROM prices_daily WHERE session = '2026-12-04'")
+    wrote, _ = journal_cmd.write_snapshot(settings, BOOK, NOW)
+    assert wrote
+    (row,) = [r for r in journal.rows(d) if r["row"] == "snapshot"]
+    (pos,) = row["positions"]  # type: ignore[misc]
+    assert pos["mark"] is None and pos["mark_session"] is None
+    assert row["equity"] is None
+    assert "before its entry 2026-12-04" in str(row["equity_note"])
+
+
+def test_snapshot_marks_a_close_on_the_entry_session(settings: Settings) -> None:
+    _store_with_bars(settings, ["AAA"])
+    d = _dir(settings)
+    guard.append(d, BOOK, "equity", datetime(2026, 12, 1, 14, 0, tzinfo=UTC), equity=10_000.0)
+    _buy(settings, "o1", "AAA", Side.BUY, 20.0, 49.0, datetime(2026, 12, 4, 14, 35, tzinfo=UTC))
+    journal_cmd.write_snapshot(settings, BOOK, NOW)
+    (row,) = [r for r in journal.rows(d) if r["row"] == "snapshot"]
+    (pos,) = row["positions"]  # type: ignore[misc]
+    assert pos["mark"] == 50.0 and pos["mark_session"] == "2026-12-04"

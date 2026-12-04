@@ -276,6 +276,9 @@ derived at `t`, as the data is read.
 - `bars_on_sessions`: every `prices_daily.session` is an XNYS session in the
   configured calendar range.
 - `no_duplicate_bars`: no two bars share `(security_id, session, known_at)`.
+- `listing_ticker_characters`: count every raw `listings` row whose ticker
+  contains a character outside `[A-Z0-9.-]`, grouped by ticker. Like the
+  other row-level rules, this checks all stored rows regardless of `known_at`.
 - `non_overlapping_listings`: per security, ordered by `valid_from`, no two
   listings start on the same session, and no listing ended by a Form 25 was
   filed on more than `master.transfer_window_sessions` sessions after the next
@@ -647,6 +650,7 @@ PROVENANCE_ALLOWED = "provenance_allowed"
 FILENAME_LISTING_VALID_FROM = "filename_listing_valid_from"
 BARS_ON_SESSIONS = "bars_on_sessions"
 NO_DUPLICATE_BARS = "no_duplicate_bars"
+LISTING_TICKER_CHARACTERS = "listing_ticker_characters"
 NON_OVERLAPPING_LISTINGS = "non_overlapping_listings"
 NO_BARS_AFTER_DELISTING = "no_bars_after_delisting"
 OLD_ID_BARS_AFTER_SUCCESSOR = "old_id_bars_after_successor"
@@ -743,6 +747,7 @@ INTEGRITY_RULES: tuple[str, ...] = (
     FILENAME_LISTING_VALID_FROM,
     BARS_ON_SESSIONS,
     NO_DUPLICATE_BARS,
+    LISTING_TICKER_CHARACTERS,
     NON_OVERLAPPING_LISTINGS,
     NO_BARS_AFTER_DELISTING,
     OLD_ID_BARS_AFTER_SUCCESSOR,
@@ -3893,6 +3898,7 @@ def _integrity_checks(
         FILENAME_LISTING_VALID_FROM: _filename_listing_valid_from(listings, settings),
         BARS_ON_SESSIONS: _bars_off_sessions(conn),
         NO_DUPLICATE_BARS: _duplicate_bars(conn),
+        LISTING_TICKER_CHARACTERS: _bad_listing_tickers(conn),
         NON_OVERLAPPING_LISTINGS: overlaps,
         NO_BARS_AFTER_DELISTING: _bars_after_delisting(conn, t, listings, window),
         OLD_ID_BARS_AFTER_SUCCESSOR: _old_id_bars_after_successor(conn, t, listings),
@@ -4178,6 +4184,16 @@ def _count_per_table(conn: duckdb.DuckDBPyConnection, condition: str) -> pl.Data
         if count:
             rows.append({"table": table, "rows": count})
     return pl.DataFrame(rows, schema=_TABLE_COUNT_SCHEMA)
+
+
+def _bad_listing_tickers(conn: duckdb.DuckDBPyConnection) -> pl.DataFrame:
+    """Count every stored listing ticker outside the allowed ASCII alphabet."""
+    rows = conn.execute(
+        """SELECT ticker, count(*) AS rows FROM listings
+        WHERE ticker IS NULL OR NOT regexp_full_match(ticker, '[A-Z0-9.-]+')
+        GROUP BY ticker ORDER BY ticker NULLS FIRST"""
+    ).fetchall()
+    return pl.DataFrame(rows, schema={"ticker": pl.Utf8, "rows": pl.Int64}, orient="row")
 
 
 def _bad_provenance(conn: duckdb.DuckDBPyConnection) -> pl.DataFrame:
