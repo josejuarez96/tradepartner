@@ -623,9 +623,10 @@ def test_holding_return_is_split_adjusted(settings: Settings, tmp_path: Path) ->
     cfg = PicksConfig(data_dir="picks")
     record.store_list(tmp_path / "picks", parse_pick_file(listing("AAA,0.05,x")), NOW, 26)
     with duckdb.connect(settings.store.path, read_only=True) as conn:
-        held = pack_cmd._holdings(
+        held, unknown = pack_cmd._holdings(
             conn, settings, cfg, date(2026, 12, 11), datetime(2026, 12, 12, tzinfo=UTC)
         )
+    assert not unknown
     assert held[0].ret == pytest.approx(0.0)  # 50 -> 25 across a 2:1 split is flat
 
 
@@ -2130,11 +2131,12 @@ def test_pack_holdings_keep_a_name_with_no_bars_in_the_store(
     cfg = PicksConfig(data_dir="picks")
     record.store_list(tmp_path / "picks", parse_pick_file(listing("ZZZ,0.05,x")), NOW, 26)
     with duckdb.connect(settings.store.path, read_only=True) as conn:
-        held = pack_cmd._holdings(
+        held, unknown = pack_cmd._holdings(
             conn, settings, cfg, date(2026, 12, 11), datetime(2026, 12, 12, tzinfo=UTC)
         )
     assert [(x.ticker, x.entry_price, x.last_price) for x in held] == [("ZZZ", None, None)]
     assert not held[0].filled  # no recorded fill: listed, not held
+    assert not unknown  # no fills record at all is a known empty book, not an unreadable one
 
 
 def test_a_listed_name_without_a_recorded_fill_is_not_shown_as_held() -> None:
@@ -2160,6 +2162,31 @@ def test_a_listed_name_without_a_recorded_fill_is_not_shown_as_held() -> None:
         book="fast", events="", screens="",
     )  # fmt: skip
     assert "\nnone\n" in md and "- AAA (long)" in md
+
+
+def test_a_damaged_fills_record_says_holdings_are_unknown(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _store_with_bars(settings, ["AAA"], days=36)
+    directory = tmp_path / "data" / "picks"
+    record.store_list(directory, parse_pick_file(listing("AAA,0.05,why")), NOW, 26)
+    (directory / reconcile.FILLS).write_bytes(b"\xff\xfe\x00garbage")
+    monkeypatch.setenv("PICKS_DATA_DIR", "data/picks")
+    md = _pack(settings, "slow")
+    assert "fills record unreadable: holdings unknown" in md
+    assert "## Listed, not yet filled" not in md
+
+
+def test_a_missing_fills_record_lists_the_name_as_not_yet_filled(
+    settings: Settings, tmp_path: Path
+) -> None:
+    _store_with_bars(settings, ["AAA"], days=36)
+    directory = tmp_path / "data" / "picks"
+    record.store_list(directory, parse_pick_file(listing("AAA,0.05,why")), NOW, 26)
+    md = _pack(settings, "slow")
+    assert "fills record unreadable" not in md
+    head = "## Listed, not yet filled (not held: no recorded fill)"
+    assert "- AAA (long): why" in md.split(head)[1]
 
 
 def test_a_fill_on_the_other_side_does_not_count_as_held() -> None:
