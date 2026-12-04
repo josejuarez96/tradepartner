@@ -167,6 +167,11 @@ class PicksConfig(BaseSettings):
     earnings_sessions: int = Field(default=2, gt=0)
     earnings_items: tuple[str, ...] = ("2.02",)
     earnings_forms: tuple[str, ...] = ("10-Q", "10-K")
+    #: the pack's research-findings section (#3915): OFF until the owner switches it on, its
+    #: size cap in lines and the longest statement it quotes, in characters
+    memory_section: bool = False
+    memory_max_lines: int = Field(default=25, ge=4)
+    memory_statement_chars: int = Field(default=400, gt=0)
 
     def __init__(self, **kwargs: Any) -> None:
         for old, new in _REMOVED_ENV.items():

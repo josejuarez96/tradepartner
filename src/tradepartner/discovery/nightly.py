@@ -182,6 +182,19 @@ def record_sources(s: Settings, dcfg: DiscoveryConfig) -> list[str]:
     return list(dict.fromkeys(sources))
 
 
+def desk_sources() -> list[str]:
+    """The desk's folders, relative to the store folder: `<checkout>/data/picks/<book>`
+    (drafts, final pick files, journals, sealed archives), a second home beside the code's
+    own `data/picks` records (two locations; unifying them is a separate owner decision)."""
+    out: list[str] = []
+    for name in PicksConfig().books:
+        sub = PicksConfig().select(name).profile.subdir
+        if ".." in Path(sub).parts or Path(sub).is_absolute():
+            raise RuntimeError(f"book {name}: subdir {sub!r} must stay inside the picks folder")
+        out.append(f"picks/{sub}".rstrip("/"))
+    return list(dict.fromkeys(out))
+
+
 def backup_dir(s: Settings, dcfg: DiscoveryConfig) -> Path:
     """The backup folder (absolute as given, else beside the store)."""
     p = Path(dcfg.backup_dir)
@@ -190,11 +203,29 @@ def backup_dir(s: Settings, dcfg: DiscoveryConfig) -> Path:
 
 def _backup_step(s: Settings, clock: Callable[[], datetime], dcfg: DiscoveryConfig) -> str:
     result = records_backup.backup_records(
-        store_folder(s), record_sources(s, dcfg), backup_dir(s, dcfg), now=clock()
-    )
+        store_folder(s), record_sources(s, dcfg), backup_dir(s, dcfg), now=clock(),
+        mirror=desk_sources(),
+    )  # fmt: skip
     if not result.ok:
         raise RuntimeError("; ".join(result.refused))
-    return f"{result.files} file(s) held, {len(result.copied)} copied now"
+    note = ""
+    if result.skipped:
+        note += f"; {len(result.skipped)} unsealed archive run(s) skipped"
+    if not (store_folder(s) / "picks").is_dir():
+        where = store_folder(s) / "picks"
+        note += f"; WARNING no desk folder at {where} (is data/picks beside the store?)"
+    return f"{result.files} file(s) held, {len(result.copied)} copied now{note}"
+
+
+def _shadow_step(s: Settings, clock: Callable[[], datetime], book: str) -> str:
+    """The book's shadow management books (#3894): records only, so any failure, an import
+    failure included, is one line and never a failed nightly."""
+    try:
+        from tradepartner.picks import shadow_cmd
+
+        return shadow_cmd.nightly_step(s, clock, book)
+    except Exception as exc:
+        return f"{book}: shadow skipped ({type(exc).__name__})"
 
 
 def default_steps(
@@ -207,6 +238,7 @@ def default_steps(
     steps.append(("screens", _screens_step))
     steps += [(f"guard {b}", partial(_guard_step, s, b)) for b in books]
     steps += [(f"journal {b}", partial(journal_cmd.snapshot_step, s, clock, b)) for b in books]
+    steps += [(f"shadow {b}", partial(_shadow_step, s, clock, b)) for b in books]
     steps.append(("backup records", lambda: _backup_step(s, clock, dcfg)))
     return steps
 
