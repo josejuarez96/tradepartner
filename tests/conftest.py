@@ -33,6 +33,13 @@
   connection (e.g. `store.db` lock/retry tests).
 - `_single_threaded_duckdb` (autouse, session) makes every `duckdb.connect`
   in the test process default to `threads=1` (#953): see its docstring.
+- `NO_ENV_FILE` and `_no_real_env_file` (autouse, session) keep the real
+  `.env` out of the test process (#3623): this module points
+  `TRADEPARTNER_ENV_FILE` at a path that does not exist as soon as it is
+  imported, and the fixture fails the run if a test leaks a change to it.
+  `REAL_ENV_FILE` is a tripwire: any pydantic-settings read of the project
+  `.env`, by any route, fails the test that asked for it; a child process
+  started with an explicit `env` gets the override put back.
 """
 
 from __future__ import annotations
@@ -44,6 +51,7 @@ import hashlib
 import os
 import re
 import socket
+import subprocess
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -52,11 +60,102 @@ from typing import Any
 import duckdb
 import pytest
 from _pytest.faulthandler import fault_handler_stderr_fd_key
+from pydantic_settings import DotEnvSettingsSource
 
 from tradepartner.adapters import edgar_raw
 from tradepartner.config import Settings
 from tradepartner.store import lab_schema, schema
 from tradepartner.store.db import configure_connection, utc_now
+
+# Tests never load the real `.env`: the supported override points at a path that does not exist.
+# Set at import, not in a fixture: collection can already construct `Settings`, and every xdist
+# worker imports this file. Unconditional, because an override exported in the shell is the same
+# leak. Child processes inherit it through `os.environ`.
+NO_ENV_FILE = Path(__file__).resolve().parent / "no-such-dir" / "absent.env"
+os.environ["TRADEPARTNER_ENV_FILE"] = str(NO_ENV_FILE)
+
+# The project `.env` (`config._default_env_file`'s fallback). The override above stops the usual
+# route; this tripwire stops every other one: `book_actions.live_settings` names the file
+# explicitly, and a test can delete the override with a computed key. Every `.env` read in
+# pydantic-settings goes through `DotEnvSettingsSource._read_env_files`, so a test that even asks
+# for this path fails, whether or not the file exists (CI has none, the owner's laptop does).
+# Network tests (`RUN_NETWORK_TESTS=1`) therefore get keys only from the shell, never `.env`.
+REAL_ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
+_read_env_files = DotEnvSettingsSource._read_env_files
+
+
+def names_the_real_env_file(candidate: str | os.PathLike[str], real: Path | None = None) -> bool:
+    """Whether `candidate` is the project `.env` (`real`, default `REAL_ENV_FILE`) by
+    its spelled path, its resolved path (symlinks), or the same file on disk (hard
+    links, a different-case name on a case-insensitive volume) (#3623)."""
+    real = REAL_ENV_FILE if real is None else real
+    path = Path(candidate).expanduser()
+    if path.absolute() == real or path.resolve() == real.resolve():
+        return True
+    try:
+        return os.path.samefile(path, real)
+    except OSError:  # either file is missing: no shared inode to compare
+        return False
+
+
+def _env_files_named(env_file: object) -> list[str | os.PathLike[str]]:
+    if env_file is None:
+        return []
+    if isinstance(env_file, (str, os.PathLike)):
+        return [env_file]
+    return list(env_file)  # type: ignore[call-overload]
+
+
+def _guarded_read_env_files(self: DotEnvSettingsSource) -> Any:
+    for path in _env_files_named(self.env_file):
+        if names_the_real_env_file(path):
+            pytest.fail(
+                f"a test asked pydantic-settings to read the real {REAL_ENV_FILE} (#3623); "
+                "write a stand-in under tmp_path and point TRADEPARTNER_ENV_FILE or "
+                "book_actions.PROJECT_ROOT at it",
+                pytrace=True,
+            )
+    return _read_env_files(self)
+
+
+DotEnvSettingsSource._read_env_files = _guarded_read_env_files  # type: ignore[method-assign]
+
+# A child process does not load this conftest, so the tripwire does not reach it, and code such
+# as `book_actions.kill` and the lab spawn build the child's `env` without the override on
+# purpose. A child started with an explicit `env` that lacks the override, or names the project
+# `.env` in it, gets `NO_ENV_FILE` put back. A child with no `env` inherits `os.environ`, which
+# already holds it.
+_popen_init = subprocess.Popen.__init__
+_POPEN_ENV_POSITION = 10  # Popen(args, bufsize, executable, stdin, stdout, stderr,
+#                           preexec_fn, close_fds, shell, cwd, env, ...)
+
+
+def guard_child_env(env: Any) -> Any:
+    """`env` with `TRADEPARTNER_ENV_FILE` pointing at `NO_ENV_FILE` unless it already
+    names a file other than the project `.env`; `None` (inherit) is returned as is."""
+    if env is None:
+        return None
+    named = env.get("TRADEPARTNER_ENV_FILE")
+    if named and not names_the_real_env_file(named):
+        return env
+    guarded = dict(env)
+    guarded["TRADEPARTNER_ENV_FILE"] = str(NO_ENV_FILE)
+    return guarded
+
+
+def _guarded_popen_init(self: Any, *args: Any, **kwargs: Any) -> None:
+    if len(args) > _POPEN_ENV_POSITION:
+        args = (
+            *args[:_POPEN_ENV_POSITION],
+            guard_child_env(args[_POPEN_ENV_POSITION]),
+            *args[_POPEN_ENV_POSITION + 1 :],
+        )
+    elif "env" in kwargs:
+        kwargs["env"] = guard_child_env(kwargs["env"])
+    _popen_init(self, *args, **kwargs)
+
+
+subprocess.Popen.__init__ = _guarded_popen_init  # type: ignore[method-assign]
 
 _FIXTURES_UNIVERSE_DIR = Path(__file__).parent / "fixtures" / "universe"
 _FIXTURES_CHAINS_DIR = _FIXTURES_UNIVERSE_DIR / "chains"
@@ -446,6 +545,34 @@ def _single_threaded_duckdb() -> Iterator[None]:
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(duckdb, "connect", _single_threaded_connect)
         yield
+
+
+def _check_no_real_env_file(when: str) -> None:
+    current = os.environ.get("TRADEPARTNER_ENV_FILE")
+    assert current == str(NO_ENV_FILE), (
+        f"at session {when} TRADEPARTNER_ENV_FILE is {current!r}, not {str(NO_ENV_FILE)!r}: "
+        "a test changed it without monkeypatch (tests/conftest.py:_no_real_env_file)"
+    )
+    assert not NO_ENV_FILE.exists(), (
+        f"at session {when} {NO_ENV_FILE} exists; tests must never create it "
+        "(tests/conftest.py:_no_real_env_file)"
+    )
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _no_real_env_file() -> Iterator[None]:
+    """Fail the run if the `.env` guard is not in force at session start or end (#3623).
+
+    The guard itself is the module-level `os.environ["TRADEPARTNER_ENV_FILE"]`
+    assignment above. A test that needs an env file writes its own and names it
+    with `monkeypatch.setenv`, which is undone before this fixture's final
+    check; a plain `os.environ[...] =` or `del` leaks and fails here. This stops
+    accidental loading through `Settings`; it does not stop a test that opens
+    the file on purpose, nor hide variables already exported in the shell.
+    """
+    _check_no_real_env_file("start")
+    yield
+    _check_no_real_env_file("end")
 
 
 @pytest.fixture(autouse=True)
