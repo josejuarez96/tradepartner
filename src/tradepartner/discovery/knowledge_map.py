@@ -130,6 +130,18 @@ def _link_line(rows: list[dict[str, object]], link: dict[str, Any], ids: set[str
     return f"- {link['from']} → {link['to']} [{label}] ({detail})"
 
 
+def _replacement_event(rows: list[dict[str, object]], finding_id: str) -> str | None:
+    """The `superseded_by` or `rechecked_by` event that hid `finding_id`, if any."""
+    for r in rows:
+        if (
+            r.get("row") == "status"
+            and r.get("finding_id") == finding_id
+            and r.get("event") in ("superseded_by", "rechecked_by")
+        ):
+            return str(r["event"])
+    return None
+
+
 def render(rows: list[dict[str, object]], *, gaps: bool = False) -> str:
     """Render the current map; register text is quoted via `inert` (flattened, `<>` and
     backticks dropped, cut at 4000 characters), never paraphrased."""
@@ -204,13 +216,20 @@ def render(rows: list[dict[str, object]], *, gaps: bool = False) -> str:
                 "",
             ]
         )
-    hidden = [
+    superseded = [
         f"{r['id']} (by {records.replacement_of(rows, str(r['id']))})"
         for r in findings
-        if records.derive_status(rows, str(r["id"])) == "superseded"
+        if _replacement_event(rows, str(r["id"])) == "superseded_by"
     ]
-    if hidden:
-        lines.extend(["Superseded, not shown: " + ", ".join(hidden) + ".", ""])
+    if superseded:
+        lines.extend(["Superseded, not shown: " + ", ".join(superseded) + ".", ""])
+    rechecked = [
+        f"{r['id']} (by {records.replacement_of(rows, str(r['id']))})"
+        for r in findings
+        if _replacement_event(rows, str(r["id"])) == "rechecked_by"
+    ]
+    if rechecked:
+        lines.extend(["Rechecked, not shown: " + ", ".join(rechecked) + ".", ""])
     lines.extend(["## Subject links", ""])
     for link in definitions.get("links", []):
         if isinstance(link, dict):
