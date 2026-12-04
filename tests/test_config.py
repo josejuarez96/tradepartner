@@ -299,7 +299,8 @@ def test_edgar_statement_facts_defaults() -> None:
     defaults, in its precedence order; T78 (#1127) turned the switch on."""
     s = Settings(_env_file=None)
     assert s.edgar.statement_facts_enabled is True
-    assert s.edgar.statement_tags == {
+    tags = s.edgar.statement_tags
+    base = {
         "revenue": [
             "us-gaap:Revenues",
             "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
@@ -324,6 +325,7 @@ def test_edgar_statement_facts_defaults() -> None:
         "net_interest_income": ["us-gaap:InterestIncomeExpenseNet"],
         "noninterest_income": ["us-gaap:NoninterestIncome"],
     }
+    assert {name: tags[name] for name in base} == base
     assert s.edgar.statement_forms == ["10-K", "10-Q", "10-K/A", "10-Q/A", "10-KT", "10-QT"]
     assert s.edgar.statement_units == ["USD"]
 
@@ -454,13 +456,13 @@ def test_edgar_statement_tag_must_be_taxonomy_qualified(tag: str) -> None:
         Settings(_env_file=None, edgar={"statement_tags": {"revenue": [tag]}})
 
 
-def test_edgar_statement_fact_units_default_is_empty_and_checked() -> None:
-    """#2826: empty by default; a key must name a fact in `statement_tags`."""
-    assert Settings(_env_file=None).edgar.statement_fact_units == {}
+def test_edgar_statement_fact_units_default_is_eps_and_checked() -> None:
+    """#2826: a key must name a fact in `statement_tags`; #3792: EPS by default."""
+    assert set(Settings(_env_file=None).edgar.statement_fact_units) == {"eps_basic", "eps_diluted"}
     ok = Settings(_env_file=None, edgar={"statement_fact_units": {"revenue": ["USD", "EUR"]}})
     assert ok.edgar.statement_fact_units == {"revenue": ["USD", "EUR"]}
     with pytest.raises(ValidationError, match="not in statement_tags"):
-        Settings(_env_file=None, edgar={"statement_fact_units": {"eps_basic": ["USD/shares"]}})
+        Settings(_env_file=None, edgar={"statement_fact_units": {"nonexistent": ["USD/shares"]}})
     with pytest.raises(ValidationError):
         Settings(_env_file=None, edgar={"statement_fact_units": {"revenue": []}})
 
@@ -468,8 +470,30 @@ def test_edgar_statement_fact_units_default_is_empty_and_checked() -> None:
 def test_pre_2826_statement_facts_are_the_default_names() -> None:
     from tradepartner.config_edgar import PRE_2826_STATEMENT_FACTS
 
-    assert set(PRE_2826_STATEMENT_FACTS) == set(Settings(_env_file=None).edgar.statement_tags)
+    assert set(PRE_2826_STATEMENT_FACTS) < set(Settings(_env_file=None).edgar.statement_tags)
     assert len(PRE_2826_STATEMENT_FACTS) == 8
+
+
+def test_statement_tags_hold_the_frozen_and_debt_concepts() -> None:
+    """#3792: operating income, cash, capex and the debt names are stored names,
+    each one tag the concept itself; EPS reads `USD/shares`."""
+    edgar = Settings(_env_file=None).edgar
+    tags = edgar.statement_tags
+    assert tags["operating_income"] == ["us-gaap:OperatingIncomeLoss"]
+    assert tags["cash"] == ["us-gaap:CashAndCashEquivalentsAtCarryingValue"]
+    assert tags["capex"] == ["us-gaap:PaymentsToAcquirePropertyPlantAndEquipment"]
+    # debt balances are not stored: a data-meaning decision awaits the owner (#3792)
+    assert not {"long_term_debt", "debt_current", "short_term_borrowings"} & set(tags)
+    # a broader or narrower concept is never an alias (spec, "The names")
+    assert tags["depreciation"] == ["us-gaap:DepreciationDepletionAndAmortization"]
+    assert tags["depreciation_nonproduction"] == ["us-gaap:DepreciationAndAmortization"]
+    assert tags["eps_basic"][0] == "us-gaap:EarningsPerShareBasic"
+    assert edgar.statement_fact_units == {
+        "eps_basic": ["USD/shares"],
+        "eps_diluted": ["USD/shares"],
+    }
+    flat = [tag for name in tags for tag in tags[name] if name not in ("eps_basic", "eps_diluted")]
+    assert len(flat) == len(set(flat)), "one tag feeds one name"
 
 
 def test_edgar_statement_keys_override() -> None:
@@ -486,6 +510,7 @@ def test_edgar_statement_keys_override() -> None:
     assert s.edgar.statement_tags == {"revenue": ["ifrs-full:Revenue"]}
     assert s.edgar.statement_forms == ["10-K"]
     assert s.edgar.statement_units == ["USD", "EUR"]
+    assert s.edgar.statement_fact_units == {}  # the default EPS units follow the tags
 
 
 @pytest.mark.parametrize(
