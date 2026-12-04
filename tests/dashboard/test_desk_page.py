@@ -15,7 +15,7 @@ from tradepartner.calendar import is_session
 from tradepartner.config import Settings
 from tradepartner.dashboard import desk_data
 from tradepartner.picks import record
-from tradepartner.picks.rules import parse_pick_file
+from tradepartner.picks.rules import PicksConfig, parse_pick_file
 from tradepartner.store.schema import init_schema
 
 _APP_PATH = str(
@@ -151,6 +151,62 @@ def test_summary_text(store: Settings) -> None:
 
 def test_summary_with_no_lists(store: Settings) -> None:
     app = cli.make_app(settings=lambda: store, clock=lambda: NOW)
+    assert CliRunner().invoke(app, ["picks", "summary"]).output.strip() == "No pick lists yet."
+
+
+PENDING = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)  # the entry session, before any close
+
+
+def _pending(
+    settings: Settings, books: list[str] | None = None, now: datetime = PENDING
+) -> tuple[list[tuple[str, date]], list[str]]:
+    d = Path(settings.store.path).parent / "data" / "picks"
+    base = PicksConfig()
+    with duckdb.connect(settings.store.path, read_only=True) as conn:
+        scored = [v.book_id for v in desk_data.build_desk(conn, settings, now)]
+        return desk_data.pending_books(conn, d, base.book_id, scored, now, books)
+
+
+def _one_pending_list(store: Settings) -> None:
+    d = Path(store.store.path).parent / "data" / "picks"
+    one = parse_pick_file(_listing("2026-12-15", "AAA,0.05,only"))
+    record.store_list(d, one, datetime(2026, 12, 15, 22, tzinfo=UTC), 26)
+
+
+def test_book_with_a_list_but_no_close_since_entry_says_so(store: Settings) -> None:
+    _one_pending_list(store)
+    pending, without = _pending(store, ["daily"])
+    assert (pending, without) == ([("daily", date(2026, 12, 15))], [])
+    assert desk_data.states([], pending) == [
+        "Book daily: list 2026-12-15 started; no close since entry yet"
+    ]
+    app = cli.make_app(settings=lambda: store, clock=lambda: PENDING)
+    out = CliRunner().invoke(app, ["picks", "summary"])
+    assert out.exit_code == 0, out.output
+    assert out.output.strip() == "Book daily: list 2026-12-15 started; no close since entry yet"
+    later = datetime(2026, 12, 16, 22, 0, tzinfo=UTC)  # the entry session has closed
+    assert _pending(store, ["daily"], later) == ([], [])
+
+
+def test_desk_page_names_a_pending_book(store: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    _one_pending_list(store)
+    monkeypatch.setattr("tradepartner.dashboard.header.now", lambda: PENDING)
+    monkeypatch.setenv("DASHBOARD_TEST_PAGE", "Desk")
+    at = app_test(_APP_PATH)
+    at.run()
+    assert not at.exception  # type: ignore[attr-defined]
+    texts = [t.value for t in at.get("text")]  # type: ignore[attr-defined]
+    assert texts == ["Book daily: list 2026-12-15 started; no close since entry yet"]
+
+
+def test_an_entered_list_still_scores_and_is_not_pending(store: Settings) -> None:
+    _lists(store)  # Dec 4 and Dec 11, both entered and with closes by NOW
+    assert _pending(store, ["daily"], NOW) == ([], [])
+    assert [v.book_id for v in _build(store)] == ["daily"]
+
+
+def test_summary_says_a_book_without_lists_has_none(store: Settings) -> None:
+    app = cli.make_app(settings=lambda: store, clock=lambda: PENDING)
     assert CliRunner().invoke(app, ["picks", "summary"]).output.strip() == "No pick lists yet."
 
 

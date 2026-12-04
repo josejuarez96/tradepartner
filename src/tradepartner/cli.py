@@ -590,6 +590,7 @@ from tradepartner.picks import commands as picks_commands
 from tradepartner.picks import guard_cmd as picks_guard_cmd
 from tradepartner.picks import ledger_cmd as picks_ledger
 from tradepartner.picks import pack_cmd as picks_pack_module
+from tradepartner.picks.rules import PicksConfig
 from tradepartner.picks.rules import Refused as PicksRefused
 from tradepartner.repair import (
     HeaderLookup,
@@ -7916,10 +7917,17 @@ def make_app(
         """Print each book's headline line and numbers, as the Desk page shows them."""
         s = settings()
         views: list[picks_desk.BookView] = []
+        pending: list[tuple[str, date]] = []
+        without: list[str] = []
         if Path(s.store.path).exists():
             with open_read_only(s) as conn:
                 views = picks_desk.build_desk(conn, s, clock(), book)
-        for line in picks_desk.summary_lines(views):
+                base = PicksConfig()
+                pending, without = picks_desk.pending_books(
+                    conn, picks_commands.picks_dir(s, base), base.book_id,
+                    [v.book_id for v in views], clock(), book,
+                )  # fmt: skip
+        for line in picks_desk.summary_lines(views, without, pending):
             typer.echo(line)
 
     @picks_app.command("pack")

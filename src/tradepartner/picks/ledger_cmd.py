@@ -214,8 +214,11 @@ def _append_rows(
     skip_existing: bool,
     write: bool = True,
     require_probability: bool = True,
+    appended: list[lg.Prediction] | None = None,
 ) -> list[str]:
-    """Check and append `rows`; all or none. Returns the refusal lines (nothing written)."""
+    """Check and append `rows`; all or none. Returns the refusal lines (nothing written).
+    The rows actually appended (after a rerun's already-stored ones are skipped) are added
+    to `appended` when given."""
     path = directory / lg.PREDICTIONS
     try:
         stored = {p.id: p for p in lg.predictions(directory)}
@@ -235,6 +238,8 @@ def _append_rows(
             lg.append_chain(path, [r.body() for r in rows])
         except RecordError as err:
             raise Refused(f"refused: {err}") from None
+        if appended is not None:
+            appended.extend(rows)
     return problems
 
 
@@ -309,7 +314,10 @@ def _predict_file(
             except RecordError as err:
                 problems.append(str(err))
         if not problems:
-            problems = _append_rows(directory, rows, lcfg, now, skip_existing=untraded)
+            appended: list[lg.Prediction] = []
+            problems = _append_rows(
+                directory, rows, lcfg, now, skip_existing=untraded, appended=appended
+            )
     if problems:
         raise Refused(*[f"refused: {p}" for p in problems])
     candidate_rows: list[dict[str, object]] = []
@@ -335,10 +343,14 @@ def _predict_file(
             [r for r in candidate_rows if (r["book"], r["asof"], r["ticker"]) not in keys],
         )
     by_source: dict[str, int] = defaultdict(int)
-    for r in rows:
+    for r in appended:
         by_source[r.source] += 1
+    skipped = (
+        "" if len(appended) == len(rows) else f" ({len(rows) - len(appended)} already recorded)"
+    )
     out(
-        f"recorded {len(rows)} predictions for {picks.list_date}: {dict(sorted(by_source.items()))}"
+        f"recorded {len(appended)} predictions for {picks.list_date}: "
+        f"{dict(sorted(by_source.items()))}{skipped}"
     )
 
 

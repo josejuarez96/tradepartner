@@ -233,6 +233,39 @@ def build_desk(
     return out
 
 
+def pending_books(
+    conn: duckdb.DuckDBPyConnection,
+    directory: Path,
+    default_id: str,
+    scored: Sequence[str],
+    now: datetime,
+    books: Sequence[str] | None = None,
+) -> tuple[list[tuple[str, date]], list[str]]:
+    """Books found in `directory` but left out of `scored`: (book id, its last list date)
+    for each whose lists hold no stored close since entry yet, and every book with no list
+    at all; restricted to `books` when given. Sorted by book id."""
+    pending: list[tuple[str, date]] = []
+    without: list[str] = []
+    for book_id, path in sorted(discover_books(directory, default_id).items()):
+        if (books is not None and book_id not in books) or book_id in scored:
+            continue
+        lists = record.stored_lists(path)
+        cfg = _book_cfg(PicksConfig(), book_id)
+        if not lists or cfg is None:
+            without.append(book_id)
+            continue
+        try:
+            prepare_scoring(conn, cfg, lists, now)
+        except Refused as err:
+            if "no stored closes from the first entry session" in str(err):
+                pending.append((book_id, lists[-1].list_date))
+            else:
+                without.append(book_id)
+        else:
+            without.append(book_id)
+    return pending, without
+
+
 def _book_cfg(base: PicksConfig, book_id: str) -> PicksConfig | None:
     """The config selected to the book whose records folder `book_id` names: the default
     book's own folder (its account token) or a configured book's subfolder. None for any
@@ -289,14 +322,30 @@ def headline(view: BookView) -> list[tuple[str, str]]:
     return rows
 
 
-def summary_lines(views: Sequence[BookView]) -> list[str]:
-    """The text `picks summary` prints: per book the sentence, then the headline numbers."""
-    if not views:
-        return ["No pick lists yet."]
+def summary_lines(
+    views: Sequence[BookView],
+    without_lists: Sequence[str] = (),
+    pending: Sequence[tuple[str, date]] = (),
+) -> list[str]:
+    """The text `picks summary` prints: per book the sentence, then the headline numbers,
+    then one block per book found but not scored (`pending` as book id and list date, or
+    `without_lists` for a book with no list yet); "No pick lists yet." when none is found."""
     out: list[str] = []
     for v in views:
         out.append(sentence(v))
         out.append("  " + "; ".join(f"{k} {t}" for k, t in headline(v)))
+    out.extend(states(without_lists, pending))
+    return out or ["No pick lists yet."]
+
+
+def states(
+    without_lists: Sequence[str] = (),
+    pending: Sequence[tuple[str, date]] = (),
+) -> list[str]:
+    """One block per book found but not scored: its list started and no close since entry
+    yet (`pending`, as book id and list date), or that it holds no list yet."""
+    out = [f"Book {book}: list {day} started; no close since entry yet" for book, day in pending]
+    out.extend(f"Book {book}: no pick lists yet" for book in without_lists)
     return out
 
 

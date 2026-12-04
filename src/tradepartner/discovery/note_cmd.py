@@ -354,10 +354,15 @@ def gather(
             failed(f"journal {book}", err)
 
     books: list[note.BookLine] = []
+    pending_books: list[tuple[str, date]] = []
     if Path(s.store.path).exists():
         try:
+            base = PicksConfig()
             with duckdb.connect(s.store.path, read_only=True) as conn:
                 views = desk_data.build_desk(conn, s, now)
+                pending_books = desk_data.pending_books(
+                    conn, picks_dir(s, base), base.book_id, [v.book_id for v in views], now
+                )[0]
             for v in views:
                 bench = v.benchmarks[0] if v.benchmarks else None
                 dd = f"drawdown {desk_data.pct(v.book.drawdown, signed=False)}" + (
@@ -405,6 +410,7 @@ def gather(
         now=now,
         session=now.astimezone(nightly.NEW_YORK).date(),
         books=tuple(books),
+        pending_books=tuple(pending_books),
         ledgers=tuple(ledgers),
         attributions=tuple(attributions),
         management=tuple(management),
