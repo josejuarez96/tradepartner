@@ -1912,3 +1912,44 @@ def test_picks_run_refusal_says_when_a_paper_pair_is_shared(tmp_path: Path) -> N
     assert "ALPACA_PAPER_BOOKS__CONTROL__API_KEY" in res.output
     assert "repeat a value" in res.output  # the real cause: a credential-isolation break
     assert key not in res.output and secret not in res.output
+
+
+def test_pack_prints_period_days_beside_each_figure(settings: Settings, tmp_path: Path) -> None:
+    import csv
+
+    import duckdb
+    from typer.testing import CliRunner
+
+    from tradepartner import cli
+
+    _pack_store(settings)
+    early = datetime(2026, 11, 1, tzinfo=UTC)
+    with duckdb.connect(settings.store.path) as conn:
+        conn.execute(
+            "INSERT INTO statement_facts VALUES ('0001', 'net_income', 'NetIncomeLoss', "
+            "'2026-01-01', '2026-09-30', 272, 5.0, 'USD', '10-Q', 'acc-ni', 'reported', FALSE, "
+            "?, ?, 'x', 'filing')",
+            [early, early],
+        )
+        conn.execute(
+            "INSERT INTO statement_facts VALUES ('0001', 'total_assets', 'Assets', "
+            "NULL, '2026-09-30', 0, 9.0, 'USD', '10-Q', 'acc-ta', 'reported', FALSE, "
+            "?, ?, 'x', 'filing')",
+            [early, early],
+        )
+    record.store_list(
+        tmp_path / "data" / "picks", parse_pick_file(listing("AAA,0.05,why")), NOW, 26
+    )
+    now = datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
+    app = cli.make_app(settings=lambda: settings, clock=lambda: now)
+    out = tmp_path / "pack.csv"
+    res = CliRunner().invoke(app, ["picks", "pack", "--as-of", "2026-12-08", "--out", str(out)])
+    assert res.exit_code == 0, res.output
+    reader = csv.DictReader(out.open())
+    row = next(reader)
+    assert reader.fieldnames is not None
+    for n in ("revenue", "net_income", "total_assets", "total_equity", "gross_profit"):
+        assert f"{n}_period_days" in reader.fieldnames
+    assert row["revenue_period_days"] == "90" and row["net_income_period_days"] == "272"
+    assert row["total_assets_period_days"] == "0" and row["total_equity_period_days"] == ""
+    assert "`_period_days` is the period length" in out.with_suffix(".md").read_text()

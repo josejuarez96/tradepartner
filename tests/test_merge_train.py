@@ -236,6 +236,13 @@ ORDER_PATH_CLASS_B = (
     "src/tradepartner/execution/wrapper.py",
     "src/tradepartner/picks/guard.py",
     "src/tradepartner/picks/commands.py",
+    # owner, 2026-12-04 (#3620): the paper/live boundary and risk files
+    "src/tradepartner/adapters/alpaca_trading_raw.py",
+    "src/tradepartner/adapters/alpaca_broker.py",
+    "src/tradepartner/cli_record.py",
+    "src/tradepartner/execution/risk.py",
+    "src/tradepartner/execution/switch.py",
+    "src/tradepartner/picks/rules.py",
 )
 
 
@@ -260,6 +267,8 @@ def test_every_class_b_path_exists_and_is_named_in_the_rules() -> None:
     root = _SCRIPTS.parent
     claude = (root / "CLAUDE.md").read_text()
     workflow = (root / "docs/ways-of-working/git-workflow.md").read_text()
+    assert set(ORDER_PATH_CLASS_B) <= set(mt.CLASS_B_PATHS)
+    assert "`RiskConfig` in `config.py`" in claude
     for path in mt.CLASS_B_PATHS:
         assert (root / path).is_file(), path
         assert path in workflow, f"git-workflow rule 7 does not name {path}"

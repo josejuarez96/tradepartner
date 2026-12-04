@@ -307,7 +307,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 from zoneinfo import ZoneInfo
 
 import duckdb
@@ -482,6 +482,31 @@ class FilenameFetchOutageError(RuntimeError):
     `edgar.filename_fetch_outage_ciks` CIKs in a row failed their
     filing-name fetch past the retries: an SEC outage, so the pass stops
     and the run fails closed rather than retrying every remaining CIK."""
+
+
+class ItemOutageError(RuntimeError):
+    """Raised by `_isolated` (#3822) once `edgar.filename_fetch_outage_ciks`
+    items in a row failed their own fetch past the retries: an SEC outage, so
+    the pass stops rather than fencing every remaining CIK one by one."""
+
+
+def _item_failure(error: BaseException) -> str | None:
+    """The cleaned message when `error` is ONE item's own failure (#3822): a
+    parser's `ValueError`, a 404/410, a 5xx still failing after the retries,
+    or a transport error (a timeout, a dropped connection); `None` for what
+    must stop the run: a 403/429 block, any other HTTP status, a tripped
+    path-safety guard (`InvalidFilingReferenceError`, a `ValueError` that is
+    never an item's fault, #275) and a local `OSError` (a full disk). The
+    caller re-raises on `None`."""
+    if isinstance(error, edgar_raw.InvalidFilingReferenceError):
+        return None
+    if isinstance(error, httpx.HTTPStatusError):
+        status = error.response.status_code
+        if status not in (404, 410) and not 500 <= status < 600:
+            return None
+    elif not isinstance(error, ValueError | httpx.TransportError):
+        return None
+    return f"{type(error).__name__}: {error}"
 
 
 class FilingFailuresError(RuntimeError):
@@ -809,6 +834,14 @@ class EdgarFilingSource(FilingSource):
         # #2934: CIKs in a row (of those that sent a fetch) whose filename
         # fetch failed past the retries; an answered fetch resets it.
         self._filename_failed_streak = 0
+        # #3822: CIKs whose own item (a submissions page, a companyfacts
+        # answer, an SGML header) failed past the retries, each with its first
+        # error; fenced by `ingest._fence_set`. `_isolated_*` is the share
+        # rule's count, `_isolated_streak` the outage rule's.
+        self._item_failed: dict[str, str] = {}
+        self._isolated_attempts = 0
+        self._isolated_failures = 0
+        self._isolated_streak = 0
         # T11h: the failure policy.
         self.failed_filings = 0
         self.quarantined = 0
@@ -2027,7 +2060,8 @@ class EdgarFilingSource(FilingSource):
             if all(miss is _HeaderMiss.NO_ACCEPTANCE for miss in headers.values()):
                 self.stamp_check_unread_ciks += 1
                 return checked
-            if self._unread_run_reached(cik):
+            failed = any(miss is _HeaderMiss.FAILED for miss in headers.values())
+            if not failed and self._unread_run_reached(cik):
                 # #1686: the API stamp, which is late or exact (never earlier
                 # than true) unless it is provably early (`_fallback_stamp`).
                 for record in stamped:
@@ -2091,6 +2125,16 @@ class EdgarFilingSource(FilingSource):
             self.stamps_sgml_unread += 1
 
     def _header_acceptance(self, cik: str, accession: str) -> datetime | _HeaderMiss:
+        """`_header_acceptance_read` isolated per CIK (#3822): a 5xx past the
+        retries or a timeout on one header is `_HeaderMiss.FAILED` (the stamp
+        is left out and asked again next run; the CIK is fenced), never a
+        failed run. A 403/429 block still propagates."""
+        truth = self._isolated(
+            cik, partial(self._header_acceptance_read, cik, accession), kind="cik"
+        )
+        return _HeaderMiss.FAILED if truth is None else truth
+
+    def _header_acceptance_read(self, cik: str, accession: str) -> datetime | _HeaderMiss:
         """`accession`'s SGML acceptance (UTC), or why it is missing: a 404/410
         or an unparseable header (`UNREAD`), a header longer than
         `edgar.stamp_header_bytes` (`OVERLONG`), or a header with no acceptance
@@ -2132,8 +2176,22 @@ class EdgarFilingSource(FilingSource):
         nothing it would stamp is cached as unstampable this run."""
         memo = self._submissions.get(cik)
         if memo is None:
+            payload: Any
             try:
-                payload = edgar_raw.submissions(cik, settings=self._settings, client=self._client)
+                payload = self._isolated(
+                    cik,
+                    partial(
+                        _answered,
+                        edgar_raw.submissions,
+                        cik,
+                        settings=self._settings,
+                        client=self._client,
+                    ),
+                    kind="cik",
+                    passthrough=_UNDECODABLE,
+                )
+                if payload is None:  # #3822: one CIK's 404/5xx/timeout: fenced, lists nothing
+                    payload = _NOT_JSON
             except _UNDECODABLE as error:  # #578: a body that is not JSON
                 self.validation_failures.record(_SUBMISSIONS_API, f"CIK{cik}.json", error)
                 payload = _NOT_JSON
@@ -2152,9 +2210,22 @@ class EdgarFilingSource(FilingSource):
         while memo.pages and not wanted <= memo.records.keys():
             name = memo.pages.pop(0)
             try:
-                page = edgar_raw.submissions_page(
-                    name, settings=self._settings, client=self._client
+                page: Any = self._isolated(
+                    cik,
+                    partial(
+                        _answered,
+                        edgar_raw.submissions_page,
+                        name,
+                        settings=self._settings,
+                        client=self._client,
+                    ),
+                    kind="cik",
+                    passthrough=_UNDECODABLE,
                 )
+                if page is None:  # #3822: fenced; lists nothing, as an unreadable page below
+                    memo.pages.clear()
+                    memo.empty = True
+                    break
             except _UNDECODABLE as error:  # #578: recorded; lists nothing, as below
                 self.validation_failures.record(_SUBMISSIONS_API, name, error)
                 memo.pages.clear()
@@ -3966,7 +4037,7 @@ class EdgarFilingSource(FilingSource):
                     )
                 )
         except (httpx.HTTPStatusError, httpx.TransportError) as error:
-            if isinstance(error, httpx.HTTPStatusError) and error.response.status_code < 500:
+            if _item_failure(error) is None:
                 raise  # a 403/429 block given up on, or another refusal: as before
             # #2932: a 5xx or a transport error past the retries fails this CIK
             # closed (no answer, the failed filing uncached, asked again next
@@ -4271,38 +4342,97 @@ class EdgarFilingSource(FilingSource):
         *,
         record_5xx: bool = True,
     ) -> _T | None:
-        """Run one per-document fetch/parse, skipping (never raising) the
-        four failure kinds plan T11h names: a `ValueError` from a parser (a
-        malformed document, a forged fact collision, or `_ranged_header`'s
-        own accession-mismatch check), or a 404/410 for the document or
-        header itself, plus (#3814) a 5xx still failing after
-        `edgar.retry_max_attempts` tries. Any other `httpx.HTTPStatusError`
-        (a 403, say) still propagates and fails the chunk. `record_5xx=False`
-        (the filename fetch, whose own #2932 policy fails a CIK closed on a
-        5xx) lets a 5xx propagate as before. Records `accession` as attempted
-        this run either way (`check_failures`'s per-document denominator)."""
-        self._per_document_attempted.add(accession)
+        """`_isolated` for one document (an accession). `record_5xx=False`
+        (the filename fetch, whose own #2932 policy fails a CIK closed on a 5xx
+        or a transport error) lets those propagate as before."""
+        return self._isolated(
+            accession, fn, kind="document", base_form=base_form, record_5xx=record_5xx
+        )
+
+    def _isolated(
+        self,
+        key: str,
+        fn: Callable[[], _T],
+        *,
+        kind: Literal["document", "cik"],
+        base_form: str = "",
+        record_5xx: bool = True,
+        passthrough: tuple[type[Exception], ...] = (),
+    ) -> _T | None:
+        """Run one item's fetch/parse, recording its own failure and returning
+        `None` instead of failing the run (#3822). What counts as one item's
+        failure is `_item_failure`'s (a parser `ValueError`, a 404/410, a 5xx
+        past the retries, a timeout); a 403/429 block, any other status, a
+        path-safety trip and a local `OSError` propagate, as does any `passthrough`
+        error (an undecodable body, which the caller records on
+        `validation_failures`).
+
+        `kind="document"` keys `key` as an accession and records it in
+        `_pending_failures` (plan T11h's per-document share and cross-day
+        rules judge it; it is attempted this run either way). `kind="cik"`
+        keys `key` as a CIK and records it in `item_failed_ciks`, which the
+        fence reads; the run fails closed on that share
+        (`outage_reasons`) and on `edgar.filename_fetch_outage_ciks` failures
+        in a row (`ItemOutageError`, an SEC outage). An answered item resets
+        the streak."""
+        document = kind == "document"
+        if document:
+            self._per_document_attempted.add(key)
+        else:
+            self._isolated_attempts += 1
         try:
             result = fn()
-        except httpx.HTTPStatusError as error:
-            status = error.response.status_code
-            if status not in (404, 410) and not (record_5xx and 500 <= status < 600):
-                raise  # a 5xx here already outlasted `edgar_raw`'s retries (#3814)
-            self._record_failure(
-                accession,
-                type(error).__name__,
-                base_form,
-                str(error),
-                transient=status >= 500,
+        except (httpx.HTTPStatusError, httpx.TransportError, ValueError) as error:
+            message = _item_failure(error)
+            if message is None or isinstance(error, passthrough):
+                raise
+            gone = isinstance(error, httpx.HTTPStatusError) and error.response.status_code in (
+                404,
+                410,
             )
+            if not record_5xx and not (gone or isinstance(error, ValueError)):
+                raise  # the caller's own policy judges a 5xx or a transport error
+            if document:
+                transient = isinstance(error, httpx.TransportError) or (
+                    isinstance(error, httpx.HTTPStatusError) and error.response.status_code >= 500
+                )
+                self._record_failure(
+                    key, type(error).__name__, base_form, str(error), transient=transient
+                )
+                return None
+            self._fail_item_cik(key, message, error)
             return None
-        except edgar_raw.InvalidFilingReferenceError:
-            raise  # a tripped path-safety guard is not a filing failure (#275)
-        except ValueError as error:
-            self._record_failure(accession, type(error).__name__, base_form, str(error))
-            return None
-        self._succeeded_this_run.add(accession)
+        if document:
+            self._succeeded_this_run.add(key)
+        else:
+            self._isolated_streak = 0
         return result
+
+    def _fail_item_cik(self, cik: str, message: str, error: BaseException) -> None:
+        """Record `cik`'s own item failure (#3822); raise `ItemOutageError`
+        once the streak reaches `edgar.filename_fetch_outage_ciks`."""
+        self._item_failed.setdefault(cik, self._stored_message(message))
+        self._isolated_failures += 1
+        self._isolated_streak += 1
+        limit = self._settings.edgar.filename_fetch_outage_ciks
+        if self._isolated_streak >= limit:
+            raise ItemOutageError(
+                f"EDGAR fetch stopped: {limit} items in a row failed past the retries "
+                f"(edgar.filename_fetch_outage_ciks), an SEC outage; nothing failed is "
+                f"cached, rerun once SEC answers; last: {cik} "
+                f"{self._stored_message(message)}"
+            ) from error
+
+    @property
+    def item_failed_ciks(self) -> dict[str, str]:
+        """The CIKs whose own item failed this run (#3822), fenced by ingest:
+        `_isolated`'s, and those whose input did not parse (a malformed
+        companyfacts or submissions payload, recorded on `validation_failures`
+        and tolerated under the share)."""
+        failed = dict(self._item_failed)
+        for cik in self.validation_failures.ciks:
+            failed.setdefault(cik, "input did not parse")
+        return failed
 
     def _note_cache_hit(self, accession: str) -> None:
         """A per-document cache hit: attempted (#610 policy 1) and parsed this
@@ -4526,6 +4656,11 @@ class EdgarFilingSource(FilingSource):
         reasons: list[str] = []
         self._check_filename_fetches(reasons)
         self._check_fsn_group(reasons)
+        reason = self._threshold_reason(
+            "isolated CIK items", self._isolated_failures, self._isolated_attempts
+        )
+        if reason:
+            reasons.append(reason)
         self._check_document_5xx(reasons)
         return reasons
 
@@ -4536,6 +4671,11 @@ class EdgarFilingSource(FilingSource):
         reasons: list[str] = []
         self._check_per_document_group(reasons)
         self._check_cross_day_pairs(reasons)
+        failed = self.item_failed_ciks
+        if failed:  # #3822: tolerated under the share, but never written as if read
+            limit = self._settings.edgar.max_validation_listed
+            first = "; ".join(f"{cik} {m}" for cik, m in list(failed.items())[:limit])
+            reasons.append(f"isolated item failures: {len(failed)} CIKs; first: {first}")
         return reasons
 
     def _unaccepted_listing(self) -> tuple[str, str]:
@@ -5337,15 +5477,26 @@ class EdgarFilingSource(FilingSource):
                 self.facts_bulk_empty += 1
             if holds:
                 return bulk_payload, True, _FACTS_MEMBER
-        try:
-            payload = edgar_raw.company_facts(cik, settings=self._settings, client=self._client)
-        except httpx.HTTPStatusError as error:
-            if error.response.status_code != 404:
+
+        def ask() -> Any:
+            try:
+                return _answered(
+                    edgar_raw.company_facts, cik, settings=self._settings, client=self._client
+                )
+            except httpx.HTTPStatusError as error:
+                if error.response.status_code == 404:
+                    return _NO_FACTS
                 raise
-            absent = True
+
+        try:
+            payload: Any = self._isolated(cik, ask, kind="cik", passthrough=_UNDECODABLE)
         except _UNDECODABLE as error:  # #578: a body that is not JSON; absent, nothing cached
             self.validation_failures.record(_FACTS_API, f"CIK{cik}.json", error)
             return None, False, None
+        if payload is None:  # #3822: one CIK's 5xx or timeout: fenced, absent, nothing cached
+            return None, False, None
+        if payload is _NO_FACTS:
+            absent = True
         else:
             absent = _empty_object(payload)
             if absent:
@@ -5389,13 +5540,28 @@ class _HeaderMiss(enum.Enum):
     UNREAD = "unread"
     OVERLONG = "overlong"
     NO_ACCEPTANCE = "no acceptance"
+    FAILED = "failed"  # #3822: a 5xx or timeout past the retries; not an unread run
 
 
 #: #1494: how many of a CIK's newest new stamps are tried, newest first, as the
 #: anchor whose SGML header decides whether its submissions payload is trusted.
 _SGML_ANCHORS = 3
+
+
 #: What `response.json()` raises on a per-CIK API body that is not JSON
 #: (#578 part 3): recorded like any other parse failure of that input.
+def _answered(fetch: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """`fetch(...)`'s payload, refusing a JSON `null` (#3822 review): `None` is
+    `_isolated`'s "this item failed", so a null answer is recorded as one
+    item's failure (a `ValueError`) instead of passing as a missing input."""
+    payload = fetch(*args, **kwargs)
+    if payload is None:
+        raise ValueError(f"{getattr(fetch, '__name__', 'fetch')}: answer is JSON null")
+    return payload
+
+
+#: `_company_facts_payload`: the per-CIK API answered 404 (no XBRL facts).
+_NO_FACTS = object()
 _UNDECODABLE: tuple[type[Exception], ...] = (json.JSONDecodeError, UnicodeDecodeError)
 #: `_fetch_submissions`'s marker for a recorded undecodable body.
 _NOT_JSON = object()

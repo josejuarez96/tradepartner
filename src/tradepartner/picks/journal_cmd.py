@@ -15,7 +15,7 @@ from pydantic import ValidationError
 
 from tradepartner.calendar import all_sessions, last_completed_session, session_close
 from tradepartner.config import Settings
-from tradepartner.picks import guard, journal, reconcile
+from tradepartner.picks import guard, journal, journal_exec_cmd, reconcile
 from tradepartner.picks.commands import (
     load_series,
     picks_dir,
@@ -137,9 +137,12 @@ def write_snapshot(s: Settings, book: str, at: datetime) -> tuple[bool, str]:
 def snapshot_step(s: Settings, clock: Callable[[], datetime], book: str) -> str:
     """The nightly step: write the snapshot, return its line; raises on a damaged record."""
     try:
-        return write_snapshot(s, book, clock())[1]
+        at = clock()
+        line = write_snapshot(s, book, at)[1]
     except RecordError as err:
         raise RuntimeError(f"{book}: journal: {err}") from None
+    # records only (#3887): shortfall, sell-condition and exit rows; never raises
+    return f"{line}; {journal_exec_cmd.execution_line(s, book, at)}"
 
 
 def note_list_risk(

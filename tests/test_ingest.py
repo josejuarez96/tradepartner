@@ -690,6 +690,85 @@ def test_source_all_runs_fred_after_prices_when_seeded(settings: Settings) -> No
         ).fetchone() == (2,)
 
 
+def test_source_all_runs_fred_when_edgar_fails(
+    settings: Settings, read: Callable[[str], list[tuple[Any, ...]]]
+) -> None:
+    """A failed EDGAR leaves FRED to run: rates do not depend on it (#3552)."""
+
+    class Failing(FixtureFilingSource):
+        def check_failures(self) -> None:
+            raise RuntimeError("too many failures")
+
+    old = RateObservation("DTB3", date(2019, 6, 26), 0.1, date(2019, 6, 26))
+    new = RateObservation("DTB3", date(2019, 6, 27), 0.2, date(2019, 6, 27))
+    ingest_module.ingest_rates(
+        settings,
+        FixtureRateSource([old]),
+        since=old.observation_date,
+        clock=lambda: datetime(2019, 6, 28, 22, tzinfo=UTC),
+    )
+    assert _run(settings).ok  # seed the master so the price side has names to read
+    result = _run(
+        settings, filings=_filings(cls=Failing), source="all", rates=FixtureRateSource([new])
+    )
+    assert [(run.source, run.status) for run in result.runs] == [
+        ("edgar", FAILED),
+        ("alpaca", OK),
+        ("fred", OK),
+    ]
+    assert not result.ok and result.exit_code != 0
+    assert read(
+        "SELECT status, rows_added FROM ingestion_runs WHERE source = 'fred' "
+        "ORDER BY started_at DESC"
+    )[0] == (OK, 1)
+    assert read("SELECT observation_date, value, known_at FROM rates ORDER BY known_at") == [
+        (old.observation_date, old.value, rate_known_at(old.vintage_date)),
+        (new.observation_date, new.value, rate_known_at(new.vintage_date)),
+    ]
+    assert all(known_at <= NOW for (known_at,) in read("SELECT known_at FROM rates"))
+
+
+def test_source_all_runs_fred_when_prices_are_stale(settings: Settings) -> None:
+    """A stale Alpaca leaves FRED to run too."""
+    old = RateObservation("DTB3", date(2019, 6, 26), 0.1, date(2019, 6, 26))
+    new = RateObservation("DTB3", date(2019, 6, 27), 0.2, date(2019, 6, 27))
+    ingest_module.ingest_rates(
+        settings,
+        FixtureRateSource([old]),
+        since=old.observation_date,
+        clock=lambda: datetime(2019, 6, 28, 22, tzinfo=UTC),
+    )
+    result = _run(settings, _Prices(missing={SPY}), source="all", rates=FixtureRateSource([new]))
+    assert [(run.source, run.status) for run in result.runs] == [
+        ("edgar", OK),
+        ("alpaca", STALE),
+        ("fred", OK),
+    ]
+    assert not result.ok and result.exit_code != 0
+
+
+def test_source_all_a_locked_edgar_stops_before_fred(
+    settings: Settings, read: Callable[[str], list[tuple[Any, ...]]]
+) -> None:
+    """A locked store would only wait out the same lock, so FRED stays skipped."""
+    old = RateObservation("DTB3", date(2019, 6, 26), 0.1, date(2019, 6, 26))
+    new = RateObservation("DTB3", date(2019, 6, 27), 0.2, date(2019, 6, 27))
+    ingest_module.ingest_rates(
+        settings,
+        FixtureRateSource([old]),
+        since=old.observation_date,
+        clock=lambda: datetime(2019, 6, 28, 22, tzinfo=UTC),
+    )
+    proc = _hold(settings.store.path, read_only=False, seconds=30)
+    try:
+        result = _run(settings, source="all", rates=FixtureRateSource([new]))
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+    assert [(run.source, run.status) for run in result.runs] == [("edgar", LOCKED)]
+    assert read("SELECT count(*) FROM rates") == [(1,)]
+
+
 def test_source_all_skips_fred_without_seeded_rate(settings: Settings) -> None:
     """The unseeded optional series cannot fail the daily price chunk."""
     result = _run(settings, source="all", rates=FixtureRateSource())
@@ -10956,10 +11035,20 @@ class _NamedStatements(_StatementSource):
         return [r for r in super().statement_facts(cik) if r.fact_name in self._names]
 
 
+def _eight_names(settings: Settings) -> Settings:
+    """`settings` under the eight names held before #2826 (the defaults hold more
+    since #3792), so a backfill test adds names to a store that lacks them."""
+    from tradepartner.config_edgar import PRE_2826_STATEMENT_FACTS
+
+    tags = {n: settings.edgar.statement_tags[n] for n in PRE_2826_STATEMENT_FACTS}
+    edgar = settings.edgar.model_copy(update={"statement_tags": tags, "statement_fact_units": {}})
+    return settings.model_copy(update={"edgar": edgar})
+
+
 def _seeded_for_backfill(settings: Settings, **edgar: Any) -> tuple[Settings, Settings]:
     """A store built under the eight names with an ok index row, and the same
     settings with `net_income` added (and `edgar` applied to both)."""
-    base = _switched(settings)
+    base = _eight_names(_switched(settings))
     base = base.model_copy(update={"edgar": base.edgar.model_copy(update=edgar)})
     tags = {**base.edgar.statement_tags, "net_income": [_NET]}
     added = base.model_copy(
