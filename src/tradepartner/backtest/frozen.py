@@ -145,6 +145,11 @@ FROZEN_KEY_DEFAULTS: Final[tuple[tuple[str, Any, int], ...]] = (
     ("irrx.top_fraction", 0.20, 49),
     ("irrx.weighting", "equal", 49),
     ("irrx.signal_total_return", True, 49),
+    ("external.path", "", 49),
+    ("external.sha256", "", 49),
+    ("external.row_count", 0, 49),
+    ("external.top_fraction", 1.0, 49),
+    ("external.weighting", "equal", 49),
 )
 
 #: Keys added to a family's own listed section **after** that family's first

@@ -69,6 +69,7 @@ from tradepartner.config_backtest import Cadence as Cadence
 from tradepartner.config_backtest import CombinedConfig as CombinedConfig
 from tradepartner.config_backtest import CostsConfig as CostsConfig
 from tradepartner.config_backtest import DelistingFailureReturn
+from tradepartner.config_backtest import ExternalConfig as ExternalConfig
 from tradepartner.config_backtest import FamilySpec as FamilySpec
 from tradepartner.config_backtest import FilingDelayConfig as FilingDelayConfig
 from tradepartner.config_backtest import HoldoutConfig as HoldoutConfig
@@ -1541,6 +1542,7 @@ class Settings(BaseSettings):
     strategy: StrategyConfig = Field(default_factory=StrategyConfig)
     profitability: ProfitabilityConfig = Field(default_factory=ProfitabilityConfig)
     combined: CombinedConfig = Field(default_factory=CombinedConfig)
+    external: ExternalConfig = Field(default_factory=ExternalConfig)
     irrx: IrrxConfig = Field(default_factory=IrrxConfig)
     costs: CostsConfig = Field(default_factory=CostsConfig)
     holdout: HoldoutConfig = Field(default_factory=HoldoutConfig)
