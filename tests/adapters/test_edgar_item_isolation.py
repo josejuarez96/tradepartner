@@ -399,3 +399,14 @@ def test_an_unwritable_list_is_never_tolerated(tmp_path: Path) -> None:
     failures.collect("companyfacts API", f"CIK{99:010d}.json", _bad)
     with pytest.raises(InputValidationError, match="not written"):
         failures.raise_if_any(_settings(tmp_path), fenced=True)
+
+
+def test_a_document_timeout_is_transient_for_the_5xx_outage_rule(tmp_path: Path) -> None:
+    source = _bare_source(tmp_path)
+
+    def timeout() -> None:
+        raise httpx.ReadTimeout("slow")
+
+    for n in range(6):
+        source._guarded(f"0000320193-26-00{n:04d}", "10-K", timeout)
+    assert any("SEC 5xx" in r for r in source.outage_reasons())
