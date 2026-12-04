@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections import Counter, defaultdict
 from collections.abc import Hashable, Sequence
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from statistics import NormalDist
 from typing import Final
 
@@ -226,7 +226,8 @@ def thin_window_reason(
     spans = [("window", window_start)]
     for raw in entry_starts:
         if raw is not None:
-            d = raw if isinstance(raw, date) else date.fromisoformat(str(raw))
+            d = raw.date() if isinstance(raw, datetime) else raw
+            d = d if isinstance(d, date) else date.fromisoformat(str(d))
             spans.append((f"entry_start {d}", max(d, window_start)))
     for label, start in spans:
         n = entry_quarters_spanned(start, window_end)

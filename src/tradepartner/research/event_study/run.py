@@ -444,6 +444,9 @@ def run_study(
         or int(design.get("configurations", 0)) > run.n_configurations_declared
     ):
         raise ValueError("evaluated configurations exceed declared configurations")
+    for line in design.get("kill", ()):
+        if line.get("t", "min") != "min":  # #3704: the one t, never a clustering kind
+            raise ValueError(f'kill line {line.get("name")!r}: t must be "min" ({line["t"]!r})')
     rows = _events(events, run)
     start = getattr(study, "window_start", None)
     end = getattr(study, "window_end", None)
