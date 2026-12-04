@@ -115,10 +115,9 @@ def read_paths(transcript: str) -> list[str]:
     return list(dict.fromkeys(p for i, p in asked.items() if i in answered))
 
 
-def read_rules(root: Path, records: Path) -> str:
-    """The `--allowedTools` Read, Grep and Glob rules: `data/` and `docs/` of the checkout plus
-    the book's records folder (which `DESK_PICKS_DIR` can move outside `data/`)."""
-    dirs = [root / d for d in SOURCE_DIRS]
+def read_rules(root: Path, records: Path, pack: Path) -> str:
+    """Allow desk reads of docs, this run's inputs, and earlier journals."""
+    dirs = [root / "docs", records / "journal"]
     real = records.resolve()
     home = Path.home().resolve()
     if (
@@ -130,9 +129,14 @@ def read_rules(root: Path, records: Path) -> str:
             f"records folder {real} is the filesystem root, the home folder, the checkout or a "
             "parent of one: the agents would read keys and tokens; use a dedicated folder"
         )
-    if not any(real.is_relative_to(d.resolve()) for d in dirs):
-        dirs.append(real)
-    return " ".join(f"{t}(/{d}/**)" for d in dirs for t in ("Read", "Grep", "Glob"))
+    files = [
+        pack,
+        pack.with_suffix(".md"),
+        pack.with_name(pack.name.replace(".pack.csv", ".draft.csv")),
+        pack.with_name(pack.name.replace(".pack.csv", ".analyst-notes.md")),
+    ]
+    paths = [*(f"{d.resolve()}/**" for d in dirs), *(str(f.resolve()) for f in files)]
+    return " ".join(f"{t}(/{p})" for p in paths for t in ("Read", "Grep", "Glob"))
 
 
 def under_allowed_roots(path: Path, roots: Iterable[Path]) -> bool:
@@ -351,8 +355,8 @@ def main(argv: list[str]) -> int:
     try:
         if argv[:1] == ["begin"] and len(argv) == 2:
             begin(Path(argv[1]))
-        elif argv[:1] == ["read-rules"] and len(argv) == 3:
-            sys.stdout.write(read_rules(Path(argv[1]), Path(argv[2])))
+        elif argv[:1] == ["read-rules"] and len(argv) == 4:
+            sys.stdout.write(read_rules(Path(argv[1]), Path(argv[2]), Path(argv[3])))
         elif argv[:1] == ["result"] and len(argv) == 2:
             sys.stdout.write(extract_result(Path(argv[1]).read_text(encoding="utf-8")))
         elif argv[:1] == ["seal"] and len(argv) == 4:

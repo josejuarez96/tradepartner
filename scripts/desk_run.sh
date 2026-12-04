@@ -128,7 +128,7 @@ BRIEF="Book: $BOOK. List date: $DATE. Run id: $RUN_ID. Model id for the model: l
 
 # --restricted ignores the project settings files (whose allow rules would widen Bash) and
 # --tools names the only built-ins; deny rules are re-added here because the file's are ignored.
-DENY='{"permissions":{"deny":["Read(./.env*)","Read(**/.env*)","Bash(*--out*)","Bash(*;*)","Bash(*&&*)","Bash(*|*)","Bash(*>*)","Bash(*$(*)","Bash(*`*)"]}}'
+DENY='{"permissions":{"deny":["Read(./.env*)","Read(**/.env*)","Bash(cat:*)","Bash(head:*)","Bash(ls:*)","Bash(git:*)","Bash(*--out*)","Bash(*;*)","Bash(*&&*)","Bash(*|*)","Bash(*>*)","Bash(*$(*)","Bash(*`*)"]}}'
 # --restricted also skips .claude/agents, so pass the two desk agents explicitly (file outside the repo).
 AGENTS_JSON="$(mktemp "${TMPDIR:-/tmp}/desk-agents.XXXXXX")"
 uv run python scripts/desk_agents_json.py "$AGENTS_JSON" .claude/agents/desk-analyst.md .claude/agents/desk-skeptic.md
@@ -137,8 +137,8 @@ CLAUDE=(claude -p --model "$DESK_MODEL" --permission-mode dontAsk --no-session-p
   --agents "$AGENTS_JSON"
   --output-format stream-json --verbose --max-budget-usd "$BUDGET")
 
-# Read, Grep and Glob: data/ and docs/ of the checkout, plus the records folder when DESK_PICKS_DIR moves it.
-READ_RULES="$("${ARCHIVE[@]}" read-rules "$ROOT" "$REC")"
+# Read, Grep and Glob: docs, this run's pack and draft, and earlier journals.
+READ_RULES="$("${ARCHIVE[@]}" read-rules "$ROOT" "$REC" "$PACK")"
 
 # File writes are governed by Edit rules; an absolute path needs the "//" prefix (verified 2026-12-03).
 if [[ "$DRAFT" == /* ]]; then DRAFT_ABS="$DRAFT"; else DRAFT_ABS="$PWD/$DRAFT"; fi
