@@ -548,3 +548,19 @@ def test_rel_volume_feature_reads_each_event_on_its_split_basis(
     f = _build(store).frame.filter(pl.col("security_id") == "SEC_A").sort("event_date")
     assert f["event_date"].to_list() == S[50:54]
     assert f["rel_volume"].to_list() == pytest.approx([1.0] * 4)
+
+
+def test_frame_code_hash_covers_the_statement_derivation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A change to the quarter derivation (#3914) changes every frame's fingerprint."""
+    import inspect
+
+    from tradepartner.store import statement_derivation
+
+    before = fm._code_sha256()
+    real = inspect.getsource
+    monkeypatch.setattr(
+        inspect,
+        "getsource",
+        lambda m: real(m) + ("# edited" if m is statement_derivation else ""),
+    )
+    assert fm._code_sha256() != before

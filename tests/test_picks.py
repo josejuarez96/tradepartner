@@ -385,10 +385,8 @@ def test_report_scores_book_benchmarks_and_control(
 
 def test_pack_pure_pieces() -> None:
     from tradepartner.picks.pack import (
-        Fact,
         distance_from_high,
         holdings,
-        latest_facts,
         recent_actions,
         trailing_returns,
     )
@@ -400,10 +398,6 @@ def test_pack_pure_pieces() -> None:
     assert distance_from_high(
         {date(2026, 11, 1): 10.0, date(2026, 12, 1): 8.0}, date(2026, 12, 1)
     ) == pytest.approx(-0.2)
-    old = Fact("revenue", 1.0, date(2026, 3, 31), 90, "10-Q", datetime(2026, 5, 1, tzinfo=UTC))
-    new = Fact("revenue", 2.0, date(2026, 6, 30), 90, "10-Q", datetime(2026, 8, 1, tzinfo=UTC))
-    assert latest_facts([old, new], datetime(2026, 12, 1, tzinfo=UTC))["revenue"].value == 2.0
-    assert latest_facts([old, new], datetime(2026, 6, 1, tzinfo=UTC))["revenue"].value == 1.0
     assert "split 2@2026-11-20" in recent_actions(
         [("split", date(2026, 11, 20), 2.0)], date(2026, 12, 1)
     )
@@ -470,7 +464,11 @@ def test_pack_writes_file_and_never_shows_later_facts(settings: Settings, tmp_pa
     assert res.exit_code == 0, res.output
     row = next(csv.DictReader(out.open()))
     assert row["ticker"] == "AAA" and row["name"] == "Aaa Inc"
-    assert float(row["revenue"]) == 111.0 and row["last_filing_form"] == "10-Q"
+    assert float(row["revenue_quarter"]) == 111.0 and row["last_filing_form"] == "10-Q"
+    assert row["revenue_quarter_period_end"] == "2026-09-30" and row["revenue_ttm"] == ""
+    assert (
+        row["revenue_ttm_reason"] == "no quarter ending 2026-06-30 (four abutting quarters needed)"
+    )
     text = out.read_text()
     assert "999" not in text and "10-K" not in text and "split" not in text
     assert float(row["close"]) == 50.0 and row["recent_actions"] == ""
@@ -1948,11 +1946,67 @@ def test_pack_prints_period_days_beside_each_figure(settings: Settings, tmp_path
     reader = csv.DictReader(out.open())
     row = next(reader)
     assert reader.fieldnames is not None
-    for n in ("revenue", "net_income", "total_assets", "total_equity", "gross_profit"):
-        assert f"{n}_period_days" in reader.fieldnames
-    assert row["revenue_period_days"] == "90" and row["net_income_period_days"] == "272"
-    assert row["total_assets_period_days"] == "0" and row["total_equity_period_days"] == ""
-    assert "`_period_days` is the period length" in out.with_suffix(".md").read_text()
+    for n in ("revenue", "net_income", "gross_profit"):
+        for basis in ("quarter", "ttm", "annual"):
+            assert f"{n}_{basis}_period_days" in reader.fieldnames
+        assert f"{n}_instant" not in reader.fieldnames
+    for n in ("total_assets", "total_equity"):
+        assert f"{n}_instant_period_days" in reader.fieldnames
+        assert f"{n}_quarter" not in reader.fieldnames
+    assert row["revenue_quarter_period_days"] == "90"
+    # nine months with no earlier figure of that year: no quarter, and it says why
+    assert row["net_income_quarter"] == "" and row["net_income_quarter_period_days"] == ""
+    assert row["net_income_quarter_reason"].startswith("no earlier figure of the fiscal year")
+    assert row["total_assets_instant"] == "9.0" and row["total_assets_instant_period_days"] == "0"
+    assert all(row[f"total_equity_instant{x}"] == "" for x in ("", "_period_days", "_reason"))
+    md = out.with_suffix(".md").read_text()
+    assert "`<fact>_ttm` is the sum of the latest four abutting quarters" in md
+
+
+def test_pack_prints_quarter_and_ttm_from_year_to_date_figures_known_by_the_day(
+    settings: Settings, tmp_path: Path
+) -> None:
+    """Q2-Q4 come from year-to-date figures; a 10-K known after the as-of day is unused."""
+    import csv
+
+    import duckdb
+    from typer.testing import CliRunner
+
+    from tradepartner import cli
+
+    _pack_store(settings)  # also stores revenue 2026-07-01..09-30 (111) and a later 10-K
+    early = datetime(2026, 11, 1, tzinfo=UTC)
+    late = datetime(2026, 12, 10, tzinfo=UTC)  # after the as-of day
+    rows = [  # (start, end, days, value, known)
+        ("2025-07-01", "2025-09-30", 91, 80.0, early),  # last year's Q3 and Q4: reported
+        ("2025-10-01", "2025-12-31", 91, 100.0, early),
+        ("2026-01-01", "2026-03-31", 89, 90.0, early),
+        ("2026-01-01", "2026-06-30", 180, 190.0, early),  # Q2 = 100
+        ("2026-01-01", "2026-12-31", 364, 500.0, late),  # the 10-K, not yet known
+    ]
+    with duckdb.connect(settings.store.path) as conn:
+        for start, end, days, value, known in rows:
+            conn.execute(
+                "INSERT INTO statement_facts VALUES ('0001', 'gross_profit', 'GrossProfit', "
+                "?, ?, ?, ?, 'USD', '10-Q', ?, 'reported', FALSE, ?, ?, 'x', 'filing')",
+                [start, end, days, value, f"gp-{end}-{days}", known, known],
+            )
+    record.store_list(
+        tmp_path / "data" / "picks", parse_pick_file(listing("AAA,0.05,why")), NOW, 26
+    )
+    now = datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
+    app = cli.make_app(settings=lambda: settings, clock=lambda: now)
+    out = tmp_path / "pack.csv"
+    res = CliRunner().invoke(app, ["picks", "pack", "--as-of", "2026-12-08", "--out", str(out)])
+    assert res.exit_code == 0, res.output
+    row = next(csv.DictReader(out.open()))
+    assert float(row["gross_profit_quarter"]) == 100.0  # H1 190 less Q1 90
+    assert row["gross_profit_quarter_period_end"] == "2026-06-30"
+    assert row["gross_profit_quarter_period_days"] == "90"
+    assert float(row["gross_profit_ttm"]) == 80.0 + 100.0 + 90.0 + 100.0
+    assert row["gross_profit_ttm_period_end"] == "2026-06-30"
+    assert row["gross_profit_ttm_period_days"] == "364" and row["gross_profit_ttm_reason"] == ""
+    assert row["gross_profit_annual"] == "" and "500.0" not in out.read_text()
 
 
 def _register(settings: Settings) -> Path:
