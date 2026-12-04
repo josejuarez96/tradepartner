@@ -2168,7 +2168,7 @@ def _quarter_last_modified(path: Path) -> datetime | None:
 
 def _quarter_validator(
     settings: Settings, source: Any, quarter: tuple[int, int], path: Path
-) -> tuple[datetime | None, bool]:
+) -> tuple[datetime, bool]:
     """`path`'s `Last-Modified` and whether a refetch replaced its body, refetching
     through the same conditional GET the fetch path uses when its cache carries
     no usable sidecar (#3908) and re-reading the body when that fetch changed it
@@ -2334,12 +2334,12 @@ def _propose_index(
                 path = Path(settings.edgar.cache_dir) / "index" / f"{q[0]}-QTR{q[1]}.idx.gz"
                 modified, _changed = _quarter_validator(settings, source, q, path)
                 body = gzip.decompress(path.read_bytes())
-                listed = quarterly_listed_on(cast(datetime, modified))
+                listed = quarterly_listed_on(modified)
                 quarterly[q] = body.decode("utf-8"), listed
                 quarterly_files.append(
                     (
                         f"full-index/{q[0]}/QTR{q[1]}/form.idx",
-                        cast(datetime, modified),
+                        modified,
                         len(body),
                         hashlib.sha256(body).hexdigest(),
                     )
@@ -2355,7 +2355,7 @@ def _propose_index(
             path = Path(settings.edgar.cache_dir) / "index" / f"{year}-QTR{number}.idx.gz"
             if path.is_file():
                 modified, changed = _quarter_validator(settings, source, quarter, path)
-                settled_days[quarter] = quarterly_listed_on(cast(datetime, modified))
+                settled_days[quarter] = quarterly_listed_on(modified)
                 if changed and quarter not in quarterly:
                     # A body the refetch replaced was never reconciled: read it
                     # now rather than let a stored-looking cursor skip it.
@@ -2364,7 +2364,7 @@ def _propose_index(
                     quarterly_files.append(
                         (
                             f"full-index/{year}/QTR{number}/form.idx",
-                            cast(datetime, modified),
+                            modified,
                             len(body),
                             hashlib.sha256(body).hexdigest(),
                         )
