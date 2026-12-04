@@ -474,9 +474,14 @@ def issue_of_branch(branch: str) -> int | None:
 
 
 def required_reviews(paths: Sequence[str]) -> set[str]:
-    """Specialist reviews the touched paths require, per agents.md."""
+    """Specialist reviews the touched paths require, per agents.md.
+
+    A C-quoted path (``pr_data``, ``review_covers_head``) is unquoted first, so a quoted
+    ``src/tradepartner/picks/...`` still gates its reviewers (#3885).
+    """
     out: set[str] = set()
     for p in paths:
+        p = _c_unquote(p)
         if p.startswith(QUANT_PREFIXES):
             out.add(QUANT_AUDITOR)
         if p.startswith(SAFETY_PREFIXES):
@@ -1287,12 +1292,15 @@ def own_changes_since(
     file counts when its own patch against main differs at the two commits. So a main
     merge, even one touching a file the PR also edits, does not stale a review (#1851).
     Paths no reviewer gates (docs/plans, changelog.d) are dropped by ``required_reviews``.
-    A ``touched`` path git C-quotes in ``--name-only`` output (a ``"``, ``\\``, tab or newline
-    in the name) is unquoted here first; the raw ``-z`` name could not match it otherwise,
-    and the path counts as changed even when it no longer matches, to fail closed (#3885).
+    A ``touched`` path may be C-quoted as in ``--name-only`` output (a ``"``, ``\\``, tab,
+    newline or non-ASCII byte in the name; merge_train's ``pr_data`` reads them so, and
+    so does ``review_covers_head``) while the raw ``-z`` diff lists it unquoted, so it is
+    unquoted here first; a quoted name that still does not match counts as changed, to
+    fail closed (#3885). The result keeps each path as ``touched`` spells it, which is
+    what callers match it by (``required_reviews``, ``path in changed``).
     """
     out: list[str] = []
-    changed = set(r.git("diff", "--no-renames", "--name-only", "-z", f"{sha}..{head}").split("\0"))
+    changed = r.git("diff", "--no-renames", "--name-only", "-z", f"{sha}..{head}").split("\0")
     for path in touched:
         raw = _c_unquote(path)
         if raw not in changed:

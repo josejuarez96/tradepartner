@@ -1118,6 +1118,49 @@ def test_real_git_c_quoted_touched_path_makes_the_review_stale(
     assert ready_pr.own_changes_since(runner, "main", reviewed_sha, [unresolved]) == [unresolved]
 
 
+def test_a_quoted_path_gating_a_reviewer_is_stale_on_a_change_after_the_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3885, through `review_covers_head`: `required_reviews` must still gate a quoted
+    `src/` path, and `own_changes_since` must see it change."""
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(tmp_path), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    path = 'src/tradepartner/picks/a"b.py'
+    git("init", "-b", "main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.com")
+    git("commit", "--allow-empty", "-m", "base")
+    git("switch", "-c", "feature")
+    file = tmp_path / path
+    file.parent.mkdir(parents=True)
+    file.write_text("first\n")
+    git("add", path)
+    git("commit", "-m", "reviewed")
+    reviewed_sha = git("rev-parse", "HEAD")
+    file.write_text("second\n")
+    git("add", path)
+    git("commit", "-m", "changed")
+    quoted = git(
+        "-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", "main"
+    ).strip()
+    required = ready_pr.required_reviews([quoted])
+    assert required == {"quant-auditor", "safety-reviewer"}
+    runner = ready_pr.ShellRunner(tmp_path)
+    reviewed_at = dict.fromkeys(required, reviewed_sha)
+    assert ready_pr.review_covers_head(runner, "main", required, reviewed_at, [quoted]) == (
+        sorted(required)
+    )
+
+
 def test_c_unquote_reads_git_c_quoted_names() -> None:
     """#3885: git's C-quoting, decoded by escapes only, so UTF-8 bytes survive."""
     assert ready_pr._c_unquote("plain/a.py") == "plain/a.py"
