@@ -1363,16 +1363,6 @@ def _flags_and_result(
     return ld.ctx.p.with_columns(ev.alias("ev")), ev, run_question(conn, settings, q, t)
 
 
-def _with_chain(conn: duckdb.DuckDBPyConnection, predecessor: str, successor: str) -> None:
-    known = datetime(2020, 2, 7, 20, 30, tzinfo=UTC)
-    conn.execute(
-        "INSERT INTO successor_chains (predecessor_id, successor_id, evidence_accession, "
-        "evidence_form, retracted, known_at, ingested_at, source, provenance) VALUES "
-        "(?, ?, 'A', '8-K12B', FALSE, ?, ?, 'edgar', 'filing')",
-        [predecessor, successor, known, known],
-    )
-
-
 def test_a_predecessors_correction_counts_under_its_successor_and_moves_no_flag(
     chain_fixture_store: duckdb.DuckDBPyConnection,
 ) -> None:

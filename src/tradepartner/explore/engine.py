@@ -50,6 +50,7 @@ from tradepartner.explore.spec import Condition, Question, QuestionError
 from tradepartner.store import registry
 from tradepartner.store.asof import (
     _adjustment_events_as_of,
+    _has_table,
     adjusted_prices_as_of,
     packaged_dividend_reviews,
     prices_as_of,
@@ -60,6 +61,7 @@ from tradepartner.store.asof import (
 from tradepartner.store.classify import classification_revisions_as_of, classifications_as_of
 from tradepartner.store.delistings import listing_ends_as_of
 from tradepartner.store.master import securities_as_of
+from tradepartner.store.schema import has_retracted
 
 BLOCK_MIN = 21  # sessions in a month
 ORACLE_FAMILY = "oracle"  # test-only family; its holdout is not a real exam (store.registry)
@@ -622,6 +624,41 @@ class _EventPrices:
 def _price_windows(p: pl.DataFrame, raw: pl.DataFrame, actions: pl.DataFrame) -> _EventPrices:
     """Build an in-memory event-vintage price evaluator."""
     return _EventPrices(p, raw, actions)
+
+
+#: The store's successor-chain table (`store.asof`), read here to file each correction
+#: under the id the chained price reads use.
+_CHAINS_TABLE = "successor_chains"
+
+#: The successor chain as one reusable join over `p`'s `security_id` (live rows only, as
+#: `store.asof.live_chains` reads them). Every row it leaves `own` false carries a chained
+#: successor: a left join, so the rows of an id with no live chain keep it absent.
+_CHAIN_JOIN = (
+    f"LEFT JOIN {_CHAINS_TABLE} c "
+    "ON c.predecessor_id = p.security_id AND NOT c.retracted "
+    "AND c.known_at <= ? AND NOT EXISTS ("
+    f"SELECT 1 FROM {_CHAINS_TABLE} n WHERE n.successor_id = c.successor_id "
+    "AND n.ingested_at > c.ingested_at) "
+)
+
+
+def _late_bar_rows(
+    conn: duckdb.DuckDBPyConnection, t: datetime, sessions: list[date]
+) -> list[tuple[Any, ...]]:
+    if not sessions:
+        return []
+    chained = _has_table(conn, _CHAINS_TABLE)
+    # a retraction withdraws its bar (#859); a store below schema 11 has no column for one
+    live = "AND NOT p.retracted " if has_retracted(conn, "prices_daily") else ""
+    return conn.execute(
+        f"SELECT p.session, COALESCE(c.successor_id, p.security_id) AS security_id, "
+        "arg_max(p.ingested_at, p.known_at) AS stored, count(*) AS revisions, "
+        f"count(*) FILTER (WHERE c.successor_id IS NULL) AS own "
+        f"FROM prices_daily p {_CHAIN_JOIN if chained else ''}"
+        f"WHERE p.known_at <= ? AND p.session <= ? {live}"
+        "GROUP BY 2, 1 HAVING count(*) > 1",
+        [t, t, sessions[-1]] if chained else [t, sessions[-1]],
+    ).fetchall()
 
 
 def _late_bar_keys(
