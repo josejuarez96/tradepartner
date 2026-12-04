@@ -21,16 +21,16 @@ from tradepartner.discovery import records as findings
 from tradepartner.picks import journal, reconcile, record
 from tradepartner.picks.commands import eligible_rows, picks_dir, resolve_ids
 from tradepartner.picks.pack import (
+    FACT_BASES,
+    FACT_SUFFIXES,
     FACTS,
     WINDOWS,
-    Fact,
     Form4Row,
     Holding,
     distance_from_high,
     events_section,
     holdings,
     insider_net,
-    latest_facts,
     movers,
     recent_actions,
     recent_filings,
@@ -53,6 +53,11 @@ from tradepartner.store.asof import (
 )
 from tradepartner.store.delistings import delistings_as_of
 from tradepartner.store.master import securities_as_of
+from tradepartner.store.statement_derivation import (
+    ReportedFact,
+    derive_statement_facts,
+    latest_by_basis,
+)
 from tradepartner.universe import latest_shares_as_of
 
 HISTORY_DAYS = 400
@@ -67,15 +72,16 @@ def _t(as_of: date, now: datetime) -> datetime:
     return min(now, datetime.combine(as_of, time(23, 59, 59), tzinfo=UTC))
 
 
-def _facts(rows: list[dict[str, object]]) -> list[Fact]:
+def _facts(rows: list[dict[str, object]]) -> list[ReportedFact]:
     return [
-        Fact(
+        ReportedFact(
             str(r["fact_name"]),
             float(r["value"]),  # type: ignore[arg-type]
+            r["period_start"],  # type: ignore[arg-type]
             r["period_end"],  # type: ignore[arg-type]
             int(r["period_days"]),  # type: ignore[call-overload]
-            str(r["form"]),
             r["known_at"],  # type: ignore[arg-type]
+            str(r["xbrl_tag"]),
         )
         for r in rows
     ]
@@ -208,7 +214,7 @@ def _write_pack(
     fields = [
         "ticker", "name", "close", "dollar_volume", *WINDOWS, "from_52w_high", "market_cap",
         "shares_as_of",
-        *(f"{n}{x}" for n in FACTS for x in ("", "_period_end", "_period_days", "_known_at")),
+        *(f"{n}_{b}{x}" for n in FACTS for b in FACT_BASES[n] for x in FACT_SUFFIXES),
         "last_filing_form", "last_filing_date", "last_filing_known_at", "recent_actions",
         "insider_net_shares_30d", "insider_net_usd_30d", "insider_net_shares_90d",
         "insider_net_usd_90d", "insiders_90d", "n_8k_30d", "items_8k_30d", "n_13d_90d",
@@ -237,13 +243,14 @@ def _write_pack(
                     if kind == "split" and sh[0] < ex <= day:
                         moved *= ratio
                 row["market_cap"], row["shares_as_of"] = sh[1] * moved * close, sh[0]
-            latest = latest_facts(_facts(by_sec.get(sid, [])), t)
-            for n, f in latest.items():
-                row[n], row[f"{n}_period_end"], row[f"{n}_known_at"] = (
-                    f.value, f.period_end, f.known_at.date(),
-                )  # fmt: skip
-                row[f"{n}_period_days"] = f.period_days
-            seen_facts |= set(latest)
+            derived = latest_by_basis(derive_statement_facts(_facts(by_sec.get(sid, [])), t))
+            for (n, basis), f in derived.items():
+                if basis in FACT_BASES.get(n, ()):
+                    p = f"{n}_{basis}"
+                    row[p], row[f"{p}_period_end"] = f.value, f.period_end
+                    row[f"{p}_period_days"], row[f"{p}_known_at"] = f.period_days, f.known_at.date()
+                    row[f"{p}_reason"] = f.reason
+            seen_facts |= {n for n, _ in derived}
             fl = filings.get(cik)
             if fl:
                 row["last_filing_form"], row["last_filing_date"] = fl[0], fl[1]
@@ -253,7 +260,7 @@ def _write_pack(
             row["candidates"] = ";".join(listed.get(sid, []))
             coverage["returns_12m"] += rets["ret_12m"] is not None
             coverage["market_cap"] += sh is not None
-            coverage["any_fundamentals"] += bool(latest)
+            coverage["any_fundamentals"] += bool(derived)
             coverage["filing"] += fl is not None
             w.writerow(row)
     price_row = conn.execute(

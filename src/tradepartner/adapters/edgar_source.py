@@ -683,6 +683,7 @@ class EdgarFilingSource(FilingSource):
         hooks["response"] = [*hooks.get("response", []), self._count_not_modified]
         self._client.event_hooks = hooks
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._started_at = ensure_tz_aware_utc(self._clock(), field_name="clock()")
         self._cache = Path(settings.edgar.cache_dir)
         # #578: the fetch pass's parse failures, for `ingest._prefetch`'s gate.
         self.validation_failures = ValidationFailures(self._cache / "validation", self._clock)
@@ -1610,7 +1611,11 @@ class EdgarFilingSource(FilingSource):
         quarter = first_quarter
         while quarter <= last:
             year, number = quarter
-            if self._settled(quarter, now):
+            # A quarter the index walk did not date (it settled only by this
+            # run's `now`; a rebuild's later chunk clock, #3908) takes the open
+            # branch below, which reads or lists its daily files; if the index
+            # walk did not list any for a settled quarter it fails closed there.
+            if self._settled(quarter, now) and quarter in state.settled_listed_on:
                 path = self._cache / "index" / f"{year}-QTR{number}.idx.gz"
                 text = gzip.decompress(path.read_bytes()).decode("utf-8")
                 listed_on = state.settled_listed_on[quarter]
@@ -1981,6 +1986,12 @@ class EdgarFilingSource(FilingSource):
         year, qtr = quarter
         end = datetime(year + qtr // 4, qtr % 4 * 3 + 1, 1, tzinfo=_EASTERN)
         return at >= end + timedelta(days=self._settings.edgar.index_settle_days)
+
+    def _settled_before_restart(self, quarter: Quarter) -> bool:
+        """Whether `quarter` settled before this source started, from `clock()` at
+        construction (#3908): a rebuild's chunk clock runs later than the night's
+        `now`, so it must not count the newest quarter as settled."""
+        return self._settled(quarter, self._started_at)
 
     def _unstampable(self, quarter: Quarter, at: datetime) -> bool:
         """#2865: whether a fetch at `at` that lacks an accession of `quarter`

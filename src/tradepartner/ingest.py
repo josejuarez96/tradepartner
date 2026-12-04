@@ -2168,14 +2168,57 @@ def _index_state(
     )
 
 
-def _quarter_last_modified(path: Path) -> datetime:
-    """Read the validator bound to a cached quarterly file."""
+def _quarter_last_modified(path: Path) -> datetime | None:
+    """The `Last-Modified` a cached quarterly file's sidecar validates it with,
+    or `None` when the sidecar is absent, unreadable, or it does not bind to
+    `path` by size and mtime: #3908, an unknown validator, so the caller
+    refetches rather than crash or treat the file as fresh."""
     from email.utils import parsedate_to_datetime
 
-    sidecar = path.with_name(f"{path.name}.validators.json")
-    payload = json.loads(sidecar.read_text())
-    stamp = parsedate_to_datetime(payload["last_modified"])
-    return ensure_tz_aware_utc(stamp, field_name="quarter Last-Modified")
+    from tradepartner.adapters import edgar_raw
+
+    try:
+        stat = path.stat()
+        sidecar = json.loads(edgar_raw._validators_path(path).read_text())
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None
+    if (
+        not isinstance(sidecar, dict)
+        or sidecar.get("size") != stat.st_size
+        or sidecar.get("mtime_ns") != stat.st_mtime_ns
+        or not isinstance(sidecar.get("last_modified"), str)
+    ):
+        return None
+    try:
+        stamp = parsedate_to_datetime(sidecar["last_modified"])
+    except (TypeError, ValueError):
+        return None
+    if stamp.utcoffset() is None:
+        return None
+    return stamp.astimezone(UTC)
+
+
+def _quarter_validator(
+    settings: Settings, source: Any, quarter: tuple[int, int], path: Path
+) -> tuple[datetime, bool]:
+    """`path`'s `Last-Modified` and whether a refetch replaced its body, refetching
+    through the same conditional GET the fetch path uses when its cache carries
+    no usable sidecar (#3908) and re-reading the body when that fetch changed it
+    (no stored sidecar means no stored cursor, so the quarter must be read)."""
+    from tradepartner.adapters import edgar_raw
+
+    modified = _quarter_last_modified(path) if path.is_file() else None
+    if modified is not None:
+        return modified, False
+    # No usable sidecar sends no validator, so this requests the whole file
+    # again and writes a fresh sidecar beside it.
+    path, changed = edgar_raw.cached_quarterly_index(
+        quarter[0], quarter[1], settings=settings, client=source._client
+    )
+    modified = _quarter_last_modified(path)
+    if modified is None:
+        raise ValueError(f"quarterly index {path.name} is cached without a usable validator")
+    return modified, changed
 
 
 def _daily_cursor(file: Any) -> Any:
@@ -2258,7 +2301,11 @@ def _propose_index(
         for year, number in quarters:
             if quarter_filter is not None and (year, number) > quarter_filter:
                 continue
-            if source._settled((year, number), now):
+            # #3908: one clock decides "settled" for a pass, the source's start
+            # (equal to `now` for a nightly), so a quarter that settles while a
+            # rebuild runs takes no cache-only path here that the walk and the
+            # adapter would instead read with daily files (or none).
+            if source._settled_before_restart((year, number)):
                 # #2864: a quarter that settled since the last ok index run (a
                 # key-off gap) still owes its daily files, which a nightly
                 # run would have read before the quarter settled.
@@ -2279,6 +2326,10 @@ def _propose_index(
                     year, number, settings=settings, client=source._client
                 )
                 modified = _quarter_last_modified(path)
+                if modified is None:
+                    raise ValueError(
+                        f"quarterly index {path.name} is cached without a usable validator"
+                    )
                 listed = quarterly_listed_on(modified)
                 settled_days[(year, number)] = listed
                 if changed or quarter_filter is not None:
@@ -2313,8 +2364,8 @@ def _propose_index(
                 if q in quarterly:
                     continue
                 path = Path(settings.edgar.cache_dir) / "index" / f"{q[0]}-QTR{q[1]}.idx.gz"
+                modified, _changed = _quarter_validator(settings, source, q, path)
                 body = gzip.decompress(path.read_bytes())
-                modified = _quarter_last_modified(path)
                 listed = quarterly_listed_on(modified)
                 quarterly[q] = body.decode("utf-8"), listed
                 quarterly_files.append(
@@ -2326,14 +2377,30 @@ def _propose_index(
                     )
                 )
         # A new issuer's walk may read an older settled cache without a GET.
-        # Supply its listing date even when this run did not reconcile it.
+        # Supply its listing date even when this run did not reconcile it. A
+        # quarter still open when the source started is never one a chunk
+        # refetches, so a rebuild's later clock cannot put it out of `now`'s range.
         for year, number in _index_quarters(settings.edgar.index_first_year, now):
             quarter = (year, number)
-            if quarter in settled_days or not source._settled(quarter, now):
+            if quarter in settled_days or not source._settled_before_restart(quarter):
                 continue
             path = Path(settings.edgar.cache_dir) / "index" / f"{year}-QTR{number}.idx.gz"
             if path.is_file():
-                settled_days[quarter] = quarterly_listed_on(_quarter_last_modified(path))
+                modified, changed = _quarter_validator(settings, source, quarter, path)
+                settled_days[quarter] = quarterly_listed_on(modified)
+                if changed and quarter not in quarterly:
+                    # A body the refetch replaced was never reconciled: read it
+                    # now rather than let a stored-looking cursor skip it.
+                    body = gzip.decompress(path.read_bytes())
+                    quarterly[quarter] = body.decode("utf-8"), settled_days[quarter]
+                    quarterly_files.append(
+                        (
+                            f"full-index/{year}/QTR{number}/form.idx",
+                            modified,
+                            len(body),
+                            hashlib.sha256(body).hexdigest(),
+                        )
+                    )
     candidate_accessions: frozenset[str] | None = None
     candidate_ciks: frozenset[str] = frozenset()
     if isinstance(source, EdgarFilingSource):
@@ -2429,11 +2496,20 @@ def _propose_index(
                 if not first <= quarter <= last or quarter not in settled_days:
                     continue
                 path = Path(settings.edgar.cache_dir) / "index" / f"{year}-QTR{number}.idx.gz"
+                # This walk runs after the proposal, and every quarter in
+                # `settled_days` was validated above in this run, so a missing
+                # sidecar here cannot happen; fail closed, never refetch (a
+                # refetch now would date the quarter without proposing its rows).
+                modified = _quarter_last_modified(path)
+                if modified is None:
+                    raise ValueError(
+                        f"quarterly index {path.name} is cached without a usable validator"
+                    )
                 body = gzip.decompress(path.read_bytes())
                 read_files.append(
                     (
                         f"full-index/{year}/QTR{number}/form.idx",
-                        _quarter_last_modified(path),
+                        modified,
                         len(body),
                         hashlib.sha256(body).hexdigest(),
                     )
