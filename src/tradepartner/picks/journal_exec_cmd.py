@@ -320,6 +320,10 @@ def _checks(
             "condition": condition.text,
             "condition_list_date": list_date.isoformat() if list_date else None,
             "state": state,
+            # the desk's STATED time exit (`or at hold_days`), not the book's mechanical one
+            "stated_time_exit_met": journal_exec.stated_time_exit_met(
+                condition, entry, ctx.session
+            ),
             "close": close,
             "facts_known_by": cutoff.isoformat(),
             "note": note,

@@ -1,3 +1,3 @@
-- Sell conditions 'close below X, or at hold_days' are now checked, hold_days read as the pick's own N sessions (#3921).
+- The journal now checks the desk's 'close below X, or at hold_days' sell condition, recording hold_days as a stated plan only (#3921).
 ### Fixed
-- The journal checks the desk's real sell condition 'close below X, or at hold_days' (hold_days read as that pick's own N sessions) instead of recording it unchecked (#3921).
+- The journal checks 'close below X, or at hold_days' (hold_days read as the pick's own N sessions after entry, recorded as stated_time_exit_met: the desk's plan, never enforced) instead of leaving it unchecked (#3921).
