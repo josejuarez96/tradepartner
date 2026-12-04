@@ -1187,8 +1187,35 @@ def test_quarter_cluster_t_study_runs_to_ok_through_the_cli(
     readings = body["summary"]["kill"]["long"]["readings"]
     assert readings
     for reading in readings.values():
-        assert reading["quarters"] == 2
+        assert reading["quarters"] == 2  # both fixture quarters hold events from 2018-03-01
         assert math.isfinite(reading["z_eq"]) and "t_raw" in reading
+
+
+def test_study_refuses_a_kill_line_t_that_is_not_min_before_the_dataset_is_read(
+    study_ready: int, config_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3704: an older stored design naming a clustering kind is refused (exit 2), the run
+    stays open and nothing is read."""
+    run = _first_int(_open_study(study_ready, config_file), "run")
+    with open_for_write(get_settings()) as conn:
+        [(params,)] = conn.execute(
+            "SELECT params_json FROM research_registrations WHERE slug = ?", [STUDY]
+        ).fetchall()
+        registration = json.loads(params)
+        registration["study"]["kill"][0]["t"] = "quarter"
+        conn.execute(
+            "UPDATE research_registrations SET params_json = ? WHERE slug = ?",
+            [json.dumps(registration), STUDY],
+        )
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("dataset read before the kill-line t check")
+
+    monkeypatch.setattr(cli, "load_dataset", forbidden)
+    out = _cli("experiment", "study", "--run", str(run))
+    assert out.exit_code == 2, out.output
+    assert 't must be "min"' in out.output
+    assert _count("research_results") == 0
 
 
 def test_study_refuses_a_run_with_a_result_row(study_ready: int, config_file: Path) -> None:
