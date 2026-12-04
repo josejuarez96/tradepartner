@@ -266,7 +266,15 @@ def test_event_stage_delisting_and_causal_matching(
             return bars, bars
 
         def split_factor(
-            self, _sid: str, _known_at: datetime, *, as_of: date, through: date, facts_read: str
+            self,
+            _sid: str,
+            _known_at: datetime,
+            *,
+            as_of: date,
+            through: date,
+            facts_read: str,
+            fact: tuple[float, datetime] | None = None,
+            baseline: tuple[date, float] | None = None,
         ) -> float:
             return 1.0
 
@@ -446,26 +454,46 @@ def test_event_stage_delisting_and_causal_matching(
 
 
 @pytest.mark.parametrize(
-    ("extra_facts", "expected_mcap", "extra_splits"),
+    ("extra_facts", "expected_mcap", "extra_splits", "split_dating"),
     [
-        ([], 13_000_000.0, []),
+        ([], 13_000_000.0, [], False),
         # #3681: a 2:1 split between the fact's date and the price date, known at the
         # event, doubles the share count the raw close is multiplied by.
-        ([], 26_000_000.0, [(date(2018, 6, 5), 2.0, datetime(2018, 6, 5, 12, tzinfo=UTC))]),
+        ([], 26_000_000.0, [(date(2018, 6, 5), 2.0, datetime(2018, 6, 5, 12, tzinfo=UTC))], False),
         # No look-ahead: the same split becoming known after the event changes nothing.
-        ([], 13_000_000.0, [(date(2018, 6, 5), 2.0, datetime(2018, 6, 7, 12, tzinfo=UTC))]),
-        # PINNED, KNOWN DEFECT (#3055 shape): a fact dated 6-04 but filed after the 6-05
-        # split already reports the post-split 2.1M, and is split again (2.1M x 2 x 13 = 54.6M;
-        # 27.3M would be right). Universe rule 8's split-dating test is a closure inside
-        # `shares_as_of`, off by default (`universe.shares_split_dating`, #3070), and not
-        # reusable from this package. Update this expectation when that lands.
+        ([], 13_000_000.0, [(date(2018, 6, 5), 2.0, datetime(2018, 6, 7, 12, tzinfo=UTC))], False),
+        # #3701 (#3055 shape): a fact dated 6-04 but filed after the 6-05 split already
+        # reports the post-split 2.1M (its baseline, 5-30, is 1.0M). With
+        # `universe.shares_split_dating` on, the runner gives the split back first
+        # (2.1M / 2 x 2 x 13 = 27.3M).
         (
-            [(date(2018, 6, 4), 2_100_000.0, datetime(2018, 6, 6, 12, tzinfo=UTC))],
+            [
+                (date(2018, 5, 30), 1_000_000.0, datetime(2018, 5, 30, 20, tzinfo=UTC)),
+                (date(2018, 6, 4), 2_100_000.0, datetime(2018, 6, 6, 12, tzinfo=UTC)),
+            ],
+            27_300_000.0,
+            [(date(2018, 6, 5), 2.0, datetime(2018, 6, 5, 12, tzinfo=UTC))],
+            True,
+        ),
+        # The key off (its default, #3070) keeps the old reading: split again, 54.6M.
+        (
+            [
+                (date(2018, 5, 30), 1_000_000.0, datetime(2018, 5, 30, 20, tzinfo=UTC)),
+                (date(2018, 6, 4), 2_100_000.0, datetime(2018, 6, 6, 12, tzinfo=UTC)),
+            ],
             54_600_000.0,
             [(date(2018, 6, 5), 2.0, datetime(2018, 6, 5, 12, tzinfo=UTC))],
+            False,
+        ),
+        # Key on, a genuine pre-split count (not a post-split one) is still split once.
+        (
+            [(date(2018, 5, 30), 1_000_000.0, datetime(2018, 5, 30, 20, tzinfo=UTC))],
+            26_000_000.0,
+            [(date(2018, 6, 5), 2.0, datetime(2018, 6, 5, 12, tzinfo=UTC))],
+            True,
         ),
         # A split after the price date (6-06) is not applied even when known.
-        ([], 13_000_000.0, [(date(2018, 6, 7), 2.0, datetime(2018, 6, 5, 12, tzinfo=UTC))]),
+        ([], 13_000_000.0, [(date(2018, 6, 7), 2.0, datetime(2018, 6, 5, 12, tzinfo=UTC))], False),
         (
             [
                 (date(2018, 6, 5), 1_500_000.0, datetime(2018, 6, 5, 20, tzinfo=UTC)),
@@ -473,6 +501,7 @@ def test_event_stage_delisting_and_causal_matching(
             ],
             19_500_000.0,
             [],
+            False,
         ),
         (
             [
@@ -482,13 +511,16 @@ def test_event_stage_delisting_and_causal_matching(
             ],
             22_750_000.0,
             [],
+            False,
         ),
     ],
     ids=[
         "baseline",
         "split-known-at-event",
         "split-known-after-event",
-        "pinned-double-split-of-a-post-split-fact",
+        "post-split-fact-not-split-twice",
+        "post-split-fact-key-off-splits-twice",
+        "pre-split-fact-key-on-split-once",
         "split-after-price-date",
         "late-older-period-amendment",
         "latest-period-revision",
@@ -499,6 +531,7 @@ def test_stage_b_on_synthetic_store(
     extra_facts: list[tuple[date, float, datetime]],
     expected_mcap: float,
     extra_splits: list[tuple[date, float, datetime]],
+    split_dating: bool,
 ) -> None:
     """The driver reads real as-of bars and shares from the T302 fixture store."""
     import duckdb
@@ -509,7 +542,8 @@ def test_stage_b_on_synthetic_store(
     cfg = build_event_study_store(tmp_path / "store.duckdb")
     cfg = cfg.model_copy(
         update={
-            "research": cfg.research.model_copy(update={"data_dir": str(tmp_path / "artifacts")})
+            "research": cfg.research.model_copy(update={"data_dir": str(tmp_path / "artifacts")}),
+            "universe": cfg.universe.model_copy(update={"shares_split_dating": split_dating}),
         }
     )
     conn = duckdb.connect(str(tmp_path / "store.duckdb"))

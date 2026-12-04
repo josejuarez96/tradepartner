@@ -439,6 +439,36 @@ def _split_factors(
     return out
 
 
+def straddle_terms(
+    splits: list[tuple[date, float]],
+    earlier: tuple[date, float],
+    as_of: date,
+    accepted: date,
+) -> tuple[float, float]:
+    """`(straddling, moved)` for the split-dating test (#3055): the product of the
+    `splits` with `as_of < ex_date <= accepted` (the fact's New York acceptance day),
+    and `earlier`'s value moved by the splits with `earlier[0] < ex_date <= as_of`."""
+    straddling = 1.0
+    moved = earlier[1]
+    for ex_date, ratio in splits:
+        if as_of < ex_date <= accepted:
+            straddling *= ratio
+        elif earlier[0] < ex_date <= as_of:
+            moved *= ratio
+    return straddling, moved
+
+
+def already_split_divisor(value: float, moved: float, straddling: float) -> float:
+    """The split-dating test (#3055): `straddling` when `value` already carries the
+    splits filed after its date (its log ratio over the split-moved baseline `moved`
+    is closer to `log(straddling)` than to 0), else 1. A first fact has no baseline
+    and never reaches here. Shared by `shares_as_of` and the event-study runner."""
+    if straddling == 1 or not (straddling > 0 and math.isfinite(straddling)) or moved <= 0:
+        return 1.0
+    change = math.log(value / moved)
+    return straddling if abs(change - math.log(straddling)) < abs(change) else 1.0
+
+
 @dataclass(frozen=True)
 class SharesPick:
     """`shares_as_of`'s result.
@@ -708,17 +738,8 @@ def shares_as_of(
         accepted = accepted_on[sid].get(as_of)
         if accepted is None:
             return value
-        straddling: float = 1
-        moved = earlier[1]
-        for ex_date, ratio in splits.get(sid, []):
-            if as_of < ex_date <= accepted:
-                straddling *= ratio
-            elif earlier[0] < ex_date <= as_of:
-                moved *= ratio
-        if straddling == 1 or not (straddling > 0 and math.isfinite(straddling)) or moved <= 0:
-            return value
-        change = math.log(value / moved)
-        return value / straddling if abs(change - math.log(straddling)) < abs(change) else value
+        straddling, moved = straddle_terms(splits.get(sid, []), earlier, as_of, accepted)
+        return value / already_split_divisor(value, moved, straddling)
 
     def seed_dates(sid: str, picks: dict[date, float | None], first_bar: date | None) -> set[date]:
         """The dates of the pre-trading seeds to skip (T190b): every share

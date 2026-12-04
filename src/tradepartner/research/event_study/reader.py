@@ -19,7 +19,12 @@ from tradepartner.store.benchmarks import (
     research_benchmark_security_ids,
 )
 from tradepartner.store.db import open_read_only
-from tradepartner.universe import _split_factors
+from tradepartner.universe import (
+    _NEW_YORK,
+    _split_factors,
+    already_split_divisor,
+    straddle_terms,
+)
 
 
 class EventStudyReader:
@@ -97,6 +102,8 @@ class EventStudyReader:
         as_of: date,
         through: date,
         facts_read: str = "event_known_at",
+        fact: tuple[float, datetime] | None = None,
+        baseline: tuple[date, float] | None = None,
     ) -> float:
         """Product of the split ratios known at the read time with `as_of < ex_date <= through`.
 
@@ -104,17 +111,31 @@ class EventStudyReader:
         date `through` by the splits in between, via `universe._split_factors` (the
         live revision per action, a cancelled split not at all). Only splits known at
         the event or declared window cut (`facts_read`, as `shares`) count, so a split
-        announced later never moves the count (#3681)."""
+        announced later never moves the count (#3681).
+
+        With `universe.shares_split_dating` on (#3701) and the fact's `(value, known_at)`
+        and a `baseline` `(as_of, value)` from an earlier date given, a fact filed after
+        a split dated after its `as_of` that already reports the post-split count is
+        not split again: the same test as `universe.shares_as_of` (#3055), on the same
+        splits known at the read time. A fact with no baseline stays as filed."""
         if facts_read not in {"event_known_at", "window_end"}:
             raise ValueError("invalid facts_read mode")
         event_t = self._record(event_known_at)
         t = self._record(self.cutoff if facts_read == "window_end" else event_t)
+        dating = self.settings.universe.shares_split_dating and fact is not None
+        accepted = fact[1].astimezone(_NEW_YORK).date() if fact is not None else through
         with open_read_only(self.settings) as conn:
-            splits = _split_factors(conn, t, [security_id], through)
+            splits = _split_factors(
+                conn, t, [security_id], max(through, accepted) if dating else through
+            )
+        listed = splits.get(security_id, [])
         factor = 1.0
-        for ex_date, ratio in splits.get(security_id, []):
-            if ex_date > as_of:
+        for ex_date, ratio in listed:
+            if as_of < ex_date <= through:
                 factor *= ratio
+        if dating and fact is not None and baseline is not None:
+            straddling, moved = straddle_terms(listed, baseline, as_of, accepted)
+            factor /= already_split_divisor(fact[0], moved, straddling)
         return factor
 
     def shares(

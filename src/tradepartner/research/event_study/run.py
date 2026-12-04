@@ -546,12 +546,24 @@ def run_study(
         assert isinstance(latest_date, date)  # `eligible` holds dated facts only
         # Universe rule 8 (#3681): the raw close is post-split, so a share count dated
         # before a split is carried over the splits known at the read time.
-        shares = float(str(latest["value"])) * reader.split_factor(
+        earlier = [
+            (fact["as_of_date"], float(str(fact["value"])))
+            for fact in facts
+            if isinstance(fact.get("as_of_date"), date)
+            and fact["as_of_date"] < latest_date  # type: ignore[operator]
+            and isinstance(fact.get("value"), (int, float))
+            and float(str(fact["value"])) > 0
+        ]
+        latest_value = float(str(latest["value"]))
+        latest_known = latest.get("known_at")
+        shares = latest_value * reader.split_factor(
             sid,
             known_at,
             as_of=latest_date,
             through=prior,
             facts_read=str(design["facts_read"]),
+            fact=(latest_value, latest_known) if isinstance(latest_known, datetime) else None,
+            baseline=earlier[-1] if earlier else None,  # type: ignore[arg-type]
         )
         mcap = shares * float(prior_raw["close"])
         beta = _beta(
