@@ -159,12 +159,12 @@ PENDING = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)  # the entry session, before
 
 def _pending(
     settings: Settings, books: list[str] | None = None, now: datetime = PENDING
-) -> tuple[list[tuple[str, date]], list[str]]:
+) -> list[tuple[str, date]]:
     d = Path(settings.store.path).parent / "data" / "picks"
     base = PicksConfig()
     with duckdb.connect(settings.store.path, read_only=True) as conn:
         scored = [v.book_id for v in desk_data.build_desk(conn, settings, now)]
-        return desk_data.pending_books(conn, d, base.book_id, scored, now, books)
+        return desk_data.pending_books(conn, settings, d, base.book_id, scored, now, books)
 
 
 def _one_pending_list(store: Settings) -> None:
@@ -175,9 +175,8 @@ def _one_pending_list(store: Settings) -> None:
 
 def test_book_with_a_list_but_no_close_since_entry_says_so(store: Settings) -> None:
     _one_pending_list(store)
-    pending, without = _pending(store, ["daily"])
-    assert (pending, without) == ([("daily", date(2026, 12, 15))], [])
-    assert desk_data.states([], pending) == [
+    assert _pending(store, ["daily"]) == [("daily", date(2026, 12, 15))]
+    assert desk_data.states([("daily", date(2026, 12, 15))]) == [
         "Book daily: list 2026-12-15 started; no close since entry yet"
     ]
     app = cli.make_app(settings=lambda: store, clock=lambda: PENDING)
@@ -185,7 +184,7 @@ def test_book_with_a_list_but_no_close_since_entry_says_so(store: Settings) -> N
     assert out.exit_code == 0, out.output
     assert out.output.strip() == "Book daily: list 2026-12-15 started; no close since entry yet"
     later = datetime(2026, 12, 16, 22, 0, tzinfo=UTC)  # the entry session has closed
-    assert _pending(store, ["daily"], later) == ([], [])
+    assert _pending(store, ["daily"], later) == []
 
 
 def test_desk_page_names_a_pending_book(store: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -201,7 +200,7 @@ def test_desk_page_names_a_pending_book(store: Settings, monkeypatch: pytest.Mon
 
 def test_an_entered_list_still_scores_and_is_not_pending(store: Settings) -> None:
     _lists(store)  # Dec 4 and Dec 11, both entered and with closes by NOW
-    assert _pending(store, ["daily"], NOW) == ([], [])
+    assert _pending(store, ["daily"], NOW) == []
     assert [v.book_id for v in _build(store)] == ["daily"]
 
 

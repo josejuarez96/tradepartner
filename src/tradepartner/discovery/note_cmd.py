@@ -361,8 +361,9 @@ def gather(
             with duckdb.connect(s.store.path, read_only=True) as conn:
                 views = desk_data.build_desk(conn, s, now)
                 pending_books = desk_data.pending_books(
-                    conn, picks_dir(s, base), base.book_id, [v.book_id for v in views], now
-                )[0]
+                    conn, s, picks_dir(s, base), base.book_id,
+                    [v.book_id for v in views], now,
+                )  # fmt: skip
             for v in views:
                 bench = v.benchmarks[0] if v.benchmarks else None
                 dd = f"drawdown {desk_data.pct(v.book.drawdown, signed=False)}" + (

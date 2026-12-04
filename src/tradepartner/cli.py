@@ -7918,16 +7918,15 @@ def make_app(
         s = settings()
         views: list[picks_desk.BookView] = []
         pending: list[tuple[str, date]] = []
-        without: list[str] = []
         if Path(s.store.path).exists():
             with open_read_only(s) as conn:
                 views = picks_desk.build_desk(conn, s, clock(), book)
                 base = PicksConfig()
-                pending, without = picks_desk.pending_books(
-                    conn, picks_commands.picks_dir(s, base), base.book_id,
+                pending = picks_desk.pending_books(
+                    conn, s, picks_commands.picks_dir(s, base), base.book_id,
                     [v.book_id for v in views], clock(), book,
                 )  # fmt: skip
-        for line in picks_desk.summary_lines(views, without, pending):
+        for line in picks_desk.summary_lines(views, pending):
             typer.echo(line)
 
     @picks_app.command("pack")

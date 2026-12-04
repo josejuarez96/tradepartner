@@ -134,12 +134,11 @@ def render(conn: duckdb.DuckDBPyConnection, settings: Settings | None = None) ->
     )
     if not views:
         base = PicksConfig()
-        pending, without = desk_data.pending_books(
-            conn, picks_dir(settings, base), base.book_id, [], now
+        pending = desk_data.pending_books(
+            conn, settings, picks_dir(settings, base), base.book_id, [], now
         )
-        states = desk_data.states(without, pending)
         st.text(
-            "\n".join(states)
+            "\n".join(desk_data.states(pending))
             or "No pick lists yet. Nothing to score until the first list is stored."
         )
         return

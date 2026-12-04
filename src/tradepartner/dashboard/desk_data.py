@@ -19,9 +19,10 @@ from pathlib import Path
 
 import duckdb
 
+from tradepartner.calendar import next_session
 from tradepartner.config import Settings
 from tradepartner.picks import record
-from tradepartner.picks.commands import picks_dir, prepare_scoring
+from tradepartner.picks.commands import load_series, picks_dir, prepare_scoring
 from tradepartner.picks.pack import Holding
 from tradepartner.picks.rules import PickList, PicksConfig, Refused, effective_targets
 from tradepartner.picks.score import (
@@ -235,35 +236,41 @@ def build_desk(
 
 def pending_books(
     conn: duckdb.DuckDBPyConnection,
+    settings: Settings,
     directory: Path,
     default_id: str,
     scored: Sequence[str],
     now: datetime,
     books: Sequence[str] | None = None,
-) -> tuple[list[tuple[str, date]], list[str]]:
-    """Books found in `directory` but left out of `scored`: (book id, its last list date)
-    for each whose lists hold no stored close since entry yet, and every book with no list
-    at all; restricted to `books` when given. Sorted by book id."""
+) -> list[tuple[str, date]]:
+    """(book id, its last list date) for each book found in `directory`, left out of
+    `scored`, whose lists hold no stored close since entry yet; restricted to `books` when
+    given, and skipping any folder that is not a book. Sorted by book id."""
     pending: list[tuple[str, date]] = []
-    without: list[str] = []
     for book_id, path in sorted(discover_books(directory, default_id).items()):
         if (books is not None and book_id not in books) or book_id in scored:
             continue
-        lists = record.stored_lists(path)
         cfg = _book_cfg(PicksConfig(), book_id)
-        if not lists or cfg is None:
-            without.append(book_id)
+        if cfg is None or picks_dir(settings, cfg) != path:
             continue
-        try:
-            prepare_scoring(conn, cfg, lists, now)
-        except Refused as err:
-            if "no stored closes from the first entry session" in str(err):
-                pending.append((book_id, lists[-1].list_date))
-            else:
-                without.append(book_id)
-        else:
-            without.append(book_id)
-    return pending, without
+        lists = record.stored_lists(path)
+        if lists and not _closes_since_entry(conn, cfg, lists, now):
+            pending.append((book_id, lists[-1].list_date))
+    return pending
+
+
+def _closes_since_entry(
+    conn: duckdb.DuckDBPyConnection,
+    cfg: PicksConfig,
+    lists: Sequence[PickList],
+    now: datetime,
+) -> bool:
+    """Whether the store holds a close on or after the session the first list is entered,
+    as known at `now` (for the book's pick names and its benchmarks)."""
+    entry = next_session(lists[0].list_date)
+    names = sorted({p.ticker for x in lists for p in x.picks} | set(cfg.benchmarks))
+    market = load_series(conn, names, entry, now)
+    return any(day >= entry for bars in market.closes.values() for day in bars)
 
 
 def _book_cfg(base: PicksConfig, book_id: str) -> PicksConfig | None:
@@ -322,31 +329,22 @@ def headline(view: BookView) -> list[tuple[str, str]]:
     return rows
 
 
-def summary_lines(
-    views: Sequence[BookView],
-    without_lists: Sequence[str] = (),
-    pending: Sequence[tuple[str, date]] = (),
-) -> list[str]:
+def summary_lines(views: Sequence[BookView], pending: Sequence[tuple[str, date]] = ()) -> list[str]:
     """The text `picks summary` prints: per book the sentence, then the headline numbers,
-    then one block per book found but not scored (`pending` as book id and list date, or
-    `without_lists` for a book with no list yet); "No pick lists yet." when none is found."""
+    then one block per `pending` book (book id and list date); "No pick lists yet." when
+    neither is found."""
     out: list[str] = []
     for v in views:
         out.append(sentence(v))
         out.append("  " + "; ".join(f"{k} {t}" for k, t in headline(v)))
-    out.extend(states(without_lists, pending))
+    out.extend(states(pending))
     return out or ["No pick lists yet."]
 
 
-def states(
-    without_lists: Sequence[str] = (),
-    pending: Sequence[tuple[str, date]] = (),
-) -> list[str]:
+def states(pending: Sequence[tuple[str, date]] = ()) -> list[str]:
     """One block per book found but not scored: its list started and no close since entry
-    yet (`pending`, as book id and list date), or that it holds no list yet."""
-    out = [f"Book {book}: list {day} started; no close since entry yet" for book, day in pending]
-    out.extend(f"Book {book}: no pick lists yet" for book in without_lists)
-    return out
+    yet (`pending`, as book id and list date)."""
+    return [f"Book {book}: list {day} started; no close since entry yet" for book, day in pending]
 
 
 def age_text(source: SourceAge) -> str:
