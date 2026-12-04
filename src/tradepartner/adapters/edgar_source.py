@@ -1595,9 +1595,10 @@ class EdgarFilingSource(FilingSource):
         quarter = first_quarter
         while quarter <= last:
             year, number = quarter
-            # A quarter the index walk did not date (settled only by this run's
-            # `now`; a rebuild's later chunk clock, #3908) takes the open
-            # branch below: it is read from daily files.
+            # A quarter the index walk did not date (it settled only by this
+            # run's `now`; a rebuild's later chunk clock, #3908) takes the open
+            # branch below, which reads or lists its daily files; if the index
+            # walk did not list any for a settled quarter it fails closed there.
             if self._settled(quarter, now) and quarter in state.settled_listed_on:
                 path = self._cache / "index" / f"{year}-QTR{number}.idx.gz"
                 text = gzip.decompress(path.read_bytes()).decode("utf-8")

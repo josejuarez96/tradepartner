@@ -2269,7 +2269,11 @@ def _propose_index(
         for year, number in quarters:
             if quarter_filter is not None and (year, number) > quarter_filter:
                 continue
-            if source._settled((year, number), now):
+            # #3908: one clock decides "settled" for a chunk, the source's start,
+            # so a quarter that settles while a rebuild runs takes no cache-only
+            # path here that the walk and the adapter would instead read with
+            # daily files (or none).
+            if source._settled_before_restart((year, number)):
                 # #2864: a quarter that settled since the last ok index run (a
                 # key-off gap) still owes its daily files, which a nightly
                 # run would have read before the quarter settled.
@@ -2460,9 +2464,10 @@ def _propose_index(
                 if not first <= quarter <= last or quarter not in settled_days:
                     continue
                 path = Path(settings.edgar.cache_dir) / "index" / f"{year}-QTR{number}.idx.gz"
-                # This walk runs after the proposal: a quarter it cannot date from
-                # a bound sidecar is read by the walk (with the proposal's rows),
-                # so it must not be refetched here (that would date it only).
+                # This walk runs after the proposal, and every quarter in
+                # `settled_days` was validated above in this run, so a missing
+                # sidecar here cannot happen; fail closed, never refetch (a
+                # refetch now would date the quarter without proposing its rows).
                 modified = _quarter_last_modified(path)
                 if modified is None:
                     raise ValueError(
