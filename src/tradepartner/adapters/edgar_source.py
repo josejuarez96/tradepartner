@@ -297,7 +297,7 @@ import shutil
 import threading
 import zipfile
 import zlib
-from collections import OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -864,6 +864,10 @@ class EdgarFilingSource(FilingSource):
         self.stamp_check_mismatched_ciks = 0
         self.stamp_check_unread_ciks = 0
         self.stamps_from_sgml = 0
+        # #3911: stamps copied from another CIK of the same batch, and
+        # accessions left to their own fetch because those CIKs disagreed.
+        self.stamps_reused = 0
+        self.stamp_reuse_conflicts = 0
         self.stamps_sgml_unread = 0
         self.stamps_sgml_overlong = 0
         # #1686: after `edgar.stamp_sgml_fallback_runs` consecutive runs with no
@@ -1990,8 +1994,17 @@ class EdgarFilingSource(FilingSource):
         from `kept`; the CIKs are listed before the first is read."""
         stamps: dict[str, dict[str, SubmissionRecord]] = {}
         pending: dict[str, set[str]] = {}
+        # #3911: an accession listed under several of the batch's CIKs (a Form 4
+        # under its issuer and each owner) is stamped once; each CIK's stamp of
+        # it is kept here as it is read or fetched, for the others to reuse.
+        listed: Counter[str] = Counter(a for accessions in kept.values() for a in accessions)
+        shared = {a for a, n in listed.items() if n > 1}
+        del listed
+        donors: dict[str, dict[str, SubmissionRecord]] = defaultdict(dict)
         for cik in list(kept):
             loaded = self._load_stamps(cik)
+            for accession in shared.intersection(kept[cik]).intersection(loaded):
+                donors[accession][cik] = loaded[accession]
             wanted = {a for a in kept[cik] if a not in loaded}
             if wanted:
                 stamps[cik], pending[cik] = loaded, wanted
@@ -2006,21 +2019,60 @@ class EdgarFilingSource(FilingSource):
             wanted -= stamps[cik].keys()
             if not wanted or cik in unparsed:
                 continue  # #578: a recorded bad zip member is never topped up per CIK
-            submissions = self._fetch_submissions(cik, wanted)
-            new = {a: submissions.records[a] for a in wanted if a in submissions.records}
-            for accession in wanted - new.keys():
-                if submissions.empty:
-                    break  # #576: an empty answer proves nothing unstampable
-                row, quarter = kept[cik][accession]
-                if self._unstampable(quarter, submissions.fetched_at):
-                    new[accession] = SubmissionRecord(accession, row.form, "", False, None)
-            new = self._sgml_checked(cik, new)
+            new = self._reused_stamps(cik, wanted, kept[cik], donors)
+            wanted -= new.keys()
+            if wanted:
+                submissions = self._fetch_submissions(cik, wanted)
+                fetched = {a: submissions.records[a] for a in wanted if a in submissions.records}
+                for accession in wanted - fetched.keys():
+                    if submissions.empty:
+                        break  # #576: an empty answer proves nothing unstampable
+                    row, quarter = kept[cik][accession]
+                    if self._unstampable(quarter, submissions.fetched_at):
+                        fetched[accession] = SubmissionRecord(accession, row.form, "", False, None)
+                fetched = self._sgml_checked(cik, fetched)
+                for accession in shared.intersection(fetched):
+                    donors[accession][cik] = fetched[accession]
+                new.update(fetched)
             if new:
                 for record in new.values():
                     self._check_event_clock(cik, record)
                 stamps[cik].update(new)
                 self._save_stamps(cik, stamps[cik])
         yield from stamps.items()
+
+    def _reused_stamps(
+        self,
+        cik: str,
+        wanted: AbstractSet[str],
+        rows: Mapping[str, tuple[UnstampedFiling, Quarter]],
+        donors: Mapping[str, Mapping[str, SubmissionRecord]],
+    ) -> dict[str, SubmissionRecord]:
+        """#3911: `cik`'s stamps for `wanted` that another CIK of the batch
+        already holds, with no request. An acceptance belongs to the accession:
+        every CIK it is listed under reads the same submissions stamp and the
+        same SGML header, so their checked stamps are one. A stamp is reused only
+        when every other CIK's record of it is stamped (never an unstampable
+        one, which says only that THAT CIK's submissions lacked it) and they
+        agree on form and acceptance; any disagreement (counted) leaves the
+        accession to `cik`'s own fetch. The donor's filing date, or the index
+        row's for a record read from the cache (which never keeps it), goes on
+        the record so `_check_event_clock` judges it as a fetched one."""
+        reused: dict[str, SubmissionRecord] = {}
+        for accession in sorted(wanted):
+            records = [r for c, r in sorted(donors.get(accession, {}).items()) if c != cik]
+            if not records:
+                continue
+            if any(r.accepted_at is None for r in records) or (
+                len({(r.form, r.accepted_at) for r in records}) > 1
+            ):
+                self.stamp_reuse_conflicts += 1
+                continue
+            record = records[0]
+            filed = record.filing_date or rows[accession][0].filed_on
+            reused[accession] = replace(record, filing_date=filed)
+        self.stamps_reused += len(reused)
+        return reused
 
     def _sgml_checked(
         self, cik: str, new: Mapping[str, SubmissionRecord]

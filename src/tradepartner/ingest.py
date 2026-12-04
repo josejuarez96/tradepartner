@@ -5219,6 +5219,8 @@ def _source_counts(filings: FilingSource) -> str:
         ("submissions_api_empty", "empty API submissions"),
         ("stamp_check_mismatched_ciks", "CIKs stamped from SGML"),  # #1494
         ("stamps_from_sgml", "stamps from SGML"),
+        ("stamps_reused", "stamps reused across CIKs"),  # #3911
+        ("stamp_reuse_conflicts", "stamps refetched on a CIK conflict"),
         ("stamps_sgml_unread", "stamps unread in SGML"),
         ("stamps_api_fallback", "stamps from API fallback"),  # #1686
         ("stamp_fallback_ciks", "CIKs on API fallback"),
