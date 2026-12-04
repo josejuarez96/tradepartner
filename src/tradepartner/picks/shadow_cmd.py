@@ -271,8 +271,8 @@ def resume_state(
     split or dividend ex-dated on or before `through` whose row (`action_known`) was known
     only after the last stored row's `known_at`. A full run would apply that action on its
     ex-date; a resumed one loops only over later sessions, so the caller must recompute.
-    A late action on a name no longer held is not checked: it could only change the frozen
-    past (cash already stored), never a later session, and stored rows are append-only.
+    Any name counts, held or not: a late dividend on an exited name changes the cash a full
+    run carries into later sessions.
     """
     path = state_path(directory, variant)
     if not path.exists():
@@ -285,8 +285,8 @@ def resume_state(
     through = date.fromisoformat(str(last["session"]))
     held = _positions(last)
     written_at = datetime.fromisoformat(str(last["known_at"]))
-    for t in held:
-        for ex, known in action_known.get(t, {}).items():
+    for t in action_known:  # held or not: a late action on an exited name shifts its cash
+        for ex, known in action_known[t].items():
             if ex <= through and known > written_at:
                 return through, None  # a split or dividend learned after the stored row
     marks: dict[str, float] = {}
@@ -298,15 +298,17 @@ def resume_state(
             entered = date.fromisoformat(str(r["session"]))
         if entered is None:
             continue
-        closes = [
-            market.closes[t][d]
-            for d in days
-            if entered <= d <= through and d in market.closes.get(t, {})
-        ]
-        if closes:
-            marks[t] = closes[-1]
+        marked = [d for d in days if entered <= d <= through and d in market.closes.get(t, {})]
+        if marked:
+            mark_day, mark = marked[-1], market.closes[t][marked[-1]]
         elif entered in market.opens.get(t, {}):
-            marks[t] = market.opens[t][entered]
+            mark_day, mark = entered, market.opens[t][entered]
+        else:
+            continue
+        for ex, ratio in market.splits.get(t, {}).items():
+            if ratio and mark_day < ex <= through:
+                mark /= ratio  # the full run divides the mark on the ex-date, as `simulate` does
+        marks[t] = mark
     return through, ResumedState(float(last["cash"]), held, marks)  # type: ignore[arg-type]
 
 

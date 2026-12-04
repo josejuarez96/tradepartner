@@ -764,3 +764,21 @@ def test_a_damaged_streak_entry_never_fails_the_nightly(
     path.write_text(json.dumps({BOOK: {"session": "2026-11-30"}}))
     night = datetime(2026, 12, 1, 23, tzinfo=UTC)
     assert "shadow skipped" in nt._shadow_step(s, lambda: night, BOOK)
+
+
+def test_resume_divides_a_stale_mark_by_a_split_and_a_sold_names_late_action_recomputes(
+    tmp_path: Path,
+) -> None:
+    d0, d1, d2 = date(2026, 12, 1), date(2026, 12, 2), date(2026, 12, 3)
+    days = [d0, d1, d2]
+    market = Market({"AAA": {d0: 90.0}}, {"AAA": {d0: 100.0}}, {}, {"AAA": {d2: 2.0}}, {})
+    at = datetime(2026, 12, 5, 6, tzinfo=UTC)
+    shares = {d0: {"AAA": 1.0}, d1: {"AAA": 1.0}, d2: {"AAA": 2.0}}
+    cash = {d: 1.0 for d in days}
+    shadow_cmd.write_state(
+        tmp_path, "equal", BOOK, at, dict.fromkeys(days, 1.0), cash, shares, market
+    )
+    _, seed = shadow_cmd.resume_state(tmp_path, "equal", market, days, {})
+    assert seed is not None and seed.last == {"AAA": 50.0}  # 100 before the 2:1 split
+    sold = {"ZZZ": {d1: datetime(2026, 12, 6, tzinfo=UTC)}}  # learned after the stored rows
+    assert shadow_cmd.resume_state(tmp_path, "equal", market, days, sold)[1] is None
