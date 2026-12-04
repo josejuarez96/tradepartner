@@ -450,13 +450,19 @@ def write_execution_rows(
     return n, skipped
 
 
-def execution_line(s: Settings, book: str, at: datetime) -> str:
-    """`write_execution_rows` as one line for the nightly output. Never raises: these are
-    records only, so a failure is a line naming it, never a stopped nightly."""
+def execution_result(s: Settings, book: str, at: datetime) -> tuple[bool, str]:
+    """`write_execution_rows` as (recorded, one line for the nightly output). Never raises:
+    these are records only, so a failure is (False, a line naming it); the nightly's journal
+    step then reports FAILED rather than ok (#3940), and a rerun writes what is missing."""
     try:
         n, skipped = write_execution_rows(s, book, at)
     except Exception as err:  # records only
         reason = (str(err).splitlines() or [""])[0][:160]
-        return f"execution rows not recorded ({type(err).__name__}: {reason})"
+        return False, f"execution rows not recorded ({type(err).__name__}: {reason})"
     more = f" ({'; '.join(skipped[:5])}{'; ...' if len(skipped) > 5 else ''})" if skipped else ""
-    return f"execution rows {n}, waiting {len(skipped)}{more}"
+    return True, f"execution rows {n}, waiting {len(skipped)}{more}"
+
+
+def execution_line(s: Settings, book: str, at: datetime) -> str:
+    """`execution_result`'s line alone. Never raises."""
+    return execution_result(s, book, at)[1]

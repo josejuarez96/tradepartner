@@ -333,3 +333,49 @@ def test_reviewed_reason_is_one_bounded_line() -> None:
     row = next(r for r in csv.DictReader(io.StringIO(text.split("data_use: own\n", 1)[1])))
     assert row["ticker"] == "BBB" and row["source"] == "candidate"
     assert "\n" not in row["reason"] and len(row["reason"]) <= 300
+
+
+def _run_failing(tmp_path: Path, alert_rc: int = 0) -> tuple[int, list[str]]:
+    """Run the real script with fake `claude`, `git` and `uv`; `uv run tradepartner picks pack
+    --help` fails, so the run stops early with exit 1. Returns (exit code, uv calls)."""
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    log = tmp_path / "uv.log"
+    (fake / "claude").write_text("#!/bin/bash\nexit 0\n")
+    (fake / "git").write_text(f"#!/bin/bash\necho {tmp_path}\n")
+    (fake / "uv").write_text(
+        f'#!/bin/bash\necho "$*" >> {log}\n'
+        f'if [[ "$*" == *"discovery alert"* ]]; then exit {alert_rc}; fi\n'
+        "exit 1\n"
+    )
+    for f in fake.iterdir():
+        f.chmod(0o755)
+    out = subprocess.run(
+        ["bash", str(SCRIPT), "--book", "fast", "--date", "2026-12-04"],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env={"PATH": f"{fake}:/usr/bin:/bin", "DESK_MODEL": "m", "HOME": str(tmp_path)},
+    )
+    return out.returncode, log.read_text().splitlines() if log.exists() else []
+
+
+def test_a_failed_run_raises_one_alert_and_keeps_its_exit_code(tmp_path: Path) -> None:
+    """#3940: a failing desk run (here before the archive) calls `discovery alert desk`."""
+    code, calls = _run_failing(tmp_path)
+    assert code == 1
+    alerts = [c for c in calls if c.startswith("run tradepartner discovery alert desk")]
+    assert len(alerts) == 1, calls
+    assert "--book fast" in alerts[0] and "exited 1" in alerts[0]
+
+
+def test_an_alert_that_cannot_be_delivered_never_changes_the_exit_code(tmp_path: Path) -> None:
+    code, calls = _run_failing(tmp_path, alert_rc=1)
+    assert code == 1 and any("discovery alert desk" in c for c in calls)
+
+
+def test_the_archive_trap_alerts_too() -> None:
+    """The EXIT trap the archive installs replaces the first one, so it must alert itself."""
+    text = SCRIPT.read_text()
+    body = text[text.index("seal_archive() {") : text.index("trap seal_archive EXIT")]
+    assert 'alert_failed "$rc"\n  exit "$rc"' in body

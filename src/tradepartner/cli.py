@@ -463,6 +463,7 @@ import polars as pl
 import typer
 
 from tradepartner import heartbeat, research_tools
+from tradepartner import ops_health as ops_health_module
 from tradepartner.action_retract import retract_action
 from tradepartner.adapters import alpaca_raw, edgar_raw, fred_raw
 from tradepartner.adapters.alpaca_prices import AlpacaPriceSource, FetchBars
@@ -4221,6 +4222,7 @@ def make_app(
                 report = health_report(
                     conn, t, s, jumps_before=cutoff, with_coverage_reference=coverage
                 )
+                ops = ops_health_module.ops_health(conn, t, s)
         except StoreLockedError as exc:
             raise _fail(_scrubbed(f"store busy: {exc}", s), 1) from None
         except (duckdb.CatalogException, duckdb.BinderException) as exc:
@@ -4239,6 +4241,9 @@ def make_app(
         )
         typer.echo(health_verdict(report, expected_warnings))
         _print_report(report)
+        typer.echo("\nOperations (#3940):")
+        for line in ops.lines:
+            _echo_scrubbed(line, s)
         warnings = 0
         if (count := _quarantined(report)) > 0:
             warnings += 1
@@ -4279,7 +4284,7 @@ def make_app(
             warnings += 1
             typer.echo(f"warning: {disk_warning}", err=True)
         if check:
-            failed = report.check_failures
+            failed = (*report.check_failures, *ops.failures)
             failures = len(failed)
             if failures:
                 typer.echo(f"health check failed: {', '.join(failed)}", err=True)
@@ -5981,7 +5986,7 @@ def make_app(
     @discovery_app.command("nightly")
     def discovery_nightly_cmd() -> None:
         """Resolve ledgers, read guards, back up the JSONL records; one failing step alerts and
-        the rest still run. Exit 1 if any step failed."""
+        the rest still run. Exit 1 if any step failed or needs attention (an engaged switch)."""
         s = settings()
         results = discovery_nightly.nightly(s, clock, typer.echo)
         raise typer.Exit(0 if all(r.ok for r in results) else 1)
@@ -6007,6 +6012,23 @@ def make_app(
         if job not in discovery_nightly.JOBS:
             raise _fail(f"unknown heartbeat job {job!r}", 2)
         discovery_nightly.ping(settings(), job, ok=not fail)
+
+    @discovery_app.command("alert")
+    def discovery_alert_cmd(
+        job: Annotated[str, typer.Argument(help="the failed job: desk, note or discovery")],
+        message: Annotated[str, typer.Option(help="what failed (exit code, run id)")],
+        book: Annotated[str, typer.Option(help="the book the run was for, if any")] = "",
+    ) -> None:
+        """Raise one `run_failed` alert for a scheduled job's failed run (#3940): journaled
+        and delivered, or delivered without the store when it is busy. Exit 1 when it could
+        not be delivered at all."""
+        if job not in discovery_nightly.JOBS:
+            raise _fail(f"unknown job {job!r}", 2)
+        s = settings()
+        line = discovery_nightly.alert_job(s, clock, job, book, message)
+        _echo_scrubbed(f"alert: {line}", s)
+        if line.startswith("not delivered"):
+            raise typer.Exit(1)
 
     @discovery_app.command("findings")
     def discovery_findings() -> None:

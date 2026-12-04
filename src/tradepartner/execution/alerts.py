@@ -51,6 +51,11 @@ Kinds (`ALERT_KINDS`, pinned to the spec's list) and who emits them:
   caller's), and the book the caller's (`alerts.book_id`, schema version 19,
   ADR 0017 B.6; `main` unless given), so one book's `locked` never hides
   another's.
+- `pick_guard`: a pick book's guard (#3940): an engage (drawdown, hard loss, failed
+  run, reconcile break), a manual stop, a resume, a liquidation skipped at its
+  attempt cap and a liquidation a real run plans to send. No run and never deduped
+  (`EVENT_KINDS`): each guard row is one event, so a second engage on the same day
+  alerts again. Written through `raise_alert`, which never raises.
 - `kill_switch_write_failed`: the halt path when the `kill_switch` row itself
   could not be written, so the store cannot be trusted. It never touches the
   store: `deliver_without_store` sends it through the other channels only and
@@ -99,6 +104,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from email.message import EmailMessage
+from pathlib import Path
 from typing import Any
 
 import duckdb
@@ -106,16 +112,18 @@ import duckdb
 from tradepartner.calendar import all_sessions
 from tradepartner.config import Settings, secret_values
 from tradepartner.store import journal
-from tradepartner.store.db import utc_now
+from tradepartner.store.db import open_for_write, utc_now
 from tradepartner.store.journal import AlertDeliveryRow, AlertRow, ReconcileBreakRow
 from tradepartner.store.schema import DEFAULT_BOOK_ID, OPEN_BREAK_EVENTS
 
 __all__ = [
     "ALERT_KINDS",
+    "EVENT_KINDS",
     "NON_STORE_KINDS",
     "RAW_CLOCK_NOTE",
     "RUNLESS_KINDS",
     "SESSION_SCOPED_KINDS",
+    "STORE_FALLBACK_KINDS",
     "Alerter",
     "Delivery",
     "break_age",
@@ -123,6 +131,7 @@ __all__ = [
     "break_kinds",
     "is_aged",
     "latest_open_breaks",
+    "raise_alert",
     "reconcile_break_message",
     "true_up_command",
 ]
@@ -149,6 +158,7 @@ ALERT_KINDS: tuple[str, ...] = (
     "skipped",
     "pending_unresolved",
     "reconcile_break",
+    "pick_guard",
 )
 #: Kinds with no run, deduped on (kind, session).
 SESSION_SCOPED_KINDS: tuple[str, ...] = ("locked", "no_window")
@@ -157,6 +167,11 @@ NON_STORE_KINDS: tuple[str, ...] = ("kill_switch_write_failed",)
 #: Run-scoped kinds that may also come with no run (before the run row exists,
 #: #1440 Q2), then deduped on (book, kind, session) among the run-less rows.
 RUNLESS_KINDS: tuple[str, ...] = ("run_failed",)
+#: Kinds with no run that are never deduped: one alert per event (#3940).
+EVENT_KINDS: tuple[str, ...] = ("pick_guard",)
+#: Kinds `raise_alert` may deliver through the non-store channels when the store
+#: write failed (busy, missing or not migrated), so the owner still hears of it.
+STORE_FALLBACK_KINDS: tuple[str, ...] = ("pick_guard", "run_failed")
 #: Appended to the message of an alert stamped by the raw clock (#1440 Q1).
 RAW_CLOCK_NOTE = "alert stamped by the raw clock"
 
@@ -333,10 +348,12 @@ class Alerter:
             raise ValueError(f"{kind} never touches the store: use deliver_without_store")
         if kind in SESSION_SCOPED_KINDS and run_id is not None:
             raise ValueError(f"{kind} has no run; got run {run_id}")
-        if kind not in (*SESSION_SCOPED_KINDS, *RUNLESS_KINDS) and run_id is None:
+        if kind in EVENT_KINDS and run_id is not None:
+            raise ValueError(f"{kind} has no run; got run {run_id}")
+        if kind not in (*SESSION_SCOPED_KINDS, *RUNLESS_KINDS, *EVENT_KINDS) and run_id is None:
             raise ValueError(f"{kind} is run-scoped and needs a run id")
         message = self._scrub(message)
-        existing = self._existing(kind, run_id, session, book_id)
+        existing = None if kind in EVENT_KINDS else self._existing(kind, run_id, session, book_id)
         if existing is not None:
             return existing
         now, raw = self._stamp(clock_fault)
@@ -377,12 +394,15 @@ class Alerter:
         return alert_id
 
     def deliver_without_store(self, kind: str, message: str) -> list[Delivery]:
-        """Deliver a `kill_switch_write_failed` alert through every channel but
+        """Deliver a `kill_switch_write_failed` alert (or, from `raise_alert` after its
+        store write failed, a `STORE_FALLBACK_KINDS` one) through every channel but
         `store`, writing nothing to the store, and return the outcomes. Never raises
         for a delivery failure; `ValueError` for any other kind."""
         _check_kind(kind)
-        if kind not in NON_STORE_KINDS:
-            raise ValueError(f"only {NON_STORE_KINDS} bypass the store; got {kind}")
+        if kind not in (*NON_STORE_KINDS, *STORE_FALLBACK_KINDS):
+            raise ValueError(
+                f"only {(*NON_STORE_KINDS, *STORE_FALLBACK_KINDS)} bypass the store; got {kind}"
+            )
         message = self._scrub(message)
         return [self._deliver(c, kind, message) for c in self._channels if c != "store"]
 
@@ -473,6 +493,47 @@ class Alerter:
         for form in self._secret_forms:
             text = re.sub(re.escape(form), _MASK, text, flags=re.IGNORECASE)
         return text
+
+
+def raise_alert(
+    settings: Settings,
+    kind: str,
+    message: str,
+    *,
+    session: date,
+    book_id: str,
+    clock: Callable[[], datetime],
+    store_wait_seconds: int,
+) -> str:
+    """Write one run-less alert (`STORE_FALLBACK_KINDS`) and deliver it; never raises
+    (#3940). The store write waits at most `store_wait_seconds` for the write lock, so a
+    busy store never holds up the caller's guard action for long; when the store is
+    missing, busy or not migrated, the alert still goes through every non-store channel
+    (`deliver_without_store`). Returns one line saying what happened, for the caller's
+    log or output: `stored`, `delivered without the store (...)` or `not delivered (...)`."""
+    try:
+        if kind not in STORE_FALLBACK_KINDS:
+            raise ValueError(f"raise_alert takes {STORE_FALLBACK_KINDS}; got {kind!r}")
+        reason = "no store file"
+        if Path(settings.store.path).exists():  # never create an empty store for an alert
+            store = settings.store.model_copy(update={"lock_retry_seconds": store_wait_seconds})
+            scoped = settings.model_copy(update={"store": store})
+            try:
+                with open_for_write(scoped) as conn:
+                    Alerter(settings, conn, clock).write(
+                        kind, None, session, message, book_id=book_id
+                    )
+                return "stored"
+            except Exception as exc:  # busy, not migrated: the other channels still carry it
+                reason = f"store write failed: {type(exc).__name__}"
+        with duckdb.connect(":memory:") as scratch:  # the fallback path writes nothing
+            outcomes = Alerter(settings, scratch, clock).deliver_without_store(kind, message)
+        sent = [d.channel for d in outcomes if d.ok]
+        if sent:
+            return f"delivered without the store ({reason}) via {', '.join(sent)}"
+        return f"not delivered ({reason}; no other channel took it)"
+    except Exception as exc:  # an alert must never stop the caller
+        return f"not delivered ({type(exc).__name__})"
 
 
 def _check_kind(kind: str) -> None:

@@ -135,14 +135,19 @@ def write_snapshot(s: Settings, book: str, at: datetime) -> tuple[bool, str]:
 
 
 def snapshot_step(s: Settings, clock: Callable[[], datetime], book: str) -> str:
-    """The nightly step: write the snapshot, return its line; raises on a damaged record."""
+    """The nightly step: write the snapshot, return its line; raises on a damaged record and
+    when the execution rows could not be recorded (#3940: a store busy at that moment is a
+    failed step, never an ok line hiding the error)."""
     try:
         at = clock()
         line = write_snapshot(s, book, at)[1]
     except RecordError as err:
         raise RuntimeError(f"{book}: journal: {err}") from None
-    # records only (#3887): shortfall, sell-condition and exit rows; never raises
-    return f"{line}; {journal_exec_cmd.execution_line(s, book, at)}"
+    # records only (#3887): shortfall, sell-condition and exit rows
+    recorded, exec_line = journal_exec_cmd.execution_result(s, book, at)
+    if not recorded:
+        raise RuntimeError(f"{line}; {exec_line}")
+    return f"{line}; {exec_line}"
 
 
 def note_list_risk(
