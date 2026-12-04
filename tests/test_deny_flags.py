@@ -20,6 +20,7 @@ def _load() -> ModuleType:
     spec = importlib.util.spec_from_file_location("deny_flags", HOOK)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # dataclasses look their module up by name
     spec.loader.exec_module(module)
     return module
 
@@ -84,6 +85,37 @@ DENIED = [
     "git commit -m fix#1 -n",
     "git pull --no-verify",
     "git rebase --no-verify main",
+    # coordinator's independent review of #3882 (standing in for Greptile)
+    "git config core.hooksPath /dev/null",
+    "git config --global core.hooksPath /tmp/none",
+    "git config --local core.hookspath x",
+    "git config --worktree core.hooksPath x",
+    "git config set core.hooksPath x",
+    "export GIT_CONFIG_COUNT=1",
+    "export GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null",
+    "declare -x GIT_CONFIG_VALUE_0=/dev/null",
+    "GIT_CONFIG_COUNT=1",
+    "GIT_CONFIG_GLOBAL=/tmp/c git commit -m x",
+    "eval git commit --no-verify -m x",
+    "eval 'git push origin main'",
+    "bash <<'EOF'\ngit push --force origin b\nEOF",
+    "sh -s <<EOF\ngit commit -n -m x\nEOF",
+    "bash -c -- 'git push origin main'",
+    "dash -c 'git push -f origin b'",
+    "git -c alias.x='commit --no-verify' x -m y",
+    "git -c alias.p='!git push --force' p",
+    "git config alias.ci 'commit --no-verify'",
+    "git push 2>&1 origin main",
+    "git push origin main 2>&1 | tail -3",
+    ">/dev/null git push -f origin b",
+    "2>/dev/null git push origin main",
+    "git push --all origin",
+    "git push --branches origin",
+    "git push &>/dev/null origin main",
+    'echo "$(git push origin main)"',
+    "cat <<EOF\n$(git push --force origin b)\nEOF",
+    'echo "x <<EOF"\ngit push --force origin b',
+    "cat <<<word\ngit push --force origin b",
 ]
 
 ALLOWED = [
@@ -107,6 +139,20 @@ ALLOWED = [
     "git commit -m \"$(cat <<'EOF'\nfix: it's --no-verify in prose\nEOF\n)\"",
     "git -c user.name=x commit -m y",
     "git commit --no-edit --amend",
+    "gh pr comment 1 --body 'blocks `git push --force` now'",
+    'gh pr comment 1 --body "never run gh pr merge --admin; use the train"',
+    "gh pr create --body 'see `gh pr merge 1 --admin`' --title x",
+    "git config --get core.hooksPath",
+    "git config --unset core.hooksPath",
+    "git config user.name x",
+    "git config alias.st status",
+    "git -c alias.st=status st",
+    "git push origin feat/1-x 2>&1 | tail -3",
+    "git push -u origin feat/1-x >/dev/null 2>&1",
+    "cat <<'EOF' | bash\necho hi\nEOF",
+    "bash scripts/x.sh <<EOF\ngit push origin main\nEOF",
+    "echo GIT_CONFIG_COUNT is a variable",
+    "git config --list",
 ]
 
 
