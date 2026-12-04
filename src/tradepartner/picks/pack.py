@@ -75,6 +75,7 @@ class Form4Row:
     shares: float
     price: float | None
     transaction_date: date
+    officer_title: str | None = None
 
 
 #: Open-market purchase and sale: the only Form 4 codes counted as insider buying or selling.
@@ -93,6 +94,19 @@ def insider_net(rows: Sequence[Form4Row], as_of: date) -> dict[str, float]:
         out[f"insider_net_usd_{days}d"] = sum(k * r.shares * (r.price or 0.0) for k, r in sign)
         if days == 90:
             out["insiders_90d"] = float(len({r.filer for r in use}))
+            buys = [r for r in use if r.acquired_disposed == "A"]
+            out["ceo_buys_90d"] = float(
+                sum(
+                    (r.officer_title or "").casefold() in {"ceo", "chief executive officer"}
+                    for r in buys
+                )
+            )
+            out["cfo_buys_90d"] = float(
+                sum(
+                    (r.officer_title or "").casefold() in {"cfo", "chief financial officer"}
+                    for r in buys
+                )
+            )
     return out
 
 

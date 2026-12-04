@@ -217,7 +217,8 @@ def _write_pack(
         *(f"{n}_{b}{x}" for n in FACTS for b in FACT_BASES[n] for x in FACT_SUFFIXES),
         "last_filing_form", "last_filing_date", "last_filing_known_at", "recent_actions",
         "insider_net_shares_30d", "insider_net_usd_30d", "insider_net_shares_90d",
-        "insider_net_usd_90d", "insiders_90d", "n_8k_30d", "items_8k_30d", "n_13d_90d",
+        "insider_net_usd_90d", "insiders_90d", "ceo_buys_90d", "cfo_buys_90d",
+        "n_8k_30d", "items_8k_30d", "n_13d_90d",
         "delisting", "shortable", "easy_to_borrow", "candidates",
     ]  # fmt: skip
     screen_rows = _screen_rows(s, day)
@@ -491,7 +492,7 @@ def _other_sources(
                     Form4Row(
                         r["filer_cik"], r["transaction_code"], r["acquired_disposed"],
                         float(r["shares"]), None if r["price"] is None else float(r["price"]),
-                        r["transaction_date"],
+                        r["transaction_date"], r["officer_title"],
                     )
                 )  # fmt: skip
         for cik, rows in f4.items():

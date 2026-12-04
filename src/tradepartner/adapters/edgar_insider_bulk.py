@@ -55,7 +55,13 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import IO, Any
 
-from tradepartner.adapters.edgar import Form4Transaction, _BadField, _cik, _xml_decimal
+from tradepartner.adapters.edgar import (
+    Form4Transaction,
+    _BadField,
+    _cik,
+    _officer_title,
+    _xml_decimal,
+)
 
 _FORMS = frozenset({"4", "4/A"})
 
@@ -350,13 +356,14 @@ def _accession(
                 date_of_original_submission=original,
                 is_director=roles[0],
                 is_officer=roles[1],
+                officer_title=_officer_title(_unquoted(owner.get("RPTOWNER_TITLE", ""))),
                 is_ten_percent_owner=roles[2],
                 is_other=roles[3],
                 **fields,
             )
             for rank, _row, fields in parsed
             if rank is not None and fields is not None
-            for cik, roles in zip(owner_ciks, owner_roles, strict=True)
+            for cik, roles, owner in zip(owner_ciks, owner_roles, owners, strict=True)
             if cik is not None and roles is not None
         )
         transactions = tuple(sorted(transactions, key=lambda t: (t.line_no, t.filer_cik)))

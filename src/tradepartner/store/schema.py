@@ -974,9 +974,10 @@ STATEMENT_FACT_BASIS_VALUES: tuple[str, ...] = ("reported", "derived")
 #: - 47 (#2490): nullable `resume_invocations.book_id`.
 #: - 48 (#3076): nullable `classifications.issuer_class`.
 #: - 49 (#3281, T389): additive `retracted_rows` side table.
-#: - A later DDL change goes to version 50, with its own migration and a
+#: - 50 (#3973): nullable `sec_form4_transactions.officer_title`.
+#: - A later DDL change goes to version 51, with its own migration and a
 #:   note here, never a silent edit of the DDL below.
-CURRENT_SCHEMA_VERSION = 49
+CURRENT_SCHEMA_VERSION = 50
 
 #: The last version without `delisting_reasons` (T326, version 43): the
 #: `snapshot_sightings` version (#2665). A named constant, not
@@ -1008,6 +1009,8 @@ _PRE_ISSUER_CLASS_VERSION = 47
 #: The last version without `retracted_rows` (#3281, T389, version 49): the
 #: `classifications.issuer_class` version. Named, never `CURRENT_SCHEMA_VERSION - 1`.
 _PRE_RETRACTED_ROWS_VERSION = 48
+
+_PRE_FORM4_OFFICER_TITLE_VERSION = 49
 
 #: Last version without the owner-entered Form 8937 allocation table.
 _PRE_SPINOFF_ALLOCATIONS_VERSION = 38
@@ -4065,6 +4068,15 @@ def _migrate_issuer_class(conn: duckdb.DuckDBPyConnection) -> None:
         conn.execute("ALTER TABLE classifications ADD COLUMN issuer_class VARCHAR")
 
 
+def _migrate_form4_officer_title(conn: duckdb.DuckDBPyConnection) -> None:
+    """Add the nullable filed officer title on old Form 4 transaction tables."""
+    existing = {
+        row[1] for row in conn.execute("PRAGMA table_info('sec_form4_transactions')").fetchall()
+    }
+    if "officer_title" not in existing:
+        conn.execute("ALTER TABLE sec_form4_transactions ADD COLUMN officer_title VARCHAR")
+
+
 def _migrate_n_exposure(conn: duckdb.DuckDBPyConnection) -> None:
     """Add the nullable desk-read share of N without rebuilding old results."""
     _add_nullable_int_columns(conn, "trial_results", (N_EXPOSURE_COLUMN,))
@@ -4931,6 +4943,7 @@ def init_schema(conn: duckdb.DuckDBPyConnection) -> None:
         _PRE_RESUME_BOOK_VERSION,
         _PRE_ISSUER_CLASS_VERSION,
         _PRE_RETRACTED_ROWS_VERSION,
+        _PRE_FORM4_OFFICER_TITLE_VERSION,
     )
     if max_version not in (None, *migratable, CURRENT_SCHEMA_VERSION):
         raise SchemaVersionError(
@@ -4995,6 +5008,7 @@ def init_schema(conn: duckdb.DuckDBPyConnection) -> None:
         _migrate_list_position(conn)
         _migrate_resume_book(conn)
         _migrate_issuer_class(conn)
+        _migrate_form4_officer_title(conn)
         _migrate_profitability_rebalance_counts(conn)
         _migrate_assets_intersection(conn)
         _relax_no_history_count(conn)
