@@ -17,7 +17,7 @@ import polars as pl
 from tradepartner.calendar import next_session, previous_session, session_close
 from tradepartner.config import Settings
 from tradepartner.discovery import screens
-from tradepartner.picks import record
+from tradepartner.picks import journal, reconcile, record
 from tradepartner.picks.commands import eligible_rows, picks_dir, resolve_ids
 from tradepartner.picks.pack import (
     FACT_BASES,
@@ -324,6 +324,8 @@ def _holdings(
     for sid, session, o, c in frame.select("security_id", "session", "open", "close").iter_rows():
         opens.setdefault(ticker_of[sid], {})[session] = o
         closes.setdefault(ticker_of[sid], {})[session] = c
+    costs, qty = _fill_costs(picks_dir(s, cfg), cfg.book, t)
+    # the book's recorded fills decide what is held; a listed name without one is not held
     return holdings(
         lists,
         {x.list_date: next_session(x.list_date) for x in lists},
@@ -331,7 +333,24 @@ def _holdings(
         closes,
         day,
         cfg.profile.max_hold_sessions,
+        costs,
+        qty,
     )
+
+
+def _fill_costs(
+    directory: Path, book: str, t: datetime
+) -> tuple[dict[str, float], dict[str, float]]:
+    """The book's recorded average fill price per open name, known by `t` (the fallback
+    entry price when the entry session's bars are not stored yet). A damaged or missing
+    record gives none: the pack then says the price is not yet available."""
+    try:
+        sent = {x.client_order_id: x.symbol for x in reconcile.sent_orders(directory, book)}
+        fills = journal.fill_rows(reconcile.recorded_fills(directory, book, t), sent)
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, record.RecordError):
+        return {}, {}
+    held = journal.holdings(fills, None, t.date())
+    return {s: h.avg_cost for s, h in held.items()}, {s: h.shares for s, h in held.items()}
 
 
 def _events(

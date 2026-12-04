@@ -2007,3 +2007,93 @@ def test_pack_prints_quarter_and_ttm_from_year_to_date_figures_known_by_the_day(
     assert row["gross_profit_ttm_period_end"] == "2026-06-30"
     assert row["gross_profit_ttm_period_days"] == "364" and row["gross_profit_ttm_reason"] == ""
     assert row["gross_profit_annual"] == "" and "500.0" not in out.read_text()
+
+
+def test_a_held_name_without_bars_still_appears_in_the_pack_holdings() -> None:
+    from tradepartner.picks.pack import holdings, summary
+
+    lists = [lst(FRI, ("AAA", 0.05), ("NTSK", 0.05))]
+    h = holdings(
+        lists,
+        {FRI: MON},
+        {"AAA": {MON: 10.0}},
+        {"AAA": {MON: 10.0}},
+        date(2026, 12, 8),
+    )
+    assert {x.ticker for x in h} == {"AAA", "NTSK"}
+    ntsk = next(x for x in h if x.ticker == "NTSK")
+    assert ntsk.entry_price is None and ntsk.last_price is None and ntsk.ret is None
+    md = summary(
+        as_of=date(2026, 12, 8), n_universe=1, price_session=None, edgar_known_at=None,
+        facts_known_at=None, coverage={}, missing_facts=[], held=h, sources=[], tbill=None,
+        book="fast", events="", screens="",
+    )  # fmt: skip
+    row = next(x for x in md.splitlines() if x.startswith("| NTSK"))
+    assert row.count("price not yet available") == 3
+    assert "\nnone\n" not in md
+
+
+def test_a_missing_entry_bar_falls_back_to_the_recorded_fill() -> None:
+    from tradepartner.picks.pack import holdings
+
+    h = holdings(
+        [lst(FRI, ("NTSK", 0.05))],
+        {FRI: MON},
+        {},
+        {"NTSK": {MON: 12.0}},
+        date(2026, 12, 8),
+        fill_cost={"NTSK": 10.0},
+    )
+    # the fill is a raw price and the close adjusted: show the fill, compute no return
+    assert h[0].entry_price == 10.0 and h[0].ret is None
+
+
+def test_pack_holdings_keep_a_name_with_no_bars_in_the_store(
+    settings: Settings, tmp_path: Path
+) -> None:
+    import duckdb
+
+    from tradepartner.picks import pack_cmd
+
+    _store_with_bars(settings, ["AAA"], days=36)
+    cfg = PicksConfig(data_dir="picks")
+    record.store_list(tmp_path / "picks", parse_pick_file(listing("ZZZ,0.05,x")), NOW, 26)
+    with duckdb.connect(settings.store.path, read_only=True) as conn:
+        held = pack_cmd._holdings(
+            conn, settings, cfg, date(2026, 12, 11), datetime(2026, 12, 12, tzinfo=UTC)
+        )
+    assert [(x.ticker, x.entry_price, x.last_price) for x in held] == [("ZZZ", None, None)]
+    assert not held[0].filled  # no recorded fill: listed, not held
+
+
+def test_a_listed_name_without_a_recorded_fill_is_not_shown_as_held() -> None:
+    from tradepartner.picks.pack import holdings, summary
+
+    lists = [lst(FRI, ("AAA", 0.05), ("NTSK", 0.05))]
+    h = holdings(
+        lists, {FRI: MON}, {}, {}, date(2026, 12, 8), fill_cost={"NTSK": 10.0}, filled={"NTSK": 5.0}
+    )
+    assert {x.ticker: x.filled for x in h} == {"AAA": False, "NTSK": True}
+    md = summary(
+        as_of=date(2026, 12, 8), n_universe=1, price_session=None, edgar_known_at=None,
+        facts_known_at=None, coverage={}, missing_facts=[], held=h, sources=[], tbill=None,
+        book="fast", events="", screens="",
+    )  # fmt: skip
+    held_part, _, listed_part = md.partition("## Listed, not yet filled")
+    assert "| NTSK" in held_part and "AAA" not in held_part.split("## Current pick-book")[-1]
+    assert "- AAA (long)" in listed_part and "NTSK" not in listed_part
+    nothing = holdings(lists, {FRI: MON}, {}, {}, date(2026, 12, 8), filled={})
+    md = summary(
+        as_of=date(2026, 12, 8), n_universe=1, price_session=None, edgar_known_at=None,
+        facts_known_at=None, coverage={}, missing_facts=[], held=nothing, sources=[], tbill=None,
+        book="fast", events="", screens="",
+    )  # fmt: skip
+    assert "\nnone\n" in md and "- AAA (long)" in md
+
+
+def test_a_fill_on_the_other_side_does_not_count_as_held() -> None:
+    from tradepartner.picks.pack import holdings
+
+    lists = [lst(FRI, ("AAA", -0.05), ("BBB", 0.05))]
+    h = holdings(lists, {FRI: MON}, {}, {}, date(2026, 12, 8), filled={"AAA": 5.0, "BBB": 5.0})
+    assert {x.ticker: x.filled for x in h} == {"AAA": False, "BBB": True}
