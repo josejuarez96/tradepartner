@@ -72,6 +72,7 @@ def adapters(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
 
     monkeypatch.setattr(edgar_raw, "company_tickers_status", rec("tickers", (200, TICKERS)))
     monkeypatch.setattr(edgar_raw, "submissions_status", rec("submissions", (200, SUBMISSIONS)))
+    monkeypatch.setattr(edgar_raw, "filing_index", lambda *a, **k: [])
 
     def head(*a: Any, **k: Any) -> bytes:
         k["on_status"](200)
