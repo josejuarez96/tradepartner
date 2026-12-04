@@ -1950,7 +1950,7 @@ def test_pack_prints_period_days_beside_each_figure(settings: Settings, tmp_path
         for basis in ("quarter", "ttm", "annual"):
             assert f"{n}_{basis}_period_days" in reader.fieldnames
         assert f"{n}_instant" not in reader.fieldnames
-    for n in ("total_assets", "total_equity"):
+    for n in ("total_assets", "book_equity"):
         assert f"{n}_instant_period_days" in reader.fieldnames
         assert f"{n}_quarter" not in reader.fieldnames
     assert row["revenue_quarter_period_days"] == "90"
@@ -1958,7 +1958,7 @@ def test_pack_prints_period_days_beside_each_figure(settings: Settings, tmp_path
     assert row["net_income_quarter"] == "" and row["net_income_quarter_period_days"] == ""
     assert row["net_income_quarter_reason"].startswith("no earlier figure of the fiscal year")
     assert row["total_assets_instant"] == "9.0" and row["total_assets_instant_period_days"] == "0"
-    assert all(row[f"total_equity_instant{x}"] == "" for x in ("", "_period_days", "_reason"))
+    assert all(row[f"book_equity_instant{x}"] == "" for x in ("", "_period_days", "_reason"))
     md = out.with_suffix(".md").read_text()
     assert "`<fact>_ttm` is the sum of the latest four abutting quarters" in md
 
