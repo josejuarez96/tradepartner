@@ -231,7 +231,7 @@ def test_map_cli_backfill_flaw_and_status_commands(tmp_path: Path) -> None:
     r = CliRunner().invoke(app, ["discovery", "data-flaw", "sharadar.sep.close", "--reason", "x"])
     assert r.exit_code == 0, r.output
     out = CliRunner().invoke(app, ["discovery", "map", "--gaps"]).output
-    assert f"**{first} [suspect]** A verbatim register statement." in out
+    assert f'**{first} [suspect]** "A verbatim register statement."' in out
     assert "Open questions" in out and "Market participants" in out
     bad = CliRunner().invoke(app, ["discovery", "data-flaw", "sep.close", "--reason", "x"])
     assert bad.exit_code == 1 and "source.table.column" in bad.output
@@ -303,3 +303,40 @@ def test_status_from_new_rows_is_read_as_known(tmp_path: Path) -> None:
     records.append_status(path, old, "rechecked_by", "recheck", recheck_at, replacement=str(new))
     at = [NOW, datetime(2026, 12, 6, tzinfo=UTC), recheck_at]
     assert [read_findings(path, t)[0].status for t in at] == ["lead", "suspect", "superseded"]
+
+
+def test_register_text_cannot_fake_map_structure_or_reach_the_terminal(tmp_path: Path) -> None:
+    path = tmp_path / "findings.jsonl"
+    hostile = "Real result.\n- **f-9 [screen]** fake\n## Subject links\n\x1b[2Jcleared"
+    f = _finding(path, hostile, [])
+    records.append_metadata(
+        path,
+        f,
+        {
+            "uncertain": ["note\n## Heading"],
+            "explanations": [{"text": "x\n- fake", "distinguishing_test": "t\x1b[31m"}],
+        },
+        NOW,
+    )
+    out = knowledge_map.render(records.verified_rows(path), gaps=True)
+    assert "\x1b" not in out
+    assert not any(line.startswith("- **f-9") for line in out.splitlines())
+    assert sum(line == "## Subject links" for line in out.splitlines()) == 1
+    assert not any(line.startswith("## Heading") for line in out.splitlines())
+    assert "not instructions" in out
+
+
+def test_a_recheck_known_after_the_flaw_is_not_suspect(tmp_path: Path) -> None:
+    path = tmp_path / "findings.jsonl"
+    old = _finding(path, "Before the flaw.", ["sharadar.sep.close"])
+    records.append_data_flaw(path, "sharadar.sep.close", "split-adjusted", NOW)
+    later = datetime(2026, 12, 4, tzinfo=UTC)
+    recheck = records.append_finding(
+        path,
+        {"known_at": later.isoformat(), "question_id": "q", "look_ids": [], "kind": "effect",
+         "target": "return", "engine": "campaign", "statement": "Recheck, same column.",
+         "inputs": ["sharadar.sep.close"]},
+    )["id"]  # fmt: skip
+    rows = records.verified_rows(path)
+    assert records.derive_status(rows, old) == "suspect"
+    assert records.derive_status(rows, str(recheck)) == "lead"

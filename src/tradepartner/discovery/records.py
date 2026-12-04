@@ -12,9 +12,10 @@ before it, so an edit or reorder shows on the next read). Row types:
 **Status is derived, never a flag** (the pattern of `picks/guard.py`): a null finding is
 `null`, an effect or information-value finding `lead`; `promote` makes it `screen`,
 `retire` makes it `retired`. A `suspect` row, or a `data_flaw` row naming one of the
-finding's `inputs`, makes it `suspect`; a `superseded_by` / `rechecked_by` row makes it
-`superseded`, which is final, so a recheck is what clears a suspect. Appends refuse when
-the chain does not verify. A finding row holds aggregates only, never event rows.
+finding's `inputs` and known no earlier than the finding, makes it `suspect`; a
+`superseded_by` / `rechecked_by` row makes it `superseded`, which is final, so a recheck
+is what clears a suspect. Appends refuse when the chain does not verify. A finding row
+holds aggregates only, never event rows.
 """
 
 from __future__ import annotations
@@ -174,16 +175,23 @@ def derive_status(rows: list[dict[str, object]], finding_id: str) -> str:
     """null, lead, screen, retired, suspect or superseded, from the rows alone.
 
     Rows apply in register order (the latest wins), except that `superseded` is final and
-    a retire or promote cannot clear `suspect`. A `data_flaw` on any of the finding's
-    inputs (its latest metadata) marks it suspect.
+    a retire or promote cannot clear `suspect`. A `data_flaw` on any input the finding
+    ever declared marks it suspect, if the finding was known by the flaw's `known_at`: a
+    finding recorded after the flaw was known (a recheck on the corrected data) is not.
     """
     found = [r for r in rows if r["row"] == "finding" and r["id"] == finding_id]
     if not found:
         raise RecordError(f"no finding {finding_id}")
     status = "null" if found[0]["kind"] == "null" else "lead"
     inputs = declared_inputs(rows, finding_id)
+    born = datetime.fromisoformat(str(found[0]["known_at"]))
     for r in rows:
-        if r["row"] == "data_flaw" and r.get("input") in inputs and status != "superseded":
+        if (
+            r["row"] == "data_flaw"
+            and r.get("input") in inputs
+            and status != "superseded"
+            and born <= datetime.fromisoformat(str(r["known_at"]))
+        ):
             status = "suspect"
         if r["row"] != "status" or r.get("finding_id") != finding_id:
             continue

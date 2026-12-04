@@ -6068,7 +6068,7 @@ def make_app(
             )
         except (discovery_records.RecordError, OSError) as exc:
             raise _fail(_scrubbed(f"discovery: {exc}", s), 1) from None
-        typer.echo(f"recorded data flaw for {input_name}")
+        _echo_scrubbed(f"recorded data flaw for {input_name}", s)
 
     @discovery_app.command("finding-status")
     def discovery_finding_status(
