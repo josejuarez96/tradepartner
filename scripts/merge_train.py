@@ -54,7 +54,9 @@ CLASS_A_PREFIXES = (
 #: ledger, whose entries and `budget` / `budget_adr` are the owner's word (ADR 0016
 #: amendment 2026-11-07, rule 3; #3147); and the order path that unattended agents now
 #: trade through: the one broker submit and its risk gate (`execution/wrapper.py`) and
-#: the pick books' guard and commands (owner, 2026-12-03; #3620). This tuple is the one
+#: the pick books' guard and commands (owner, 2026-12-03; #3620); and the paper/live
+#: boundary and risk files: raw submit and paper-only guard, broker adapter, record CLI,
+#: risk rules, kill switch and pick rules (owner, 2026-12-04; #3620). This tuple is the one
 #: list; CLAUDE.md rule 1 and git-workflow rule 7 name every entry, which a test holds.
 CLASS_B_PATHS = (
     "src/tradepartner/config_backtest.py",
@@ -62,6 +64,12 @@ CLASS_B_PATHS = (
     "src/tradepartner/execution/wrapper.py",
     "src/tradepartner/picks/guard.py",
     "src/tradepartner/picks/commands.py",
+    "src/tradepartner/adapters/alpaca_trading_raw.py",
+    "src/tradepartner/adapters/alpaca_broker.py",
+    "src/tradepartner/cli_record.py",
+    "src/tradepartner/execution/risk.py",
+    "src/tradepartner/execution/switch.py",
+    "src/tradepartner/picks/rules.py",
 )
 #: Files that never ride a train, even with `owner-ok`: the exam ledger lands only by
 #: the owner's own merge, "never in an orchestrator train" (ADR 0016 rule 3; #3147).
