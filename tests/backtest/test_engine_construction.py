@@ -172,3 +172,20 @@ def test_named_defaults_reproduce_the_twin_run_to_the_last_bit() -> None:
     results = test_engine_hold._twin_results(settings)
     digests = {level: test_engine._run_digest(result) for level, result in results.items()}
     assert digests == test_engine.TWIN_RUN_DIGESTS
+
+
+def test_options_are_refused_over_explicit_weights(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The `external` family passes explicit weights through; a cap or sizing over them is
+    refused, never silently ignored."""
+
+    def score(*args: Any) -> SignalResult:
+        return SignalResult({"A": 1.0, "B": 1.0}, {}, {}, targets={"A": 0.5, "B": 0.5})
+
+    strategy = Strategy((), lambda *args: None, score, (), (), "strategy")  # type: ignore[arg-type]
+    monkeypatch.setattr(engine, "signal_for", lambda family: strategy)
+    provider = _provider(_bars(), list("AB"))
+    assert _targets(provider, _settings()) == {"A": 0.5, "B": 0.5}
+    with pytest.raises(ValueError, match="explicit weights"):
+        _targets(provider, _settings(max_weight=0.5))
+    with pytest.raises(ValueError, match="explicit weights"):
+        _targets(provider, _settings(sizing="inverse_vol"))

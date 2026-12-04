@@ -1641,7 +1641,7 @@ EXTERNAL_DEFAULTS = (
 )
 
 
-def test_the_five_external_entries_are_last_and_pinned_by_value() -> None:
+def test_the_five_external_entries_precede_the_portfolio_rows_and_pinned_by_value() -> None:
     """#3912 item 1: the `external` section's keys, pinned so a default edit cannot move
     a stored external fingerprint unnoticed."""
     assert frozen.is_default(frozen.FROZEN_KEY_DEFAULTS[-8:-3], EXTERNAL_DEFAULTS)
