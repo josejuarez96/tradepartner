@@ -2266,7 +2266,8 @@ def test_a_quarter_open_at_start_is_not_refetched_by_a_later_chunk(
     assert source._settled((2026, 1), later) and not source._settled_before_restart((2026, 1))
     ingest_module._prepare_index(configured, source, later, quarter_filter=(2025, 4))
     assert not open_quarter.with_name(f"{open_quarter.name}.validators.json").exists()
-    # 2025-Q4 (its chunk) and 2025-Q1..Q3 (the walk) are the only asks.
+    # 2025-Q4, its chunk quarter, is fetched once (it carries a sidecar, so the
+    # request is conditional); the walk over 2025-Q1..Q3 finds no file there.
     assert requests.count == 1
 
 
@@ -2291,6 +2292,32 @@ def test_quarter_last_modified_is_none_without_a_usable_sidecar(tmp_path: Path) 
             )
         )
         assert ingest_module._quarter_last_modified(path) is None
+    # A sidecar that does not bind to the file (by size or mtime) is stale: a
+    # replaced body must not be dated by the old sidecar's Last-Modified.
+    for size, mtime_ns in (
+        (stat.st_size + 1, stat.st_mtime_ns),
+        (stat.st_size, stat.st_mtime_ns + 1),
+    ):
+        sidecar.write_text(
+            json.dumps(
+                {
+                    "size": size,
+                    "mtime_ns": mtime_ns,
+                    "last_modified": _QUARTERLY_LAST_MODIFIED,
+                }
+            )
+        )
+        assert ingest_module._quarter_last_modified(path) is None
+    sidecar.write_text(
+        json.dumps(
+            {
+                "size": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns,
+                "last_modified": _QUARTERLY_LAST_MODIFIED,
+            }
+        )
+    )
+    assert ingest_module._quarter_last_modified(path) == datetime(2026, 4, 1, 12, tzinfo=UTC)
 
 
 def test_incremental_snapshot_rename_confirms_on_second_night(

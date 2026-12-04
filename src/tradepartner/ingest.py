@@ -2189,16 +2189,6 @@ def _quarter_validator(
     return modified, changed
 
 
-def _quarter_last_modified_or_fetch(
-    settings: Settings, source: Any, quarter: tuple[int, int]
-) -> datetime:
-    """`_quarter_validator`'s `Last-Modified`: for a settled quarter the listing
-    date comes from its validated sidecar, never from an unvalidated file."""
-    path = Path(settings.edgar.cache_dir) / "index" / f"{quarter[0]}-QTR{quarter[1]}.idx.gz"
-    modified, _changed = _quarter_validator(settings, source, quarter, path)
-    return cast(datetime, modified)
-
-
 def _daily_cursor(file: Any) -> Any:
     """Convert SEC's Eastern wall time and human-readable size for the cursor table."""
     stamp = datetime.strptime(file.last_modified, "%m/%d/%Y %I:%M:%S %p").replace(
@@ -2470,19 +2460,19 @@ def _propose_index(
                 if not first <= quarter <= last or quarter not in settled_days:
                     continue
                 path = Path(settings.edgar.cache_dir) / "index" / f"{year}-QTR{number}.idx.gz"
-                modified, changed = _quarter_validator(settings, source, quarter, path)
-                body = gzip.decompress(path.read_bytes())
-                if changed:
-                    # Re-read the quarter this walk reads so its rows match the
-                    # body the cursor and sidecar now describe.
-                    quarterly[quarter] = (
-                        body.decode("utf-8"),
-                        quarterly_listed_on(cast(datetime, modified)),
+                # This walk runs after the proposal: a quarter it cannot date from
+                # a bound sidecar is read by the walk (with the proposal's rows),
+                # so it must not be refetched here (that would date it only).
+                modified = _quarter_last_modified(path)
+                if modified is None:
+                    raise ValueError(
+                        f"quarterly index {path.name} is cached without a usable validator"
                     )
+                body = gzip.decompress(path.read_bytes())
                 read_files.append(
                     (
                         f"full-index/{year}/QTR{number}/form.idx",
-                        cast(datetime, modified),
+                        modified,
                         len(body),
                         hashlib.sha256(body).hexdigest(),
                     )
