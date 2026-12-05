@@ -40,6 +40,7 @@ from tradepartner.picks import guard, journal_cmd, reconcile
 from tradepartner.picks import ledger_cmd as picks_ledger
 from tradepartner.picks.commands import picks_dir
 from tradepartner.picks.rules import PicksConfig, Refused
+from tradepartner.store.db import StoreLockedError, open_read_only
 
 NEW_YORK = ZoneInfo("America/New_York")
 STATE_NAME = "discovery_nightly.json"
@@ -183,7 +184,7 @@ def _screens_step(s: Settings, clock: Callable[[], datetime], files: Sequence[st
         return "no screen configured"
     now = clock()
     day = last_completed_session(now)
-    with duckdb.connect(s.store.path, read_only=True) as conn:
+    with open_read_only(s) as conn:
         have, _before = screens.bar_coverage(conn, day, now)
     if have == 0:
         # nothing to screen: every screen would be refused, so none is tried
@@ -194,7 +195,7 @@ def _screens_step(s: Settings, clock: Callable[[], datetime], files: Sequence[st
             run_screen(s, clock, Path(name), None, save=True)
         except Refused as exc:
             problems.append(f"{name}: {exc}")
-        except (OSError, duckdb.Error) as exc:  # the store busy: the rest still run
+        except (OSError, duckdb.Error, StoreLockedError) as exc:  # busy: the rest still run
             problems.append(f"{name}: {type(exc).__name__}: {exc}")
     if problems:
         raise RuntimeError(
