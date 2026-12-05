@@ -227,6 +227,7 @@ def test_fenced_ciks_13d_subjects_write_nothing(settings: Settings) -> None:
     enabled = settings.model_copy(
         update={"events": settings.events.model_copy(update={"sec_forms_enabled": True})}
     )
+    assert _run(settings, source="all").ok  # prices: 13D subjects are priced CIKs (#3966)
     source = _failing()
     source._sec_forms_13d = [
         filing("0000950123-19-000001", ACME),
