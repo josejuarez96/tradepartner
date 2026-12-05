@@ -19,7 +19,7 @@ from tradepartner.config_edgar import PRE_2826_STATEMENT_FACTS
 from tradepartner.store.listing_reviews import reviewed_listings
 
 # Bump when a builder changes its derivation from unchanged inputs. Cache and
-# schema versions below are read from their owners at call time, never copied.
+# cache versions below are read from their owners at call time, never copied.
 # 12: #3325, fact class matching ignores later-known and retracted listing titles;
 # 11: #3390, a notes-only issuer's first note takes a suffixed id, not the main id;
 # 10: #3362, a relisting successor id starts at its 8-A12B session;

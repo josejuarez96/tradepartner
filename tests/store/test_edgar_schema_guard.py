@@ -41,12 +41,21 @@ EDGAR_DERIVED_TABLES = (
     "snapshot_sightings",
     "statement_facts",
     "successor_chains",
+    "symbol_changes",
 )
+
+#: Every store schema version needs a reviewed note: does it change an EDGAR-derived
+#: table's shape or data meaning (then `EDGAR_SCHEMA_VERSION` must have been bumped)?
+#: A data-only rewrite of a derived table shows in no shape digest, so it needs a
+#: bump and a note here. Add the new version's line when `CURRENT_SCHEMA_VERSION` moves.
+REVIEWED_SCHEMA_VERSIONS = {
+    49: "retracted_rows added; EDGAR_SCHEMA_VERSION 49 is the seeded version",
+}
 
 #: (EDGAR_SCHEMA_VERSION, sha256 of the derived tables' shape) as reviewed.
 REVIEWED_SHAPE = (
     49,
-    "0a4bb1818ea692d3b538f88a0a1688e4ebba280663bf74e61a4ff6f831a0091e",
+    "21e7083fc18bc576d94219afab649a9dbc4ba6f2765b9a15ec72bd0daaada449",
 )
 
 
@@ -55,7 +64,8 @@ def _shape_digest() -> str:
     schema.init_schema(conn)
     names = ", ".join(f"'{t}'" for t in EDGAR_DERIVED_TABLES)
     columns = conn.execute(
-        "SELECT table_name, ordinal_position, column_name, data_type, is_nullable "
+        "SELECT table_name, ordinal_position, column_name, data_type, is_nullable, "
+        "COALESCE(column_default, '') "
         f"FROM information_schema.columns WHERE table_name IN ({names}) "
         "ORDER BY 1, 2"
     ).fetchall()
@@ -84,4 +94,11 @@ def test_derived_table_shape_matches_the_reviewed_pin() -> None:
     assert _shape_digest() == digest, (
         "an EDGAR-derived table changed: bump build_fingerprint.EDGAR_SCHEMA_VERSION "
         "(or record why not) and update REVIEWED_SHAPE"
+    )
+
+
+def test_current_schema_version_has_a_reviewed_note() -> None:
+    assert schema.CURRENT_SCHEMA_VERSION in REVIEWED_SCHEMA_VERSIONS, (
+        "CURRENT_SCHEMA_VERSION moved: add a REVIEWED_SCHEMA_VERSIONS note saying whether "
+        "an EDGAR-derived table changed (shape or data) and bump EDGAR_SCHEMA_VERSION if so"
     )
