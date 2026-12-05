@@ -426,6 +426,7 @@ def build_frame(
         outcomes=True,
         extra_needs=frozenset({"f4", "facts", "rel_volume"}),
         revise_classes=True,
+        jump_guard=True,
     )
     p, cal, spy_id, ctx = ld.p, ld.cal, ld.spy_id, ld.ctx
     assert ld.revisions is not None and ld.stop_reads is not None
@@ -472,10 +473,20 @@ def build_frame(
     session_of = dict(zip(cal["si"].to_list(), cal["session"].to_list(), strict=True))
     out = base
     for h in sorted(set(q.horizons)):
-        ret = valued_outcome(d, p, max_si, h, "forward_return", spy_id, stops, values, settings)
-        ex = valued_outcome(d, p, max_si, h, "excess_spy", spy_id, stops, values, settings)
-        vol = valued_outcome(d, p, max_si, h, "vol_change", spy_id, stops, values, settings)
-        dr = _drop_flags(d, p, h, max_si, cfg.frame_drop_fraction)
+        # #4169: an outcome window holding a listed bad price has no outcome at all
+        clean = d.filter(pl.col("jsi").is_null() | (pl.col("jsi") - pl.col("si") > h))[
+            "rid"
+        ].to_list()
+
+        def kept(frame: pl.DataFrame, clean: list[int] = clean) -> pl.DataFrame:
+            return frame.filter(pl.col("rid").is_in(clean))
+
+        ret = kept(
+            valued_outcome(d, p, max_si, h, "forward_return", spy_id, stops, values, settings)
+        )
+        ex = kept(valued_outcome(d, p, max_si, h, "excess_spy", spy_id, stops, values, settings))
+        vol = kept(valued_outcome(d, p, max_si, h, "vol_change", spy_id, stops, values, settings))
+        dr = kept(_drop_flags(d, p, h, max_si, cfg.frame_drop_fraction))
         got = (
             ret.rename({"y": f"ret_h{h}"})
             .join(ex.select("rid", pl.col("y").alias(f"excess_spy_h{h}")), on="rid", how="left")

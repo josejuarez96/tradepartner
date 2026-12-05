@@ -409,8 +409,9 @@ class StoreProvider:
         self, t: datetime, ids: Sequence[str], sessions_from: date | None = None
     ) -> pl.DataFrame:
         """The audited exclusion list's name-months (#4169) for `ids` up to `t`'s month:
-        `security_id`, `month`, `session` (the month's end, so a shared read can bound it
-        like a price frame). Empty for a provider built without `jump_guard` (paper
+        `security_id`, `month`, `session` (the jump day, so a shared read bounds it like a
+        price frame and a read at `t` never sees a jump after `t`). Empty for a provider built
+        without `jump_guard` (paper
         planning and live reads, never guarded) and when `jump_guard.enabled` is off. Each
         distinct name-month met is counted for the run (`jump_months_seen`, logged at
         close). `sessions_from` bounds nothing here: the caller drops by its own window."""
@@ -420,8 +421,8 @@ class StoreProvider:
                 schema={"security_id": pl.Utf8, "month": pl.Date, "session": pl.Date}
             )
         months = listed_months(self.settings.jump_guard, list(wanted), t.date())
-        self._jump_seen.update(months.iter_rows())
-        return months.with_columns(pl.col("month").dt.month_end().alias("session"))
+        self._jump_seen.update(months.select("security_id", "month").iter_rows())
+        return months
 
     @property
     def jump_months_seen(self) -> int:

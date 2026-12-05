@@ -152,7 +152,9 @@ def test_guarded_signal_read_drops_names_with_a_jump_in_the_window() -> None:
 
     class _Stub:
         def jump_months(self, t: object, ids: object, since: object) -> _pl.DataFrame:
-            return _pl.DataFrame({"security_id": ["A"], "month": [_date(2019, 3, 1)]})
+            return _pl.DataFrame(
+                {"security_id": ["A"], "month": [_date(2019, 3, 1)], "session": [_date(2019, 3, 5)]}
+            )
 
     frame = _pl.DataFrame(
         {"security_id": ["A", "B"], "session": [_date(2019, 3, 5)] * 2, "close": [1.0, 2.0]}

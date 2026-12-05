@@ -777,6 +777,7 @@ def load(
     outcomes: bool = False,
     extra_needs: frozenset[str] = frozenset(),
     revise_classes: bool = False,
+    jump_guard: bool = False,
 ) -> Loaded:
     """Read the panel and the extra tables `q` needs, as of `t`, sessions up to `cut`.
 
@@ -788,7 +789,9 @@ def load(
     `revise_classes` reads the classification revisions even for a universe that is not
     common-only (an event frame carries each event's industry as of its close). A
     `rel_volume` condition, or `rel_volume` in `extra_needs`, builds the event-vintage
-    windows too, so volume is read on each event's split basis (#3869)."""
+    windows too, so volume is read on each event's split basis (#3869). `jump_guard` (explore
+    runs and frames only, never a screen or paper read) drops the audited exclusion list's
+    name-months (#4169)."""
     needs = q.needs() | set(extra_needs)
     if "f4" in needs and not settings.events.sec_forms_read_enabled:
         raise QuestionError(
@@ -798,7 +801,11 @@ def load(
         )
     p, cal, raw = _panel(conn, settings, q, t, cut)
     guard = settings.jump_guard
-    jump_months = present_months(p, listed_months(guard, through=cut))
+    jump_months = (
+        present_months(p, listed_months(guard, through=cut))
+        if jump_guard
+        else listed_months(guard).clear()
+    )
     p = mark_panel(p, jump_months, guard)
     _log.info("jump guard: %d name-months dropped (read as of %s)", jump_months.height, t.date())
     price_conditions = [
@@ -900,7 +907,7 @@ def run_question(
     boundary = edge[0]
     cut = _cut(boundary, now)
     t = session_close(cut)
-    ld = load(conn, settings, q, t, cut, release, outcomes=True)
+    ld = load(conn, settings, q, t, cut, release, outcomes=True, jump_guard=True)
     p, cal, spy_id, ctx = ld.p, ld.cal, ld.spy_id, ld.ctx
     # the last session an outcome window may reach: the cut, and never beyond the last bar
     # actually read (an unfinished ingest must not make every name look delisted)
@@ -988,6 +995,8 @@ def run_question(
             if cost_bp and q.outcome != "vol_change":
                 y = y.with_columns(pl.col("y") - cost_bp / 1e4)  # round trip, every row alike
             dh = d.join(y, on="rid").drop_nulls("y")
+            # #4169: an outcome window holding a listed bad price has a fake return
+            dh = dh.filter(pl.col("jsi").is_null() | (pl.col("jsi") - pl.col("si") > h))
             if q.comparison_kind == "same_date_fail":
                 # comparison dates are those of the events that kept an outcome at this horizon
                 event_days = dh.filter(pl.col("ev"))["si"].unique().to_list()

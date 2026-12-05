@@ -135,11 +135,18 @@ from tradepartner.calendar import (
     last_session_of_week,
     session_close,
 )
-from tradepartner.config import ENGINE_FAMILIES, Cadence, Settings, get_settings
+from tradepartner.config import (
+    ENGINE_FAMILIES,
+    Cadence,
+    JumpGuardConfig,
+    Settings,
+    get_settings,
+)
 from tradepartner.config_backtest import DelistingFailureReturn
 from tradepartner.config_edgar import PRE_2826_STATEMENT_FACTS
 from tradepartner.store.benchmarks import CHECK_ONLY_IDS
 from tradepartner.store.db import configure_connection, insert_row, utc_now
+from tradepartner.store.jump_guard import identity as jump_guard_identity
 from tradepartner.store.release_coverage import price_match_sql
 from tradepartner.store.schema import (
     REBALANCE_COUNT_COLUMNS,
@@ -1077,6 +1084,14 @@ def open_trial(
     version, dirty = snapshot.code_version, snapshot.code_dirty
     max_ingested, vintage = snapshot.store_max_ingested_at, snapshot.data_vintage
     boundary = development_boundary(conn)
+    # #4169: a non-default research exclusion guard (off, another list or span) is recorded in
+    # the note; the default is fixed by the code tree (the packaged list is under src/).
+    guard = jump_guard_identity(settings.jump_guard)
+    if guard != jump_guard_identity(JumpGuardConfig()):
+        note = (f"{note}; " if note else "") + (
+            f"jump_guard={guard['enabled']}:{str(guard['exclusions_sha256'])[:12]}:"
+            f"{guard['trailing_sessions']}"
+        )
     trial_id = max(
         _next_id(conn, "trials", "trial_id"), _next_id(conn, "trial_results", "trial_id")
     )

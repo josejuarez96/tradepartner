@@ -597,8 +597,8 @@ def test_a_listed_name_month_is_dropped_and_logged(
     count is a note and the fingerprint moves; unlisted SEC_A keeps its events."""
     listing = tmp_path / "list.csv"
     listing.write_text(
-        "security_id,month,bucket,reason\n"
-        f"SEC_C,{S[64].replace(day=1).isoformat()},a_missing_split,x\n",
+        "security_id,month,session,bucket,reason\n"
+        f"SEC_C,{S[64].replace(day=1).isoformat()},{S[64].isoformat()},a_missing_split,x\n",
         encoding="utf-8",
     )
 
@@ -621,3 +621,35 @@ def test_a_listed_name_month_is_dropped_and_logged(
     assert not any(n.startswith("jump guard: 1 ") for n in base.manifest["notes"])
     assert guarded.frame.filter(pl.col("security_id") == "SEC_A").height == 4
     assert guarded.fingerprint != base.fingerprint
+
+
+def test_a_screen_read_is_never_guarded_and_an_outcome_window_holding_a_jump_is_dropped(
+    store: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """#4169: `load` guards only when asked (explore run/frame), so the nightly screens and
+    the paper control list are unchanged; an event whose window holds a listed jump has no
+    outcome."""
+    from tradepartner.explore.engine import load
+
+    listing = tmp_path / "list.csv"
+    listing.write_text(
+        "security_id,month,session,bucket,reason\n"
+        f"SEC_C,{S[65].replace(day=1).isoformat()},{S[65].isoformat()},a_missing_split,x\n",
+        encoding="utf-8",
+    )
+    settings = Settings(
+        _env_file=None,
+        events={"sec_forms_read_enabled": True},
+        store={"path": "data/x.duckdb"},
+        jump_guard={"exclusions_path": str(listing)},
+    )
+    q = parse_question(SPEC)
+    off = load(store, settings, q, NOW, S[119])
+    assert not off.p["jbad"].any() and off.jump_months == 0
+    on = load(store, settings, q, NOW, S[119], jump_guard=True)
+    assert on.p["jbad"].any() and on.jump_months == 1
+    f = fm.build_frame(store, settings, q, NOW).frame.filter(pl.col("security_id") == "SEC_C")
+    before = f.filter(pl.col("event_date") < S[65].replace(day=1))
+    assert before.height == 1
+    near = before.filter(pl.col("event_date") == S[60])  # S[60] + 5 reaches S[65]
+    assert near["ret_h5"].null_count() == near.height
