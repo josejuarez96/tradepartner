@@ -780,6 +780,30 @@ def run_batch(
 # --- sizing, the row cap and the run loop ---------------------------------------------
 
 
+def _next_batch(
+    components: Iterator[frozenset[str]],
+    predicted: Mapping[str, int],
+    max_rows: int,
+    max_ciks: int,
+    carry: frozenset[str] | None,
+) -> tuple[list[frozenset[str]], frozenset[str] | None]:
+    """The next batch from `components` (after `carry`, the component that closed the
+    previous one), and the component that closes this one."""
+    batch: list[frozenset[str]] = []
+    rows = ciks = 0
+    if carry is not None:
+        batch.append(carry)
+        rows, ciks = sum(predicted.get(cik, 0) for cik in carry), len(carry)
+    for component in components:
+        size = sum(predicted.get(cik, 0) for cik in component)
+        if batch and (rows + size > max_rows or ciks + len(component) > max_ciks):
+            return batch, component
+        batch.append(component)
+        rows += size
+        ciks += len(component)
+    return batch, None
+
+
 def size_batches(
     components: Sequence[frozenset[str]],
     predicted: Mapping[str, int],
@@ -792,20 +816,15 @@ def size_batches(
     over either cap is a batch of its own (the floor: one component)."""
     if max_rows < 1 or max_ciks < 1:
         raise ValueError(f"batch caps must be positive, got {max_rows} rows, {max_ciks} ciks")
+    stream = iter(components)
     batches: list[tuple[frozenset[str], ...]] = []
-    current: list[frozenset[str]] = []
-    rows = ciks = 0
-    for component in components:
-        size = sum(predicted.get(cik, 0) for cik in component)
-        if current and (rows + size > max_rows or ciks + len(component) > max_ciks):
-            batches.append(tuple(current))
-            current, rows, ciks = [], 0, 0
-        current.append(component)
-        rows += size
-        ciks += len(component)
-    if current:
-        batches.append(tuple(current))
-    return batches
+    carry: frozenset[str] | None = None
+    while True:
+        batch, carry = _next_batch(stream, predicted, max_rows, max_ciks, carry)
+        if batch:
+            batches.append(tuple(batch))
+        if carry is None:
+            return batches
 
 
 @dataclass
@@ -903,23 +922,26 @@ def run_batches(
     budget = settings.maintenance
     cap = RowCap(budget.batch_max_rows, budget.batch_max_lock_seconds)
     weights = predicted or {}
-    remaining = list(components)
+    stream = iter(components)
+    carry: frozenset[str] | None = None
     snapshot = list(source.companies_snapshot())
     outcomes: list[BatchOutcome] = []
-    while remaining:
+    while True:
         if (reason := disk_pause(settings)) is not None:
             outcomes.append(BatchOutcome(PAUSED_DISK, frozenset(), message=reason))
             break
-        first = size_batches(remaining, weights, max_rows=cap.cap, max_ciks=budget.batch_ciks)[0]
-        remaining = remaining[len(first) :]
-        ciks = frozenset().union(*first)
-        if _current(settings, source, ciks, clock, snapshot, signals):
-            continue
-        outcome = run_batch(
-            settings, source, ciks, clock, mode=mode, snapshot=snapshot, signals=signals
-        )
-        outcomes.append(outcome)
-        if outcome.status != OK:
+        batch, carry = _next_batch(stream, weights, cap.cap, budget.batch_ciks, carry)
+        if not batch:
             break
-        cap.observe(outcome.lock_seconds)
+        ciks = frozenset().union(*batch)
+        if not _current(settings, source, ciks, clock, snapshot, signals):
+            outcome = run_batch(
+                settings, source, ciks, clock, mode=mode, snapshot=snapshot, signals=signals
+            )
+            outcomes.append(outcome)
+            if outcome.status != OK:
+                break
+            cap.observe(outcome.lock_seconds)
+        if carry is None:
+            break
     return outcomes
