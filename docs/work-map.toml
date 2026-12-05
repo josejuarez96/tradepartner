@@ -580,6 +580,11 @@ what = "Writes the owner's #366 answers of 2026-10-01 (Q4–Q7, Q9, Q19–Q24) i
 why = "An answer left in an issue comment is invisible to the next implementer; the spec paragraph a task line cites is what it reads, and #514, #515 and #516 build from these paragraphs."
 unblocks = ["issue:514", "issue:515", "issue:516", "task:T63", "task:T65b"]
 
+[spec.data-processing-v2]
+what = "What data processing v2 builds and how we know it is done: EDGAR work as (stage, CIK) units in a work_units ledger with per-stage digests, coupled batches built outside the write lock, maintenance that yields to the daily jobs, and per-unit completeness for readers."
+why = "Turns the owner's five principles (incremental, resumable, bounded, isolated, verifiable) into measured limits, so a seed or rules change never again blocks EDGAR reads or the daily prices for a day."
+unblocks = ["issue:4028", "issue:3888"]
+
 [spec.merge-train]
 what = "What the merge train does and how we know it works: eligibility, batch order, the combined branch, one full CI run, bisect on red, tree-equality before and after each squash merge, owner authority, reporting, the main ruleset."
 why = "Lets many windows' PRs land together in one tested tree instead of one refresh-and-rerun per PR, without any discretion between the test and the merge."
