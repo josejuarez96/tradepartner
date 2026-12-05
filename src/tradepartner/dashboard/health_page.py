@@ -293,7 +293,8 @@ def _kpis(view: HealthView) -> None:
         "Coverage",
         f"{cov.share:.1%}" if cov.live else "n/a",
         help=f"{len(cov.live) - len(cov.missing)} of {len(cov.live)} live names "
-        f"have a bar on {cov.session}",
+        f"have a bar on {cov.session}"
+        + "".join(f"; not counted, {k}: {len(v)}" for k, v in cov.excluded.items()),
     )
     tiles[1].metric(
         "Interior gaps",
