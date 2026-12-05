@@ -56,6 +56,7 @@ def run_file(path: Path, settings: Settings, now: datetime, cost_bp: float | Non
         cost_bp=cost_bp,
         rule=rule,
         cfg=cfg,
+        jump_guard=settings.jump_guard,
     )
     with open_read_only(settings) as conn:
         result = run_question(conn, settings, q, now, cost_bp, release=conn.close)

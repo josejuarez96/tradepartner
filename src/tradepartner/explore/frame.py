@@ -101,7 +101,11 @@ def spec_sha256(q: Question, settings: Settings) -> str:
     they are left out; the delisting policy changes the outcomes, so it is in.
     """
     bare = replace(q, comparison_kind=None, comparison=(), outcome="forward_return")
-    return bare.fingerprint(None, settings.explore.delisting_failure_return)
+    return bare.fingerprint(
+        None,
+        settings.explore.delisting_failure_return,
+        settings.jump_guard.model_dump(mode="json"),
+    )
 
 
 def _code_sha256() -> str:
