@@ -10,6 +10,7 @@ import pytest
 
 from tradepartner.adapters import edgar_source
 from tradepartner.config import Settings
+from tradepartner.config_data import EventsConfig
 from tradepartner.config_edgar import PRE_2826_STATEMENT_FACTS, EdgarConfig, MasterConfig
 from tradepartner.store import build_fingerprint as module
 from tradepartner.store import schema
@@ -408,20 +409,28 @@ def test_every_cache_version_belongs_to_a_stage() -> None:
     assert staged <= set(module.CACHE_VERSION_NAMES)
 
 
-def test_every_stage_key_is_classified_and_excluded_ones_are_named() -> None:
-    """A stage reads only classified keys; the excluded keys it takes are named here:
-    the Form 4 writer keys (SEC-forms stages only) and the chain report threshold."""
+def test_every_stage_key_is_classified_and_unhashed_ones_are_named() -> None:
+    """The keys a stage takes beyond the global hash are named here: the Form 4 writer
+    keys (SEC-forms stages only) and `master.chain_max_price_ratio`, which only health
+    reads but the spec lists among `cross`'s `master.chain_*` keys."""
     staged = set(_stage_keys())
-    assert staged <= set(module.HASHED_SETTINGS_KEYS) | set(module.EXCLUDED_SETTINGS_KEYS)
-    excluded_in_stages = staged & set(module.EXCLUDED_SETTINGS_KEYS)
-    assert excluded_in_stages == {
+    assert staged - set(module.HASHED_SETTINGS_KEYS) == {
         "master.chain_max_price_ratio",
-        *(k for k in module.EXCLUDED_SETTINGS_KEYS if k.startswith("events.form4_")),
+        *(k for k in staged if k.startswith("events.form4_")),
     }
     sec_stages = {"sec_forms_13d", "form4", "sec_forms_subject"}
     for stage, rules in module.STAGE_RULES.items():
         if stage not in sec_stages:
             assert not any(k.startswith("events.form4_") for k in rules.settings), stage
+
+
+def test_every_events_key_is_in_a_stage_or_excluded_by_name() -> None:
+    staged = set(_stage_keys())
+    excluded = set(module.STAGE_EXCLUDED_EVENTS_KEYS)
+    actual = {f"events.{key}" for key in EventsConfig.model_fields}
+    assert not staged & excluded
+    assert {k for k in staged | excluded if k.startswith("events.")} == actual
+    assert "events.form4_bulk_order_sample" in module.STAGE_RULES["form4"].settings
 
 
 def test_the_global_hash_is_byte_identical_beside_the_stage_digests() -> None:
@@ -439,10 +448,10 @@ MAIN_DEFAULT_STAGE_DIGESTS = {
     "facts": "444a47b10df73627",
     "statements": "640341c6108d5795",
     "events": "84f5810d37f8b8ae",
-    "sec_forms_13d": "05a3a35aa0abee8e",
-    "form4": "1745715354413fc5",
-    "sec_forms_subject": "21fa68f6b4bbb3f6",
-    "cross": "66760c8da5be479d",
+    "sec_forms_13d": "be2d0c048c31d065",
+    "form4": "2f633a6f31f56fbb",
+    "sec_forms_subject": "02b2b8c0e8749204",
+    "cross": "b41d57a5422d5c32",
 }
 
 
@@ -499,8 +508,9 @@ def test_a_stage_rules_version_moves_only_its_stages_and_downstream(
     assert module.build_fingerprint(settings).hash == global_before
 
 
-def test_master_rules_make_facts_statements_and_events_stale_only() -> None:
-    assert _downstream({"master"}) == {"master", "facts", "statements", "events"}
+def test_master_rules_make_facts_statements_events_and_cross_stale_only() -> None:
+    assert _downstream({"master"}) == {"master", "facts", "statements", "events", "cross"}
+    assert _downstream({"facts"}) == {"facts", "cross"}
 
 
 def test_event_forms_moves_only_events() -> None:
@@ -518,7 +528,9 @@ def test_edgar_schema_version_moves_every_table_writing_stage(
     settings = Settings(_env_file=None)
     before = module.stage_rules_digests(settings)
     monkeypatch.setattr(module, "EDGAR_SCHEMA_VERSION", module.EDGAR_SCHEMA_VERSION + 1)
-    assert _moved(before, module.stage_rules_digests(settings)) == set(module.STAGES) - {"cross"}
+    # `cross` writes no table and takes no schema version, but moves with master's.
+    assert not module.STAGE_RULES["cross"].edgar_schema
+    assert _moved(before, module.stage_rules_digests(settings)) == set(module.STAGES)
 
 
 def test_build_rules_version_and_store_schema_leave_stage_digests(

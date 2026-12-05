@@ -235,11 +235,24 @@ _SEC_FORMS_SETTINGS = (
     "events.sec_forms_backfill_start",
     "events.form4_xml_price_below",
     "events.form4_zero_price_xml_codes",
+    # Which accessions are XML-sampled and checked against bulk; a disagreeing sample
+    # is written from the XML (`form4_bulk_route`), so it changes stored Form 4 rows.
+    "events.form4_bulk_order_sample",
     "events.form4_multi_owner_xml",
     "events.form4_compare_trusted",
     "events.form4_compare_decimals",
     "events.form4_compare_tolerance",
     "events.form4_compare_threshold",
+)
+
+#: `events.*` keys no stage digest takes, each with its reason. A test requires every
+#: `EventsConfig` field to be in a stage or here, so a new writer key is decided.
+STAGE_EXCLUDED_EVENTS_KEYS = (
+    "events.sec_forms_read_enabled",  # read side only (store/asof.py)
+    "events.form4_min_transaction_date",  # read side only (asof, explore frame)
+    "events.form4_after_acceptance_days",  # read side only (asof, explore frame)
+    "events.sec_forms_max_requests",  # fetch budget (spec: kept out of every digest)
+    "events.form4_bulk_max_member_bytes",  # refusal cap on a member, not a derivation
 )
 
 
@@ -262,9 +275,12 @@ class StageRules:
 
 #: Stage -> rules. `master` takes every hashed `master.*` key, `benchmarks`, the
 #: calendar and the master-side `edgar.*` keys; `facts`, `statements` and `events`
-#: carry the master digest (req 3). `EDGAR_SCHEMA_VERSION` enters every stage that
-#: writes an EDGAR-derived table, `index` and the SEC-forms stages included, so a
-#: schema change never leaves a unit falsely current; `cross` writes no table.
+#: carry the master digest (req 3). `cross` carries the master and facts digests: its
+#: chain-candidate and unmatched clauses are computed from their builds, so a rule
+#: change there must restale it although no input digest moves.
+#: `EDGAR_SCHEMA_VERSION` enters every stage that writes an EDGAR-derived table,
+#: `index` and the SEC-forms stages included, so a schema change never leaves a unit
+#: falsely current; `cross` writes no table.
 STAGE_RULES: dict[str, StageRules] = {
     "index": StageRules(
         settings=(
@@ -371,6 +387,7 @@ STAGE_RULES: dict[str, StageRules] = {
         cache_versions=(),
         rules_version="CROSS_RULES_VERSION",
         edgar_schema=False,
+        upstream=("master", "facts"),
     ),
 }
 
