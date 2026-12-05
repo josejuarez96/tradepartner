@@ -558,10 +558,11 @@ _GATED = (
 )
 #: How `n_13d_90d` is counted (#4108), printed with the sources in the pack .md.
 _13D_SOURCE = (
-    "13D counts (n_13d_90d) come from: parsed sec_filing_events rows for a company that has "
-    "any, else filing_index (one per accession, under each listed company except the CIK the "
-    "accession number is issued to, the submitter; the index does not mark subject and filer, "
-    "so a filer in the universe that filed through an agent is counted too)"
+    "13D counts (n_13d_90d) come from: parsed sec_filing_events rows where an accession is "
+    "parsed (its subjects only), else filing_index (one per accession, under each listed "
+    "company except the CIK the accession number is issued to, the submitter; the index does "
+    "not mark subject and filer, so a filer in the universe that filed through an agent is "
+    "counted too)"
 )
 
 
@@ -590,6 +591,7 @@ def _other_sources(
     out: dict[str, dict[str, object]] = {sid: {} for sid in ids}
     wanted = set(by_cik)
     parsed_13d: dict[str, dict[str, datetime]] = {}
+    parsed_subjects: dict[str, set[str]] = {}
     try:
         f4: dict[str, list[Form4Row]] = {}
         for r in sec_form4_transactions_as_of(conn, t, settings=s).iter_rows(named=True):
@@ -614,12 +616,18 @@ def _other_sources(
                 out[sid]["form4_latest_known_at"] = latest
                 out[sid]["form4_stale"] = "stale" if stale else ""
         for r in sec_filing_events_as_of(conn, t, _13d_forms(s), settings=s).iter_rows(named=True):
+            parsed_subjects.setdefault(r["accession"], set()).add(r["subject_cik"])
             if r["subject_cik"] in wanted:
                 parsed_13d.setdefault(r["subject_cik"], {})[r["accession"]] = r["known_at"]
     except PermissionError:
         pass
-    # parsed rows where a company has any; else the filing index's subject rows (#4108)
-    d13 = {**_index_13ds(conn, t, _13d_forms(s), wanted), **parsed_13d}
+    # per accession (#4108): a parsed accession counts for its parsed subjects only; any
+    # other accession counts from the filing index's rows
+    d13 = _index_13ds(conn, t, _13d_forms(s), wanted)
+    for cik in d13:
+        d13[cik] = {a: k for a, k in d13[cik].items() if cik in parsed_subjects.get(a, {cik})}
+    for cik, accs in parsed_13d.items():
+        d13.setdefault(cik, {}).update(accs)
     for cik, accs in d13.items():
         n = sum((day - k.astimezone(UTC).date()).days < 90 for k in accs.values())
         if n:
