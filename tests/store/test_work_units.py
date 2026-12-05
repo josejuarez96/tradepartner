@@ -335,6 +335,14 @@ def test_a_master_input_moves_every_per_cik_stage() -> None:
     assert _moved(base, _digests(replace(_SIGNAL, settled_rows=3))) == everything
     assert _moved(base, _digests(replace(_SIGNAL, known_rows=4))) == everything
     assert _moved(base, _digests(replace(_SIGNAL, symbol_changes_known=1))) == everything
+    assert _moved(base, _digests(replace(_SIGNAL, sightings=(1, 5)))) == everything
+    assert (
+        _moved(
+            _digests(replace(_SIGNAL, sightings=(1, 5))),
+            _digests(replace(_SIGNAL, sightings=(2, 9))),
+        )
+        == everything
+    )
     assert _moved(base, _digests(snapshot=frozenset({("ABC", "NYSE")}))) == everything
     assert _moved(base, _digests(per_name=frozenset({("master.chains", "e", "v")}))) == everything
     assert _moved(base, _digests(failures=frozenset({("a-1", False, False)}))) == everything
@@ -476,7 +484,8 @@ def _scan(settings: Settings, source: _SimSource, now: datetime) -> dict[str, di
 
 def _retry_ciks(settings: Settings, source: _SimSource, ciks: frozenset[str]) -> set[str]:
     """CIKs a writer marks `RETRY_DIGEST` after its build: an incomplete cache, a live
-    unquarantined failure, a `master.chains` CIK (#2629's every-night rules)."""
+    unquarantined failure, an incomplete filename fetch, an unread-run count at the
+    SGML fallback threshold, a `master.chains` CIK (#2629's every-night rules)."""
     facts, statements = ingest_module._cache_completeness(source, ciks)
     retry = {cik for cik, done in facts.items() if not done}
     retry |= {cik for cik, done in statements.items() if not done}
@@ -485,6 +494,12 @@ def _retry_ciks(settings: Settings, source: _SimSource, ciks: frozenset[str]) ->
             retry.add(accession[:10])
             with open_read_only(settings) as conn:
                 retry |= ingest_module._stored_ciks_of(conn, [accession])[accession]
+    retry |= set(source.filename_incomplete_ciks)
+    retry |= {
+        cik
+        for cik, count in source._unread_runs().items()
+        if count >= settings.edgar.stamp_sgml_fallback_runs
+    }
     for chain in settings.master.chains:
         retry.update(re.findall(r"(?<!\d)\d{10}(?!\d)", chain))
     return retry
@@ -495,6 +510,9 @@ class _Nights:
     touched: dict[date, frozenset[str]] = field(default_factory=dict)
     rotation: dict[date, frozenset[str]] = field(default_factory=dict)
     stale: dict[date, frozenset[str]] = field(default_factory=dict)
+    pending: dict[date, frozenset[str]] = field(default_factory=dict)
+    #: `_touched_for_index` alone: the input-change rules, before the sightings rule.
+    index_touched: dict[date, frozenset[str]] = field(default_factory=dict)
     seconds: float = 0.0
 
 
@@ -506,15 +524,28 @@ def hundred_nights(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Nights
     nights = _Nights()
     touched_for_index = ingest_module._touched_for_index
 
+    pending_snapshot = ingest_module._pending_snapshot_ciks
+
     def record(*args: Any, **kwargs: Any) -> Any:
         touched, rotation = touched_for_index(*args, **kwargs)
         day = sec.now.astimezone(EASTERN).date()
         nights.touched[day], nights.rotation[day] = touched, rotation
+        nights.index_touched[day] = touched
         return touched, rotation
+
+    def record_pending(*args: Any, **kwargs: Any) -> frozenset[str]:
+        """The nightly's touched set also takes the unconfirmed snapshot sightings."""
+        pending = pending_snapshot(*args, **kwargs)
+        day = sec.now.astimezone(EASTERN).date()
+        nights.touched[day] = nights.touched.get(day, frozenset()) | pending
+        nights.rotation[day] = nights.rotation.get(day, frozenset()) - pending
+        nights.pending[day] = pending
+        return pending
 
     started = time.monotonic()
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(ingest_module, "_touched_for_index", record)
+        patch.setattr(ingest_module, "_pending_snapshot_ciks", record_pending)
         for number, night in enumerate(scenario.nights):
             sec.now = _night(night)
             settings = base
@@ -574,12 +605,17 @@ def test_the_stale_set_contains_every_touched_cik_every_night(hundred_nights: _N
     }
     assert missed == {}
     assert any(hundred_nights.touched[night] for night in hundred_nights.stale)
+    # The unconfirmed-sighting rule (#2295) fires on the scenario's nights, so it is
+    # checked, not assumed.
+    assert sum(1 for night in hundred_nights.stale if hundred_nights.pending.get(night)) >= 10
 
 
 def test_a_no_change_night_is_stale_only_inside_touched_and_rotation(
     hundred_nights: _Nights,
 ) -> None:
-    quiet = [night for night, touched in hundred_nights.touched.items() if not touched]
+    """No input changed: `_touched_for_index` is empty (an unconfirmed sighting may still
+    re-touch its CIK, which is in the touched set the stale set is compared with)."""
+    quiet = [night for night, touched in hundred_nights.index_touched.items() if not touched]
     assert len(quiet) >= 30
     assert date(2025, 11, 29) in quiet
     extra = {

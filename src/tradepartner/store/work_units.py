@@ -63,8 +63,10 @@ UNKNOWN_DIGEST = "unknown"
 #: `input_digest` a writer stores when its build saw an input it must re-check on
 #: the next run although nothing the scan can stat changed: a cache payload still
 #: incomplete, a live item failure that is not quarantined, an incomplete filename
-#: fetch, a `master.chains` CIK. These are #2629's every-night touched rules; the
-#: sentinel keeps them, so the stale set stays a superset of the touched set.
+#: fetch, a `master.chains` CIK, an unread-run count at `stamp_sgml_fallback_runs`
+#: (the nightly re-reads its SGML headers until an anchor read clears it). These are
+#: #2629's every-night touched rules; the sentinel keeps them, so the stale set stays
+#: a superset of the touched set.
 RETRY_DIGEST = "retry"
 
 _SENTINELS = frozenset({UNKNOWN_DIGEST, RETRY_DIGEST})
@@ -190,6 +192,10 @@ class IndexSignal:
     lag_rows: int
     last_accepted: datetime | None
     symbol_changes_known: int = 0
+    #: (count, latest known_at in microseconds) of the CIK's `snapshot_sightings`
+    #: known by now: a first sighting waits for its confirming build (#2295,
+    #: `ingest._pending_snapshot_ciks`), and every unconfirmed night records another.
+    sightings: tuple[int, int | None] = (0, None)
 
 
 @dataclass
@@ -223,6 +229,13 @@ SELECT regexp_extract(security_id, '^[0-9]+') AS cik, count(*)
 FROM symbol_changes
 WHERE known_at <= ? AND regexp_extract(security_id, '^[0-9]+') BETWEEN ? AND ?
 GROUP BY 1
+"""
+
+_SIGHTINGS_SLICE_SQL = """
+SELECT cik, count(*), max(epoch_us(known_at))
+FROM snapshot_sightings
+WHERE known_at <= ? AND cik >= ? AND cik <= ?
+GROUP BY cik
 """
 
 Connect = Callable[[], AbstractContextManager[duckdb.DuckDBPyConnection]]
@@ -274,6 +287,12 @@ def scan_index(
         with connect() as conn:
             rows = conn.execute(_INDEX_SLICE_SQL, [settled, now, lag_at, low, high]).fetchall()
             symbols = dict(conn.execute(_SYMBOL_SLICE_SQL, [now, low, high]).fetchall())
+            sightings = {
+                cik: (int(count), latest)
+                for cik, count, latest in conn.execute(
+                    _SIGHTINGS_SLICE_SQL, [now, low, high]
+                ).fetchall()
+            }
         result.read_holds.append(time.monotonic() - started)
         for cik, md5, settled_rows, known_rows, lag_rows, last in rows:
             if wanted is not None and cik not in wanted:
@@ -285,6 +304,7 @@ def scan_index(
                 lag_rows if clock.lag_start is not None else 0,
                 last,
                 int(symbols.get(cik, 0)),
+                sightings.get(cik, (0, None)),
             )
     return result
 
@@ -368,6 +388,7 @@ def input_digests(
                 "lag": signal.lag_rows,
                 "fsn": _fsn_count(signal, clock),
                 "names": signal.symbol_changes_known,
+                "sightings": list(signal.sightings),
                 "caches": stats("master"),
                 "snapshot": sorted(given.snapshot),
                 "per_name": sorted(given.per_name),
@@ -453,7 +474,10 @@ def unit_status(
     now: datetime,
 ) -> list[UnitStatus]:
     """Every unit of `stage` named in `digests` or the ledger, with its state, the
-    rules digest it was built under and when it committed, in key order."""
+    rules digest it was built under and when it committed, in key order.
+
+    Pass the full scan's digests: a ledger key missing from `digests` reads stale.
+    """
     rows = read_units(conn, stage)
     out = []
     for key in sorted(digests.keys() | rows.keys()):
