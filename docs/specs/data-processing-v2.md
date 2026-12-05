@@ -285,6 +285,8 @@ T-ids are assigned when the plan is written. Each task is one PR, class A (no ta
 **Lanes and shape.**
 - `ingest.py` is edited by one declared chain of three tasks, DP1 → DP7 → DP9 (plan-shape rule 1). DP5 puts the batch logic in the new `ingest_units.py` so that `ingest.py` is not a fourth.
 - `health.py` is edited by DP1 → DP8, in that order.
+- `schema.py` is edited by DP4b and DP4d, each taking the next free version: whichever merges second merges main first (plan-shape rule 3).
+- `ingest_units.py` repeats `_ingest_filings`' write order (5235-5359); equality test (a) with the flag on guards drift and stays in DP5's and DP7's test lists.
 - By hand, the longest chain is DP4a → DP4b → DP5 → DP6 → DP7 → DP9: 6 PRs, at the rule-2 bound, because the nightly and SEC forms need the driver.
 - Depth 1 holds DP1, DP2, DP3, DP4a, DP4c and DP4d.
 - The plan reruns `team.py graph` and records the numbers.
