@@ -182,7 +182,7 @@ from tradepartner.adapters.filings import (
 )
 from tradepartner.calendar import all_sessions, is_session, next_session, previous_session
 from tradepartner.config import Settings, parse_chains
-from tradepartner.store.asof import _EXCHANGE_TZ, _latest_as_of, _validate_t
+from tradepartner.store.asof import _EXCHANGE_TZ, _LISTING_KEY, _latest_as_of, _validate_t
 from tradepartner.store.db import insert_row
 from tradepartner.store.filename_listings import (
     ClassTicker,
@@ -1961,15 +1961,30 @@ def chain_candidates(
     `delistings` on that exchange; the nearest such other security is named.
     Pure apart from reading `source`. The spin-off pair, with no successor
     filing, is never a candidate."""
+    filers = {item.cik for item in _filing_index_for_forms(source, SUCCESSOR_EVIDENCE_FORMS)}
+    return _chain_candidates(
+        filers, settings, master.securities, master.listings, delistings=delistings
+    )
+
+
+def _chain_candidates(
+    filers: Collection[str],
+    settings: Settings,
+    securities: Iterable[Mapping[str, Any]],
+    master_listings: Iterable[Mapping[str, Any]],
+    *,
+    delistings: Iterable[Mapping[str, Any]] = (),
+) -> tuple[ChainCandidate, ...]:
+    """`chain_candidates`' rule over given rows (pure): the successor-form
+    filers, the securities and listings rows, and the Form 25 rows."""
     entries = parse_chains(settings.master.chains)
     taken = {successor for _, successor, _ in entries}
     dismissed = set(settings.master.chains_dismissed)
     window = settings.master.chain_window_sessions
-    filers = {item.cik for item in _filing_index_for_forms(source, SUCCESSOR_EVIDENCE_FORMS)}
     if not filers:
         return ()
-    listings: dict[str, list[Row]] = defaultdict(list)
-    for row in master.listings:
+    listings: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    for row in master_listings:
         listings[row["security_id"]].append(row)
     ends = _listing_ends(delistings)
     # Every security's `valid_from` days per (ticker, exchange), so a
@@ -1982,7 +1997,7 @@ def chain_candidates(
         for key, found in days.items():
             by_pair[key].append((security_id, sorted(found)))
     by_cik: dict[str, set[str]] = defaultdict(set)
-    for row in master.securities:
+    for row in securities:
         by_cik[row["cik"]].add(row["security_id"])
     candidates: list[ChainCandidate] = []
     for cik in sorted(filers):
@@ -2016,6 +2031,65 @@ def chain_candidates(
         if best is not None:
             candidates.append(best)
     return tuple(sorted(candidates, key=lambda c: c.successor_id))
+
+
+#: The `delistings` key an as-of read collapses on (`store.delistings`).
+_DELISTING_KEY = ("security_id", "form", "class_title", "exchange", "filed_at")
+
+
+def stored_chain_candidates(
+    conn: duckdb.DuckDBPyConnection, settings: Settings, at: datetime
+) -> tuple[ChainCandidate, ...]:
+    """`chain_candidates` over the store, not an in-memory build (DP4d,
+    #4050; the `cross` unit of data processing v2): the successor-form filers
+    from `filing_index`, their live `securities` and `listings` rows as of
+    ``at``, the live listings of every other security that holds one of
+    their (ticker, exchange) pairs, and the Form 25 rows of all of them. The
+    filers are every CIK with a successor-form row known at ``at``; the
+    adapter's store-backed read also limits them to issuers and to
+    `index_first_year`, which changes nothing here (a filer with no
+    `securities` row is never a candidate) unless that year is raised. Each
+    read is keyed to what the rule looks at, never the whole table. Over a
+    store holding a build's rows it names what `chain_candidates` names for
+    that build. A bare date raises `TypeError`, a naive datetime `ValueError`."""
+    at = _validate_t(at)
+    forms = sorted(SUCCESSOR_EVIDENCE_FORMS)
+    filers = {
+        cik
+        for (cik,) in conn.execute(
+            "SELECT DISTINCT cik FROM filing_index "
+            "WHERE known_at <= ? AND list_contains(?::VARCHAR[], form)",
+            [at, forms],
+        ).fetchall()
+    }
+    if not filers:
+        return ()
+    own_ids = [
+        sid
+        for (sid,) in conn.execute(
+            "SELECT DISTINCT security_id FROM securities "
+            "WHERE known_at <= ? AND list_contains(?::VARCHAR[], cik) ORDER BY 1",
+            [at, sorted(filers)],
+        ).fetchall()
+    ]
+    securities = securities_as_of(conn, at, own_ids).to_dicts()
+    own = _latest_as_of(conn, "listings", _LISTING_KEY, at, own_ids).to_dicts()
+    pairs = sorted({f"{row['ticker']}\x1f{row['exchange']}" for row in own})
+    mine = set(own_ids)
+    other_ids = [
+        sid
+        for (sid,) in conn.execute(
+            "SELECT DISTINCT security_id FROM listings WHERE known_at <= ? "
+            "AND list_contains(?::VARCHAR[], ticker || chr(31) || exchange) ORDER BY 1",
+            [at, pairs],
+        ).fetchall()
+        if sid not in mine
+    ]
+    others = _latest_as_of(conn, "listings", _LISTING_KEY, at, other_ids).to_dicts()
+    # Own ids too: a filer can itself be another filer's predecessor.
+    delisted = sorted({*own_ids, *other_ids})
+    delistings = _latest_as_of(conn, "delistings", _DELISTING_KEY, at, delisted).to_dicts()
+    return _chain_candidates(filers, settings, securities, [*own, *others], delistings=delistings)
 
 
 def _filename_rows(
@@ -2387,22 +2461,39 @@ def securities_as_of(
 #: The `listings` provenances a companies-snapshot fetch writes (#2291).
 _SNAPSHOT_PROVENANCES = ("snapshot", "snapshot_static")
 
+#: The CIK of a `security_id` in SQL, as `security_cik` reads it: the id
+#: before its `:` class or `@` successor separator.
+_SQL_SECURITY_CIK = "regexp_extract(security_id, '^[^:@]*')"
+
 #: Per stored EDGAR snapshot row known by `?`: its key's earliest `known_at`
 #: (the fetch that wrote it) while its latest revision is not retracted.
+#: `{cik_filter}` is empty or keeps only the CIKs bound next (DP4d, #4050).
 _STORED_FETCHES_SQL = f"""
     SELECT security_id, ticker, exchange, min(known_at) AS fetched_at
     FROM listings
     WHERE source = '{_EDGAR}'
       AND provenance IN {_SNAPSHOT_PROVENANCES}
       AND known_at <= ?
+      {{cik_filter}}
     GROUP BY security_id, ticker, exchange, valid_from
     HAVING NOT arg_max(retracted, known_at)
     ORDER BY fetched_at, security_id, ticker, exchange
 """
 
 
+def _cik_filter(ciks: Collection[str] | None, params: list[object], column: str) -> str:
+    """`""` for every CIK (`None`), else a clause keeping ``column`` in
+    ``ciks``, its value appended to ``params`` (an empty set keeps none)."""
+    if ciks is None:
+        return ""
+    params.append(sorted(ciks))
+    return f"AND list_contains(?::VARCHAR[], {column})"
+
+
 def stored_snapshot_fetches(
-    conn: duckdb.DuckDBPyConnection, at: datetime
+    conn: duckdb.DuckDBPyConnection,
+    at: datetime,
+    ciks: Collection[str] | None = None,
 ) -> tuple[CompanySnapshotEntry, ...]:
     """The companies-snapshot fetches the store's live EDGAR `snapshot` and
     `snapshot_static` listings record, known at `at` (#2291): one entry per
@@ -2412,28 +2503,38 @@ def stored_snapshot_fetches(
     so a renamed class is matched against the ticker its span was written
     under. A retracted key is no fetch; a config benchmark row is not EDGAR's.
     The entries carry no name: a benchmark is never seeded from them.
-    A bare date raises `TypeError`, a naive datetime `ValueError`."""
+    ``ciks``, when given, keeps only those CIKs' entries, filtered in SQL so
+    the read is keyed (DP4d, #4050): it equals the full read filtered by
+    entry CIK. A bare date raises `TypeError`, a naive datetime `ValueError`."""
     at = _validate_t(at)
+    params: list[object] = [at]
+    sql = _STORED_FETCHES_SQL.format(cik_filter=_cik_filter(ciks, params, _SQL_SECURITY_CIK))
     return tuple(
         CompanySnapshotEntry(security_cik(security_id), "", ticker, exchange, fetched_at)
-        for security_id, ticker, exchange, fetched_at in conn.execute(
-            _STORED_FETCHES_SQL, [at]
-        ).fetchall()
+        for security_id, ticker, exchange, fetched_at in conn.execute(sql, params).fetchall()
     )
 
 
 def stored_snapshot_history(
-    conn: duckdb.DuckDBPyConnection, at: datetime
+    conn: duckdb.DuckDBPyConnection,
+    at: datetime,
+    ciks: Collection[str] | None = None,
 ) -> tuple[CompanySnapshotEntry, ...]:
-    """Return observed SEC tickers, including first sightings awaiting confirmation."""
+    """Return observed SEC tickers, including first sightings awaiting confirmation.
+
+    ``ciks``, when given, keeps only those CIKs' entries, filtered in SQL on
+    both reads (DP4d, #4050), so a batch reads its own CIKs' history and
+    never every row; the result equals the full read filtered by CIK."""
     at = _validate_t(at)
-    listed = stored_snapshot_fetches(conn, at)
+    listed = stored_snapshot_fetches(conn, at, ciks)
+    params: list[object] = [at]
+    cik_filter = _cik_filter(ciks, params, "cik")
     sightings = (
         CompanySnapshotEntry(cik, "", ticker, exchange, fetched_at)
         for cik, ticker, exchange, fetched_at in conn.execute(
             "SELECT cik, ticker, exchange, known_at FROM snapshot_sightings "
-            "WHERE known_at <= ? ORDER BY known_at, cik, ticker",
-            [at],
+            f"WHERE known_at <= ? {cik_filter} ORDER BY known_at, cik, ticker",
+            params,
         ).fetchall()
     )
     distinct = {(e.cik, e.ticker, e.exchange, e.fetched_at): e for e in (*listed, *sightings)}

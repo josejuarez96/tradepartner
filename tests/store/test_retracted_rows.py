@@ -65,7 +65,7 @@ def _as_version_48(conn: duckdb.DuckDBPyConnection) -> None:
 
 
 def test_the_table_is_a_state_table_outside_the_fact_tables() -> None:
-    assert schema._PRE_RETRACTED_MASTER_VERSION + 1 == 50 <= schema.CURRENT_SCHEMA_VERSION
+    assert schema._PRE_UNDERIVED_CHECKS_VERSION + 1 == 51 <= schema.CURRENT_SCHEMA_VERSION
     assert "retracted_rows" not in schema.TABLE_NAMES
     assert schema.RETRACTED_ROWS_TABLE_NAMES == ("retracted_rows",)
     conn = duckdb.connect(":memory:")
@@ -102,8 +102,7 @@ def test_version_49_adds_the_table_to_a_version_48_store_and_changes_no_row() ->
         assert top == (schema.CURRENT_SCHEMA_VERSION,)
         schema.init_schema(conn)
         assert conn.execute(
-            "SELECT count(*) FROM schema_version WHERE version = ?",
-            [schema.CURRENT_SCHEMA_VERSION],
+            f"SELECT count(*) FROM schema_version WHERE version = {schema.CURRENT_SCHEMA_VERSION}"
         ).fetchone() == (1,)
     finally:
         conn.close()

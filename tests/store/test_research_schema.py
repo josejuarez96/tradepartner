@@ -897,6 +897,7 @@ def test_the_migration_from_version_11_is_additive(tmp_path: Path) -> None:
         "edgar_filers": [],
         "edgar_index_files": [],
         "retracted_rows": [],
+        "underived_checks": [],
         "work_units": [],
     }
     # And the migrated store is shaped exactly as a fresh one.

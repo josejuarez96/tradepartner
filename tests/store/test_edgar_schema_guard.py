@@ -56,7 +56,12 @@ REVIEWED_SCHEMA_VERSIONS = {
         "same inputs is unchanged and EDGAR_SCHEMA_VERSION stays 49 (orchestrator, 2026-12-05)."
     ),
     51: (
-        "v51: work_units added, the data-processing-v2 unit ledger (#4056, DP4b). A state "
+        "v51: additive underived_checks state table (#4050, DP4d): the CIKs each underived "
+        "check covered. No EDGAR-derived table's columns, constraints or derivation changed "
+        "(the shape pin holds), so EDGAR_SCHEMA_VERSION stays 49."
+    ),
+    52: (
+        "v52: work_units added, the data-processing-v2 unit ledger (#4056, DP4b). A state "
         "table, not EDGAR-derived: no EDGAR-derived table's shape or data changes, so "
         "EDGAR_SCHEMA_VERSION stays 49 (spec #4035 'Data / interfaces')."
     ),
