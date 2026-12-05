@@ -161,7 +161,12 @@ from tradepartner.store.restamp_precheck import (
 )
 from tradepartner.store.retracted_rows import retract
 from tradepartner.store.spinoff_splits import SpinoffSplit, spinoff_splits
-from tradepartner.store.successor_actions import copy_actions, holds_action
+from tradepartner.store.successor_actions import (
+    action_identities,
+    copy_actions,
+    holds_action,
+    holds_identity,
+)
 from tradepartner.timeutil import ensure_tz_aware_utc
 
 REPAIR = "repair"
@@ -418,25 +423,68 @@ def successor_moves(
 def successor_action_moves(
     resolver: ListingResolver,
     action_keys: Iterable[Key],
-    successor_holds: Callable[[str, date], bool],
+    tickers: Callable[[str, date], Sequence[str]],
+    identities: Callable[[str, date], frozenset[str]],
+    successor_holds_day: Callable[[str, date], bool],
+    successor_holds_identity: Callable[[str, str], bool],
 ) -> dict[Key, str]:
-    """The misattributed split and dividend keys `(security_id, ex_date)`
-    whose company's repair successor owns the session before the ex-date
-    (`resolver.successor_from`, the day an action is judged on, #843), is
-    assigned that session by the resolver, and holds no split or dividend of
-    its own on the ex-date (`successor_holds`) (#4127). A real run copies
-    every revision of such a key to the successor before it retracts it, as
-    `successor_moves` does for bars. Returns `{key: successor}`. Pure."""
-    out: dict[Key, str] = {}
+    """The misattributed split and dividend keys `(security_id, ex_date)` a
+    real run copies to their company's repair successor before retracting
+    them (#4127), as `successor_moves` does for bars. Judged on the session
+    before the ex-date (#843), a key moves only when
+
+    - its company's repair successor owns that session
+      (`resolver.successor_from`) and the resolver assigns it the session;
+    - every ticker the old id held that session (`tickers`) resolves, for an
+      action or a first-span lead, to the successor or to no one: never to
+      another security, whose own payment a fetch by that ticker may have
+      stored here (quant-auditor on #4154);
+    - the successor holds no split or dividend on the ex-date
+      (`successor_holds_day`) and no revision of any of the key's action
+      identities on any ex-date (`successor_holds_identity`), so a re-dated
+      payment it already holds is not copied back at a superseded date;
+    - every other key of the old id carrying one of those identities moves
+      too (all of an identity's revisions or none), and no key moved earlier
+      in this run already claims the successor's ex-date or identity.
+
+    Returns `{key: successor}`. Pure."""
+    candidates: dict[Key, str] = {}
     for sid, ex_date in action_keys:
         day = previous_session(ex_date)
         successor = resolver.successor_from(sid, day)
-        if (
-            successor is not None
-            and resolver.holds(successor, day, actions=True)
-            and not successor_holds(successor, ex_date)
+        if successor is None or not resolver.holds(successor, day, actions=True):
+            continue
+        held = tickers(sid, day)
+        owners = {resolver.resolve_action(t, day) for t in held}
+        owners |= {resolver.lead(t, day, actions=True) for t in held}
+        if owners - {None, sid, successor}:
+            continue
+        ids = identities(sid, ex_date)
+        if successor_holds_day(successor, ex_date) or any(
+            successor_holds_identity(successor, i) for i in ids
         ):
-            out[(sid, ex_date)] = successor
+            continue
+        candidates[(sid, ex_date)] = successor
+    keys_of: dict[tuple[str, str], set[Key]] = defaultdict(set)
+    for sid, ex_date in action_keys:
+        for i in identities(sid, ex_date):
+            keys_of[(sid, i)].add((sid, ex_date))
+    out: dict[Key, str] = {}
+    claimed_days: set[tuple[str, date]] = set()
+    claimed_ids: set[tuple[str, str]] = set()
+    for key in sorted(candidates):
+        sid, ex_date = key
+        successor = candidates[key]
+        ids = identities(sid, ex_date)
+        if any(other not in candidates for i in ids for other in keys_of[(sid, i)]):
+            continue  # an identity's other revision stays: move none of it
+        if (successor, ex_date) in claimed_days or any(
+            (successor, i) in claimed_ids and key not in keys_of[(sid, i)] for i in ids
+        ):
+            continue
+        claimed_days.add((successor, ex_date))
+        claimed_ids.update((successor, i) for i in ids)
+        out[key] = successor
     return out
 
 
@@ -1329,12 +1377,16 @@ def repair_resolution(
             held_tickers,
             holds_bar,
         )
+        action_ids = action_identities(conn, ordinary, ACTIONS_SOURCE, ("split", "dividend"))
         action_moves = successor_action_moves(
             resolver,
             ordinary,
+            held_tickers,
+            lambda sid, ex_date: action_ids.get((sid, ex_date), frozenset()),
             lambda sid, ex_date: holds_action(
                 conn, sid, ex_date, ACTIONS_SOURCE, ("split", "dividend")
             ),
+            lambda sid, identity: holds_identity(conn, sid, identity, ACTIONS_SOURCE),
         )
         names = {
             _base_id(str(sid)): str(name)

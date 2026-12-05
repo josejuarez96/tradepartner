@@ -11,7 +11,7 @@ the original did.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import date, datetime
 
 import duckdb
@@ -35,6 +35,42 @@ def holds_action(
             [security_id, ex_date, source, list(action_types)],
         ).fetchone()
     )
+
+
+def holds_identity(
+    conn: duckdb.DuckDBPyConnection, security_id: str, source_action_id: str, source: str
+) -> bool:
+    """Whether `security_id` has a stored `source` row of the action identity
+    `source_action_id`, on any ex-date and any revision."""
+    return bool(
+        conn.execute(
+            "SELECT 1 FROM corporate_actions WHERE security_id = ? AND source_action_id = ? "
+            "AND source = ? LIMIT 1",
+            [security_id, source_action_id, source],
+        ).fetchone()
+    )
+
+
+def action_identities(
+    conn: duckdb.DuckDBPyConnection,
+    keys: Iterable[Key],
+    source: str,
+    action_types: Sequence[str],
+) -> dict[Key, frozenset[str]]:
+    """The `source_action_id`s each key `(security_id, ex_date)` holds among
+    its `source` rows of `action_types` (an empty id reads as the key itself)."""
+    out: dict[Key, frozenset[str]] = {}
+    for sid, ex_date in keys:
+        rows = conn.execute(
+            "SELECT DISTINCT source_action_id, action_type FROM corporate_actions "
+            "WHERE security_id = ? AND ex_date = ? AND source = ? "
+            "AND action_type IN (SELECT unnest(?))",
+            [sid, ex_date, source, list(action_types)],
+        ).fetchall()
+        out[(sid, ex_date)] = frozenset(
+            str(aid) if aid else f"{kind}@{ex_date}" for aid, kind in rows
+        )
+    return out
 
 
 def copy_actions(

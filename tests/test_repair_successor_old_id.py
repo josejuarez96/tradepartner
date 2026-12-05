@@ -309,3 +309,48 @@ def test_a_successor_not_yet_known_moves_no_dividend(settings: Settings) -> None
     result = repair_resolution(store, clock=lambda: RUN, dry_run=True)
     assert not [key for key in result.found.actions if key[0] == OLD]
     assert not result.action_moves
+
+
+def test_a_dividend_fetched_under_another_issuers_ticker_does_not_move(
+    settings: Settings,
+) -> None:
+    """quant-auditor on #4154: when another issuer holds the old id's ticker on
+    the judged session, the payment may be that issuer's; it is retracted,
+    never copied to the successor."""
+    store = _build(settings)
+    other = "0009999999"
+    with open_for_write(store) as conn:
+        insert_row(conn, "listings", _listing(other, "VLDXD", date(2019, 3, 4)))
+        insert_row(conn, "corporate_actions", _dividend(OLD, DIV_LACKED, aid="z", amount=1.5))
+    result = repair_resolution(store, clock=lambda: RUN, dry_run=True)
+    assert (OLD, DIV_LACKED) in result.found.actions
+    assert not result.action_moves
+
+
+def test_a_redated_payment_the_successor_holds_is_not_copied_back(settings: Settings) -> None:
+    """quant-auditor on #4154: the old id holds identity X at 03-06, re-dated to
+    03-07; the successor already holds X at 03-07. Neither key moves (all of an
+    identity's revisions or none), so no superseded ex-date goes live."""
+    store = _build(settings)
+    with open_for_write(store) as conn:
+        insert_row(conn, "corporate_actions", _dividend(OLD, DIV_LACKED, aid="X"))
+        redated = _dividend(OLD, date(2019, 3, 7), aid="X")
+        redated["known_at"] = datetime(2019, 2, 25, 21, tzinfo=UTC)
+        insert_row(conn, "corporate_actions", redated)
+        own = _dividend(NEW, date(2019, 3, 7), aid="X")
+        own["known_at"] = datetime(2019, 3, 7, 23, tzinfo=UTC)
+        insert_row(conn, "corporate_actions", own)
+    result = repair_resolution(store, clock=lambda: RUN, dry_run=True)
+    assert not result.action_moves
+
+
+def test_an_identity_moves_with_all_its_revisions(settings: Settings) -> None:
+    """The same re-dated identity, which the successor lacks: both keys move."""
+    store = _build(settings)
+    with open_for_write(store) as conn:
+        insert_row(conn, "corporate_actions", _dividend(OLD, DIV_LACKED, aid="X"))
+        redated = _dividend(OLD, date(2019, 3, 7), aid="X")
+        redated["known_at"] = datetime(2019, 2, 25, 21, tzinfo=UTC)
+        insert_row(conn, "corporate_actions", redated)
+    result = repair_resolution(store, clock=lambda: RUN, dry_run=True)
+    assert dict(result.action_moves) == {(OLD, DIV_LACKED): NEW, (OLD, date(2019, 3, 7)): NEW}
