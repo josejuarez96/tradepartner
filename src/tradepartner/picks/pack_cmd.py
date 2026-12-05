@@ -59,6 +59,7 @@ from tradepartner.store.asof import (
     live_actions_as_of,
     rates_as_of,
     sec_filing_events_as_of,
+    sec_filing_events_newest_known_at,
     sec_form4_newest_known_at,
     sec_form4_transactions_as_of,
     statement_facts_as_of,
@@ -733,18 +734,21 @@ def _source_states(
     if not s.events.sec_forms_read_enabled:
         off = "SOURCE OFF: events.sec_forms_read_enabled is false"
         return out | {"form4": off, "13d": off}
-    for key, sql, args, days in (
-        ("form4", "SELECT max(known_at) FROM sec_form4_transactions WHERE known_at <= ?", [t],
-         pc.form4_stale_days),
-        ("13d", "SELECT max(known_at) FROM sec_filing_events WHERE known_at <= ? "
-         "AND form = ANY(?)", [t, _13D], pc.filings_stale_days),
-    ):  # fmt: skip
+    readers: tuple[tuple[str, Callable[[], datetime | None], int], ...] = (
+        ("form4", lambda: sec_form4_newest_known_at(conn, t), pc.form4_stale_days),
+        (
+            "13d",
+            lambda: sec_filing_events_newest_known_at(conn, t, _13d_forms(s)),
+            pc.filings_stale_days,
+        ),
+    )
+    for key, read, days in readers:
         try:
-            row = conn.execute(sql, args).fetchone()
+            newest = read()
         except duckdb.CatalogException:
             out[key] = "SOURCE OFF: no such table in this store"
             continue
-        if (note := stale(row[0] if row else None, days)) is not None:
+        if (note := stale(newest, days)) is not None:
             out[key] = note
     return out
 

@@ -41,6 +41,12 @@ Phase 3 plan T42, backtest spec reqs 10-12 and 16).
   the EDGAR backfill's SEC ownership forms step alone, from
   `events.sec_forms_backfill_start`, for the stored securities' CIKs, with no
   full filing index or master build; it takes no other flag.
+  `--source edgar --sec-forms-since DATE` (#4096) runs
+  `ingest.ingest_sec_forms_current`: the nightly's current SEC forms step
+  (13D and Form 4 filed in the window) one committed New York day at a time
+  from DATE to today, yielding the store to the nightly's quiet interval; it
+  never reads the history and takes no other flag. Every SEC-forms path and
+  the nightly run under the SIGUSR1 stack dump (#4074).
 - `tradepartner backfill-benchmark SYMBOL --since DATE [--cik --name
   --exchange]` runs `backfill.backfill_benchmark` (#840): the owner's one-off
   for a configured benchmark the store lacks (MTUM), seeded from the three
@@ -92,7 +98,7 @@ Phase 3 plan T42, backtest spec reqs 10-12 and 16).
   digest it retracts them (refused, writing nothing, on another set, or on a
   traded name without `--allow-traded`). Needs the EDGAR user agent.
   `--apply` also needs `--release <name>`, the open data release.
-- `tradepartner repair-resolution [--dry-run | --expect-bar-rows N
+- `tradepartner repair-resolution [--security ID ...] [--dry-run | --expect-bar-rows N
   --expect-action-rows M --release <name>]` runs `repair.repair_resolution`
   (#819), and `tradepartner repair-bars --security <id> --from <session> --to
   <session> --release <name> [--dry-run | --expect-bar-rows N
@@ -582,6 +588,7 @@ from tradepartner.ingest import (
     ingest_openfigi,
     ingest_rates,
     ingest_sec_forms,
+    ingest_sec_forms_current,
     ingest_session,
     ingest_spinoff_backfill,
     manifest_release,
@@ -603,6 +610,7 @@ from tradepartner.progress import (
     StackRequestError,
     read_jobs,
     request_stack,
+    stack_dump,
 )
 from tradepartner.repair import (
     HeaderLookup,
@@ -1041,6 +1049,14 @@ def _print_report(report: HealthReport) -> None:
     )
     if c.missing:
         echo(f"  missing: {', '.join(c.missing)}")
+    if c.no_symbol:
+        echo(f"  missing, no Alpaca symbol ({len(c.no_symbol)}): {', '.join(c.no_symbol)}")
+    if c.stale:
+        echo(f"  missing, stale listings ({len(c.stale)}): {', '.join(c.stale)}")
+        rest = len(c.live) - len(c.stale)
+        echo(f"  less stale listings: {rest - len(c.missing) + len(c.stale)} of {rest} have a bar")
+    for bucket, ids in c.excluded.items():
+        echo(f"  not counted, {bucket} ({len(ids)}): off the ingest's exchange list")
     echo(
         f"gaps: {report.gaps.names_with_gaps} names, "
         f"{report.gaps.missing_sessions} missing sessions"
@@ -1158,7 +1174,7 @@ def _print_duplicate_dividends(report: HealthReport) -> None:
         typer.echo(f"{label}: {len(groups)}")
         for g in groups:
             ticker = g.reviewed.ticker if g.reviewed is not None and g.reviewed.ticker else "-"
-            ids = ", ".join(i.source_action_id for i in g.identities)
+            ids = ", ".join(i.source_action_id for i in (*g.identities, *g.legs))
             typer.echo(f"  {g.security_id}@{g.ex_date} {ticker} {g.amount!r} ({ids})")
 
 
@@ -3029,6 +3045,17 @@ def make_app(
                 ),
             ),
         ] = False,
+        sec_forms_since: Annotated[
+            str | None,
+            typer.Option(
+                "--sec-forms-since",
+                help=(
+                    "with --source edgar: catch up only the current SEC forms (Form 4 and "
+                    "13D) filed from this date (YYYY-MM-DD) to today, one committed day at "
+                    "a time; never the history (#4096)"
+                ),
+            ),
+        ] = None,
     ) -> None:
         """Bring the store up to the expected session, or backfill it."""
         if source not in ("all", *SOURCES, ASSETS_SOURCE, "openfigi"):
@@ -3053,6 +3080,28 @@ def make_app(
                     sec_forms_only,
                 ),
             )  # fmt: skip
+        if sec_forms_since is not None and (
+            source != "edgar"
+            or sec_forms_only
+            or any(
+                (
+                    backfill_, since is not None, actions_backfill, through is not None, dry_run,
+                    fill_holes_, security is not None, bulk_from_cache, rebuild_statement_facts,
+                    rebuild_filing_events, rebuild_classifications, rebuild_index,
+                    statement_backfill, restamp_from is not None,
+                    restamp_window_earlier_ok is not None, import_dir is not None,
+                )
+            )
+        ):  # fmt: skip
+            raise _fail("--sec-forms-since needs --source edgar and no other flag", USAGE_ERROR)
+        forms_since: date | None = None
+        if sec_forms_since is not None:
+            try:
+                forms_since = date.fromisoformat(sec_forms_since)
+            except ValueError:
+                raise _input_fail(
+                    f"--sec-forms-since must be YYYY-MM-DD, got {sec_forms_since!r}", settings
+                ) from None
         if sec_forms_only and (
             source != "edgar"
             or any(
@@ -3212,6 +3261,8 @@ def make_app(
             typer.echo(unreachable, err=True)  # #3551: go on; the sources fail with their rows
         if sec_forms_only and not s.events.sec_forms_enabled:
             raise _fail("--sec-forms-only needs events.sec_forms_enabled", USAGE_ERROR)
+        if forms_since is not None and not s.events.sec_forms_enabled:
+            raise _fail("--sec-forms-since needs events.sec_forms_enabled", USAGE_ERROR)
         if source == "openfigi" and not s.openfigi.enabled:
             raise _fail("--source openfigi needs openfigi.enabled=true", USAGE_ERROR)
         if actions_backfill:
@@ -3348,7 +3399,19 @@ def make_app(
         )
         if sec_forms_only:
             show_ingest_progress()
-            result = ingest_sec_forms(s, filings, clock=clock)
+            with stack_dump(s):  # #4074: a look-in dumps the stack, never kills
+                result = ingest_sec_forms(s, filings, clock=clock)
+            _print_result(result)
+            raise typer.Exit(result.exit_code)
+        if forms_since is not None:
+            show_ingest_progress()
+            try:
+                with stack_dump(s):  # #4074
+                    result = ingest_sec_forms_current(s, filings, since=forms_since, clock=clock)
+            except ValueError as exc:
+                raise _fail(str(exc), USAGE_ERROR) from None
+            finally:
+                _close_source(filings)
             _print_result(result)
             raise typer.Exit(result.exit_code)
         prices = (
@@ -3394,25 +3457,26 @@ def make_app(
                 )
             )
             try:
-                result = ingest_session(
-                    s,
-                    prices=prices,
-                    filings=filings,
-                    rates=all_rates,
-                    source=source,
-                    clock=clock,
-                    dry_run=dry_run,
-                    rebuild_statement_facts=rebuild_statement_facts,
-                    rebuild_filing_events=rebuild_filing_events,
-                    rebuild_classifications=rebuild_classifications,
-                    rebuild_index=rebuild_index,
-                    statement_backfill=statement_backfill,
-                    restamp=restamp,
-                    on_restamp=restamped.append,
-                    restamp_window_ok=window_ok,
-                    assets=lambda: assets_source(base, clock),
-                    edgar=session_edgar,
-                )
+                with stack_dump(s):  # #4074: SIGUSR1 dumps every stage's stack, never kills
+                    result = ingest_session(
+                        s,
+                        prices=prices,
+                        filings=filings,
+                        rates=all_rates,
+                        source=source,
+                        clock=clock,
+                        dry_run=dry_run,
+                        rebuild_statement_facts=rebuild_statement_facts,
+                        rebuild_filing_events=rebuild_filing_events,
+                        rebuild_classifications=rebuild_classifications,
+                        rebuild_index=rebuild_index,
+                        statement_backfill=statement_backfill,
+                        restamp=restamp,
+                        on_restamp=restamped.append,
+                        restamp_window_ok=window_ok,
+                        assets=lambda: assets_source(base, clock),
+                        edgar=session_edgar,
+                    )
             except Exception:
                 if scheduled_shape:
                     heartbeat.ping(s, "ingest", ok=False)  # off-Mac dead-man's switch (#2155)
@@ -3650,6 +3714,14 @@ def make_app(
                 "refused unless it equals the dry run's orphan count"
             ),
         ] = None,
+        security: Annotated[
+            list[str] | None,
+            typer.Option(
+                "--security",
+                help="judge only this security id's keys (repeatable, #3541); "
+                "a real run takes the same ids as its dry run",
+            ),
+        ] = None,
     ) -> None:
         """Delete Alpaca bars and actions the resolver no longer assigns to their security."""
         if dry_run and allow_orphans is not None:
@@ -3671,6 +3743,7 @@ def make_app(
                 expect=expect,
                 release=release,
                 allow_orphans=allow_orphans,
+                securities=security or None,
             )
         except StoreLockedError as exc:
             raise _fail(_scrubbed(f"store busy: {exc}", s), 1) from None

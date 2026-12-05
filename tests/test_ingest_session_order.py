@@ -193,7 +193,9 @@ def test_a_held_sec_forms_lock_records_skipped_and_health_reports_it(
 ) -> None:
     enabled = _sec_forms_on(settings)
     _seeded(enabled)
-    lock_path = Path(f"{enabled.store.path}.sec_forms.lock")
+    # The nightly's current step has its own lock since #4096; the history lock
+    # (`.sec_forms.lock`) no longer skips it.
+    lock_path = Path(f"{enabled.store.path}.sec_forms_current.lock")
     with lock_path.open("w") as held:
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         nightly = _run(enabled, filings=_filings(), source="all", now=TONIGHT)
@@ -460,3 +462,27 @@ def test_the_edgar_jobs_no_op_price_step_hides_nothing_from_the_next_night(
     prices = _Prices()
     assert _run(settings, prices, now=first_at + timedelta(days=1), edgar=False).ok
     assert ("bars", (x,), first_day, first_day) in prices.calls
+
+
+def test_the_windowed_sec_forms_step_runs_in_the_edgar_job_not_the_price_job(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4096's current SEC forms step (Form 4 + 13D, the last N New York days) moves with
+    EDGAR (#4153): the 19:00 job (`--source edgar`) runs it with the nightly window, the
+    18:30 price job (`all`, EDGAR off) never does, and it is not lost in between."""
+    enabled = _sec_forms_on(settings)
+    _seeded(enabled)
+    windows: list[object] = []
+    real = ingest_module._ingest_13d_chunk
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        windows.append(kwargs.get("window"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ingest_module, "_ingest_13d_chunk", spy)
+    prices = _run(enabled, source="all", edgar=False, now=TONIGHT)
+    assert [run.source for run in prices.runs] == ["alpaca"]
+    assert windows == []
+    job = _run(enabled, source="edgar", now=TONIGHT + timedelta(minutes=30))
+    assert [run.source for run in job.runs] == ["edgar", "sec_forms"]
+    assert windows == [ingest_module.current_window(enabled, TONIGHT + timedelta(minutes=30))]

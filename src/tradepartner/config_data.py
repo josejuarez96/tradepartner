@@ -817,6 +817,15 @@ class EventsConfig(_ClosedConfig):
     form4_after_acceptance_days: int = Field(default=0, ge=0)
     form4_multi_owner_xml: bool = True
     sec_forms_max_requests: int = Field(default=40_000, gt=0, le=200_000)
+    # #4096, the current step: the nightly reads the 13D and Form 4 filings of the last
+    # `sec_forms_current_days` New York days (already-stored filings are skipped, so the
+    # overlap only retries); the catch-up (`--sec-forms-since`) reaches at most
+    # `sec_forms_catchup_max_days` back, one committed day at a time, and yields the store
+    # to a quiet interval opening within `sec_forms_catchup_horizon_seconds` (or the
+    # longest day so far). The history stays `--sec-forms-only`'s.
+    sec_forms_current_days: int = Field(default=7, ge=1, le=92)
+    sec_forms_catchup_max_days: int = Field(default=92, ge=1, le=366)
+    sec_forms_catchup_horizon_seconds: float = Field(default=1800.0, gt=0, allow_inf_nan=False)
     form4_bulk_max_member_bytes: int = Field(default=1024**3, gt=0, le=8 * 1024**3)
     # Rule 5 per-field source comparison (plan T349, #2714, spec amendment 2026-10-31 item 6).
     # `form4_compare_trusted`: which source's row is stored on a disagreement, per shared

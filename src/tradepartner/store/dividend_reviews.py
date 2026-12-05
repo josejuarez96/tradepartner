@@ -31,15 +31,28 @@ the live rows of the day are exactly the entry's group size, all of one
 amount. Any other size, or a differing amount on the day, stays a violation.
 The accepted risk, a true duplicate hiding inside such a pair, is bounded to
 that one security and stated in the entry's evidence.
+
+Alpaca also sends one payment as a combined record beside its legs (base plus
+variable or special) under separate ids, all of different amounts (#4098: RLI
+2026-11-30 stores 3.00, 0.18 and 3.18). `combined_groups` is the rule for that
+shape: on one `(security_id, ex_date)`, a live dividend whose amount equals
+the sum of two or more of the security's other live dividends that day is a
+combined row, and its key `(security_id, ex_date, amount)` is a group the
+reviewed list must explain, with the same verdicts: `duplicate` naming the
+combined id (the legs are the payment), `distinct` (all paid), `unresolved`.
+The sum is compared to float noise only (`SUM_REL_TOL`), never a business
+tolerance. `dividend_groups` is both rules together, the one the health check
+and the reviewed-list gate of the total-return reads apply.
 """
 
 from __future__ import annotations
 
 import csv
 import io
+import itertools
 import math
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from importlib import resources
@@ -76,6 +89,16 @@ PAIR_COLUMNS: Final = ("security_id", "start_ex_date", "group_size", "ticker", "
 
 #: `(security_id, ex_date, amount)`.
 GroupKey = tuple[str, date, float]
+
+#: #4098: the relative difference within which a stored amount equals a sum of
+#: other stored amounts. Float addition noise only (0.115 + 0.775 is not the
+#: double 0.89); a vendor rounding difference (a fund's 0.149622 beside
+#: 0.0021767 + 0.1474458 = 0.1496225) is no match. Not a business threshold.
+SUM_REL_TOL: Final = 1e-9
+#: #4098: a day with more live dividend identities than this matches a combined
+#: row only against the sum of all the others, never every subset (the store's
+#: busiest day held 6 in 2026-12).
+MAX_SUBSET_IDENTITIES: Final = 12
 
 
 class ReviewsError(ValueError):
@@ -262,9 +285,17 @@ class Identity:
 
 
 @dataclass(frozen=True)
+class Leg(Identity):
+    """#4098: one live record a combined row is the sum of, with its own amount."""
+
+    amount: float
+
+
+@dataclass(frozen=True)
 class EqualAmountGroup:
     """One `(security_id, ex_date, amount)` key and its class under the
-    reviewed list (`equal_amount_groups`)."""
+    reviewed list (`equal_amount_groups`, or `combined_groups` when `legs`
+    is not empty)."""
 
     security_id: str
     ex_date: date
@@ -274,6 +305,9 @@ class EqualAmountGroup:
     group_class: GroupClass
     #: The reviewed row, or None for an unlisted key.
     reviewed: ReviewedGroup | None
+    #: #4098: for a combined row's key, the other live records of the day its
+    #: amount is the sum of, sorted by id; empty for an equal-amount key.
+    legs: tuple[Leg, ...] = ()
 
     @property
     def key(self) -> GroupKey:
@@ -332,15 +366,12 @@ def equal_amount_groups(
       its ex-dates (the kept id gone) is one payment, not returned.
 
     A key with one identity that is not listed, and a listed key with none
-    (a store that never held it), are not returned. Sorted by key."""
-    identities: dict[GroupKey, dict[str, datetime]] = defaultdict(dict)
-    dividends = live_dividend_rows.filter(pl.col("action_type") == "dividend")
-    for row in dividends.select(
-        "security_id", "ex_date", "ratio_or_amount", "source_action_id", "known_at"
-    ).iter_rows():
-        sid, ex_date, amount, action_id, known_at = row
-        key: GroupKey = (str(sid), ex_date, float(amount))
-        identities[key][str(action_id)] = known_at
+    (a store that never held it), are not returned. Sorted by key. A listed
+    key whose one live identity is a combined row of its day (#4098) is
+    returned here as before (a `violation` when it names that id), so a caller
+    of this rule alone fails closed on it; `dividend_groups` drops it and
+    leaves it to `combined_groups`."""
+    identities = _identities(live_dividend_rows)
     listed: dict[GroupKey, ReviewedGroup] = {group.key: group for group in reviewed}
     re_sent = _re_sent_retracts(identities, listed.values())
     entries = {e.security_id: e for e in (recurring_pairs() if recurring is None else recurring)}
@@ -394,6 +425,141 @@ def equal_amount_groups(
             )
         )
     return tuple(out)
+
+
+def _identities(live_dividend_rows: pl.DataFrame) -> dict[GroupKey, dict[str, datetime]]:
+    """Per `(security_id, ex_date, amount)` of the live `dividend` rows, each
+    identity's id and `known_at`."""
+    identities: dict[GroupKey, dict[str, datetime]] = defaultdict(dict)
+    dividends = live_dividend_rows.filter(pl.col("action_type") == "dividend")
+    for row in dividends.select(
+        "security_id", "ex_date", "ratio_or_amount", "source_action_id", "known_at"
+    ).iter_rows():
+        sid, ex_date, amount, action_id, known_at = row
+        key: GroupKey = (str(sid), ex_date, float(amount))
+        identities[key][str(action_id)] = known_at
+    return identities
+
+
+def _combined(
+    identities: Mapping[GroupKey, Mapping[str, datetime]],
+) -> dict[GroupKey, set[tuple[str, float]]]:
+    """#4098: per combined row's key, the `(id, amount)` legs it is the sum of.
+
+    On each `(security_id, ex_date)` with three or more live identities, a
+    record whose amount is positive and equals (`SUM_REL_TOL`) the sum of two or
+    more of the day's other records is combined; every subset is tried up to
+    `MAX_SUBSET_IDENTITIES` records on the day, beyond that only all the others.
+    Its legs are the records of every matching subset that are not themselves
+    combined. Exact keys, so two combined records of one amount share a key."""
+    days: dict[tuple[str, date], list[tuple[str, float]]] = defaultdict(list)
+    for (sid, ex_date, amount), found in identities.items():
+        days[(sid, ex_date)].extend((action_id, amount) for action_id in found)
+    out: dict[GroupKey, set[tuple[str, float]]] = {}
+    for (sid, ex_date), records in days.items():
+        if len(records) < 3:
+            continue
+        records.sort()
+        matched: dict[tuple[str, float], set[tuple[str, float]]] = {}
+        for record in records:
+            if record[1] <= 0:
+                continue
+            others = [other for other in records if other is not record]
+            subsets: Iterable[tuple[tuple[str, float], ...]] = (
+                itertools.chain.from_iterable(
+                    itertools.combinations(others, size) for size in range(2, len(others) + 1)
+                )
+                if len(records) <= MAX_SUBSET_IDENTITIES
+                else (tuple(others),)
+            )
+            legs = {
+                leg
+                for subset in subsets
+                if math.isclose(math.fsum(a for _, a in subset), record[1], rel_tol=SUM_REL_TOL)
+                for leg in subset
+            }
+            if legs:
+                matched[record] = legs
+        for record, legs in matched.items():
+            out.setdefault((sid, ex_date, record[1]), set()).update(legs - matched.keys())
+    return out
+
+
+def combined_groups(
+    live_dividend_rows: pl.DataFrame, reviewed: Iterable[ReviewedGroup]
+) -> tuple[EqualAmountGroup, ...]:
+    """#4098: classify every combined dividend row of the live rows (module
+    docstring) against the reviewed list, one group per combined key
+    `(security_id, ex_date, amount)`: its identities are the combined records,
+    `legs` the records they sum. `live_dividend_rows` is as in
+    `equal_amount_groups` (already as-of `t`, so a record not yet known never
+    makes or joins a group). Per key:
+
+    - not listed: `violation`;
+    - a listed `duplicate` whose retract id is the key's one identity:
+      `pending` (the legs are the payment; repaired once the id is gone and the
+      day holds no combined row, so not returned);
+    - any other listed `duplicate` (two combined records, or the retract id
+      not the combined one): `violation`;
+    - listed `distinct`: `accepted`; `unresolved`: `unresolved`.
+
+    Sorted by key."""
+    identities = _identities(live_dividend_rows)
+    listed: dict[GroupKey, ReviewedGroup] = {group.key: group for group in reviewed}
+    out: list[EqualAmountGroup] = []
+    for key, legs in sorted(_combined(identities).items()):
+        found = identities[key]
+        group = listed.get(key)
+        group_class: GroupClass
+        if group is None:
+            group_class = "violation"
+        elif group.verdict == DUPLICATE:
+            pending = len(found) == 1 and group.retract_source_action_id in found
+            group_class = "pending" if pending else "violation"
+        else:
+            group_class = _LISTED_CLASS[group.verdict]
+        out.append(
+            EqualAmountGroup(
+                security_id=key[0],
+                ex_date=key[1],
+                amount=key[2],
+                identities=tuple(Identity(i, k) for i, k in sorted(found.items())),
+                group_class=group_class,
+                reviewed=group,
+                legs=tuple(
+                    Leg(action_id, identities[(key[0], key[1], amount)][action_id], amount)
+                    for action_id, amount in sorted(legs)
+                ),
+            )
+        )
+    return tuple(out)
+
+
+def dividend_groups(
+    live_dividend_rows: pl.DataFrame,
+    reviewed: Iterable[ReviewedGroup],
+    recurring: Iterable[RecurringPair] | None = None,
+) -> tuple[EqualAmountGroup, ...]:
+    """Every group the reviewed list must explain: `equal_amount_groups` and
+    `combined_groups` over the same live rows, sorted by key (an equal-amount
+    key sorts before a combined key of the same amount). A listed key holding
+    one live identity that is a combined row is `combined_groups`' alone: the
+    equal-amount rule's class for it (a lost leg) is dropped."""
+    reviewed = tuple(reviewed)
+    listed = {group.key for group in reviewed}
+    combined = combined_groups(live_dividend_rows, reviewed)
+    combined_keys = {group.key for group in combined}
+    groups = (
+        *(
+            group
+            for group in equal_amount_groups(live_dividend_rows, reviewed, recurring)
+            if not (
+                group.key in listed and len(group.identities) == 1 and group.key in combined_keys
+            )
+        ),
+        *combined,
+    )
+    return tuple(sorted(groups, key=lambda g: (g.key, bool(g.legs))))
 
 
 def _re_sent_retracts(
