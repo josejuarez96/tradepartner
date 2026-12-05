@@ -283,6 +283,7 @@ def test_unvalued_delisting_has_separate_reason_and_count(
             store=SimpleNamespace(path=tmp_path / "store.duckdb"),
             master=defaults.master,
             backtest=defaults.backtest,
+            explore=defaults.explore,
         )
         ledger_cmd.score_book(
             settings=lambda: cast(Settings, settings),
