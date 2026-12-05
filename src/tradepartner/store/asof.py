@@ -1889,6 +1889,19 @@ def sec_form4_newest_known_at(conn: duckdb.DuckDBPyConnection, t: datetime) -> d
     return row[0] if row else None
 
 
+def sec_filing_events_newest_known_at(
+    conn: duckdb.DuckDBPyConnection, t: datetime, forms: list[str]
+) -> datetime | None:
+    """The newest stored `known_at` among `sec_filing_events` rows of `forms` at or
+    before `t`, or None when there is none: the 13D freshness stamp the desk pack
+    reports (#4165)."""
+    row = conn.execute(
+        "SELECT max(known_at) FROM sec_filing_events WHERE known_at <= ? AND form = ANY(?)",
+        [t, forms],
+    ).fetchone()
+    return row[0] if row else None
+
+
 def _latest_assets_observation(conn: duckdb.DuckDBPyConnection, t: datetime) -> datetime | None:
     """The latest `ok` `ASSETS_SOURCE` run cursor at or before `t`, or None
     when there is none (spec Amendment 2026-10-11, #1506, ADR 0021 point 3:

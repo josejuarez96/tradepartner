@@ -2288,6 +2288,19 @@ _HELD_SQL = """
 """
 
 
+def stored_security_ids(conn: duckdb.DuckDBPyConnection, ids: Sequence[str]) -> frozenset[str]:
+    """The ids among `ids` with a stored listing, bar or corporate action
+    (`repair-resolution --security`, #3541)."""
+    rows = conn.execute(
+        "SELECT security_id FROM listings WHERE security_id IN (SELECT unnest($ids)) "
+        "UNION SELECT security_id FROM prices_daily WHERE security_id IN (SELECT unnest($ids)) "
+        "UNION SELECT security_id FROM corporate_actions "
+        "WHERE security_id IN (SELECT unnest($ids))",
+        {"ids": list(ids)},
+    ).fetchall()
+    return frozenset(str(sid) for (sid,) in rows)
+
+
 def _held_ids(conn: duckdb.DuckDBPyConnection, ids: Sequence[str]) -> frozenset[str]:
     """The ids among `ids` an open paper window holds (#821): named by a
     journal order, adjustment, daily position or lot of a window with no
