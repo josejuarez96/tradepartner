@@ -1475,7 +1475,7 @@ class EdgarFilingSource(FilingSource):
         return [
             FilingIndexEntry(row.cik, row.company_name, row.form, row.accession, row.accepted_at)
             for row in self._index_for_cik(cik, first=True)
-            if not self._exchange_copy(row)
+            if row.form not in _EXCHANGE_FORMS or not self._exchange_copy(row)  # #4009: per row
         ]
 
     def _stored_form_rows(

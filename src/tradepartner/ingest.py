@@ -212,6 +212,7 @@ from __future__ import annotations
 
 import csv
 import fcntl
+import gc
 import gzip
 import hashlib
 import json
@@ -2064,6 +2065,19 @@ class _BufferedIndexCursor:
         return row
 
 
+@contextmanager
+def _gc_paused() -> Iterator[None]:
+    """Pause the cyclic collector for a pass that builds millions of acyclic rows,
+    then restore it as found (#4009). Frees nothing early and changes no result."""
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
 class _IndexReadProxy:
     """The T323a reader's connection interface, one bounded read per query."""
 
@@ -3402,7 +3416,8 @@ def _rebuild_index_session(
             final_snapshot["writer"] = _writer_version(conn)
         if callable(bind):
             bind(cast(duckdb.DuckDBPyConnection, _IndexReadProxy(settings)))
-        _prefetch(recorded, settings, dry_run=dry_run)
+        with _gc_paused():  # #4009: millions of live rows; each collection walks them all
+            _prefetch(recorded, settings, dry_run=dry_run)
         # The first nightly diffs T320's inputs against this row (FSN periods,
         # the lag start, failures, filename-incomplete CIKs, the snapshot).
         state = _index_touch_state(settings, source, now, None, {}, SimpleNamespace(listings=()))
