@@ -421,6 +421,28 @@ def sweep_by_slug(conn: duckdb.DuckDBPyConnection, slug: str) -> SweepRecord | N
     return found[0] if found else None
 
 
+def sweep_is_retired(conn: duckdb.DuckDBPyConnection, slug: str) -> bool:
+    """Whether any registration of `slug` has a `sweep_retired` decision."""
+    row = conn.execute(
+        "SELECT 1 FROM owner_decisions d JOIN sweeps s ON s.sweep_id = "
+        "TRY_CAST(json_extract_string(d.values_json, '$.sweep_id') AS BIGINT) "
+        "WHERE d.kind = 'sweep_retired' AND s.slug = ? LIMIT 1",
+        [slug],
+    ).fetchone()
+    return row is not None
+
+
+def sweep_retirement_decision_id(conn: duckdb.DuckDBPyConnection, slug: str) -> int | None:
+    """The first retirement decision id for any registration of `slug`, if any."""
+    row = conn.execute(
+        "SELECT d.decision_id FROM owner_decisions d JOIN sweeps s ON s.sweep_id = "
+        "TRY_CAST(json_extract_string(d.values_json, '$.sweep_id') AS BIGINT) "
+        "WHERE d.kind = 'sweep_retired' AND s.slug = ? ORDER BY d.decision_id LIMIT 1",
+        [slug],
+    ).fetchone()
+    return int(row[0]) if row is not None else None
+
+
 def sweep_variants(conn: duckdb.DuckDBPyConnection, sweep_id: int) -> list[SweepVariant]:
     """The variants of one sweep registration, in canonical (index) order."""
     require_lab(conn)

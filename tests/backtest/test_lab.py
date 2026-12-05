@@ -45,7 +45,7 @@ import pytest
 from conftest import load_universe_fixtures, mark_pre_lab
 from pydantic import ValidationError
 
-from tradepartner.backtest import engine, frozen, hypothesis, lab, sweep, sweep_report
+from tradepartner.backtest import engine, frozen, hypothesis, lab, promotion, sweep, sweep_report
 from tradepartner.backtest.holdout import Flags
 from tradepartner.backtest.results import family_n
 from tradepartner.backtest.run import run_hypothesis
@@ -408,6 +408,39 @@ def _by_group(outcome: lab.SweepRunOutcome) -> dict[int, list[int]]:
 
 
 # --- sweep run and accounting ---------------------------------------------------
+
+
+def test_a_retired_sweep_is_refused_before_any_row(store: Path, clock: FakeClock) -> None:
+    assert lab.run_sweep(SLUG, clock=clock).n_ok == 4
+    with open_for_write(Settings()) as conn:
+        decision_id = promotion.retire(conn, SLUG, "the idea is dead")
+    before = _counts(store)
+
+    with pytest.raises(
+        lab_registry.LabRegistryError,
+        match=rf"sweep {SLUG} is retired \(owner_decisions {decision_id}\); "
+        "a retired sweep is not run",
+    ):
+        lab.run_sweep(SLUG, clock=clock)
+
+    assert _counts(store) == before
+
+
+def test_a_retired_sweep_still_runs_on_a_marked_fixture_copy(
+    store: Path, clock: FakeClock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert lab.run_sweep(SLUG, clock=clock).n_ok == 4
+    with open_for_write(Settings()) as conn:
+        promotion.retire(conn, SLUG, "the idea is dead")
+    before = _counts(store)
+
+    with pytest.raises(lab_registry.LabRegistryError, match="is retired"):
+        lab.run_sweep(SLUG, clock=clock)
+    assert _counts(store) == before
+
+    monkeypatch.setenv("STORE__PATH", str(tmp_path / "real_store.duckdb"))
+    outcome = lab.run_sweep(SLUG, store_path=store, clock=clock)
+    assert outcome.synthetic and outcome.n_ok == 4 and outcome.completed
 
 
 def test_sweep_group_reuses_registry_snapshot_and_close_scan(
