@@ -90,7 +90,11 @@ each bar keeps its session-close `known_at`. A gap with no lead (a session
 after the cover page) is no hole, as before. `securities` limits the holes
 to the named ids (a targeted refetch, the cursor, status and halt rules
 unchanged); a named id with no hole to fetch is listed with why
-(`NamedSecurity`), never an error.
+(`NamedSecurity`), never an error. A named fill also reads the months past
+the backfill cursor up to the store's last bar known at the clock, as
+whole months by the same hole rules (#4102: a live name the resolver gave
+to no one has no bar since, and the daily runs leave per-name holes to the
+backfill); an unnamed fill reads only their retracted sessions (#3431).
 
 **First-span lead months** (#974). Every month (a backfill or a fill)
 reads the store's resolver (`repair.store_resolver`) and fetches, besides
@@ -566,9 +570,15 @@ def fill_holes(
     windows = month_windows(since, end - timedelta(days=1)) if end > since else []
     try:
         tail = _tail_windows(_retracted_at(settings, clock), since, end)
+        frontier = None if only is None else _frontier(settings, clock)
     except StoreLockedError as exc:
         run = SourceRun("alpaca", LOCKED, 0, cursor, _clean(str(exc), settings))
         return HoleFill((), (run,), dry_run)
+    if frontier is not None and frontier >= max(since, end):
+        # #4102: named ids are also filled past the backfill cursor, up to the
+        # store's last bar, as whole months (their retracted sessions included).
+        windows += month_windows(max(since, end), frontier)
+        tail = []
     windows += tail
     tally = _Tally()
     if dry_run:
@@ -618,6 +628,19 @@ def fill_holes(
             break
     named = _named(only, known, tally, halted=halted)
     return HoleFill((), tuple(runs), dry_run, tally.totals(), named)
+
+
+def _frontier(settings: Settings, clock: Callable[[], datetime]) -> date | None:
+    """The last session with a bar known at the clock (#4102: how far a named
+    fill reaches past the backfill cursor); `None` with no store or no bar."""
+    if not Path(settings.store.path).exists():
+        return None
+    t = ensure_tz_aware_utc(clock(), field_name="clock()")
+    with _read(settings) as conn:
+        row = conn.execute(
+            "SELECT max(session) FROM prices_daily WHERE known_at <= ?", [t]
+        ).fetchone()
+    return None if row is None else row[0]
 
 
 def _retracted_at(settings: Settings, clock: Callable[[], datetime]) -> list[tuple[str, date]]:

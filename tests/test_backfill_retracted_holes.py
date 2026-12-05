@@ -308,3 +308,38 @@ def test_an_owner_holding_its_own_bar_is_no_receiver_of_the_lost_ids_hole(
             )
     found = fill_holes(settings, prices=_History(), since=SINCE, clock=lambda: LATER, dry_run=True)
     assert found.holes == ()
+
+
+def test_a_named_month_past_the_cursor_is_a_hole_for_the_named_id_only(
+    settings: Settings,
+) -> None:
+    """#4102: a live name the resolver gave to no one has no bar past the
+    backfill cursor (the daily runs leave per-name holes to the backfill); a
+    fill naming it refetches those months, for it alone."""
+    assert _backfill(settings, _History()).ok
+    with duckdb.connect(settings.store.path) as conn:
+        conn.execute("DELETE FROM ingestion_runs WHERE chunk_cursor LIKE '%through=2019-06-%'")
+        conn.execute(
+            "DELETE FROM prices_daily WHERE security_id = ? AND session >= DATE '2019-06-01'",
+            [ACME],
+        )
+    unnamed = fill_holes(
+        settings, prices=_History(), since=SINCE, clock=lambda: LATER, dry_run=True
+    )
+    assert unnamed.holes == ()
+    found = fill_holes(
+        settings,
+        prices=_History(),
+        since=SINCE,
+        clock=lambda: LATER,
+        dry_run=True,
+        securities=[ACME],
+    )
+    assert _holes(found) == [(ACME, JUNE_WINDOW)]
+    prices = _History()
+    result = fill_holes(
+        settings, prices=prices, since=SINCE, clock=lambda: LATER, securities=[ACME]
+    )
+    assert [r.status for r in result.runs] == [FILLED]
+    assert prices.fetched == {date(2019, 6, 1): {ACME, SPY}}
+    assert _acme_sessions(settings, JUNE_WINDOW) == _sessions(*JUNE_WINDOW)

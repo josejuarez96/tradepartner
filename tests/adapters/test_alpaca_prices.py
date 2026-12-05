@@ -612,6 +612,36 @@ MGEE_FACTS = [
     _shares(MGE, date(2026, 2, 20), 17347894, date(2026, 2, 27)),
     _shares(MGEE, date(2026, 7, 31), 37784012, date(2026, 8, 5)),
 ]
+#: #4102: a claim no share count settles. The claimant's only count is years
+#: old, and the holder (filing late, so not quiet) has reported no count for
+#: a date since the claim began, so the claim stays disputed.
+UNPROVEN_FACTS = [
+    _shares(MGE, date(2015, 7, 31), 34668370, date(2015, 8, 6)),
+    _shares(MGEE, date(2026, 1, 30), 36563899, date(2026, 8, 5)),
+]
+# #4102, real cases from the 2026-12-05 store audit, store values as filed.
+SPIRE, SPIRE_MO = "0001126956", "0000057183"  # Spire Inc., Laclede Gas (Spire Missouri)
+SR_LISTINGS = [
+    _listing(SPIRE, "SR", date(2001, 10, 1)),
+    _listing(SPIRE, "SR", date(2019, 11, 26), "Common Stock $1.00 par value"),
+    _listing(SPIRE_MO, "SR", date(2023, 4, 25), "Common Stock $1.00 par value"),
+]
+SR_FACTS = [
+    _shares(SPIRE, date(2023, 1, 27), 52546143, date(2023, 2, 1)),
+    _shares(SPIRE_MO, date(2023, 1, 27), 25325, date(2023, 4, 25)),
+    _shares(SPIRE, date(2026, 7, 31), 59112807, date(2026, 8, 5)),
+]
+NAVIENT, NAVIENT_HOLDINGS = "0001593538", "0002152623"
+NAVI_LISTINGS = [
+    _listing(NAVIENT, "NAVI", date(2013, 12, 6)),
+    _listing(NAVIENT, "NAVI", date(2019, 11, 1), "Common stock, par value $.01 per share"),
+    _listing(NAVIENT_HOLDINGS, "NAVI", date(2026, 11, 2)),
+    _listing(NAVIENT_HOLDINGS, "NAVI", date(2026, 11, 4), "Common stock, par value $.01 per share"),
+]
+NAVI_FACTS = [
+    _shares(NAVIENT, date(2026, 6, 30), 93783828, date(2026, 8, 7)),
+    _shares(NAVIENT_HOLDINGS, date(2026, 9, 30), 92713474, date(2026, 11, 4)),
+]
 
 
 class TestRegistrantCheck:
@@ -664,7 +694,7 @@ class TestRegistrantCheck:
         facts = [
             _shares(MGE, date(2019, 3, 31), 5000000, date(2019, 4, 30)),
             _shares(MGEE, date(2019, 3, 31), 5000000, date(2019, 4, 30)),
-            *MGEE_FACTS,
+            *UNPROVEN_FACTS,
         ]
         resolver = ListingResolver(MGEE_LISTINGS, _evidence(facts))
         assert resolver.resolve("MGEE", date(2026, 9, 15)) is None
@@ -690,25 +720,140 @@ class TestRegistrantCheck:
         assert resolver.resolve("AEP", date(2026, 9, 15)) == AEP
 
     def test_a_claim_on_a_live_holders_ticker_without_proof_is_disputed(self) -> None:
-        # Madison Gas & Electric lists MGE Energy's MGEE from 2026-02-27 but
-        # reports its own share count: nothing shows which registrant's
-        # stock trades, so the ticker resolves to nothing while both last.
-        resolver = ListingResolver(MGEE_LISTINGS, _evidence(MGEE_FACTS))
+        # No share count since the claim began settles it: nothing shows which
+        # registrant's stock trades, so the ticker resolves to nothing while
+        # both last.
+        resolver = ListingResolver(MGEE_LISTINGS, _evidence(UNPROVEN_FACTS))
         assert resolver.resolve("MGEE", date(2026, 2, 26)) == MGEE
         assert resolver.resolve("MGEE", date(2026, 9, 15)) is None
         assert resolver.symbols(MGE, date(2026, 1, 2), date(2026, 9, 30)) == []
         assert resolver.report.disputed_spans == 1
         assert "0 co-registrant and 1 disputed claims" in resolver.report.summary()
 
+    def test_a_subsidiary_reporting_its_own_smaller_count_never_takes_the_ticker(self) -> None:
+        # #4102: Madison Gas & Electric lists MGE Energy's MGEE from 2026-02-27
+        # and reports its own share count (17.3M, all held by the parent); MGE
+        # Energy reports its 37.8M since. The parent's is the listed stock.
+        resolver = ListingResolver(MGEE_LISTINGS, _evidence(MGEE_FACTS))
+        assert resolver.resolve("MGEE", date(2026, 2, 26)) == MGEE
+        assert resolver.resolve("MGEE", date(2026, 9, 15)) == MGEE
+        assert resolver.symbols(MGE, date(2026, 1, 2), date(2026, 9, 30)) == []
+        assert resolver.report.disputed_spans == 0
+        assert resolver.report.subsidiary_spans == 1
+        assert "1 subsidiary and 0 successor claims settled by share counts" in (
+            resolver.report.summary()
+        )
+
+    def test_the_parent_keeps_its_ticker_from_the_subsidiarys_first_day(self) -> None:
+        # #4102: Spire's SR, listed by Laclede Gas from 2023-04-25 (no bar
+        # since). Both reported a count for 2023-01-27 (the combined cover
+        # page), so the parent keeps SR at once, before its next 10-Q.
+        for run_day, facts in ((date(2023, 4, 26), SR_FACTS[:2]), (RUN_DAY, SR_FACTS)):
+            resolver = ListingResolver(SR_LISTINGS, _evidence(facts, as_of=run_day))
+            assert resolver.resolve("SR", date(2023, 4, 24)) == SPIRE
+            assert resolver.resolve("SR", date(2023, 4, 25)) == SPIRE
+            assert resolver.resolve("SR", min(run_day, date(2026, 9, 15))) == SPIRE
+            assert resolver.symbols(SPIRE_MO, date(2023, 1, 3), run_day) == []
+
+    def test_a_holding_company_successor_takes_the_ticker_from_its_first_listing_day(
+        self,
+    ) -> None:
+        # #4102: Navient Holdings lists NAVI from 2026-11-02 and reports a
+        # count for 2026-09-30; the old Navient reports none for that date or
+        # later. The newer registrant holds NAVI from its first listing day.
+        resolver = ListingResolver(NAVI_LISTINGS, _evidence(NAVI_FACTS, as_of=date(2026, 12, 5)))
+        assert resolver.resolve("NAVI", date(2026, 10, 30)) == NAVIENT
+        assert resolver.resolve("NAVI", date(2026, 11, 2)) == NAVIENT_HOLDINGS
+        assert resolver.resolve("NAVI", date(2026, 12, 4)) == NAVIENT_HOLDINGS
+        assert resolver.report.disputed_spans == 0
+        assert resolver.report.successor_spans == 1
+
+    def test_a_count_known_after_the_run_settles_nothing(self) -> None:
+        # No look-ahead: on 2026-11-03 Navient Holdings' first count (known
+        # 2026-11-04) is not yet known, so the claim is still disputed.
+        resolver = ListingResolver(NAVI_LISTINGS, _evidence(NAVI_FACTS, as_of=date(2026, 11, 3)))
+        assert resolver.resolve("NAVI", date(2026, 10, 30)) == NAVIENT
+        assert resolver.resolve("NAVI", date(2026, 11, 2)) is None
+        assert resolver.report.disputed_spans == 1
+
+    def test_a_holder_class_with_no_count_of_its_own_yields_to_a_reporting_successor(
+        self,
+    ) -> None:
+        # #4102: Liberty Media's Liberty Live tracking stock (LLYVA), split off
+        # into Liberty Live Holdings. Liberty Media files on (other classes),
+        # but its LLYVA class reports no count; the new registrant does.
+        tracking, holdings = "0001560385:series-a-liberty-live-common-stock", "0002078416"
+        resolver = ListingResolver(
+            [
+                _listing(tracking, "LLYVA", date(2023, 11, 3), "Series A Liberty Live Common"),
+                _listing(holdings, "LLYVA", date(2025, 11, 13)),
+                _listing(holdings, "LLYVA", date(2026, 2, 26), "Series A Liberty Live Group"),
+            ],
+            _evidence(
+                [
+                    _shares(
+                        "0001560385:series-b-liberty-siriusxm-common-stock",
+                        date(2026, 7, 31),
+                        2381188,
+                        date(2026, 8, 6),
+                    ),
+                    _shares(holdings, date(2026, 7, 31), 25573685, date(2026, 8, 6)),
+                ]
+            ),
+        )
+        assert resolver.resolve("LLYVA", date(2025, 11, 12)) == tracking
+        assert resolver.resolve("LLYVA", date(2026, 9, 15)) == holdings
+
+    def test_a_claimant_with_no_count_never_takes_a_reporting_holders_ticker(self) -> None:
+        # #4102: Liberty Media's late 10-Q of 2023-08-04 (a repair successor
+        # id) still lists BATRA after the split-off; Atlanta Braves Holdings
+        # holds it and reports its own count since.
+        braves, late = "0001958140", "0001560385@2023-08-04"
+        resolver = ListingResolver(
+            [
+                _listing(braves, "BATRA", date(2023, 7, 28), "Series A common stock"),
+                _listing(late, "BATRA", date(2023, 8, 4), "Series A Liberty Braves Common Stock"),
+            ],
+            _evidence([_shares(braves, date(2026, 7, 31), 10318187, date(2026, 8, 5))]),
+        )
+        assert resolver.resolve("BATRA", date(2026, 9, 15)) == braves
+        assert resolver.symbols(late, date(2023, 8, 1), date(2026, 9, 30)) == []
+        assert resolver.report.disputed_spans == 0
+
+    def test_a_same_day_tie_goes_to_the_only_security_reporting_a_count(self) -> None:
+        # #4102: BATRK, listed on 2023-08-04 by both Atlanta Braves Holdings'
+        # Series C and Liberty Media's late 10-Q (a repair successor id).
+        braves_c, late = "0001958140:series-c-common-stock", "0001560385@2023-08-04-2"
+        listings = [
+            _listing(late, "BATRK", date(2023, 8, 4), "Series C Liberty Braves Common Stock"),
+            _listing(braves_c, "BATRK", date(2023, 8, 4), "Series C common stock"),
+        ]
+        facts = [_shares(braves_c, date(2026, 7, 31), 52871959, date(2026, 8, 5))]
+        resolver = ListingResolver(listings, _evidence(facts))
+        assert resolver.resolve("BATRK", date(2026, 9, 15)) == braves_c
+        assert resolver.report.ambiguous_spans == 0
+        # With no count on either side the tie stands.
+        assert ListingResolver(listings, _evidence([])).resolve("BATRK", date(2026, 9, 15)) is None
+
+    def test_the_run_row_names_every_live_ticker_left_to_no_one(self) -> None:
+        # #4102: a disputed claim still live on the run's day names its ticker;
+        # a settled one does not.
+        disputed = ListingResolver(MGEE_LISTINGS, _evidence(UNPROVEN_FACTS))
+        assert disputed.report.unassigned == ("MGEE",)
+        assert "live spans no one holds: MGEE" in disputed.report.summary()
+        settled = ListingResolver(MGEE_LISTINGS, _evidence(MGEE_FACTS))
+        assert settled.report.unassigned == ()
+        assert "live spans no one holds: none" in settled.report.summary()
+
     def test_the_verdict_does_not_turn_on_which_company_filed_last(self) -> None:
         later = _shares(MGE, date(2026, 8, 31), 17347894, date(2026, 9, 3))
         resolver = ListingResolver(MGEE_LISTINGS, _evidence([*MGEE_FACTS, later]))
-        assert resolver.resolve("MGEE", date(2026, 9, 15)) is None
-        assert resolver.report.disputed_spans == 1
+        assert resolver.resolve("MGEE", date(2026, 9, 15)) == MGEE
+        assert resolver.report.disputed_spans == 0
 
     def test_a_disputed_claim_stops_shadowing_when_the_claimant_moves_on(self) -> None:
         listings = [*MGEE_LISTINGS, _listing(MGE, "MGEX", date(2026, 6, 1), "Common Stock")]
-        resolver = ListingResolver(listings, _evidence(MGEE_FACTS))
+        resolver = ListingResolver(listings, _evidence(UNPROVEN_FACTS))
         assert resolver.resolve("MGEE", date(2026, 5, 1)) is None
         assert resolver.resolve("MGEE", date(2026, 7, 1)) == MGEE
 
@@ -4493,7 +4638,7 @@ class TestRule8Handover:
     def test_d_a_disputed_claim_on_s_changes_nothing(self) -> None:
         resolver = ListingResolver(
             MGEE_LISTINGS,
-            _evidence(MGEE_FACTS),
+            _evidence(UNPROVEN_FACTS),
             last_bar=lambda sid, start, before: date(2025, 6, 2),
             handover_sessions=5,
         )
@@ -4626,7 +4771,7 @@ class TestFilenameListingBackfill:
             _listing(MGEE, "MGEE", date(2019, 8, 7), "Common Stock, $1 Par Value"),
             _filing_name(MGE, "MGEE", date(2026, 2, 27), "Common Stock, $1 Par Value"),
         ]
-        resolver = ListingResolver(listings, _evidence(MGEE_FACTS))
+        resolver = ListingResolver(listings, _evidence(UNPROVEN_FACTS))
         assert resolver.resolve("MGEE", date(2026, 2, 26)) == MGEE
         assert resolver.resolve("MGEE", RUN_DAY) is None
         assert resolver.report.disputed_spans == 1
@@ -4638,13 +4783,13 @@ class TestFilenameListingBackfill:
         )
         # The store passes a generator (`repair.store_resolver`), and the
         # dispute diff re-reads the rows: the count must survive one.
-        once = ListingResolver(iter(listings), _evidence(MGEE_FACTS))
+        once = ListingResolver(iter(listings), _evidence(UNPROVEN_FACTS))
         assert once.report.filename_disputes == lost
         # The count is the clause itself: every session whose owner moved to
         # another security's loss, no other.
         base = ListingResolver(
             [row for row in listings if row.get("provenance") != "filing_name"],
-            _evidence(MGEE_FACTS),
+            _evidence(UNPROVEN_FACTS),
         )
         changed = sum(
             base._owner("MGEE", day) is not None
