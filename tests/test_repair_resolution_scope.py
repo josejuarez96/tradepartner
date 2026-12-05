@@ -157,3 +157,30 @@ def test_the_command_takes_a_repeatable_security(two: Settings) -> None:
     unknown = runner.invoke(app, ["repair-resolution", "--dry-run", "--security", "0000009999"])
     assert unknown.exit_code == 1
     assert "0000009999" in unknown.output
+
+
+class _Refuses:
+    """A resolver stub that assigns no bar to `sid`."""
+
+    def __init__(self, sid: str) -> None:
+        self.sid = sid
+
+    def holds(self, sid: str, day: date, *, actions: bool = False) -> bool:
+        return sid != self.sid
+
+
+def test_an_unscoped_owners_misattributed_bar_is_not_held(two: Settings) -> None:
+    """quant-auditor on #4128: a scoped run's `stale` lacks unscoped keys, so an
+    owner's own misattributed bar must read as not held through the resolver,
+    as the whole-store run reads it; else a moved key reads as an orphan."""
+    import duckdb
+
+    from tradepartner.repair import _holds_bar
+
+    day = date(2021, 6, 1)
+    with duckdb.connect(two.store.path, read_only=True) as conn:
+        assert _holds_bar(conn, ["alpaca_sip"], {})(OTHER, day)
+        scoped = _holds_bar(conn, ["alpaca_sip"], {}, _Refuses(OTHER))  # type: ignore[arg-type]
+        whole = _holds_bar(conn, ["alpaca_sip"], {(OTHER, day): 1})
+        assert scoped(OTHER, day) is whole(OTHER, day) is False
+        assert _holds_bar(conn, ["alpaca_sip"], {}, _Refuses(OTHER))(LIVE, day)  # type: ignore[arg-type]

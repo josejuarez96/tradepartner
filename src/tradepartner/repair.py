@@ -476,22 +476,34 @@ def bar_owners(
 
 
 def _holds_bar(
-    conn: duckdb.DuckDBPyConnection, sources: list[str], stale: Mapping[Key, int]
+    conn: duckdb.DuckDBPyConnection,
+    sources: list[str],
+    stale: Mapping[Key, int],
+    resolver: ListingResolver | None = None,
 ) -> Callable[[str, date], bool]:
     """`(security_id, session)` to whether the store holds a bar of that
-    security there that stays: not one of the `stale` keys this run retracts.
+    security there that stays: not one of the `stale` keys this run retracts,
+    and, given `resolver`, one it assigns (`resolver.holds`). A whole-store
+    run's `stale` is exactly the stored keys the resolver does not assign, so
+    the resolver test changes nothing there; a scoped run (#3541), whose
+    `stale` holds only the scoped keys, then judges an unscoped owner's
+    misattributed bar as not held, exactly as the whole-store run does.
     Reads every stored bar, like `_Counted` (the same view as `found_bars`)."""
     cache: dict[Key, bool] = {}
 
     def holds(sid: str, day: date) -> bool:
         key = (sid, day)
         if key not in cache:
-            cache[key] = key not in stale and bool(
-                conn.execute(
-                    "SELECT 1 FROM prices_daily WHERE security_id = ? AND session = ? "
-                    "AND source IN (SELECT unnest(?)) LIMIT 1",
-                    [sid, day, sources],
-                ).fetchone()
+            cache[key] = (
+                key not in stale
+                and (resolver is None or resolver.holds(sid, day))
+                and bool(
+                    conn.execute(
+                        "SELECT 1 FROM prices_daily WHERE security_id = ? AND session = ? "
+                        "AND source IN (SELECT unnest(?)) LIMIT 1",
+                        [sid, day, sources],
+                    ).fetchone()
+                )
             )
         return cache[key]
 
@@ -1268,7 +1280,7 @@ def repair_resolution(
             + _wider_spinoffs(conn, bad_spins)
         )
         held_tickers = _with_successor_tickers(resolver, _held_tickers(conn, started))
-        holds_bar = _holds_bar(conn, bar_sources, found_bars)
+        holds_bar = _holds_bar(conn, bar_sources, found_bars, resolver)
         same_bar = _same_bar(conn, bar_sources, settings.store.release_move_price_tolerance)
         orphans = orphan_bars(resolver, found_bars, held_tickers, holds_bar, same_bar)
         duplicates = duplicate_bars(
