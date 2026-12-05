@@ -140,7 +140,12 @@ def test_score_command_splits_books_and_statuses(
 
     monkeypatch.setattr(ledger_cmd, "read_store", store)
     monkeypatch.setattr(
-        ledger_cmd, "resolve_forecast", lambda conn, p, now, settings: int(p.book == "slow")
+        ledger_cmd,
+        "_forecast_prices",
+        lambda conn, p, entry, exit_, at: {
+            p.ticker: {entry: (10.0, 11.0 if p.book == "slow" else 9.0)},
+            "SPY": {entry: (10.0, 10.0)},
+        },
     )
     lines: list[str] = []
     settings = SimpleNamespace(store=SimpleNamespace(path=tmp_path / "store.duckdb"))
@@ -248,6 +253,7 @@ def test_delisting_known_after_exit_is_not_used(monkeypatch: pytest.MonkeyPatch)
     with duckdb.connect(":memory:") as conn:
         _delisted_store(conn, reason="performance_failure", known_late=True)
         assert ledger_cmd.resolve_forecast(conn, p, at, Settings()) is None
+        assert ledger_cmd.unresolved_reason(p, at, conn, Settings()) == "no_data"
         later = at + timedelta(days=1)
         assert ledger_cmd.resolve_forecast(conn, p, later, Settings()) is None
         conn.execute("UPDATE delistings SET known_at = filed_at WHERE security_id = 'AAA'")
@@ -271,6 +277,21 @@ def test_unvalued_delisting_has_separate_reason_and_count(
         _delisted_store(conn, reason="performance_failure", exchange="OTC")
         assert ledger_cmd.resolve_forecast(conn, p, at, Settings()) is None
         assert ledger_cmd.unresolved_reason(p, at, conn, defaults) == "delisted_unvalued"
+        original = ledger_cmd._forecast_prices
+        reads = 0
+
+        def counted(
+            connection: duckdb.DuckDBPyConnection,
+            prediction: lg.Prediction,
+            entry: date,
+            exit_: date,
+            cutoff: datetime,
+        ) -> dict[str, dict[date, tuple[float, float]]]:
+            nonlocal reads
+            reads += 1
+            return original(connection, prediction, entry, exit_, cutoff)
+
+        monkeypatch.setattr(ledger_cmd, "_forecast_prices", counted)
         monkeypatch.setattr(lg, "predictions", lambda directory: [p])
 
         @contextmanager
@@ -291,6 +312,7 @@ def test_unvalued_delisting_has_separate_reason_and_count(
             out=lines.append,
             book="slow",
         )
+        assert reads == 1
         assert any("delisted_unvalued=1" in line for line in lines if line.startswith("all:"))
 
 
@@ -348,3 +370,115 @@ def test_default_settings_value_failure_and_merger_alike() -> None:
             _delisted_store(conn, reason=reason)
             assert ledger_cmd.resolve_forecast(conn, p, at, Settings()) == expected
             assert ledger_cmd.unresolved_reason(p, at, conn, Settings()) != "delisted_unvalued"
+
+
+def test_forked_delisting_does_not_stop_other_forecasts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from collections.abc import Iterator
+    from contextlib import contextmanager
+    from dataclasses import replace
+
+    import duckdb
+
+    from tradepartner.store.asof import ForkedChainError
+
+    forked = _prediction(horizon=3)
+    normal = replace(forked, security_id="BBB", ticker="BBB")
+    at = session_close(date(2026, 12, 9))
+    with duckdb.connect(":memory:") as conn:
+        _delisted_store(conn, reason="performance_failure")
+        prices = ledger_cmd._forecast_prices
+
+        def forecast_prices(
+            connection: duckdb.DuckDBPyConnection,
+            prediction: lg.Prediction,
+            entry: date,
+            exit_: date,
+            cutoff: datetime,
+        ) -> dict[str, dict[date, tuple[float, float]]]:
+            if prediction.ticker == "BBB":
+                return {
+                    "BBB": {entry: (10.0, 10.0), exit_: (10.0, 12.0)},
+                    "SPY": {entry: (10.0, 10.0), exit_: (10.0, 11.0)},
+                }
+            return prices(connection, prediction, entry, exit_, cutoff)
+
+        monkeypatch.setattr(ledger_cmd, "_forecast_prices", forecast_prices)
+
+        def fork(*args: object) -> None:
+            raise ForkedChainError("AAA forks")
+
+        monkeypatch.setattr(ledger_cmd, "merger_exit_frame", fork)
+        monkeypatch.setattr(lg, "predictions", lambda directory: [forked, normal])
+
+        @contextmanager
+        def store(_: object) -> Iterator[duckdb.DuckDBPyConnection]:
+            yield conn
+
+        monkeypatch.setattr(ledger_cmd, "read_store", store)
+        lines: list[str] = []
+        settings = Settings()
+        ledger_cmd.score_book(
+            settings=lambda: settings, clock=lambda: at, out=lines.append, book="slow"
+        )
+        assert any(
+            "n=1 unresolved=1 (delisted_unvalued=1)" in line
+            for line in lines
+            if line.startswith("all:")
+        )
+
+
+def test_none_policy_uses_adjusted_last_close_and_one_read_per_forecast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Iterator
+    from contextlib import contextmanager
+    from dataclasses import replace
+
+    import duckdb
+
+    p = _prediction(horizon=3)
+    missing = replace(p, security_id="BBB", ticker="BBB")
+    at = session_close(date(2026, 12, 9))
+    settings = Settings().model_copy(
+        update={
+            "explore": Settings().explore.model_copy(update={"delisting_failure_return": "none"})
+        }
+    )
+    with duckdb.connect(":memory:") as conn:
+        _delisted_store(conn, reason="performance_failure")
+        original = ledger_cmd._forecast_prices
+        reads = 0
+
+        def counted(
+            connection: duckdb.DuckDBPyConnection,
+            prediction: lg.Prediction,
+            entry: date,
+            exit_: date,
+            cutoff: datetime,
+        ) -> dict[str, dict[date, tuple[float, float]]]:
+            nonlocal reads
+            reads += 1
+            if prediction.ticker == "BBB":
+                return {}
+            prices = original(connection, prediction, entry, exit_, cutoff)
+            prices["AAA"][date(2026, 12, 8)] = (20.0, 20.0)
+            return prices
+
+        monkeypatch.setattr(ledger_cmd, "_forecast_prices", counted)
+        assert ledger_cmd.resolve_forecast(conn, p, at, settings) == 1
+        reads = 0
+        monkeypatch.setattr(lg, "predictions", lambda directory: [p, missing])
+
+        @contextmanager
+        def store(_: object) -> Iterator[duckdb.DuckDBPyConnection]:
+            yield conn
+
+        monkeypatch.setattr(ledger_cmd, "read_store", store)
+        lines: list[str] = []
+        ledger_cmd.score_book(
+            settings=lambda: settings, clock=lambda: at, out=lines.append, book="slow"
+        )
+        assert reads == 2
+        assert any(line.startswith("all: n=1 unresolved=1 (no_data=1)") for line in lines)
