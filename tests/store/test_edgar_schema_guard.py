@@ -55,6 +55,11 @@ REVIEWED_SCHEMA_VERSIONS = {
         "No column, default or derivation rule changed, so the EDGAR build's output for the "
         "same inputs is unchanged and EDGAR_SCHEMA_VERSION stays 49 (orchestrator, 2026-12-05)."
     ),
+    51: (
+        "v51: additive underived_checks state table (#4050, DP4d): the CIKs each underived "
+        "check covered. No EDGAR-derived table's columns, constraints or derivation changed "
+        "(the shape pin holds), so EDGAR_SCHEMA_VERSION stays 49."
+    ),
 }
 
 #: (EDGAR_SCHEMA_VERSION, sha256 of the derived tables' shape) as reviewed.
