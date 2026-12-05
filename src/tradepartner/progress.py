@@ -1,0 +1,154 @@
+"""Best-effort, store-free job heartbeats and operator stack dumps."""
+
+from __future__ import annotations
+
+import faulthandler
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import suppress
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import IO, Self
+
+from tradepartner.config import Settings
+
+_STACK_FILE: IO[str] | None = None
+
+
+def data_dir(settings: Settings) -> Path:
+    """Use the configured store's parent as the operator data directory."""
+    return Path(settings.store.path).parent
+
+
+def register_stack_dump(settings: Settings) -> None:
+    """Keep SIGUSR1's stack file descriptor alive for the process lifetime."""
+    global _STACK_FILE
+    if not hasattr(signal, "SIGUSR1") or _STACK_FILE is not None:
+        return
+    try:
+        folder = data_dir(settings) / "logs"
+        folder.mkdir(parents=True, exist_ok=True)
+        handle = (folder / f"stack-{os.getpid()}.txt").open("a", encoding="utf-8")
+        faulthandler.register(signal.SIGUSR1, file=handle, all_threads=True)
+        _STACK_FILE = handle
+    except OSError as exc:
+        print(f"stack dump unavailable: {exc}", file=sys.stderr)
+
+
+class Progress:
+    """Throttle atomic JSON heartbeats; failures never interrupt the job."""
+
+    def __init__(self, job: str, settings: Settings) -> None:
+        self.path = data_dir(settings) / "progress" / f"{job}.json"
+        self.interval = settings.progress.interval_seconds
+        self.started_at = datetime.now(UTC)
+        self._start = time.monotonic()
+        self._last = float("-inf")
+        self._warned = False
+        self._phase = "starting"
+        self._done = 0
+        self._total: int | None = None
+        self._status = "running"
+
+    def __enter__(self) -> Self:
+        self._write(force=True)
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self._status = (
+            "failed"
+            if exc_type is not None
+            else ("complete" if self._status == "running" else self._status)
+        )
+        self._write(force=True)
+
+    def fail(self) -> None:
+        """Record a returned job failure when the job did not raise."""
+        self._status = "failed"
+
+    def phase(self, name: str) -> None:
+        """Name the current coarse work phase."""
+        first_phase = self._phase == "starting"
+        self._phase = name
+        self._write(force=first_phase)
+
+    def tick(self, done: int, total: int | None = None) -> None:
+        """Update work counts, writing at most once per configured interval."""
+        self._done = done
+        self._total = total
+        self._write()
+
+    def _write(self, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self._last < self.interval:
+            return
+        elapsed = max(now - self._start, 0.001)
+        rate = self._done / elapsed
+        eta = ((self._total - self._done) / rate) if self._total is not None and rate > 0 else None
+        payload = {
+            "pid": os.getpid(),
+            "started_at": self.started_at.isoformat(),
+            "updated_at": datetime.now(UTC).isoformat(),
+            "phase": self._phase,
+            "done": self._done,
+            "total": self._total,
+            "rate": rate,
+            "eta": eta,
+            "status": self._status,
+        }
+        temp: str | None = None
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self.path.parent, suffix=".tmp", delete=False
+            ) as handle:
+                temp = handle.name
+                json.dump(payload, handle)
+            os.replace(temp, self.path)
+            self._last = now
+        except OSError as error:
+            if not self._warned:
+                print(f"progress heartbeat unavailable: {error}", file=sys.stderr)
+                self._warned = True
+        finally:
+            if temp is not None:
+                with suppress(OSError):
+                    Path(temp).unlink(missing_ok=True)
+
+
+def read_jobs(settings: Settings) -> list[tuple[str, dict[str, object], bool]]:
+    """Read existing heartbeat files without opening the store."""
+    jobs = []
+    for path in sorted((data_dir(settings) / "progress").glob("*.json")):
+        try:
+            row = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(row, dict):
+                continue
+            updated = datetime.fromisoformat(str(row["updated_at"]))
+            stale = (
+                datetime.now(UTC) - updated
+            ).total_seconds() > 3 * settings.progress.interval_seconds
+            jobs.append((path.stem, row, stale))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return jobs
+
+
+def same_process(pid: int, started_at: object) -> bool:
+    """Reject a progress file if its PID has since been reused."""
+    if pid <= 0:
+        return False
+    try:
+        output = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        launched = datetime.strptime(output, "%a %b %d %H:%M:%S %Y").astimezone(UTC)
+        recorded = datetime.fromisoformat(str(started_at))
+        return launched <= recorded + timedelta(seconds=2)
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        return False

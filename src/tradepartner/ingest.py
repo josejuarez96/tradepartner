@@ -246,6 +246,8 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from zoneinfo import ZoneInfo
 
+from tradepartner.progress import Progress
+
 if TYPE_CHECKING:
     from tradepartner.adapters.edgar_raw import FetchedXml
     from tradepartner.adapters.edgar_source import EdgarFilingSource
@@ -969,9 +971,18 @@ def ingest_session(
         raise ValueError("rebuild_classifications needs the edgar source")
     if rebuild_index:
         index_fenced: set[str] = set()
-        result = _rebuild_index_session(
-            settings, filings, clock=clock, dry_run=dry_run, prices=prices, fenced_out=index_fenced
-        )
+        with Progress("edgar_seed", settings) as progress:
+            result = _rebuild_index_session(
+                settings,
+                filings,
+                clock=clock,
+                dry_run=dry_run,
+                prices=prices,
+                fenced_out=index_fenced,
+                progress=progress,
+            )
+            if result.runs[-1].status != OK:
+                progress.fail()
         if (
             settings.events.sec_forms_enabled
             and result.runs[0].source == "edgar"
@@ -1784,7 +1795,9 @@ def _unjudged_ciks(filings: FilingSource) -> Unjudged:
     return Unjudged(frozenset(ciks), unmapped)
 
 
-def _prefetch(recorded: _Recorded, settings: Settings, *, dry_run: bool) -> None:
+def _prefetch(
+    recorded: _Recorded, settings: Settings, *, dry_run: bool, progress: Progress | None = None
+) -> None:
     """The EDGAR fetch pass: ask every filing question with no store connection open;
     then `check_failures()` (T11h), if the source under `recorded` has one,
     before the lock; then `recorded` answers only from what it holds.
@@ -1807,7 +1820,7 @@ def _prefetch(recorded: _Recorded, settings: Settings, *, dry_run: bool) -> None
     still fails the run with the full list and names that error, so the
     error never hides the list."""
     try:
-        _fetch_and_gate(recorded, settings)
+        _fetch_and_gate(recorded, settings, progress=progress)
     finally:
         # A full repair's index handle (#2822): no store handle outlives the pass.
         release = getattr(_unwrap(recorded), "release_index", None)
@@ -3308,6 +3321,7 @@ def _rebuild_index_session(
     dry_run: bool,
     prices: PriceSource,
     fenced_out: set[str] | None = None,
+    progress: Progress | None = None,
 ) -> IngestResult:
     """Seed or repair the index in quarter chunks, then publish one ok gate row.
     The CIKs the final chunk fenced are added to `fenced_out` when it is given."""
@@ -3338,9 +3352,12 @@ def _rebuild_index_session(
                 last_partial = row[0]
     if last_partial is not None:
         quarters = tuple(q for q in quarters if f"{q[0]}Q{q[1]}" > last_partial)
-    for year, number in quarters:
+    for chunk_number, (year, number) in enumerate(quarters, 1):
         batches: dict[str, _IndexBatch] = {}
         cursor = f"{year}Q{number}"
+        if progress is not None:
+            progress.phase(f"chunk {cursor}")
+            progress.tick(chunk_number - 1, len(quarters))
         # The seed writes about 2 GB over ~135 chunks: read the floor before each one
         # (#2841). Stopping here writes no row (the disk is low) and leaves the
         # earlier partial rows, so a rerun resumes at this quarter.
@@ -3387,6 +3404,8 @@ def _rebuild_index_session(
         )
         if chunk.status != "partial":
             return IngestResult((chunk,))
+        if progress is not None:
+            progress.tick(chunk_number, len(quarters))
 
     if not dry_run and (stop := _seed_floor_stop(settings, "", "before the final publish")):
         return stop
@@ -3395,6 +3414,8 @@ def _rebuild_index_session(
     seed_touch: dict[str, Any] = {}
 
     def prepare_final() -> None:
+        if progress is not None:
+            progress.phase("prepare final")
         source = _unwrap(recorded)
         bind = getattr(source, "use_index", None)
         with open_read_only(settings, retry=True) as conn:
@@ -3402,7 +3423,7 @@ def _rebuild_index_session(
             final_snapshot["writer"] = _writer_version(conn)
         if callable(bind):
             bind(cast(duckdb.DuckDBPyConnection, _IndexReadProxy(settings)))
-        _prefetch(recorded, settings, dry_run=dry_run)
+        _prefetch(recorded, settings, dry_run=dry_run, progress=progress)
         # The first nightly diffs T320's inputs against this row (FSN periods,
         # the lag start, failures, filename-incomplete CIKs, the snapshot).
         state = _index_touch_state(settings, source, now, None, {}, SimpleNamespace(listings=()))
@@ -3415,6 +3436,8 @@ def _rebuild_index_session(
         )
 
     def write_final(conn: duckdb.DuckDBPyConnection, run_id: str) -> tuple[int, str]:
+        if progress is not None:
+            progress.phase("final publish")
         if (
             index_snapshot_id(conn) != final_snapshot["id"]
             or _writer_version(conn) != final_snapshot["writer"]
@@ -3589,6 +3612,24 @@ def statement_backfill_session(
     clock: Callable[[], datetime] = utc_now,
     dry_run: bool = False,
 ) -> IngestResult:
+    """Run a statement backfill with an operator heartbeat."""
+    with Progress("statement_backfill", settings) as progress:
+        result = _statement_backfill_session(
+            settings, filings, clock=clock, dry_run=dry_run, progress=progress
+        )
+        if result.runs[-1].status != OK:
+            progress.fail()
+        return result
+
+
+def _statement_backfill_session(
+    settings: Settings,
+    filings: FilingSource,
+    *,
+    clock: Callable[[], datetime],
+    dry_run: bool,
+    progress: Progress,
+) -> IngestResult:
     """`ingest --statement-backfill` (#2826, plan T365): fill `statement_facts`
     for added statement names without a rebuild.
 
@@ -3648,6 +3689,8 @@ def statement_backfill_session(
     through = start.through
     for first in range(0, len(remaining), size):
         chunk = remaining[first : first + size]
+        progress.phase(f"statement CIKs {chunk[0]} to {chunk[-1]}")
+        progress.tick(first, len(remaining))
         cursor = f"{STATEMENT_BACKFILL};through={chunk[-1]};tags={digest}"
         if not dry_run and (refusal := ingest_floor_refusal(settings)) is not None:
             return IngestResult(
@@ -3702,6 +3745,7 @@ def statement_backfill_session(
             return IngestResult((run,))
         total.add(tallies[-1])
         through = chunk[-1]
+        progress.tick(min(first + size, len(remaining)), len(remaining))
 
     def write_final(conn: duckdb.DuckDBPyConnection, _run_id: str) -> tuple[int, str]:
         again = _statement_backfill_start(conn, settings)
@@ -3724,6 +3768,7 @@ def statement_backfill_session(
         snapshot,
         start.ok_cursor.get("touch") or {},
     )
+    progress.phase("statement final")
     final = _run_source(
         "edgar_index", write_final, settings, now, clock, final_cursor, dry_run,
         mode=STATEMENT_BACKFILL,
@@ -3784,7 +3829,9 @@ def _check_source_failures(source: object, *, dry_run: bool, fence: bool) -> tup
     return ()
 
 
-def _fetch_and_gate(recorded: _Recorded, settings: Settings) -> None:
+def _fetch_and_gate(
+    recorded: _Recorded, settings: Settings, *, progress: Progress | None = None
+) -> None:
     """The fetch pass into `recorded`, then the input-validation gate (#578)
     on the source under it: when the source exposes `validation_failures`
     and anything was recorded, `InputValidationError` names them all, also
@@ -3799,7 +3846,7 @@ def _fetch_and_gate(recorded: _Recorded, settings: Settings) -> None:
             validation.raise_if_any(settings, counted, stopped_by=stopped_by, fenced=True)
 
     try:
-        _build_filings(recorded, settings, _FETCH_PASS, fetch=True)
+        _build_filings(recorded, settings, _FETCH_PASS, fetch=True, progress=progress)
     except Exception as error:
         gate(stopped_by=error)  # raises when anything was recorded
         raise
@@ -5501,6 +5548,7 @@ def _build_filings(
     fetch: bool = False,
     earlier_fetches: Sequence[CompanySnapshotEntry] = (),
     renames: Sequence[RenameChange] = (),
+    progress: Progress | None = None,
 ) -> tuple[MasterBuild, Any, ClassificationBuild, tuple[Row, ...], tuple[FactRecord, ...]]:
     """The builds over `filings`, the master also over `earlier_fetches`
     (the store's snapshot rows as fetches, #2291). The fetch pass (`fetch`) also asks
@@ -5526,7 +5574,15 @@ def _build_filings(
     preload = getattr(_unwrap(filings), "preload_first_known", None)
     if preload is not None:  # one scan of the stored index, not one per CIK
         preload(ciks)
-    records = [record for cik in ciks for record in filings.facts(cik, list(FACT_NAMES))]
+    records: list[FactRecord] = []
+    if progress is not None:
+        progress.phase("fetch companies")
+    for number, cik in enumerate(ciks, 1):
+        records.extend(filings.facts(cik, list(FACT_NAMES)))
+        if progress is not None and number % settings.progress.fetch_companies_per_tick == 0:
+            progress.tick(number, len(ciks))
+    if progress is not None:
+        progress.tick(len(ciks), len(ciks))
     if fetch and settings.edgar.statement_facts_enabled:
         for cik in ciks:
             filings.statement_facts(cik)

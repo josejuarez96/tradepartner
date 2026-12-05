@@ -447,8 +447,10 @@ import dataclasses
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import time
 import traceback
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
@@ -598,6 +600,8 @@ from tradepartner.picks import pack_cmd as picks_pack_module
 from tradepartner.picks import shadow_cmd as picks_shadow
 from tradepartner.picks.rules import PicksConfig
 from tradepartner.picks.rules import Refused as PicksRefused
+from tradepartner.progress import data_dir as progress_data_dir
+from tradepartner.progress import read_jobs, register_stack_dump, same_process
 from tradepartner.repair import (
     HeaderLookup,
     RepairRefused,
@@ -2853,6 +2857,56 @@ def make_app(
 ) -> typer.Typer:
     """The `tradepartner` Typer app over the given edges (module docstring)."""
     app = typer.Typer(no_args_is_help=True, add_completion=False, pretty_exceptions_enable=False)
+
+    @app.command("jobs")
+    def jobs(
+        stack: Annotated[
+            int | None, typer.Option("--stack", help="dump a running job's stack")
+        ] = None,
+    ) -> None:
+        """Inspect store-free progress files or request a running job's stack."""
+        s = settings()
+        found = read_jobs(s)
+        if stack is not None:
+            if not hasattr(signal, "SIGUSR1"):
+                raise _fail("stack dumps require SIGUSR1", USAGE_ERROR)
+            matches = [
+                row
+                for _, row, _ in found
+                if row.get("pid") == stack and row.get("status") == "running"
+            ]
+            if not matches:
+                raise _fail(f"no running progress file for pid {stack}", USAGE_ERROR)
+            if not same_process(stack, matches[0].get("started_at")):
+                raise _fail(f"progress file does not identify pid {stack}", USAGE_ERROR)
+            path = progress_data_dir(s) / "logs" / f"stack-{stack}.txt"
+            before = path.stat().st_size if path.exists() else 0
+            try:
+                os.kill(stack, signal.SIGUSR1)
+            except OSError as exc:
+                raise _fail(f"cannot signal pid {stack}: {exc}", 1) from None
+            for _ in range(20):
+                if path.exists() and path.stat().st_size > before:
+                    typer.echo(path.read_text(encoding="utf-8")[before:])
+                    return
+                time.sleep(0.1)
+            raise _fail(f"no new stack dump for pid {stack}", 1)
+        for job_name, row, stale in found:
+            done, total = row.get("done"), row.get("total")
+            percent = (
+                f"{100 * done / total:.1f}%"
+                if isinstance(done, int) and isinstance(total, int) and total > 0
+                else "—"
+            )
+            rate = row.get("rate")
+            eta = row.get("eta")
+            shown_rate = f"{rate:.2f}/s" if isinstance(rate, (float, int)) else "—"
+            shown_eta = f"{eta:.0f}s" if isinstance(eta, (float, int)) else "—"
+            typer.echo(
+                f"{job_name} pid={row.get('pid')} {row.get('phase')} {percent} "
+                f"rate={shown_rate} ETA={shown_eta} "
+                f"{'stale' if stale else row.get('status', 'running')}"
+            )
 
     @app.command()
     def ingest(
@@ -8194,6 +8248,8 @@ def main() -> None:
     and exit codes are untouched."""
     os.umask(_PRIVATE_UMASK)
     try:
+        if len(sys.argv) < 2 or sys.argv[1] != "jobs":
+            register_stack_dump(get_settings())
         make_app()()
     except (typer.Exit, typer.Abort):
         raise
