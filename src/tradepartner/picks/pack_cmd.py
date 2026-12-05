@@ -59,11 +59,13 @@ from tradepartner.store.asof import (
     live_actions_as_of,
     rates_as_of,
     sec_filing_events_as_of,
+    sec_form4_newest_known_at,
     sec_form4_transactions_as_of,
     statement_facts_as_of,
 )
 from tradepartner.store.classify import classifications_as_of
 from tradepartner.store.delistings import delistings_as_of
+from tradepartner.store.filing_index import accepted_by_forms
 from tradepartner.store.master import securities_as_of
 from tradepartner.store.statement_derivation import (
     ReportedFact,
@@ -589,10 +591,8 @@ def _other_sources(
                         r["transaction_date"],
                     )
                 )  # fmt: skip
-        newest = conn.execute(
-            "SELECT max(known_at) FROM sec_form4_transactions WHERE known_at <= ?", [t]
-        ).fetchone()
-        latest, stale = staleness(newest[0] if newest else None, day, pc.form4_stale_days)
+        newest = sec_form4_newest_known_at(conn, t)
+        latest, stale = staleness(newest, day, pc.form4_stale_days)
         for cik, rows in f4.items():
             for sid in by_cik[cik]:
                 out[sid].update(insider_net(rows, day))
@@ -635,11 +635,7 @@ def _index_8ks(conn: duckdb.DuckDBPyConnection, t: datetime) -> dict[str, list[d
     """cik -> acceptance instants of the 8-Ks (and 8-K/As) the filing index knew by `t`. The
     index holds no item codes; it is the fallback while `filing_events` is empty."""
     try:
-        got = conn.execute(
-            "SELECT DISTINCT cik, accession, accepted_at FROM filing_index "
-            "WHERE known_at <= ? AND accepted_at <= ? AND form = ANY(?)",
-            [t, t, ["8-K", "8-K/A"]],
-        ).fetchall()
+        got = accepted_by_forms(conn, ["8-K", "8-K/A"], t)
     except duckdb.CatalogException:
         return {}
     out: dict[str, list[datetime]] = {}
