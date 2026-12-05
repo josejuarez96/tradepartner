@@ -13,6 +13,14 @@ This module is where both halves of that rule live:
   on normal exit, rolls back on any exception, and always closes the
   connection afterwards so the lock is released.
 
+Both functions also leave a **waiter file** while they wait on a lock (data-processing
+v2 spec req 8, #4042): `<store>.waiters/<pid>`, written just before the first retry and
+removed when the lock is got, the wait times out, or anything raises. Maintenance reads
+them (`live_waiters`) to yield to a process that is waiting. The file is a best-effort
+hint, never a lock: any failure to write or remove one (read-only directory, full disk,
+a race) is swallowed, so a waiter-file bug can never block, slow or fail a caller (the
+paper run included). The uncontended path touches no file at all.
+
 Two DuckDB behaviors, confirmed by hand against a real DuckDB file rather
 than assumed, shape both functions:
 
@@ -47,6 +55,11 @@ than assumed, shape both functions:
 
 from __future__ import annotations
 
+import contextlib
+import json
+import os
+import subprocess
+import threading
 import time
 import weakref
 from collections.abc import Callable, Iterator, Mapping
@@ -258,6 +271,169 @@ def _same_process_locked_error(settings: Settings, *, mode: str) -> StoreLockedE
     )
 
 
+# --- waiter files (data-processing v2 spec req 8, #4042) ---------------------------
+
+_WAITERS_SUFFIX = ".waiters"
+# `ps` is only ever asked about a pid to tell a reused pid from the original waiter.
+_PS_TIMEOUT_SECONDS = 0.5
+_waiter_lock = threading.Lock()
+_waiter_counts: dict[str, int] = {}
+_own_start_token: tuple[int, str | None] | None = None
+
+
+def waiters_dir(settings: Settings) -> Path:
+    """The directory beside the store holding one file per waiting process."""
+    return Path(f"{settings.store.path}{_WAITERS_SUFFIX}")
+
+
+def process_start_token(pid: int) -> str | None:
+    """A string naming when `pid` started (`ps -o lstart=`), or None when it cannot be
+    read. A pid reused by a new process has a different token, so a stale waiter file
+    cannot make a stranger look like a waiter. Never raises."""
+    if pid <= 0:
+        return None
+    try:
+        out = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=_PS_TIMEOUT_SECONDS,
+            check=False,
+            env={"LC_ALL": "C", "PATH": os.environ.get("PATH", "/bin:/usr/bin")},
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    token = out.stdout.strip()
+    return token if out.returncode == 0 and token else None
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:  # os.kill(0, 0) would signal our own process group
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # exists, owned by someone else
+    except OSError:
+        return False
+    return True
+
+
+def _own_token() -> str | None:
+    global _own_start_token
+    pid = os.getpid()
+    cached = _own_start_token
+    if cached is None or cached[0] != pid:  # a fork changes the pid
+        cached = (pid, process_start_token(pid))
+        _own_start_token = cached
+    return cached[1]
+
+
+class _WaiterFile:
+    """The waiter file of one lock wait. `start` is called at the first lock conflict
+    and `clear` in a `finally`; neither ever raises. Waits in one process (threads)
+    share the file `<pid>`, removed when the last of them clears."""
+
+    def __init__(self, settings: Settings) -> None:
+        self._dir = waiters_dir(settings)
+        self._path = self._dir / str(os.getpid())
+        self._key = str(self._path)
+        self._counted = False
+
+    def start(self) -> None:
+        if self._counted:
+            return
+        try:
+            body = json.dumps({"pid": os.getpid(), "start": _own_token()})
+            with _waiter_lock:
+                self._counted = True
+                _waiter_counts[self._key] = _waiter_counts.get(self._key, 0) + 1
+                self._dir.mkdir(exist_ok=True)
+                self._path.write_text(body)
+        except Exception:
+            pass
+
+    def clear(self) -> None:
+        if not self._counted:
+            return
+        self._counted = False
+        try:
+            with _waiter_lock:
+                left = _waiter_counts.get(self._key, 1) - 1
+                if left > 0:
+                    _waiter_counts[self._key] = left
+                    return
+                _waiter_counts.pop(self._key, None)
+                with contextlib.suppress(FileNotFoundError):
+                    self._path.unlink()
+        except Exception:
+            pass
+
+
+def _waiter_pid(name: str) -> int | None:
+    return int(name) if name.isascii() and name.isdigit() else None
+
+
+def live_waiters(
+    settings: Settings,
+    *,
+    now: datetime | None = None,
+    exclude_pid: int | None = None,
+) -> tuple[int, ...]:
+    """The pids of processes now waiting on the store, from `<store>.waiters/`.
+
+    A file is ignored when its pid is dead, or alive but started at a different time
+    than the file recorded (a reused pid); it is removed when it is older than the
+    longest lock wait (`max(store.lock_retry_seconds, store.writer_lock_retry_seconds)`
+    plus two backoff steps), which is also what clears a crashed waiter's file. Names
+    that are not pids and unreadable bodies are tolerated (an unreadable body skips the
+    start-time check). `exclude_pid` defaults to this process, so maintenance never
+    yields to its own lock wait. `now` is tz-aware UTC and defaults to the clock;
+    reads and removals never raise.
+    """
+    clock = ensure_tz_aware(now, field="now") if now is not None else utc_now()
+    skip = os.getpid() if exclude_pid is None else exclude_pid
+    store = settings.store
+    max_age = (
+        max(store.lock_retry_seconds, store.writer_lock_retry_seconds)
+        + 2 * store.lock_retry_max_delay_seconds
+    )
+    try:
+        entries = list(waiters_dir(settings).iterdir())
+    except OSError:
+        return ()
+    pids: list[int] = []
+    for path in entries:
+        try:
+            age = clock.timestamp() - path.stat().st_mtime
+            if age > max_age:
+                path.unlink(missing_ok=True)
+                continue
+            pid = _waiter_pid(path.name)
+            if pid is None or pid == skip or not _pid_alive(pid):
+                continue
+            recorded = _recorded_token(path)
+            if recorded is not None:
+                current = process_start_token(pid)
+                if current is not None and current != recorded:
+                    continue  # the pid now belongs to a different process
+            pids.append(pid)
+        except Exception:
+            continue
+    return tuple(sorted(pids))
+
+
+def _recorded_token(path: Path) -> str | None:
+    try:
+        body = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    token = body.get("start") if isinstance(body, dict) else None
+    return token if isinstance(token, str) and token else None
+
+
 @contextmanager
 def open_read_only(
     settings: Settings,
@@ -282,26 +458,31 @@ def open_read_only(
     deadline = time.monotonic() + settings.store.lock_retry_seconds
     delay = settings.store.lock_retry_initial_delay_seconds
     conn: duckdb.DuckDBPyConnection | None = None
-    while conn is None:
-        try:
-            conn = duckdb.connect(database=settings.store.path, read_only=True)
-        except duckdb.ConnectionException as exc:
-            raise _same_process_locked_error(settings, mode="read-only") from exc
-        except duckdb.IOException as exc:
-            if not _is_lock_error(exc):
-                raise
-            remaining = deadline - time.monotonic()
-            if not retry or remaining <= 0:
-                raise StoreLockedError(
-                    f"could not open a read-only connection to {settings.store.path!r}: "
-                    "the file is locked for writing by another process"
-                    + (f" within {settings.store.lock_retry_seconds}s" if retry else "")
-                ) from exc
-            if on_wait is not None:
-                on_wait(str(exc))
-                on_wait = None
-            time.sleep(min(delay, remaining))
-            delay = min(delay * 2, settings.store.lock_retry_max_delay_seconds)
+    waiter = _WaiterFile(settings)
+    try:
+        while conn is None:
+            try:
+                conn = duckdb.connect(database=settings.store.path, read_only=True)
+            except duckdb.ConnectionException as exc:
+                raise _same_process_locked_error(settings, mode="read-only") from exc
+            except duckdb.IOException as exc:
+                if not _is_lock_error(exc):
+                    raise
+                remaining = deadline - time.monotonic()
+                if not retry or remaining <= 0:
+                    raise StoreLockedError(
+                        f"could not open a read-only connection to {settings.store.path!r}: "
+                        "the file is locked for writing by another process"
+                        + (f" within {settings.store.lock_retry_seconds}s" if retry else "")
+                    ) from exc
+                waiter.start()
+                if on_wait is not None:
+                    on_wait(str(exc))
+                    on_wait = None
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 2, settings.store.lock_retry_max_delay_seconds)
+    finally:
+        waiter.clear()
     try:
         configure_connection(conn, settings.store)
         yield conn
@@ -335,25 +516,30 @@ def open_for_write(
     deadline = time.monotonic() + settings.store.lock_retry_seconds
     delay = settings.store.lock_retry_initial_delay_seconds
     conn: duckdb.DuckDBPyConnection | None = None
-    while conn is None:
-        try:
-            conn = duckdb.connect(database=settings.store.path, read_only=False)
-        except duckdb.ConnectionException as exc:
-            raise _same_process_locked_error(settings, mode="write") from exc
-        except duckdb.IOException as exc:
-            if not _is_lock_error(exc):
-                raise
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise StoreLockedError(
-                    f"could not acquire write lock on {settings.store.path!r} "
-                    f"within {settings.store.lock_retry_seconds}s: {exc}"
-                ) from exc
-            if on_wait is not None:
-                on_wait(str(exc))
-                on_wait = None
-            time.sleep(min(delay, remaining))
-            delay = min(delay * 2, max_delay)
+    waiter = _WaiterFile(settings)
+    try:
+        while conn is None:
+            try:
+                conn = duckdb.connect(database=settings.store.path, read_only=False)
+            except duckdb.ConnectionException as exc:
+                raise _same_process_locked_error(settings, mode="write") from exc
+            except duckdb.IOException as exc:
+                if not _is_lock_error(exc):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise StoreLockedError(
+                        f"could not acquire write lock on {settings.store.path!r} "
+                        f"within {settings.store.lock_retry_seconds}s: {exc}"
+                    ) from exc
+                waiter.start()
+                if on_wait is not None:
+                    on_wait(str(exc))
+                    on_wait = None
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 2, max_delay)
+    finally:
+        waiter.clear()
 
     try:
         configure_connection(conn, settings.store)

@@ -69,6 +69,7 @@ class LedgerConfig(BaseSettings):
     #: report: resolved analyst predictions listed, and characters of free text shown
     sample_rows: int = Field(default=3, ge=0)
     reason_chars: int = Field(default=80, gt=0)
+    probability_bucket_edges: tuple[float, ...] = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
 
 
 @dataclass(frozen=True)

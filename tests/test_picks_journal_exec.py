@@ -6,14 +6,14 @@ import ast
 import inspect
 import math
 import re
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import duckdb
 import pytest
 from test_picks import _store_with_bars, listing
 
-from tradepartner.adapters.broker import Fill, OrderRequest, Side
+from tradepartner.adapters.broker import Fill, Order, OrderRequest, OrderStatus, Side
 from tradepartner.config import Settings
 from tradepartner.discovery import note, note_cmd
 from tradepartner.picks import (
@@ -111,9 +111,61 @@ def test_anything_else_is_unchecked_never_guessed(text: str) -> None:
     )
 
 
+#: the desk's real NTSK pick (data/picks/fast/archive/desk-fast-2026-12-03-*/final.csv), cut down
+_NTSK_REASON = (
+    "facts: 8-K 0001193125-26-485197 (filed 2026-12-02, accepted 21:10Z after the close) "
+    "Item 2.02 results | sell: close below 33.00, or at hold_days | hold_days: 3 | "
+    "event: Q3 FY27 results after close 2026-12-02"
+)
+
+
+def test_real_desk_sell_condition_is_checked() -> None:
+    text = journal_exec.sell_text(_NTSK_REASON)
+    assert text == "close below 33.00, or at hold_days"
+    assert journal_exec.hold_days(_NTSK_REASON) == 3
+    c = journal_exec.parse_condition(text, journal_exec.hold_days(_NTSK_REASON))
+    assert (c.checked, c.below, c.above, c.sessions) == (True, 33.0, None, 3)
+    entry = date(2026, 12, 3)
+    assert journal_exec.condition_state(c, entry, date(2026, 12, 4), 32.5) == "met"
+    assert journal_exec.condition_state(c, entry, date(2026, 12, 4), 36.0) == "not_met"
+    # N completed sessions after entry, as in `after 3 sessions`: 12-04 (1), 12-07 (2), 12-08 (3)
+    assert journal_exec.condition_state(c, entry, date(2026, 12, 7), 36.0) == "not_met"
+    assert journal_exec.condition_state(c, entry, date(2026, 12, 8), 36.0) == "met"
+    assert journal_exec.stated_time_exit_met(c, entry, date(2026, 12, 7)) is False
+    assert journal_exec.stated_time_exit_met(c, entry, date(2026, 12, 8)) is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "close below 33 or at hold_days or on bad news",
+        "close below 33 at hold_days",
+    ],
+)
+def test_hold_days_clause_with_junk_stays_unchecked(text: str) -> None:
+    assert journal_exec.parse_condition(text, 3).checked is False
+
+
+@pytest.mark.parametrize("hold", [None, 0, -2])
+def test_hold_days_clause_without_a_valid_hold_days_is_unchecked(hold: int | None) -> None:
+    assert journal_exec.parse_condition("close below 33.00, or at hold_days", hold).checked is False
+
+
+@pytest.mark.parametrize(
+    ("reason", "want"),
+    [
+        ("a | hold_days: 5 | b", 5),
+        ("a | hold_days: x", None),
+        ("a | hold_days: 0", None),
+        ("a", None),
+    ],
+)
+def test_hold_days_reads_the_picks_own_segment(reason: str, want: int | None) -> None:
+    assert journal_exec.hold_days(reason) == want
+
+
 def test_sell_text_is_the_sell_segment_and_hold_days_is_not_part_of_it() -> None:
-    reason = "facts: x (0001) | sell: close below 33 | hold_days: 5 | event: y"
-    assert journal_exec.sell_text(reason) == "close below 33"
+    assert journal_exec.sell_text(_NTSK_REASON) == "close below 33.00, or at hold_days"
     assert journal_exec.sell_text("facts: x | hold_days: 5") == ""
 
 
@@ -309,13 +361,105 @@ def test_bad_input_waits_then_is_recorded_unmeasured(settings: Settings) -> None
     assert row["status"] == "unmeasured" and "2026-12-04 close" in str(row["reason"])
 
 
-def test_an_order_with_no_recorded_size_is_unmeasured_at_once(settings: Settings) -> None:
-    d = _book(settings)
+def _drop_sent_size(d: Path) -> None:
     path = d / reconcile.SENT
     path.write_text(re.sub(r'"quantity": [0-9.]+', '"quantity": null', path.read_text()))
-    journal_cmd.snapshot_step(settings, lambda: datetime(2026, 12, 9, 22, tzinfo=UTC), BOOK)
+
+
+def _broker_order(quantity: float) -> Order:
+    return Order(
+        "order-a", "AAA", Side.BUY, None, quantity, OrderStatus.FILLED, SENT_AT,
+        filled_quantity=4, filled_avg_price=51.0, filled_at=FILL_AT,
+    )  # fmt: skip
+
+
+def test_an_order_with_no_recorded_size_waits_then_is_unmeasured(settings: Settings) -> None:
+    d = _book(settings)
+    _drop_sent_size(d)
+    first = journal_cmd.snapshot_step(settings, lambda: datetime(2026, 12, 9, 22, tzinfo=UTC), BOOK)
+    assert "waiting 1 (order-a: requested size not recorded at send" in first
+    assert _rows(d, journal_exec.SHORTFALL) == []
+    late = datetime(2026, 12, 9, 22, tzinfo=UTC) + timedelta(days=14)
+    journal_cmd.snapshot_step(settings, lambda: late, BOOK)
     (row,) = _rows(d, journal_exec.SHORTFALL)
     assert row["status"] == "unmeasured" and "size not recorded" in str(row["reason"])
+
+
+def test_size_from_the_brokers_order_record_measures_an_old_row(settings: Settings) -> None:
+    """The 12-03 shape: a sent row from before sizes were logged, then reconcile stores the
+    broker's own record of what was submitted."""
+    d = _book(settings)
+    _drop_sent_size(d)
+    (old,) = reconcile.sent_orders(d, BOOK)
+    assert (old.quantity, old.notional) == (None, None)
+    at = datetime(2026, 12, 8, 15, tzinfo=UTC)
+    assert reconcile.note_sizes(d, BOOK, [old], {"order-a": _broker_order(quantity=10)}, at) == 1
+    assert reconcile.note_sizes(d, BOOK, [old], {"order-a": _broker_order(quantity=10)}, at) == 0
+    (got,) = reconcile.sent_orders(d, BOOK)
+    assert (got.quantity, got.notional) == (10, None)
+    journal_cmd.snapshot_step(settings, lambda: datetime(2026, 12, 9, 22, tzinfo=UTC), BOOK)
+    (row,) = _rows(d, journal_exec.SHORTFALL)
+    assert row["status"] == "measured" and row["intended_quantity"] == 10
+
+
+def test_broker_size_never_overrides_a_logged_size_or_guesses(tmp_path: Path) -> None:
+    reconcile.note_sent(
+        tmp_path, BOOK, OrderRequest("order-a", "AAA", Side.BUY, quantity=10), SENT_AT
+    )
+    reconcile.note_sent(tmp_path, BOOK, OrderRequest("b", "AAA", Side.BUY, quantity=1), SENT_AT)
+    path = tmp_path / reconcile.SENT
+    path.write_text(path.read_text().replace('"quantity": 1.0', '"quantity": null', 1))
+    sent = reconcile.sent_orders(tmp_path, BOOK)
+    orders: dict[str, Order | None] = {
+        "order-a": _broker_order(quantity=99),  # already sized at send: kept as logged
+        "b": None,  # the broker has no record of it: nothing is invented
+    }
+    assert reconcile.note_sizes(tmp_path, BOOK, sent, orders, SENT_AT) == 0
+    assert not (tmp_path / reconcile.SIZES).exists()
+    got = {x.client_order_id: x for x in reconcile.sent_orders(tmp_path, BOOK)}
+    assert (got["order-a"].quantity, got["b"].quantity) == (10, None)
+
+
+def test_a_damaged_sizes_file_is_skipped_never_raised(tmp_path: Path) -> None:
+    reconcile.note_sent(
+        tmp_path, BOOK, OrderRequest("order-a", "AAA", Side.BUY, quantity=10), SENT_AT
+    )
+    (tmp_path / reconcile.SENT).write_text(
+        (tmp_path / reconcile.SENT).read_text().replace('"quantity": 10.0', '"quantity": null')
+    )
+    (tmp_path / reconcile.SIZES).write_text(
+        'not json\n{"book": "slow", "client_order_id": "order-a", "quantity": "NaN", '
+        '"known_at": "2026-12-08T15:00:00+00:00"}\n'
+        '{"book": "slow", "client_order_id": null, "notional": 9.0, '
+        '"known_at": "2026-12-08T15:00:00+00:00"}\n'
+        '{"book": "slow", "client_order_id": "order-a", "notional": 250.0}\n'
+        '{"book": "slow", "client_order_id": "order-a", "notional": 7.0, '
+        '"known_at": "2026-12-02T15:00:00"}\n'
+        '{"book": "slow", "client_order_id": "order-a", "notional": 250.0, '
+        '"known_at": "2026-12-08T15:00:00+00:00"}\n'
+    )
+    (got,) = reconcile.sent_orders(tmp_path, BOOK)
+    assert (got.quantity, got.notional) == (None, 250.0)
+    now = datetime(2026, 12, 9, tzinfo=UTC)
+    assert reconcile.sent_orders(tmp_path, BOOK, now)[0].notional == 250.0  # naive known_at skipped
+    (tmp_path / reconcile.SIZES).write_bytes(b"\xff\xfe not utf-8\n")
+    (got,) = reconcile.sent_orders(tmp_path, BOOK)  # an unreadable file: unsized, no raise
+    assert (got.quantity, got.notional) == (None, None)
+    reconcile.note_sizes(tmp_path, BOOK, [got], {"order-a": _broker_order(10)}, SENT_AT)  # no raise
+
+
+def test_a_size_known_after_the_journal_time_is_not_used(settings: Settings) -> None:
+    d = _book(settings)
+    _drop_sent_size(d)
+    (old,) = reconcile.sent_orders(d, BOOK)
+    reconcile.note_sizes(
+        d, BOOK, [old], {"order-a": _broker_order(10)}, datetime(2026, 12, 12, 15, tzinfo=UTC)
+    )
+    at = datetime(2026, 12, 9, 22, tzinfo=UTC)  # a rerun as of before the size was stored
+    assert reconcile.sent_orders(d, BOOK, at)[0].quantity is None
+    assert reconcile.sent_orders(d, BOOK)[0].quantity == 10
+    line = journal_cmd.snapshot_step(settings, lambda: at, BOOK)
+    assert "waiting 1" in line and _rows(d, journal_exec.SHORTFALL) == []
 
 
 def test_a_broken_store_is_a_line_never_a_stopped_nightly(settings: Settings) -> None:
@@ -323,6 +467,26 @@ def test_a_broken_store_is_a_line_never_a_stopped_nightly(settings: Settings) ->
     Path(settings.store.path).write_bytes(b"not a database")
     line = journal_exec_cmd.execution_line(settings, BOOK, datetime(2026, 12, 9, 22, tzinfo=UTC))
     assert line.startswith("execution rows not recorded (")
+
+
+def test_execution_rows_that_could_not_be_recorded_fail_the_nightly_step(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3940 (C4): a store lock error while writing the execution rows is a FAILED journal
+    step, never an ok line that hides it."""
+    import duckdb
+
+    _book(settings)
+
+    def locked(*a: object, **k: object) -> tuple[int, list[str]]:
+        raise duckdb.IOException('IO Error: Could not set lock on file "store.duckdb"')
+
+    monkeypatch.setattr(journal_exec_cmd, "write_execution_rows", locked)
+    at = datetime(2026, 12, 9, 22, tzinfo=UTC)
+    with pytest.raises(RuntimeError, match="execution rows not recorded \\(IOException"):
+        journal_cmd.snapshot_step(settings, lambda: at, BOOK)
+    # the snapshot was written before the step failed: a rerun finds it
+    assert "already written" in journal_cmd.write_snapshot(settings, BOOK, at)[1]
 
 
 @pytest.mark.parametrize(
@@ -442,3 +606,53 @@ def test_a_dividend_in_the_window_is_flagged_and_left_out_of_the_medians(
     view = note_cmd.read_management(journal.rows(d), BOOK, datetime(2026, 12, 9, 22, tzinfo=UTC),
                                     note.NoteConfig())  # fmt: skip
     assert (view.shortfalls, view.unmeasured) == (0, 1)
+
+
+def test_reconcile_stores_the_brokers_size_for_an_unsized_sent_row(tmp_path: Path) -> None:
+    """The real path: `reconcile` reads the broker's order for every logged id."""
+    reconcile.note_sent(
+        tmp_path, BOOK, OrderRequest("order-a", "AAA", Side.BUY, quantity=10), SENT_AT
+    )
+    path = tmp_path / reconcile.SENT
+    path.write_text(re.sub(r'"quantity": [0-9.]+', '"quantity": null', path.read_text()))
+
+    class _Broker:
+        def get_order(self, client_order_id: str) -> Order:
+            return _broker_order(quantity=10)
+
+        def fills(self, since: datetime) -> list[Fill]:
+            return []
+
+        def open_orders(self) -> list[Order]:
+            return []
+
+        def positions(self) -> dict[str, object]:
+            return {}
+
+    reconcile.reconcile(_Broker(), tmp_path, BOOK, FILL_AT, 0.0001)  # type: ignore[arg-type]
+    (got,) = reconcile.sent_orders(tmp_path, BOOK)
+    assert got.quantity == 10
+    rows = (tmp_path / reconcile.SIZES).read_text().splitlines()
+    assert len(rows) == 1 and '"source": "broker_order"' in rows[0]
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 5])
+def test_at_hold_days_and_after_n_sessions_give_the_same_count(n: int) -> None:
+    stated = journal_exec.parse_condition("close below 33 or at hold_days", n)
+    written = journal_exec.parse_condition(f"close below 33 or after {n} sessions")
+    assert stated.sessions == written.sessions == n
+    entry = date(2026, 12, 3)
+    for day in (date(2026, 12, 4), date(2026, 12, 7), date(2026, 12, 8), date(2026, 12, 9)):
+        assert journal_exec.condition_state(stated, entry, day, 36.0) == (
+            journal_exec.condition_state(written, entry, day, 36.0)
+        )
+    assert stated.stated_time_exit and not written.stated_time_exit
+    assert journal_exec.stated_time_exit_met(written, entry, date(2026, 12, 9)) is None
+
+
+def test_the_check_row_marks_the_time_exit_as_the_desks_stated_plan(settings: Settings) -> None:
+    d = _book(settings, '"facts: x | sell: close below 10, or at hold_days | hold_days: 1"')
+    journal_cmd.snapshot_step(settings, lambda: datetime(2026, 12, 9, 22, tzinfo=UTC), BOOK)
+    checks = _rows(d, journal_exec.CONDITION)
+    assert checks and all("stated_time_exit_met" in c for c in checks)
+    assert checks[-1]["stated_time_exit_met"] is True and checks[-1]["state"] == "met"

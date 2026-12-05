@@ -114,12 +114,20 @@ def trade_cost(
                 f"non-positive ({adv}); a non-zero impact needs a positive ADV"
             )
         impact = notional * impact_coeff * math.sqrt(notional / adv)
-    return (
+    cost = (
         notional * (per_side_bps + spread_bps) / BPS_PER_UNIT
         + impact
         + shares * commissions.per_share
         + commissions.per_order
     )
+    # A finite input whose cost overflows (a notional near the largest float) is refused,
+    # so the result is always a finite cost (#3694). Finite costs are unchanged.
+    if not math.isfinite(cost):
+        raise ValueError(
+            f"the cost of notional={notional}, shares={shares} is not finite ({cost}): "
+            f"the inputs are finite but too large to cost"
+        )
+    return cost
 
 
 def buy_notional_after_costs(

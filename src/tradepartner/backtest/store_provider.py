@@ -119,6 +119,7 @@ from contextlib import AbstractContextManager, ExitStack
 from datetime import date, datetime
 from types import TracebackType
 from typing import Any, Final, Self
+from zoneinfo import ZoneInfo
 
 import duckdb
 import polars as pl
@@ -140,6 +141,7 @@ from tradepartner.config import Settings, get_settings
 from tradepartner.store import registry
 from tradepartner.store.asof import (
     _ACTION_IDENTITY_PARTITION,
+    ForkedChainError,
     _chains_registered,
     _latest_as_of,
     adjusted_prices_as_of,
@@ -151,6 +153,7 @@ from tradepartner.store.asof import (
     prices_as_of,
     rates_as_of,
     statement_facts_as_of,
+    symbol_changes_as_of,
     unvalued_spin_offs_as_of,
 )
 from tradepartner.store.asof import (
@@ -160,12 +163,14 @@ from tradepartner.store.benchmarks import benchmark_security_ids
 from tradepartner.store.classify import classifications_as_of
 from tradepartner.store.db import StoreLockedError
 from tradepartner.store.delisting_reasons import delisting_reasons_as_of
-from tradepartner.store.delistings import listing_ends_as_of
+from tradepartner.store.delistings import DELISTED, listing_ends_as_of
 from tradepartner.store.dividend_reviews import reviewed_groups
 from tradepartner.universe import Universe, _split_factors, shares_as_of, universe_as_of
 
 Connect = Callable[[], AbstractContextManager[duckdb.DuckDBPyConnection]]
 
+#: The exchange clock a selection stamp is dated on (listing `valid_from` is an NYSE date).
+_NEW_YORK: Final = ZoneInfo("America/New_York")
 _ACTION_KEY: Final = ("security_id", "action_type", "ex_date")
 _LATE_COLUMNS: Final = ("security_id", "ex_date", "ratio_or_amount", "known_at")
 #: `late_splits`' frame (`LATE_SPLIT_COLUMNS`, #3096).
@@ -201,7 +206,11 @@ def _rekeyed_splits(
 
 def _successors(chains: Sequence[tuple[str, str]]) -> dict[str, str]:
     """Each chained predecessor's last live successor, stopping before a cycle."""
-    step = dict(chains)
+    step: dict[str, str] = {}
+    for pred, succ in chains:
+        if pred in step and step[pred] != succ:
+            raise ForkedChainError(f"{pred}: more than one live successor chain")
+        step[pred] = succ
     out: dict[str, str] = {}
     for pred in step:
         seen, current = {pred}, step[pred]
@@ -261,6 +270,59 @@ def _ids(ids: Sequence[str]) -> list[str]:
     if isinstance(ids, str) or not isinstance(ids, Sequence):
         raise TypeError(f"ids must be a sequence of security_id strings, got {ids!r}")
     return list(ids)
+
+
+def resolve_tickers_as_of(
+    conn: duckdb.DuckDBPyConnection, t: datetime, tickers: Sequence[str], settings: Settings
+) -> dict[str, str]:
+    """The security id bearing each ticker as of `t` (#3912 item 1), from facts known
+    at `t` only: each security's ticker is its latest listing with `valid_from` on or
+    before `t`'s New York date, replaced by a later known rename (`symbol_changes`,
+    process date on or before that date). A ticker borne by no security, by more than
+    one, or by a security whose current ticker is itself ambiguous is left out: the
+    caller reports it unresolved, never a guess. A security whose current listing
+    rows all ended (delisted, `listing_ends_as_of` known at `t`) before that date no
+    longer bears its ticker, so a ticker reused by a new listing resolves to the new
+    holder. A rename on the stamp's own date applies from that date (announced before
+    the open). Note `symbol_changes` starts 2020-06, so an earlier rename is seen only
+    through a new listing row."""
+    t = check_t(t)
+    day = t.astimezone(_NEW_YORK).date()
+    listings = listing_ends_as_of(conn, t, settings)
+    changes = symbol_changes_as_of(conn, t)
+    current: dict[str, tuple[date, set[str]]] = {}
+    live: dict[str, tuple[date, bool]] = {}
+    for sid, ticker, valid_from, status, end in listings.select(
+        "security_id", "ticker", "valid_from", "status", "end_session"
+    ).iter_rows():
+        if valid_from > day:
+            continue
+        open_row = not (status == DELISTED and end is not None and end < day)
+        if sid not in current or valid_from > current[sid][0]:
+            current[sid] = (valid_from, {ticker})
+            live[sid] = (valid_from, open_row)
+        elif valid_from == current[sid][0]:
+            current[sid][1].add(ticker)
+            live[sid] = (valid_from, live[sid][1] or open_row)
+    for sid in [sid for sid, (_, is_open) in live.items() if not is_open]:
+        del current[sid]
+    for sid, new, process_date in changes.select(
+        "security_id", "new_symbol", "process_date"
+    ).iter_rows():
+        if sid not in current or process_date > day:
+            continue
+        if process_date > current[sid][0]:
+            current[sid] = (process_date, {new})
+        elif process_date == current[sid][0]:
+            current[sid][1].add(new)
+    matches: dict[str, set[str]] = {ticker: set() for ticker in tickers}
+    for sid, (_, symbols) in current.items():
+        if len(symbols) != 1:
+            continue
+        ticker = next(iter(symbols))
+        if ticker in matches:
+            matches[ticker].add(sid)
+    return {ticker: next(iter(ids)) for ticker, ids in matches.items() if len(ids) == 1}
 
 
 class StoreProvider:
@@ -356,6 +418,18 @@ class StoreProvider:
         self._refuse_forks_at(t, universe.members["security_id"].to_list())
         return universe
 
+    def resolve_tickers(self, t: datetime, tickers: Sequence[str]) -> Mapping[str, str]:
+        """`resolve_tickers_as_of` at `t` (a selection list's `known_at`). Reads on the
+        open step's connection when `t` is not after the step's time (every read filters
+        `known_at <= t`, so the step's later read limit adds nothing); otherwise opens
+        a step at `t`."""
+        t = check_t(t)
+        step_t = self._step_t
+        conn = self._conn if self._conn is not None and step_t is not None and t <= step_t else None
+        return resolve_tickers_as_of(
+            conn if conn is not None else self._at(t), t, tickers, self.settings
+        )
+
     def _refuse_forks_at(self, t: datetime, ids: Sequence[str]) -> None:
         """`ForkedChainError` for a forked chain among `ids` when this provider was
         opened to refuse them (a backtest run, #3323)."""
@@ -401,10 +475,12 @@ class StoreProvider:
         previous_t, t = check_t(previous_t), check_t(t)
         return marking_changed_ids_as_of(self._at(t), previous_t, t, _ids(ids))
 
-    def raw_prices(self, t: datetime, ids: Sequence[str]) -> pl.DataFrame:
+    def raw_prices(
+        self, t: datetime, ids: Sequence[str], sessions_from: date | None = None
+    ) -> pl.DataFrame:
         t, wanted = check_t(t), _ids(ids)
         self._refuse_forks_at(t, wanted)
-        return prices_as_of(self._at(t), t, wanted, traded_only=True)
+        return prices_as_of(self._at(t), t, wanted, traded_only=True, sessions_from=sessions_from)
 
     def listing_ends(self, t: datetime, ids: Sequence[str]) -> pl.DataFrame:
         t, wanted = check_t(t), _ids(ids)
@@ -465,8 +541,16 @@ class StoreProvider:
             raise ValueError(f"t_prev {t_prev.isoformat()} is not before t {t.isoformat()}")
         conn = self._at(t)
         prev_session = last_completed_session(t_prev)
-        successor = _successors(live_chains(conn, t))
         asked = set(wanted)
+        chains = live_chains(conn, t)
+        relevant = set(asked)
+        while True:
+            predecessors = {pred for pred, succ in chains if succ in relevant}
+            if predecessors <= relevant:
+                break
+            relevant.update(predecessors)
+        self._refuse_forks_at(t, sorted(relevant))
+        successor = _successors([(pred, succ) for pred, succ in chains if pred in relevant])
         before_ids = sorted(asked | {pred for pred, succ in successor.items() if succ in asked})
         factors: dict[tuple[str, date], float] = {}
         for sid, splits in _split_factors(conn, t, wanted, prev_session).items():

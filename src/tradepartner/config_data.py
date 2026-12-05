@@ -136,6 +136,38 @@ class StoreConfig(_ClosedConfig):
         return self
 
 
+class MaintenanceConfig(_ClosedConfig):
+    """`tradepartner maintain` batch, memory and disk budgets (data-processing v2 spec,
+    "Config", #4035).
+
+    Transport and budget settings, not derivation: none of them enters a digest.
+    `duckdb_memory_limit` and `duckdb_temp_limit` are DuckDB size strings and
+    `duckdb_threads` a positive integer, applied to every maintenance connection.
+    Defined here by DP2; `Settings` gains the `maintenance` field with the first
+    consumer (DP3+), which is why nothing reads it yet.
+    """
+
+    batch_ciks: int = Field(default=200, ge=1)
+    batch_max_rows: int = Field(default=2_000_000, ge=1)
+    batch_max_lock_seconds: float = Field(default=30.0, gt=0)
+    batch_max_seconds: float = Field(default=120.0, gt=0)
+    duckdb_memory_limit: str = "2GB"
+    duckdb_threads: int = Field(default=4, ge=1)
+    duckdb_temp_limit: str = "2GB"
+    disk_headroom_gb: float = Field(default=2.0, ge=0)
+
+    @field_validator("duckdb_memory_limit", "duckdb_temp_limit")
+    @classmethod
+    def _validate_size(cls, value: str) -> str:
+        match = _DUCKDB_SIZE_RE.fullmatch(value.strip())
+        if match is None or float(match.group(1)) <= 0:
+            raise ValueError(
+                "must be a positive DuckDB size: a number and one of "
+                "KB, MB, GB, TB, KiB, MiB, GiB, TiB (e.g. '2GB')"
+            )
+        return f"{match.group(1)}{match.group(2)}"
+
+
 class IngestConfig(_ClosedConfig):
     """Daily ingest staleness and reference-symbol settings."""
 
@@ -357,6 +389,13 @@ class UniverseConfig(_ClosedConfig):
         return value
 
 
+class ProgressConfig(_ClosedConfig):
+    """How often a running job refreshes its operator heartbeat."""
+
+    interval_seconds: float = Field(default=30.0, gt=0)
+    fetch_companies_per_tick: int = Field(default=100, ge=1)
+
+
 class HealthConfig(_ClosedConfig):
     """Data-health thresholds (spec req 11), read only by `health`.
 
@@ -379,6 +418,11 @@ class HealthConfig(_ClosedConfig):
     # well above `ingest.min_free_disk_gb` and `paper.min_free_disk_gb` so there is time
     # to act. 0 turns the warning off.
     warn_free_disk_gb: float = Field(default=15.0, ge=0)
+    # #3940: `health --check` fails on an alert raised in the last `open_alert_days` days
+    # that no `decision shakedown-note` has acknowledged, kinds in `open_alert_ignore_kinds`
+    # aside (the paper run's routine per-run notes). 0 turns the rule off.
+    open_alert_days: int = Field(default=3, ge=0, le=366)
+    open_alert_ignore_kinds: tuple[str, ...] = ("skipped", "missing_candidate_bar")
     # #3055: the shares cap-jump review list (`universe.shares_cap_jumps`). A shares
     # fact's implied cap (its value x the raw close of the last traded bar at most
     # `shares_cap_close_days` before its `as_of_date`) out of line with both its
@@ -393,6 +437,14 @@ class HealthConfig(_ClosedConfig):
     # across the months it was off the exchange (GPOR, CBL, WW); 5, so a
     # five-fold move across a gap is reviewed. Report-only, never frozen.
     splice_max_price_ratio: float = Field(default=5.0, gt=1, allow_inf_nan=False)
+
+    @field_validator("open_alert_ignore_kinds")
+    @classmethod
+    def _check_ignore_kinds(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        for kind in value:
+            if re.fullmatch(r"[a-z_]+", kind) is None:
+                raise ValueError(f"open_alert_ignore_kinds: {kind!r} is not an alert kind name")
+        return value
 
 
 class BorrowConfig(_ClosedConfig):

@@ -226,7 +226,7 @@ def observations(
     retry = (cfg.fred_max_attempts, cfg.fred_backoff_seconds)
     owned = client is None
     if client is None:
-        client = httpx.Client(timeout=cfg.fred_timeout_seconds)
+        client = httpx.Client(timeout=cfg.fred_timeout_seconds, trust_env=False)
     try:
         parts: list[tuple[date, date, list[Any]]] = []
         today = _today()

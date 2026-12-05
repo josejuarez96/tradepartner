@@ -88,6 +88,7 @@ def write_snapshot(s: Settings, book: str, at: datetime) -> tuple[bool, str]:
     start, basis = _start_equity(guard_rows, fills[0].filled_at if fills else None, cutoff)
     cash = None if start is None else journal.cash_from_fills(start, fills)
     marks: dict[str, tuple[date, float]] = {}
+    stale: list[str] = []
     sectors: dict[str, str] = {}
     if held:
         if not Path(s.store.path).exists():
@@ -95,7 +96,11 @@ def write_snapshot(s: Settings, book: str, at: datetime) -> tuple[bool, str]:
         with duckdb.connect(s.store.path, read_only=True) as conn:
             for sym in held:
                 last, close, _ = store_facts(conn, [sym], at, 1)[sym]
-                if last is not None and close is not None and last <= session:
+                entered = held[sym].entry_at.astimezone(reconcile.NEW_YORK).date()
+                if last is not None and close is not None and last < entered:
+                    # never mark a position with a close from before its entry session
+                    stale.append(f"{sym} (last close {last} is before its entry {entered})")
+                elif last is not None and close is not None and last <= session:
                     # a split that went ex after the last bar: shares are already adjusted
                     gap = 1.0
                     for ex, ratio in splits.get(sym, ()):
@@ -126,7 +131,8 @@ def write_snapshot(s: Settings, book: str, at: datetime) -> tuple[bool, str]:
         cash=cash,
         broker_equity=float(str(last_eq["equity"])) if last_eq else None,
         broker_equity_at=str(last_eq["at"]) if last_eq else None,
-        equity_note=f"start equity: {basis}" if cash is not None else basis,
+        equity_note=(f"start equity: {basis}" if cash is not None else basis)
+        + (f"; not marked, {', '.join(stale)}" if stale else ""),
     )
     wrote = journal.append_row(directory, body, key) is not None
     n = len(held)
@@ -135,14 +141,19 @@ def write_snapshot(s: Settings, book: str, at: datetime) -> tuple[bool, str]:
 
 
 def snapshot_step(s: Settings, clock: Callable[[], datetime], book: str) -> str:
-    """The nightly step: write the snapshot, return its line; raises on a damaged record."""
+    """The nightly step: write the snapshot, return its line; raises on a damaged record and
+    when the execution rows could not be recorded (#3940: a store busy at that moment is a
+    failed step, never an ok line hiding the error)."""
     try:
         at = clock()
         line = write_snapshot(s, book, at)[1]
     except RecordError as err:
         raise RuntimeError(f"{book}: journal: {err}") from None
-    # records only (#3887): shortfall, sell-condition and exit rows; never raises
-    return f"{line}; {journal_exec_cmd.execution_line(s, book, at)}"
+    # records only (#3887): shortfall, sell-condition and exit rows
+    recorded, exec_line = journal_exec_cmd.execution_result(s, book, at)
+    if not recorded:
+        raise RuntimeError(f"{line}; {exec_line}")
+    return f"{line}; {exec_line}"
 
 
 def note_list_risk(

@@ -241,6 +241,43 @@ def test_a_missing_store_and_ledger_become_gaps_not_a_crash(settings: Settings) 
     assert "No book scoreboard could be read" in text
 
 
+def test_a_list_with_no_close_since_entry_is_named_in_the_note(
+    settings: Settings, tmp_path: Path
+) -> None:
+    from tradepartner.picks import record as rec
+    from tradepartner.picks.rules import parse_pick_file
+
+    _store(settings, {})
+    import duckdb
+
+    with duckdb.connect(settings.store.path) as conn:  # no bar from the 2026-12-14 entry on
+        conn.execute("DELETE FROM prices_daily WHERE session >= DATE '2026-12-14'")
+    d = tmp_path / "data" / "picks"
+    text = (
+        "list_date: 2026-12-11\nmodel: m1\nprompt_version: p1\nticker,weight,reason\nAAA,0.05,x\n"
+    )
+    rec.store_list(d, parse_pick_file(text), datetime(2026, 12, 11, 22, tzinfo=UTC), 26)
+    _, note_text = _note(settings, LATER)
+    assert "Book daily: list 2026-12-11 started; no close since entry yet" in note_text
+    assert "No book scoreboard could be read" not in note_text
+
+
+def test_a_book_with_a_list_but_no_close_since_entry_is_named_not_empty() -> None:
+    d = note.NoteData(
+        now=RUN,
+        session=RUN.date(),
+        pending_books=(("slow", date(2026, 12, 4)),),
+        unread=("book control has no predictions yet",),
+    )
+    text = note.render(d, note.NoteConfig())
+    assert "- Book slow: list 2026-12-04 started; no close since entry yet" in text
+    assert "No book scoreboard could be read" not in text
+    none = note.render(
+        note.NoteData(now=RUN, session=RUN.date(), unread=d.unread), note.NoteConfig()
+    )
+    assert "- No book scoreboard could be read." in none
+
+
 def test_a_torn_ledger_line_is_reported_not_raised(settings: Settings, tmp_path: Path) -> None:
     _store(settings, {})
     d = tmp_path / "data" / "picks"

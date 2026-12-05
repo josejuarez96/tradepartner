@@ -62,6 +62,7 @@ from tradepartner.health import (
     INTEGRITY_RULES,
     KNOWN_AT_NOT_AFTER_INGESTED_AT,
     KNOWN_AT_NOT_NULL,
+    LISTING_TICKER_CHARACTERS,
     NO_BARS_AFTER_DELISTING,
     NO_DUPLICATE_BARS,
     NON_OVERLAPPING_LISTINGS,
@@ -104,6 +105,7 @@ from tradepartner.health import (
     static_reliance,
     unclassifiable,
 )
+from tradepartner.store.asof import prices_as_of
 from tradepartner.store.db import configure_connection, insert_row
 from tradepartner.store.delistings import listing_ends_as_of
 from tradepartner.store.dividend_reviews import ReviewedGroup, reviewed_groups
@@ -113,6 +115,35 @@ from tradepartner.store.master import first_session
 from tradepartner.store.schema import TABLE_NAMES, TABLE_PROVENANCE_VALUES
 
 T_END = session_close(date(2020, 6, 30))
+
+
+def test_listing_ticker_characters_counts_bad_stored_rows(
+    fixture_store: duckdb.DuckDBPyConnection,
+) -> None:
+    row = {
+        "security_id": "SEC_STATIC_PRE2019",
+        "ticker": '"CNA"',
+        "exchange": "NYSE",
+        "class_title": None,
+        "valid_from": date(2018, 9, 4),
+        "known_at": datetime(2021, 1, 1, tzinfo=UTC),
+        "ingested_at": datetime(2021, 1, 1, tzinfo=UTC),
+        "source": "edgar",
+        "provenance": "snapshot",
+    }
+    for ticker in ('"CNA"', '"""CDTX"""', "BAD SPACE", "BRK.B", "BF-B"):
+        insert_row(fixture_store, "listings", row | {"ticker": ticker})
+    check = next(
+        check
+        for check in integrity_checks(fixture_store, T_END, _settings())
+        if check.rule == LISTING_TICKER_CHARACTERS
+    )
+    assert dict(zip(check.violations["ticker"], check.violations["rows"], strict=True)) == {
+        '"CNA"': 1,
+        '"""CDTX"""': 1,
+        "BAD SPACE": 1,
+    }
+    assert LISTING_TICKER_CHARACTERS in health_report(fixture_store, T_END, _settings()).failures
 
 
 def test_filename_health_counts_and_rejects_bad_10k_date(
@@ -3225,7 +3256,7 @@ def test_rates_last_daily_late_count_and_plausible_warning_do_not_fail_check(
     # The last run overall is the backfill; the warning reads the last daily run.
     assert rate.run_counts["rows_added"] == 0
     assert rate.run_counts["late_rows"] == 0
-    assert rate.stale_sessions == 0
+    assert rate.stale_sessions == 2  # measured at report time (#3553)
     assert rate.last_daily_late_rows == 1
     assert rate.implausible_rows == 1
     assert any("last daily late rows" in warning for warning in rate.warnings)
@@ -3290,7 +3321,7 @@ def test_rates_are_covered_by_common_column_rules(
     assert not report.ok
 
 
-def test_rates_staleness_is_read_from_an_aborted_stale_run(
+def test_rates_staleness_ignores_an_aborted_runs_message(
     fixture_store: duckdb.DuckDBPyConnection,
 ) -> None:
     insert_row(
@@ -3311,7 +3342,8 @@ def test_rates_staleness_is_read_from_an_aborted_stale_run(
     )
     report = health_report(fixture_store, T_END, _settings())
     rate = next(item for item in report.rates.series if item.series == "DTB3")
-    assert rate.stale_sessions == 17
+    # Measured at report time (#3553), not read from the run's frozen message.
+    assert rate.stale_sessions == 2
 
 
 # --- duplicate_dividends (#1613, T186b) ---------------------------------------
@@ -4746,6 +4778,22 @@ def _at(report: HealthReport, t: datetime, session: date, last_bar: date) -> Hea
 def test_verdict_describes_data_only_when_bars_are_current(
     fixture_store: duckdb.DuckDBPyConnection, settings: Settings
 ) -> None:
+    for run_id, source in ((9001, "edgar"), (9002, "fred")):  # fresh sources (#3553)
+        insert_row(
+            fixture_store,
+            "ingestion_runs",
+            {
+                "run_id": run_id,
+                "started_at": T_END - timedelta(hours=1),
+                "finished_at": T_END - timedelta(minutes=30),
+                "status": "ok",
+                "source": source,
+                "mode": "session",
+                "rows_added": 0,
+                "chunk_cursor": None,
+                "message": None,
+            },
+        )
     report = health_report(fixture_store, T_END, settings)
     verdict = health_verdict(report)
     assert verdict.startswith("Data: checks pass, bars current to 2020-06-30.")
@@ -5372,7 +5420,33 @@ def test_the_delisting_reason_rule_is_an_integrity_rule_and_the_fixture_block_is
     assert block.unknown.height == 8  # every fixture episode has no reason row
     assert block.conflicted.is_empty() and block.missing_consideration.is_empty()
     assert block.unmatched_items == {"1.03": 0, "2.01": 0, "3.01": 0}
+    assert block.lines()[0] == (
+        "delisting reasons: EMPTY (8 episodes, 0 reason rows): failure-return policies will refuse"
+    )
+
+
+def test_empty_reasons_line_is_absent_without_delistings(
+    fixture_store: duckdb.DuckDBPyConnection, settings: Settings
+) -> None:
+    fixture_store.execute("DELETE FROM delistings")
+    block = health_report(fixture_store, T_END, settings).delisting_reasons
+    assert block is not None
     assert block.lines()[0] == "delisting reasons: none"
+
+
+def test_future_reason_row_does_not_hide_empty_reasons_line(
+    fixture_store: duckdb.DuckDBPyConnection, settings: Settings
+) -> None:
+    insert_row(
+        fixture_store,
+        "delisting_reasons",
+        _reason_row("SEC_TRANSFER", _TRANSFER_FILED, "bankruptcy", T_END + timedelta(days=1)),
+    )
+    block = health_report(fixture_store, T_END, settings).delisting_reasons
+    assert block is not None
+    assert block.lines()[0] == (
+        "delisting reasons: EMPTY (8 episodes, 0 reason rows): failure-return policies will refuse"
+    )
 
 
 def test_reasons_are_counted_by_reason_and_source_with_unknown_and_conflicted_episodes(
@@ -5503,6 +5577,78 @@ def test_missing_merger_consideration_is_listed(
         "SEC_TRUNC_DELIST",
         "0 merger rows in the window",
     )
+
+
+def test_stock_merger_reports_a_forked_acquirer_without_reading_either_close(
+    fixture_store: duckdb.DuckDBPyConnection, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    filed = datetime(2018, 6, 14, 20, 30, tzinfo=UTC)
+    known = filed + timedelta(days=1)
+    end = next(
+        row["end_session"]
+        for row in listing_ends_as_of(fixture_store, T_END, settings).iter_rows(named=True)
+        if row["security_id"] == "SEC_TRUNC_DELIST" and row["delisting_form"] is not None
+    )
+    insert_row(
+        fixture_store,
+        "delisting_reasons",
+        _reason_row("SEC_TRUNC_DELIST", filed, "merger_acquisition", known),
+    )
+    insert_row(
+        fixture_store,
+        "mergers",
+        {
+            "security_id": "SEC_TRUNC_DELIST",
+            "kind": "stock",
+            "acquirer_security_id": "SEC_SPLIT_PLAIN",
+            "acquiree_symbol": "TRNC",
+            "acquiree_cusip": "SYNTH-TRNC",
+            "acquirer_symbol": "SPLT",
+            "acquirer_cusip": "SYNTH-SPLT",
+            "share_ratio": 0.75,
+            "cash_per_share": None,
+            "effective_date": end,
+            "process_date": end,
+            "payable_date": None,
+            "source_action_id": "forked-acquirer",
+            "known_at": known,
+            "ingested_at": known,
+            "source": "alpaca",
+            "provenance": "action",
+        },
+    )
+    insert_row(
+        fixture_store,
+        "successor_chains",
+        _live_chain("SEC_SPLIT_PLAIN", "SEC_DUAL_A", known_at=known),
+    )
+    fork_known = T_END + timedelta(days=1)
+    insert_row(
+        fixture_store,
+        "successor_chains",
+        _live_chain("SEC_SPLIT_PLAIN", "SEC_DUAL_B", known_at=fork_known),
+    )
+    calls: list[list[str]] = []
+    real = prices_as_of
+
+    def spy(
+        conn: duckdb.DuckDBPyConnection, at: datetime, ids: list[str], **kwargs: Any
+    ) -> pl.DataFrame:
+        calls.append(ids)
+        return real(conn, at, ids, **kwargs)
+
+    monkeypatch.setattr(health, "prices_as_of", spy)
+    listings = listing_ends_as_of(fixture_store, T_END, settings)
+    before = health.delisting_reasons_report(fixture_store, T_END, listings)
+    assert calls == [["SEC_DUAL_A"]]
+    assert before.missing_consideration.is_empty()
+
+    calls.clear()
+    after = health.delisting_reasons_report(fixture_store, fork_known, listings)
+    assert after.missing_consideration["detail"].to_list() == [
+        "acquirer chain forked: SEC_DUAL_A, SEC_DUAL_B"
+    ]
+    assert calls == []
 
 
 def test_missing_eightk_reason_evidence_is_reported_only(

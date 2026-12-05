@@ -201,7 +201,8 @@ transaction with the rows `adapters.borrow.snapshot_rows` returns and one
 `borrow_*` counts. `known_at` is the clock reading after the response and
 `ingested_at` a later reading, so `known_at <= ingested_at` holds. No
 staleness rule: the request succeeds, or only the failed run row is written.
-Under `--source all` it runs last and only while `borrow.enabled` is on.
+Under `--source all` it runs after rates and only while `borrow.enabled` is on;
+the independent SEC forms chunk follows it.
 `import_assets` (`--import-dir`) applies the recorder's files the same way,
 with no request, skipping any file at or before the latest observation (the
 newest `ok` run cursor).
@@ -210,10 +211,13 @@ newest `ok` run cursor).
 from __future__ import annotations
 
 import csv
+import fcntl
+import gc
 import gzip
 import hashlib
 import json
 import logging
+import os
 import re
 import resource
 import sys
@@ -242,6 +246,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from zoneinfo import ZoneInfo
+
+from tradepartner.progress import Progress
 
 if TYPE_CHECKING:
     from tradepartner.adapters.edgar_raw import FetchedXml
@@ -418,6 +424,7 @@ from tradepartner.store.retraction import (
     underived_as_of,
 )
 from tradepartner.store.schema import atomic, init_schema
+from tradepartner.store.sec_forms import priced_ciks, security_ciks
 from tradepartner.timeutil import ensure_tz_aware_utc
 from tradepartner.universe import (
     SHARES_FACT,
@@ -438,6 +445,9 @@ def show_ingest_progress() -> None:
 
 
 ACTIONS_FILLED = "filled"
+#: A run that did no work because another runner held its lease (the SEC forms
+#: lock, #4058): recorded, never `ok`, and never a failure.
+SKIPPED = "skipped"
 ACTIONS_MODE = "actions"  # the actions backfill's run rows (#1676)
 #: The run rows of `tradepartner action-retract` (#2092): a cancel stamped at
 #: such a run's `started_at` is the owner's, and `_add_actions` keeps it.
@@ -639,7 +649,9 @@ class IngestResult:
 
     @property
     def ok(self) -> bool:
-        return all(run.status in (OK, ACTIONS_FILLED) for run in self.runs)
+        """True when every run is `ok`; a `skipped` run (another runner held the
+        lease) is recorded and shown by health, but is not a failure (#4058)."""
+        return all(run.status in (OK, ACTIONS_FILLED, SKIPPED) for run in self.runs)
 
     @property
     def exit_code(self) -> int:
@@ -906,7 +918,7 @@ def ingest_session(
     `assets` (#1506, T171c) makes the borrow snapshot's one request
     (`alpaca_raw.assets_all`). `source="alpaca_assets"` runs only the
     snapshot, whatever `borrow.enabled` says (`ValueError` without `assets`).
-    Under `all` the snapshot runs **last**, after every other source has
+    Under `all` the snapshot runs after rates, after every earlier source has
     committed `ok`, and only while `borrow.enabled` is on and `assets` is
     given (the CLI always gives it): off, no request is made and nothing is
     written for it. Under `all` rates run whatever an earlier source did, bar
@@ -965,9 +977,37 @@ def ingest_session(
     if rebuild_classifications and source == "alpaca":
         raise ValueError("rebuild_classifications needs the edgar source")
     if rebuild_index:
-        return _rebuild_index_session(
-            settings, filings, clock=clock, dry_run=dry_run, prices=prices
-        )
+        index_fenced: set[str] = set()
+        with Progress("edgar_seed", settings) as progress:
+            result = _rebuild_index_session(
+                settings,
+                filings,
+                clock=clock,
+                dry_run=dry_run,
+                prices=prices,
+                fenced_out=index_fenced,
+                progress=progress,
+            )
+            if result.runs[-1].status != OK:
+                progress.fail()
+        if (
+            settings.events.sec_forms_enabled
+            and result.runs[0].source == "edgar"
+            and result.runs[0].status != LOCKED
+        ):
+            now = ensure_tz_aware_utc(clock(), field_name="clock()")
+            forms = _ingest_13d_chunk(
+                settings,
+                filings,
+                now,
+                clock,
+                "rebuild_index",
+                dry_run=dry_run,
+                edgar_ok=result.runs[0].status == OK,
+                fenced=frozenset(index_fenced),
+            )
+            return IngestResult((*result.runs, forms))
+        return result
     now = ensure_tz_aware_utc(clock(), field_name="clock()")
     cursor = expected_session(now, settings).isoformat()
     recorded = _Recorded(filings)
@@ -1079,17 +1119,30 @@ def ingest_session(
                 if callable(release):
                     release()
         runs.append(run)
-        if run.status == LOCKED:  # the store, not the source: the next would wait out the same lock
+        # A locked price chunk means the store: the next would wait out the same lock.
+        # A locked, failed or refused EDGAR chunk never stops the daily sources after
+        # it; each acquires the store itself (#4058, data-processing v2 req 9).
+        if run.status == LOCKED and name != "edgar":
             break
-    if (
-        source == "all"
-        and rates is not None
-        and all(run.status != LOCKED for run in runs)
-        and rates_seeded(settings)
-    ):
+    daily_locked = any(run.status == LOCKED for run in runs if run.source != "edgar")
+    if source == "all" and rates is not None and not daily_locked and rates_seeded(settings):
         runs.extend(ingest_rates(settings, rates, clock=clock, dry_run=dry_run).runs)
     if snapshot is not None and all(run.status == OK for run in runs):
         runs.append(_ingest_assets(settings, snapshot, now, clock, dry_run))
+    if source in ("all", "edgar") and settings.events.sec_forms_enabled and not daily_locked:
+        edgar_ok = next((run.status == OK for run in runs if run.source == "edgar"), False)
+        runs.append(
+            _ingest_13d_chunk(
+                settings,
+                filings,
+                now,
+                clock,
+                cursor,
+                dry_run=dry_run,
+                edgar_ok=edgar_ok,
+                fenced=recorded.fenced,
+            )
+        )
     return IngestResult(tuple(runs))
 
 
@@ -1580,8 +1633,6 @@ class _Recorded(FilingSource):
         self._statement_filled: set[str] = set()  # #660: which CIKs, never the records
         self._events_asked: set[str] = set()  # #1358: which CIKs, never the records
         self.frozen = False
-        self.sec_subjects: frozenset[str] = frozenset()
-        self.sec_forms_subjects: frozenset[str] = frozenset()
         #: CIKs whose filename answer is partial (#1597, T184b), read at the fetch pass.
         self.filename_incomplete_ciks: set[str] = set()
         self.limited_ciks: frozenset[str] | None = None
@@ -1746,9 +1797,10 @@ def _unjudged_ciks(filings: FilingSource) -> Unjudged:
     return Unjudged(frozenset(ciks), unmapped)
 
 
-def _prefetch(recorded: _Recorded, settings: Settings, *, dry_run: bool) -> None:
-    """The fetch pass: snapshot existing SEC subject CIKs, then ask every
-    filing question with no store connection open;
+def _prefetch(
+    recorded: _Recorded, settings: Settings, *, dry_run: bool, progress: Progress | None = None
+) -> None:
+    """The EDGAR fetch pass: ask every filing question with no store connection open;
     then `check_failures()` (T11h), if the source under `recorded` has one,
     before the lock; then `recorded` answers only from what it holds.
 
@@ -1769,13 +1821,8 @@ def _prefetch(recorded: _Recorded, settings: Settings, *, dry_run: bool) -> None
     later step can fail because an input was treated as absent), the gate
     still fails the run with the full list and names that error, so the
     error never hides the list."""
-    if settings.events.sec_forms_enabled and Path(settings.store.path).exists():
-        with open_read_only(settings, retry=True) as conn:
-            recorded.sec_subjects = frozenset(
-                cik for (cik,) in conn.execute("SELECT DISTINCT cik FROM securities").fetchall()
-            )
     try:
-        _fetch_and_gate(recorded, settings)
+        _fetch_and_gate(recorded, settings, progress=progress)
     finally:
         # A full repair's index handle (#2822): no store handle outlives the pass.
         release = getattr(_unwrap(recorded), "release_index", None)
@@ -2032,6 +2079,19 @@ class _BufferedIndexCursor:
         return row
 
 
+@contextmanager
+def _gc_paused() -> Iterator[None]:
+    """Pause the cyclic collector for a pass that builds millions of acyclic rows,
+    then restore it as found (#4009). Frees nothing early and changes no result."""
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
 class _IndexReadProxy:
     """The T323a reader's connection interface, one bounded read per query."""
 
@@ -2136,14 +2196,57 @@ def _index_state(
     )
 
 
-def _quarter_last_modified(path: Path) -> datetime:
-    """Read the validator bound to a cached quarterly file."""
+def _quarter_last_modified(path: Path) -> datetime | None:
+    """The `Last-Modified` a cached quarterly file's sidecar validates it with,
+    or `None` when the sidecar is absent, unreadable, or it does not bind to
+    `path` by size and mtime: #3908, an unknown validator, so the caller
+    refetches rather than crash or treat the file as fresh."""
     from email.utils import parsedate_to_datetime
 
-    sidecar = path.with_name(f"{path.name}.validators.json")
-    payload = json.loads(sidecar.read_text())
-    stamp = parsedate_to_datetime(payload["last_modified"])
-    return ensure_tz_aware_utc(stamp, field_name="quarter Last-Modified")
+    from tradepartner.adapters import edgar_raw
+
+    try:
+        stat = path.stat()
+        sidecar = json.loads(edgar_raw._validators_path(path).read_text())
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None
+    if (
+        not isinstance(sidecar, dict)
+        or sidecar.get("size") != stat.st_size
+        or sidecar.get("mtime_ns") != stat.st_mtime_ns
+        or not isinstance(sidecar.get("last_modified"), str)
+    ):
+        return None
+    try:
+        stamp = parsedate_to_datetime(sidecar["last_modified"])
+    except (TypeError, ValueError):
+        return None
+    if stamp.utcoffset() is None:
+        return None
+    return stamp.astimezone(UTC)
+
+
+def _quarter_validator(
+    settings: Settings, source: Any, quarter: tuple[int, int], path: Path
+) -> tuple[datetime, bool]:
+    """`path`'s `Last-Modified` and whether a refetch replaced its body, refetching
+    through the same conditional GET the fetch path uses when its cache carries
+    no usable sidecar (#3908) and re-reading the body when that fetch changed it
+    (no stored sidecar means no stored cursor, so the quarter must be read)."""
+    from tradepartner.adapters import edgar_raw
+
+    modified = _quarter_last_modified(path) if path.is_file() else None
+    if modified is not None:
+        return modified, False
+    # No usable sidecar sends no validator, so this requests the whole file
+    # again and writes a fresh sidecar beside it.
+    path, changed = edgar_raw.cached_quarterly_index(
+        quarter[0], quarter[1], settings=settings, client=source._client
+    )
+    modified = _quarter_last_modified(path)
+    if modified is None:
+        raise ValueError(f"quarterly index {path.name} is cached without a usable validator")
+    return modified, changed
 
 
 def _daily_cursor(file: Any) -> Any:
@@ -2226,7 +2329,11 @@ def _propose_index(
         for year, number in quarters:
             if quarter_filter is not None and (year, number) > quarter_filter:
                 continue
-            if source._settled((year, number), now):
+            # #3908: one clock decides "settled" for a pass, the source's start
+            # (equal to `now` for a nightly), so a quarter that settles while a
+            # rebuild runs takes no cache-only path here that the walk and the
+            # adapter would instead read with daily files (or none).
+            if source._settled_before_restart((year, number)):
                 # #2864: a quarter that settled since the last ok index run (a
                 # key-off gap) still owes its daily files, which a nightly
                 # run would have read before the quarter settled.
@@ -2247,6 +2354,10 @@ def _propose_index(
                     year, number, settings=settings, client=source._client
                 )
                 modified = _quarter_last_modified(path)
+                if modified is None:
+                    raise ValueError(
+                        f"quarterly index {path.name} is cached without a usable validator"
+                    )
                 listed = quarterly_listed_on(modified)
                 settled_days[(year, number)] = listed
                 if changed or quarter_filter is not None:
@@ -2281,8 +2392,8 @@ def _propose_index(
                 if q in quarterly:
                     continue
                 path = Path(settings.edgar.cache_dir) / "index" / f"{q[0]}-QTR{q[1]}.idx.gz"
+                modified, _changed = _quarter_validator(settings, source, q, path)
                 body = gzip.decompress(path.read_bytes())
-                modified = _quarter_last_modified(path)
                 listed = quarterly_listed_on(modified)
                 quarterly[q] = body.decode("utf-8"), listed
                 quarterly_files.append(
@@ -2294,14 +2405,30 @@ def _propose_index(
                     )
                 )
         # A new issuer's walk may read an older settled cache without a GET.
-        # Supply its listing date even when this run did not reconcile it.
+        # Supply its listing date even when this run did not reconcile it. A
+        # quarter still open when the source started is never one a chunk
+        # refetches, so a rebuild's later clock cannot put it out of `now`'s range.
         for year, number in _index_quarters(settings.edgar.index_first_year, now):
             quarter = (year, number)
-            if quarter in settled_days or not source._settled(quarter, now):
+            if quarter in settled_days or not source._settled_before_restart(quarter):
                 continue
             path = Path(settings.edgar.cache_dir) / "index" / f"{year}-QTR{number}.idx.gz"
             if path.is_file():
-                settled_days[quarter] = quarterly_listed_on(_quarter_last_modified(path))
+                modified, changed = _quarter_validator(settings, source, quarter, path)
+                settled_days[quarter] = quarterly_listed_on(modified)
+                if changed and quarter not in quarterly:
+                    # A body the refetch replaced was never reconciled: read it
+                    # now rather than let a stored-looking cursor skip it.
+                    body = gzip.decompress(path.read_bytes())
+                    quarterly[quarter] = body.decode("utf-8"), settled_days[quarter]
+                    quarterly_files.append(
+                        (
+                            f"full-index/{year}/QTR{number}/form.idx",
+                            modified,
+                            len(body),
+                            hashlib.sha256(body).hexdigest(),
+                        )
+                    )
     candidate_accessions: frozenset[str] | None = None
     candidate_ciks: frozenset[str] = frozenset()
     if isinstance(source, EdgarFilingSource):
@@ -2397,11 +2524,20 @@ def _propose_index(
                 if not first <= quarter <= last or quarter not in settled_days:
                     continue
                 path = Path(settings.edgar.cache_dir) / "index" / f"{year}-QTR{number}.idx.gz"
+                # This walk runs after the proposal, and every quarter in
+                # `settled_days` was validated above in this run, so a missing
+                # sidecar here cannot happen; fail closed, never refetch (a
+                # refetch now would date the quarter without proposing its rows).
+                modified = _quarter_last_modified(path)
+                if modified is None:
+                    raise ValueError(
+                        f"quarterly index {path.name} is cached without a usable validator"
+                    )
                 body = gzip.decompress(path.read_bytes())
                 read_files.append(
                     (
                         f"full-index/{year}/QTR{number}/form.idx",
-                        _quarter_last_modified(path),
+                        modified,
                         len(body),
                         hashlib.sha256(body).hexdigest(),
                     )
@@ -2427,6 +2563,105 @@ def _propose_index(
     )
 
 
+def _write_index_tables(
+    conn: duckdb.DuckDBPyConnection,
+    proposal: Any,
+    files: Sequence[tuple[str, datetime, int, str]],
+    run_id: str,
+) -> None:
+    """Write the pending rows, filers and file cursors with a fixed number of
+    set-based statements (#3959). `edgar_filers` holds every CIK ever seen, so a
+    row-at-a-time upsert of all of them cost more every quarter; only the new or
+    changed filers are written now. The stored rows are those the row loop wrote."""
+    import pyarrow as pa
+
+    desired = {(row.cik, row.accession): row for row in proposal.pending}
+    pending_schema = pa.schema(
+        [
+            ("cik", pa.string()),
+            ("accession", pa.string()),
+            ("form", pa.string()),
+            ("company_name", pa.string()),
+            ("filed_on", pa.date32()),
+            ("listed_on", pa.date32()),
+            ("list_position", pa.int32()),
+        ]
+    )
+    pending = pa.Table.from_pylist(
+        [
+            {
+                "cik": row.cik,
+                "accession": row.accession,
+                "form": row.form,
+                "company_name": row.company_name,
+                "filed_on": row.filed_on,
+                "listed_on": row.listed_on,
+                "list_position": row.list_position,
+            }
+            for row in desired.values()
+        ],
+        schema=pending_schema,
+    )
+    filers = pa.table(
+        {
+            "cik": pa.array(list(proposal.filers), type=pa.string()),
+            "first_quarter": pa.array(
+                [f"{first[0]}Q{first[1]}" for first, _ in proposal.filers.values()],
+                type=pa.string(),
+            ),
+            "last_quarter": pa.array(
+                [f"{last[0]}Q{last[1]}" for _, last in proposal.filers.values()],
+                type=pa.string(),
+            ),
+        }
+    )
+    latest_files = {item[0]: item for item in files}.values()
+    cursor_files = pa.Table.from_pylist(
+        [
+            {"path": path, "last_modified": modified, "size": size, "sha256": digest}
+            for path, modified, size, digest in latest_files
+        ],
+        schema=pa.schema(
+            [
+                ("path", pa.string()),
+                ("last_modified", pa.timestamp("us", tz="UTC")),
+                ("size", pa.int64()),
+                ("sha256", pa.string()),
+            ]
+        ),
+    )
+    names = ("_t3959_pending", "_t3959_filers", "_t3959_files")
+    for name, table in zip(names, (pending, filers, cursor_files), strict=True):
+        conn.register(name, table)
+    try:
+        conn.execute(
+            "DELETE FROM filing_index_pending p WHERE NOT EXISTS ("
+            "SELECT 1 FROM _t3959_pending t WHERE t.cik = p.cik AND t.accession = p.accession)"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO filing_index_pending "
+            "(cik, accession, form, company_name, filed_on, listed_on, list_position) "
+            "SELECT cik, accession, form, company_name, filed_on, listed_on, list_position "
+            "FROM _t3959_pending"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO edgar_filers (cik, first_quarter, last_quarter) "
+            "SELECT t.cik, t.first_quarter, t.last_quarter FROM _t3959_filers t "
+            "LEFT JOIN edgar_filers e ON e.cik = t.cik "
+            "WHERE e.cik IS NULL OR e.first_quarter IS DISTINCT FROM t.first_quarter "
+            "OR e.last_quarter IS DISTINCT FROM t.last_quarter"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO edgar_index_files "
+            "(path, last_modified, size, sha256, run_id) "
+            "SELECT path, last_modified, size, sha256, ? FROM _t3959_files",
+            [run_id],
+        )
+    finally:
+        for name in names:
+            conn.unregister(name)
+
+
 def _write_index_state(
     conn: duckdb.DuckDBPyConnection,
     batch: _IndexBatch,
@@ -2444,39 +2679,7 @@ def _write_index_state(
     if batch.provenance is not None:
         batch.provenance.mark(conn, proposal.listings)
     counts = _insert_index_listings(conn, proposal.listings, now)
-    desired = {(row.cik, row.accession): row for row in proposal.pending}
-    old_keys = set(conn.execute("SELECT cik, accession FROM filing_index_pending").fetchall())
-    for cik, accession in old_keys - desired.keys():
-        conn.execute(
-            "DELETE FROM filing_index_pending WHERE cik = ? AND accession = ?", [cik, accession]
-        )
-    for row in desired.values():
-        conn.execute(
-            "INSERT OR REPLACE INTO filing_index_pending "
-            "(cik, accession, form, company_name, filed_on, listed_on, list_position) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [
-                row.cik,
-                row.accession,
-                row.form,
-                row.company_name,
-                row.filed_on,
-                row.listed_on,
-                row.list_position,
-            ],
-        )
-    for cik, (first, last) in proposal.filers.items():
-        conn.execute(
-            "INSERT OR REPLACE INTO edgar_filers (cik, first_quarter, last_quarter) "
-            "VALUES (?, ?, ?)",
-            [cik, f"{first[0]}Q{first[1]}", f"{last[0]}Q{last[1]}"],
-        )
-    for path, modified, size, digest in batch.files:
-        conn.execute(
-            "INSERT OR REPLACE INTO edgar_index_files "
-            "(path, last_modified, size, sha256, run_id) VALUES (?, ?, ?, ?, ?)",
-            [path, modified, size, digest, run_id],
-        )
+    _write_index_tables(conn, proposal, batch.files, run_id)
     numbers = dict(proposal.counts)
     numbers.update(
         index_added=counts.added,
@@ -3132,8 +3335,11 @@ def _rebuild_index_session(
     clock: Callable[[], datetime],
     dry_run: bool,
     prices: PriceSource,
+    fenced_out: set[str] | None = None,
+    progress: Progress | None = None,
 ) -> IngestResult:
-    """Seed or repair the index in quarter chunks, then publish one ok gate row."""
+    """Seed or repair the index in quarter chunks, then publish one ok gate row.
+    The CIKs the final chunk fenced are added to `fenced_out` when it is given."""
     from tradepartner.store.build_fingerprint import build_fingerprint
 
     del prices  # the CLI permits rebuild only with --source edgar
@@ -3161,9 +3367,11 @@ def _rebuild_index_session(
                 last_partial = row[0]
     if last_partial is not None:
         quarters = tuple(q for q in quarters if f"{q[0]}Q{q[1]}" > last_partial)
-    for year, number in quarters:
+    for chunk_number, (year, number) in enumerate(quarters, 1):
         batches: dict[str, _IndexBatch] = {}
         cursor = f"{year}Q{number}"
+        if progress is not None:
+            progress.phase(f"chunk {cursor}", chunk_number - 1, len(quarters))
         # The seed writes about 2 GB over ~135 chunks: read the floor before each one
         # (#2841). Stopping here writes no row (the disk is low) and leaves the
         # earlier partial rows, so a rerun resumes at this quarter.
@@ -3210,6 +3418,8 @@ def _rebuild_index_session(
         )
         if chunk.status != "partial":
             return IngestResult((chunk,))
+        if progress is not None:
+            progress.tick(chunk_number, len(quarters))
 
     if not dry_run and (stop := _seed_floor_stop(settings, "", "before the final publish")):
         return stop
@@ -3218,6 +3428,8 @@ def _rebuild_index_session(
     seed_touch: dict[str, Any] = {}
 
     def prepare_final() -> None:
+        if progress is not None:
+            progress.phase("prepare final")
         source = _unwrap(recorded)
         bind = getattr(source, "use_index", None)
         with open_read_only(settings, retry=True) as conn:
@@ -3225,7 +3437,8 @@ def _rebuild_index_session(
             final_snapshot["writer"] = _writer_version(conn)
         if callable(bind):
             bind(cast(duckdb.DuckDBPyConnection, _IndexReadProxy(settings)))
-        _prefetch(recorded, settings, dry_run=dry_run)
+        with _gc_paused():  # #4009: millions of live rows; each collection walks them all
+            _prefetch(recorded, settings, dry_run=dry_run, progress=progress)
         # The first nightly diffs T320's inputs against this row (FSN periods,
         # the lag start, failures, filename-incomplete CIKs, the snapshot).
         state = _index_touch_state(settings, source, now, None, {}, SimpleNamespace(listings=()))
@@ -3238,6 +3451,8 @@ def _rebuild_index_session(
         )
 
     def write_final(conn: duckdb.DuckDBPyConnection, run_id: str) -> tuple[int, str]:
+        if progress is not None:
+            progress.phase("final publish")
         if (
             index_snapshot_id(conn) != final_snapshot["id"]
             or _writer_version(conn) != final_snapshot["writer"]
@@ -3280,6 +3495,8 @@ def _rebuild_index_session(
         release = getattr(_unwrap(filings), "release_index", None)
         if callable(release):
             release()
+    if fenced_out is not None:
+        fenced_out |= recorded.fenced
     return IngestResult((final,))
 
 
@@ -3410,6 +3627,24 @@ def statement_backfill_session(
     clock: Callable[[], datetime] = utc_now,
     dry_run: bool = False,
 ) -> IngestResult:
+    """Run a statement backfill with an operator heartbeat."""
+    with Progress("statement_backfill", settings) as progress:
+        result = _statement_backfill_session(
+            settings, filings, clock=clock, dry_run=dry_run, progress=progress
+        )
+        if result.runs[-1].status != OK:
+            progress.fail()
+        return result
+
+
+def _statement_backfill_session(
+    settings: Settings,
+    filings: FilingSource,
+    *,
+    clock: Callable[[], datetime],
+    dry_run: bool,
+    progress: Progress,
+) -> IngestResult:
     """`ingest --statement-backfill` (#2826, plan T365): fill `statement_facts`
     for added statement names without a rebuild.
 
@@ -3469,6 +3704,7 @@ def statement_backfill_session(
     through = start.through
     for first in range(0, len(remaining), size):
         chunk = remaining[first : first + size]
+        progress.phase(f"statement CIKs {chunk[0]} to {chunk[-1]}", first, len(remaining))
         cursor = f"{STATEMENT_BACKFILL};through={chunk[-1]};tags={digest}"
         if not dry_run and (refusal := ingest_floor_refusal(settings)) is not None:
             return IngestResult(
@@ -3523,6 +3759,7 @@ def statement_backfill_session(
             return IngestResult((run,))
         total.add(tallies[-1])
         through = chunk[-1]
+        progress.tick(min(first + size, len(remaining)), len(remaining))
 
     def write_final(conn: duckdb.DuckDBPyConnection, _run_id: str) -> tuple[int, str]:
         again = _statement_backfill_start(conn, settings)
@@ -3545,6 +3782,7 @@ def statement_backfill_session(
         snapshot,
         start.ok_cursor.get("touch") or {},
     )
+    progress.phase("statement final")
     final = _run_source(
         "edgar_index", write_final, settings, now, clock, final_cursor, dry_run,
         mode=STATEMENT_BACKFILL,
@@ -3605,7 +3843,9 @@ def _check_source_failures(source: object, *, dry_run: bool, fence: bool) -> tup
     return ()
 
 
-def _fetch_and_gate(recorded: _Recorded, settings: Settings) -> None:
+def _fetch_and_gate(
+    recorded: _Recorded, settings: Settings, *, progress: Progress | None = None
+) -> None:
     """The fetch pass into `recorded`, then the input-validation gate (#578)
     on the source under it: when the source exposes `validation_failures`
     and anything was recorded, `InputValidationError` names them all, also
@@ -3620,7 +3860,7 @@ def _fetch_and_gate(recorded: _Recorded, settings: Settings) -> None:
             validation.raise_if_any(settings, counted, stopped_by=stopped_by, fenced=True)
 
     try:
-        _build_filings(recorded, settings, _FETCH_PASS, fetch=True)
+        _build_filings(recorded, settings, _FETCH_PASS, fetch=True, progress=progress)
     except Exception as error:
         gate(stopped_by=error)  # raises when anything was recorded
         raise
@@ -4695,11 +4935,13 @@ def _write_sec_forms(
     now: datetime,
     *,
     form4: bool,
+    form4_subjects: frozenset[str] | None = None,
     provenance: _Form4Provenance | None = None,
 ) -> tuple[int, str]:
     """The SEC ownership forms step: the Form 4 bulk backfill when `form4` is set
     (an EDGAR backfill) and the 13D filings `filings_13d` returns, each written for
-    its subject CIKs in `subjects`. Returns the rows added and the run-message clause.
+    its subject CIKs in `subjects`. Form 4 uses `form4_subjects` when supplied.
+    Returns the rows added and the run-message clause.
     The EDGAR chunk and `ingest_sec_forms` (#2624) both write through it.
     `provenance` is the writer run's Form 4 recorder (T348; `None` with the raw
     archive off); its manifest is written here even when the step stops early."""
@@ -4720,7 +4962,12 @@ def _write_sec_forms(
                 settings.events.sec_forms_max_requests,
             ):
                 form4_added, form4_message = _write_form4_bulk(
-                    conn, settings, raw_source, subjects, now, provenance=provenance
+                    conn,
+                    settings,
+                    raw_source,
+                    form4_subjects if form4_subjects is not None else subjects,
+                    now,
+                    provenance=provenance,
                 )
         except RequestBudgetStopped:
             form4_added = 0
@@ -4761,6 +5008,110 @@ SEC_FORMS_BACKFILL_SOURCES = frozenset({SEC_FORMS_SOURCE, "sec_insider_bulk"})
 _SEC_13D_FORMS = frozenset({"SC 13D", "SC 13D/A", "SCHEDULE 13D", "SCHEDULE 13D/A"})
 
 
+def _with_sec_forms_lock(
+    settings: Settings,
+    cursor: str,
+    work: Callable[[], SourceRun],
+    *,
+    now: datetime | None = None,
+    clock: Callable[[], datetime] = utc_now,
+    mode: str = MODE,
+    dry_run: bool = False,
+) -> SourceRun:
+    """Hold the process-wide SEC forms lock through fetch, write and failure recording."""
+    path = Path(f"{settings.store.path}.sec_forms.lock")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as exc:
+        message = _with_frames(f"{type(exc).__name__}: {exc}", exc, settings)
+        run = SourceRun(SEC_FORMS_SOURCE, FAILED, 0, cursor, _clean(message, settings))
+        return (
+            run
+            if dry_run
+            else _record_only(settings, uuid.uuid4().hex, now or clock(), clock, run, mode)
+        )
+    locked = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except BlockingIOError:
+            # Another runner holds the lease: record `skipped`, never `ok`, so
+            # health can see the night's SEC forms did not run (#4058).
+            run = SourceRun(SEC_FORMS_SOURCE, SKIPPED, 0, cursor, "sec_forms skipped: lock held")
+            return (
+                run
+                if dry_run
+                else _record_only(settings, uuid.uuid4().hex, now or clock(), clock, run, mode)
+            )
+        return work()
+    finally:
+        if locked:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _ingest_13d_chunk(
+    settings: Settings,
+    filings: FilingSource,
+    now: datetime,
+    clock: Callable[[], datetime],
+    cursor: str,
+    *,
+    dry_run: bool,
+    edgar_ok: bool = True,
+    fenced: frozenset[str],
+) -> SourceRun:
+    """Fetch and write 13D rows after the other chunks have finished. CIKs the
+    EDGAR chunk fenced (#3550) get no 13D rows, as before the move."""
+    held: list[SecFormFiling] = []
+    raw = _unwrap(filings)
+    begin = getattr(raw, "begin_sec_forms_chunk", None)
+    sec_check = edgar_ok or callable(begin)
+
+    def prepare() -> None:
+        if callable(begin):
+            begin()
+        with open_read_only(settings, retry=True) as conn:
+            subjects = priced_ciks(conn) - fenced
+        if _SEC_13D_FORMS & frozenset(settings.events.sec_forms):
+            held.extend(raw.sec_forms_13d(subjects))
+        validation = getattr(raw, "validation_failures", None)
+        if validation is not None:  # the input-validation gate (#578), as `ingest_sec_forms`
+            counted = {label: getattr(raw, name, 0) for name, label in _EMPTY_COUNTS}
+            validation.raise_if_any(settings, counted)
+        if sec_check:
+            _check_source_failures(raw, dry_run=dry_run, fence=False)
+
+    def write(conn: duckdb.DuckDBPyConnection, _run_id: str) -> tuple[int, str]:
+        subjects = priced_ciks(conn) - fenced
+        written_at = ensure_tz_aware_utc(clock(), field_name="clock()")
+        added, message = _write_sec_forms(
+            conn, settings, raw, lambda: held, subjects, written_at, form4=False
+        )
+        return added, f"{len(subjects)} subjects{message}"
+
+    return _with_sec_forms_lock(
+        settings,
+        cursor,
+        lambda: _run_source(
+            SEC_FORMS_SOURCE,
+            write,
+            settings,
+            now,
+            clock,
+            cursor,
+            dry_run,
+            prepare=prepare,
+            after_commit=getattr(raw, "record_failures", None) if sec_check else None,
+        ),
+        now=now,
+        clock=clock,
+        dry_run=dry_run,
+    )
+
+
 def ingest_sec_forms(
     settings: Settings,
     filings: EdgarFilingSource,
@@ -4771,9 +5122,10 @@ def ingest_sec_forms(
     --sec-forms-only`): the EDGAR backfill's SEC forms step with no filing index
     since 1993, master build, facts or events. It reads only the quarterly index
     rows from `events.sec_forms_backfill_start` and writes the Form 4 and 13D rows
-    and run rows the EDGAR chunk's step writes (`_write_sec_forms`), for the
-    subject CIKs of the stored `securities`. A CIK the day's master build would
-    add is not a subject until a full EDGAR run stores it. One run row, source
+    and run rows the EDGAR chunk's step writes (`_write_sec_forms`). 13D uses
+    subject CIKs with stored daily prices; Form 4 keeps all stored security CIKs.
+    A CIK the day's master build would add is not a 13D subject until prices
+    are stored for it. One run row, source
     `sec_forms`, mode `backfill`; no other table is written."""
     if not settings.events.sec_forms_enabled:
         raise ValueError("ingest_sec_forms needs events.sec_forms_enabled")
@@ -4789,39 +5141,52 @@ def ingest_sec_forms(
     def prepare() -> None:
         # The 13D fetches, with no store connection open, as `_prefetch` makes them.
         with open_read_only(settings, retry=True) as conn:
-            subjects = frozenset(
-                cik for (cik,) in conn.execute("SELECT DISTINCT cik FROM securities").fetchall()
-            )
+            subjects = priced_ciks(conn)
         if _SEC_13D_FORMS & frozenset(settings.events.sec_forms):
             held.extend(filings.sec_forms_13d(subjects))
         gate()
         _check_source_failures(filings, dry_run=False, fence=False)
 
     def work(conn: duckdb.DuckDBPyConnection, run_id: str) -> tuple[int, str]:
-        subjects = frozenset(
-            cik for (cik,) in conn.execute("SELECT DISTINCT cik FROM securities").fetchall()
-        )
+        subjects = priced_ciks(conn)
+        form4_subjects = security_ciks(conn)
         provenance = _Form4Provenance.start(
             settings, run_id=run_id, writer=SEC_FORMS_SOURCE, mode="backfill"
         )
         added, message = _write_sec_forms(
-            conn, settings, filings, lambda: held, subjects, now, form4=True, provenance=provenance
+            conn,
+            settings,
+            filings,
+            lambda: held,
+            subjects,
+            now,
+            form4=True,
+            form4_subjects=form4_subjects,
+            provenance=provenance,
         )
         gate()  # a quarter index the Form 4 walk could not parse fails the run
         # The manifest digest leads, before any text `max_message_chars` can cut (T348).
         return added, f"{len(subjects)} subjects{_provenance_clause(provenance)}{message}"
 
-    run = _run_source(
-        SEC_FORMS_SOURCE,
-        work,
+    cursor = f"since={settings.events.sec_forms_backfill_start.isoformat()}"
+    run = _with_sec_forms_lock(
         settings,
-        now,
-        clock,
-        f"since={settings.events.sec_forms_backfill_start.isoformat()}",
-        dry_run=False,
+        cursor,
+        lambda: _run_source(
+            SEC_FORMS_SOURCE,
+            work,
+            settings,
+            now,
+            clock,
+            cursor,
+            dry_run=False,
+            mode="backfill",
+            prepare=prepare,
+            after_commit=getattr(filings, "record_failures", None),
+        ),
+        now=now,
+        clock=clock,
         mode="backfill",
-        prepare=prepare,
-        after_commit=getattr(filings, "record_failures", None),
     )
     return IngestResult((run,))
 
@@ -4856,10 +5221,6 @@ def _ingest_filings(
     # recompute it (#564). A caller that hands an unfrozen source still
     # meets the input-validation gate before any row is written (#578).
     if not (isinstance(filings, _Recorded) and filings.frozen):
-        if settings.events.sec_forms_enabled:
-            recorded.sec_subjects = frozenset(
-                cik for (cik,) in conn.execute("SELECT DISTINCT cik FROM securities").fetchall()
-            )
         _fetch_and_gate(recorded, settings)
     now = ensure_tz_aware_utc(clock(), field_name="clock()")
     # Each run fetches only today's SEC ticker file. Stored sightings include
@@ -4968,31 +5329,24 @@ def _ingest_filings(
         raise ValueError(_REBUILD_EVENTS_NEEDS_SWITCH)
     sec_forms = ""
     form4_provenance: _Form4Provenance | None = None
-    if settings.events.sec_forms_enabled:
-        form4 = _FORM4_BACKFILL.get()
-        if form4:
-            form4_provenance = _Form4Provenance.start(
-                settings, run_id=run_id, writer="edgar", mode="backfill"
-            )
+    if settings.events.sec_forms_enabled and _FORM4_BACKFILL.get():
+        form4_provenance = _Form4Provenance.start(
+            settings, run_id=run_id, writer="edgar", mode="backfill"
+        )
         subjects = (
             frozenset(
                 cik for (cik,) in conn.execute("SELECT DISTINCT cik FROM securities").fetchall()
             )
             - fenced
         )
-        prefetch_subjects = (
-            filings.sec_forms_subjects
-            if isinstance(filings, _Recorded) and filings.frozen
-            else recorded.sec_forms_subjects
-        )
         sec_added, sec_forms = _write_sec_forms(
             conn,
             settings,
             _unwrap(filings),
-            lambda: recorded.sec_forms_13d(prefetch_subjects),
+            lambda: (),
             subjects,
             now,
-            form4=form4,
+            form4=True,
             provenance=form4_provenance,
         )
         added += sec_added
@@ -5244,6 +5598,7 @@ def _build_filings(
     fetch: bool = False,
     earlier_fetches: Sequence[CompanySnapshotEntry] = (),
     renames: Sequence[RenameChange] = (),
+    progress: Progress | None = None,
 ) -> tuple[MasterBuild, Any, ClassificationBuild, tuple[Row, ...], tuple[FactRecord, ...]]:
     """The builds over `filings`, the master also over `earlier_fetches`
     (the store's snapshot rows as fetches, #2291). The fetch pass (`fetch`) also asks
@@ -5252,6 +5607,8 @@ def _build_filings(
     dropped here and read again per CIK under the lock. It asks
     `filing_events` for every issuer CIK while that switch is on (#1358),
     the same way."""
+    if progress is not None:  # build_master reads per CIK without ticks: a truthful label
+        progress.phase("build master")
     master = build_master(
         filings,
         settings,
@@ -5259,27 +5616,52 @@ def _build_filings(
         earlier_fetches=earlier_fetches,
         renames=renames,
     )
+    if progress is not None:
+        progress.phase("build delistings")
     delistings = build_delistings(filings.delistings(), master, ingested_at=ingested_at)
+    if progress is not None:
+        progress.phase("build classifications")
     classes = build_classifications(filings, master, settings, ingested_at=ingested_at)
     if settings.master.chains:  # #821: the chained rows, on the classification
+        if progress is not None:
+            progress.phase("build chains")
         types = {row["security_id"]: row["security_type"] for row in classes.classifications}
         chain_build = build_chains(filings, settings, master, types, ingested_at=ingested_at)
         master = replace(master, chains=chain_build.chains, chain_refusals=chain_build.refusals)
     ciks = _issuer_ciks(master)
-    records = [record for cik in ciks for record in filings.facts(cik, list(FACT_NAMES))]
+    preload = getattr(_unwrap(filings), "preload_first_known", None)
+    if preload is not None:  # one scan of the stored index, not one per CIK
+        preload(ciks)
+    per_tick = settings.progress.fetch_companies_per_tick
+    records: list[FactRecord] = []
+    if progress is not None:
+        progress.phase("fetch companies")
+    for number, cik in enumerate(ciks, 1):
+        records.extend(filings.facts(cik, list(FACT_NAMES)))
+        if progress is not None and number % per_tick == 0:
+            progress.tick(number, len(ciks))
+    if progress is not None:
+        progress.tick(len(ciks), len(ciks))
     if fetch and settings.edgar.statement_facts_enabled:
-        for cik in ciks:
+        if progress is not None:
+            progress.phase("fetch statement facts")
+        for number, cik in enumerate(ciks, 1):
             filings.statement_facts(cik)
+            if progress is not None and number % per_tick == 0:
+                progress.tick(number, len(ciks))
+        if progress is not None:
+            progress.tick(len(ciks), len(ciks))
     if fetch and settings.edgar.filing_events_enabled:  # #1358: full history, every run
-        for cik in ciks:
+        if progress is not None:
+            progress.phase("fetch filing events")
+        for number, cik in enumerate(ciks, 1):
             filings.filing_events(cik)
-    if fetch and settings.events.sec_forms_enabled:
-        subjects = getattr(filings, "sec_subjects", frozenset()) | frozenset(
-            row["cik"] for row in master.securities
-        )
-        if isinstance(filings, _Recorded):
-            filings.sec_forms_subjects = subjects
-        filings.sec_forms_13d(subjects)
+            if progress is not None and number % per_tick == 0:
+                progress.tick(number, len(ciks))
+        if progress is not None:
+            progress.tick(len(ciks), len(ciks))
+    if progress is not None:
+        progress.phase("build facts")
     link = settings.edgar.class_member_link
     facts, unmatched = fact_rows(
         records,
@@ -7108,7 +7490,18 @@ def _stored_sessions(
     bar must not hide a missed session. Only the `recent` sessions before
     `session` are held to that (the window a daily run can re-fetch, from
     `alpaca.max_catchup_sessions`); an older session with any bar stays stored,
-    so history thinner than today's share is not re-fetched."""
+    so history thinner than today's share is not re-fetched.
+
+    The names still trading are those with a bar in that window plus those on
+    the latest session before it that holds a bar of any `names` entry other
+    than `reference` (#3377). Without the second part a window holding only
+    the reference's bars would shrink the trading set to the reference alone,
+    every such session would pass the share test, and a price outage that
+    left only the reference bar would never be caught up. A name that went
+    dark before that anchor session still is not counted missing; one that
+    stopped on it is, which can only make a session read as missed (a refetch
+    of a session, never a skipped one). The anchor is a bar already stored at
+    or before `session`, so nothing after the run's moment is read."""
     stored = {
         row[0]
         for row in conn.execute(
@@ -7120,15 +7513,19 @@ def _stored_sessions(
     wanted = set(names)
     sessions = all_sessions()
     oldest = sessions[max(0, bisect_left(sessions, session) - recent)]
-    # Name lists are read only for the window, never the whole history.
+    # Name lists are read only for the window and the anchor session (#3377),
+    # never the whole history. The anchor is the latest session before the
+    # window holding a bar of a name other than the reference.
     rows = conn.execute(
         "SELECT session, list(DISTINCT security_id) FROM prices_daily "
-        "WHERE session >= ? AND session <= ? GROUP BY session",
-        [oldest, session],
+        "WHERE (session >= ? AND session <= ?) OR session = ("
+        "SELECT max(session) FROM prices_daily WHERE session < ? "
+        "AND security_id IN (SELECT unnest(?))) GROUP BY session",
+        [oldest, session, oldest, sorted(wanted - {reference})],
     ).fetchall()
-    # The names still trading: those with a bar inside the window. A name dark
-    # since before it is not "missing" from a session (the daily check leaves
-    # dark names out of its share too, #784).
+    # The names still trading: those with a bar inside the window or on the
+    # anchor. A name dark since before it is not "missing" from a session (the
+    # daily check leaves dark names out of its share too, #784).
     active: set[str] = set().union(*(wanted.intersection(held) for _, held in rows))
     firsts = conn.execute(
         "SELECT min(session) FROM prices_daily WHERE session <= ? "
@@ -7138,7 +7535,7 @@ def _stored_sessions(
     starts = sorted(row[0] for row in firsts)
     whole = {day for day in stored if day < oldest}
     for day, held in rows:
-        if reference not in held:
+        if day < oldest or reference not in held:
             continue
         base = bisect_right(starts, day)
         present = len(active.intersection(held))
@@ -8135,7 +8532,53 @@ def _add_rows(
     params: Sequence[Any] = (),
 ) -> int:
     """Insert each row of `rows` that changes an as-of read (module
-    docstring); return how many were inserted."""
+    docstring); return how many were inserted.
+
+    Every table's key starts with `security_id` and `_refiled` groups by it
+    too, so the rule is decided per security and the stored history is loaded
+    for `_ADD_ROWS_BATCH` securities at a time: peak memory follows one
+    batch, not the whole table (#4028; the seed's final pass over every
+    company grew to 22 GB). The rows written are those of one pass over all
+    securities; only their insert order differs (a batch's refiled rows
+    precede the next batch's per-key rows).
+    """
+    by_security: dict[Any, list[Mapping[str, Any]]] = defaultdict(list)
+    for row in rows:
+        by_security[row["security_id"]].append(row)
+    ids = sorted(by_security)
+    added = 0
+    for start in range(0, len(ids), _ADD_ROWS_BATCH):
+        batch = ids[start : start + _ADD_ROWS_BATCH]
+        batch_rows = [row for security_id in batch for row in by_security.pop(security_id)]
+        added += _add_batch(
+            conn,
+            table,
+            batch_rows,
+            batch,
+            ingested_at=ingested_at,
+            current=current,
+            where=where,
+            params=params,
+        )
+    return added
+
+
+#: Securities whose stored history `_add_rows` holds in memory at once (#4028).
+_ADD_ROWS_BATCH = 100
+
+
+def _add_batch(
+    conn: duckdb.DuckDBPyConnection,
+    table: str,
+    rows: Sequence[Mapping[str, Any]],
+    ids: list[Any],
+    *,
+    ingested_at: datetime,
+    current: bool,
+    where: str,
+    params: Sequence[Any],
+) -> int:
+    """`_add_rows` for the securities `ids`: their `rows` against their stored rows."""
     key_cols, value_cols = _TABLES[table]
 
     def key(row: Mapping[str, Any]) -> tuple[Any, ...]:
@@ -8149,7 +8592,6 @@ def _add_rows(
     def same(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
         return all(value(a, c) == value(b, c) for c in value_cols)
 
-    ids = sorted({row["security_id"] for row in rows})
     cursor = conn.execute(
         f"SELECT * FROM {table} WHERE security_id IN (SELECT unnest(?)) {where}", [ids, *params]
     )

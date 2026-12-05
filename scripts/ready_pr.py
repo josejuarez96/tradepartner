@@ -188,6 +188,7 @@ SAFETY_PREFIXES = (
     "src/tradepartner/cli",
     "src/tradepartner/config",
     "src/tradepartner/ingest",
+    "src/tradepartner/progress.py",
     "src/tradepartner/execution/",
     "src/tradepartner/errors.py",
     "src/tradepartner/llm/",
@@ -197,6 +198,8 @@ SAFETY_PREFIXES = (
     "src/tradepartner/research/labeling/",
     # the off-Mac ping sends to a URL kept in config
     "src/tradepartner/heartbeat.py",
+    # the health rules for open alerts and the nightly outcome (#3940)
+    "src/tradepartner/ops_health.py",
     # modules that unwrap a secret (#3319 safety review)
     "src/tradepartner/research/models.py",
     "src/tradepartner/adapters/fred_raw.py",
@@ -474,9 +477,14 @@ def issue_of_branch(branch: str) -> int | None:
 
 
 def required_reviews(paths: Sequence[str]) -> set[str]:
-    """Specialist reviews the touched paths require, per agents.md."""
+    """Specialist reviews the touched paths require, per agents.md.
+
+    A C-quoted path (``pr_data``, ``review_covers_head``) is unquoted first, so a quoted
+    ``src/tradepartner/picks/...`` still gates its reviewers (#3885).
+    """
     out: set[str] = set()
     for p in paths:
+        p = _c_unquote(p)
         if p.startswith(QUANT_PREFIXES):
             out.add(QUANT_AUDITOR)
         if p.startswith(SAFETY_PREFIXES):
@@ -1287,18 +1295,68 @@ def own_changes_since(
     file counts when its own patch against main differs at the two commits. So a main
     merge, even one touching a file the PR also edits, does not stale a review (#1851).
     Paths no reviewer gates (docs/plans, changelog.d) are dropped by ``required_reviews``.
+    A ``touched`` path may be C-quoted as in ``--name-only`` output (a ``"``, ``\\``, tab,
+    newline or non-ASCII byte in the name; merge_train's ``pr_data`` reads them so, and
+    so does ``review_covers_head``) while the raw ``-z`` diff lists it unquoted, so it is
+    unquoted here first; a quoted name that cannot be decoded counts as changed, to
+    fail closed (#3885). The result keeps each path as ``touched`` spells it, which is
+    what callers match it by (``required_reviews``, ``path in changed``).
     """
     out: list[str] = []
-    for path in r.git("diff", "--no-renames", "--name-only", "-z", f"{sha}..{head}").split("\0"):
-        if not path or path not in touched:
+    changed = r.git("diff", "--no-renames", "--name-only", "-z", f"{sha}..{head}").split("\0")
+    for path in dict.fromkeys(touched):
+        raw = _c_unquote(path)
+        if raw not in changed:
+            if raw == path and path.startswith('"'):
+                out.append(path)  # a quoted name that could not be decoded: fail closed
             continue
-        if r.git("ls-tree", sha, "--", path) == r.git("ls-tree", head, "--", path):
+        if r.git("ls-tree", sha, "--", raw) == r.git("ls-tree", head, "--", raw):
             continue
-        if r.git("diff", "--numstat", sha, head, "--", path).startswith("-\t-"):
+        if r.git("diff", "--numstat", sha, head, "--", raw).startswith("-\t-"):
             out.append(path)  # binary: no line patch to compare
-        elif _own_patch(r, main_ref, sha, path) != _own_patch(r, main_ref, head, path):
+        elif _own_patch(r, main_ref, sha, raw) != _own_patch(r, main_ref, head, raw):
             out.append(path)
     return out
+
+
+_C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+def _is_octal_escape(src: str, i: int) -> bool:
+    """Whether ``src[i]`` starts a git ``\\ooo`` escape: three octal digits, value <= 255.
+
+    git writes every non-printable byte that way, so a non-octal digit or a value past
+    255 is a malformed name, left to the caller to fail closed on (#3885).
+    """
+    digits = src[i + 1 : i + 4]
+    return len(digits) == 3 and all(d in "01234567" for d in digits) and int(digits, 8) <= 255
+
+
+def _c_unquote(path: str) -> str:
+    """The raw name of a path git C-quotes in ``--name-only`` output, else ``path`` (#3885).
+
+    git wraps a name holding a ``"``, ``\\``, tab, newline or a byte >= 0x80 in ``"`` and
+    escapes ``"``, ``\\``, ``\\a\\b\\t\\n\\v\\f\\r`` and every other non-printable byte as
+    ``\\ooo`` octal, leaving valid UTF-8 bytes as they are; so only escapes are decoded,
+    never the bytes themselves.
+    """
+    if not path.startswith('"') or not path.endswith('"'):
+        return path
+    src, out, i = path[1:-1], bytearray(), 0
+    while i < len(src):
+        ch = src[i]
+        if ch != "\\" or i + 1 == len(src):
+            out += ch.encode()
+            i += 1
+        elif src[i + 1] in _C_ESCAPES:
+            out.append(_C_ESCAPES[src[i + 1]])
+            i += 2
+        elif _is_octal_escape(src, i):
+            out.append(int(src[i + 1 : i + 4], 8))
+            i += 4
+        else:
+            return path
+    return out.decode("utf-8", "surrogateescape")
 
 
 def review_covers_head(

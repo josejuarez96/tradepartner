@@ -802,6 +802,8 @@ _CALLS: dict[str, Callable[[duckdb.DuckDBPyConnection], object]] = {
         c, sweep_id=1, variant_index=1, hypothesis_id=1, fingerprint="f", variant_params={}
     ),
     "sweep_by_slug": lambda c: lab_registry.sweep_by_slug(c, "s"),
+    "sweep_is_retired": lambda c: lab_registry.sweep_is_retired(c, "s"),
+    "sweep_retirement_decision_id": lambda c: lab_registry.sweep_retirement_decision_id(c, "s"),
     "sweep_variants": lambda c: lab_registry.sweep_variants(c, 1),
     "open_sweep_run": lambda c: lab_registry.open_sweep_run(
         c,

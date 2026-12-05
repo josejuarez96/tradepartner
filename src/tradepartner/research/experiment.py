@@ -50,6 +50,7 @@ import polars as pl
 
 from tradepartner.config import Settings, get_settings
 from tradepartner.config_backtest import DELISTING_POLICIES
+from tradepartner.research.event_study.stats import SE_METHODS, thin_window_reason
 
 #: `kind` (Definitions, Kind). A code constant, pinned by a test; a new value is a
 #: spec amendment (req 2).
@@ -148,8 +149,9 @@ _STUDY_KEYS: Final = frozenset(
 # Optional amendment #2493 mode. Kept outside the frozen required-key set:
 # existing studies remain causal by default and must name an ex-post choice.
 # `delisting_return` (#3498) is optional too: an absent key reads as `none` at the
-# runner and is never written back, so no registered file's hash changes.
-_STUDY_OPTIONAL_KEYS = {"matching", "delisting_return"}
+# runner and is never written back, so no registered file's hash changes. So is
+# `se_method` (#3679): an absent key reads as `hansen_hodrick`.
+_STUDY_OPTIONAL_KEYS = {"matching", "delisting_return", "se_method"}
 _KILL_KEYS: Final = frozenset(
     {
         "name",
@@ -265,6 +267,8 @@ def _validate_study(
         _require_enum(
             "study.delisting_return", study["delisting_return"], tuple(DELISTING_POLICIES), path
         )
+    if "se_method" in study:
+        _require_enum("study.se_method", study["se_method"], SE_METHODS, path)
     if configurations > budget:
         raise ExperimentFileError(f"{path}: study.configurations exceeds budget.configurations")
     for key in ("groups", "bucket_by", "peer_by", "cluster_by"):
@@ -372,8 +376,12 @@ def _validate_study(
             raise ExperimentFileError(f"{path}: study.kill.readings names an unavailable reading")
         for key in ("metric", "t_metric"):
             _require_enum(f"study.kill.{key}", line[key], ("gross_spread_bp", "net_bp"), path)
-        if line["t"] != "min" and line["t"] not in study["cluster_by"]:
-            raise ExperimentFileError(f"{path}: study.kill.t names an unavailable clustering")
+        if line["t"] != "min":
+            # #3704: the runner computes one t per line, the `se_method` statistic; a
+            # clustering kind would be that same number under another name.
+            raise ExperimentFileError(
+                f'{path}: study.kill.t must be "min" (the one t of the study\'s se_method)'
+            )
         for key in ("floor", "t_floor"):
             value = line[key]
             if (
@@ -734,6 +742,12 @@ def parse_experiment_file(
             study_raw, path, budget_configurations, primary_ci_level, primary_inference
         )
         flat["study"] = study
+    if study is not None and study.get("se_method") == "quarter_cluster_t":
+        reason = thin_window_reason(
+            window_start, window_end, [line.get("entry_start") for line in study["kill"]]
+        )
+        if reason is not None:
+            raise ExperimentFileError(f"{path}: {reason}")
     stop_rule = _require_str("budget.stop_rule", flat["budget.stop_rule"], path)
     expected_effect = _require_str("budget.expected_effect", flat["budget.expected_effect"], path)
 

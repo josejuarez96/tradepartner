@@ -451,3 +451,12 @@ def test_adv_feeds_the_impact_term_by_hand() -> None:
     adv = _adv(_adv_frame(), 20)["A"]
     cost = trade_cost(1_250.0, 125.0, 0.0, NO_COMMISSIONS, impact_coeff=0.2, adv=adv)
     assert cost == pytest.approx(79.05694150420949, rel=1e-12)
+
+
+def test_trade_cost_refuses_a_finite_notional_whose_cost_overflows() -> None:
+    """#3694: a finite notional whose cost overflows is refused with a `ValueError`
+    naming the cause, never returned as an `inf` cost."""
+    with pytest.raises(ValueError, match="not finite"):
+        trade_cost(8.98846567431158e307, 0.0, 2.0, Commissions(0.0, 0.0))
+    with pytest.raises(ValueError, match="not finite"):
+        trade_cost(1.0, 1e308, 0.0, Commissions(10.0, 0.0))

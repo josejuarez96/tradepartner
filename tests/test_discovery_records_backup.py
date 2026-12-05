@@ -120,3 +120,58 @@ def test_a_source_that_contains_the_backup_is_refused(tmp_path: Path) -> None:
         rb.backup_records(root, ["."], root / "backups" / "records", now=NOW)
     with pytest.raises(ValueError, match="backup"):
         rb.backup_records(root, ["discovery"], root / "discovery" / "bak", now=NOW)
+
+
+def test_mirror_copies_every_file_type_replaces_changes_and_keeps_vanished(tmp_path: Path) -> None:
+    root, dest = _tree(tmp_path)
+    (root / "picks" / "fast").mkdir(parents=True)
+    f = root / "picks" / "fast" / "final.csv"
+    f.write_text("a\n")
+    res = rb.backup_records(root, SOURCES, dest, now=NOW, mirror=["picks"])
+    assert "picks/fast/final.csv" in res.copied and res.ok
+    f.write_text("b\n")
+    rb.backup_records(root, SOURCES, dest, now=NOW, mirror=["picks"])
+    assert (dest / "files/picks/fast/final.csv").read_text() == "b\n"
+    f.unlink()
+    res = rb.backup_records(root, SOURCES, dest, now=NOW, mirror=["picks"])
+    assert res.ok and (dest / "files/picks/fast/final.csv").read_text() == "b\n"
+
+
+def test_mirror_skips_links_and_secrets_refuses_sealed_changes_and_bad_paths(
+    tmp_path: Path,
+) -> None:
+    root, dest = _tree(tmp_path)
+    arch = root / "picks" / "fast" / "archive" / "run-1"
+    arch.mkdir(parents=True)
+    (arch / "manifest.json").write_text('{"sealed": true}')
+    live = root / "picks" / "fast" / "archive" / "run-2"  # no manifest yet: not sealed
+    live.mkdir()
+    (live / "pack.csv").write_text("partial")
+    (root / "secret.txt").write_text("KEY=1")
+    (root / "picks" / "fast" / "link.txt").symlink_to(root / "secret.txt")
+    (root / "picks" / "fast" / ".env.local").write_text("KEY=2")
+    res = rb.backup_records(root, SOURCES, dest, now=NOW, mirror=["picks"])
+    assert res.ok and not (dest / "files/picks/fast/link.txt").exists()
+    assert res.skipped == ("picks/fast/archive/run-2",)
+    assert not (dest / "files/picks/fast/archive/run-2/pack.csv").exists()
+    (live / "pack.csv").write_text("changed while unsealed")  # no refusal before the seal
+    (live / "manifest.json").write_text('{"m": 1')  # truncated: not a seal
+    res = rb.backup_records(root, SOURCES, dest, now=NOW, mirror=["picks"])
+    assert res.ok and not (dest / "files/picks/fast/archive/run-2/manifest.json").exists()
+    (live / "manifest.json").write_text('{"m": 1}')
+    assert rb.backup_records(root, SOURCES, dest, now=NOW, mirror=["picks"]).ok
+    assert (
+        dest / "files/picks/fast/archive/run-2/pack.csv"
+    ).read_text() == "changed while unsealed"
+    assert not (dest / "files/picks/fast/.env.local").exists()
+    (arch / "manifest.json").write_text("edited")
+    res = rb.backup_records(root, SOURCES, dest, now=NOW, mirror=["picks"])
+    assert (
+        not res.ok
+        and (dest / "files/picks/fast/archive/run-1/manifest.json").read_text()
+        == '{"sealed": true}'
+    )
+    (arch / "manifest.json").unlink()
+    assert not rb.backup_records(root, SOURCES, dest, now=NOW, mirror=["picks"]).ok
+    with pytest.raises(ValueError, match="inside the store folder"):
+        rb.backup_records(root, SOURCES, dest, now=NOW, mirror=["../.."])

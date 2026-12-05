@@ -230,6 +230,14 @@ def render(rows: list[dict[str, object]], *, gaps: bool = False) -> str:
     ]
     if rechecked:
         lines.extend(["Rechecked, not shown: " + ", ".join(rechecked) + ".", ""])
+    unmapped = [
+        str(r["id"])
+        for r in findings
+        if not metadata(rows, str(r["id"])).get("topics")
+        and records.derive_status(rows, str(r["id"])) != "superseded"
+    ]
+    if unmapped:
+        lines.extend(["Unmapped (no metadata yet): " + ", ".join(unmapped) + ".", ""])
     lines.extend(["## Subject links", ""])
     for link in definitions.get("links", []):
         if isinstance(link, dict):

@@ -254,10 +254,12 @@ class _BrokenRaw(FakeProvider):
 
     broken_at: datetime | None = None
 
-    def raw_prices(self, t: datetime, ids: Sequence[str]) -> pl.DataFrame:
+    def raw_prices(
+        self, t: datetime, ids: Sequence[str], sessions_from: date | None = None
+    ) -> pl.DataFrame:
         if t == self.broken_at:
             raise OSError("store went away")
-        return super().raw_prices(t, ids)
+        return super().raw_prices(t, ids, sessions_from)
 
 
 def _broken(at: date) -> _BrokenRaw:

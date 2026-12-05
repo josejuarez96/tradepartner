@@ -232,6 +232,16 @@ class FakeProvider:
         default_factory=lambda: pl.DataFrame(schema=_MERGER_EXIT_SCHEMA)
     )
     chain_pairs: tuple[tuple[str, str], ...] = ()
+    external_listings: pl.DataFrame = field(
+        default_factory=lambda: pl.DataFrame(
+            schema={
+                "security_id": pl.Utf8,
+                "ticker": pl.Utf8,
+                "valid_from": pl.Date,
+                "known_at": pl.Datetime("us", "UTC"),
+            }
+        )
+    )
     n_assets_intersected: int = 0
     assets_intersection_skipped: bool = False
     calls: list[Call] = field(default_factory=list)
@@ -253,6 +263,22 @@ class FakeProvider:
     def chains(self, t: datetime) -> tuple[tuple[str, str], ...]:
         self._record("chains", t)
         return self.chain_pairs
+
+    def resolve_tickers(self, t: datetime, tickers: Sequence[str]) -> Mapping[str, str]:
+        self._record("resolve_tickers", t)
+        current: dict[str, tuple[date, str]] = {}
+        for sid, ticker, valid_from in (
+            _known(self.external_listings, t)
+            .select("security_id", "ticker", "valid_from")
+            .iter_rows()
+        ):
+            if valid_from <= t.date() and (sid not in current or valid_from > current[sid][0]):
+                current[sid] = (valid_from, ticker)
+        matches: dict[str, set[str]] = {ticker: set() for ticker in tickers}
+        for sid, (_, ticker) in current.items():
+            if ticker in matches:
+                matches[ticker].add(sid)
+        return {ticker: next(iter(ids)) for ticker, ids in matches.items() if len(ids) == 1}
 
     def universe(self, t: datetime) -> Universe:
         t = self._record("universe", t)
@@ -305,10 +331,13 @@ class FakeProvider:
         # The bound applies after the as-of selection, as in the store (T99).
         return frame if sessions_from is None else frame.filter(pl.col("session") >= sessions_from)
 
-    def raw_prices(self, t: datetime, ids: Sequence[str]) -> pl.DataFrame:
-        t = self._record("raw_prices", t, ids=ids)
+    def raw_prices(
+        self, t: datetime, ids: Sequence[str], sessions_from: date | None = None
+    ) -> pl.DataFrame:
+        t = self._record("raw_prices", t, ids=ids, sessions_from=sessions_from)
         source = self.raw if self.raw is not None else self.prices
-        return _latest(_for_ids(_known(source, t), ids), ["security_id", "session"])
+        frame = _latest(_for_ids(_known(source, t), ids), ["security_id", "session"])
+        return frame if sessions_from is None else frame.filter(pl.col("session") >= sessions_from)
 
     def listing_ends(self, t: datetime, ids: Sequence[str]) -> pl.DataFrame:
         t = self._record("listing_ends", t, ids=ids)

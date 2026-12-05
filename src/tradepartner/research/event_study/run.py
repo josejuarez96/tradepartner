@@ -29,8 +29,14 @@ from tradepartner.research import RunHandle, require_handle
 from tradepartner.research.datafiles import data_dir
 from tradepartner.research.event_study.peers import assign_buckets, attach_spreads
 from tradepartner.research.event_study.reader import EventStudyReader
-from tradepartner.research.event_study.stats import net_long, net_short, overlap_result_interval
-from tradepartner.research.event_study.summary import evaluate_kill, summarise
+from tradepartner.research.event_study.stats import (
+    DEFAULT_SE_METHOD,
+    net_long,
+    net_short,
+    se_result_interval,
+    thin_window_reason,
+)
+from tradepartner.research.event_study.summary import entry_quarters, evaluate_kill, summarise
 
 ET = ZoneInfo("America/New_York")
 PRE_MATCH_DROP_REASONS = (
@@ -314,9 +320,12 @@ def summarise_study(
     }
     # A windowed line (`entry_start`) never stands in for its side's full-window line.
     by_side: dict[str, dict[str, Any]] = {}
+    side_line_name: dict[str, str] = {}
+    killed_by_line: dict[str, float] = {}
     for line in design["kill"]:
         if "entry_start" not in line:
             by_side.setdefault(str(line["side"]), kills[str(line["name"])])
+            side_line_name.setdefault(str(line["side"]), str(line["name"]))
     fallback = {
         "readings": ["raw"],
         "metric": "net_bp",
@@ -328,6 +337,7 @@ def summarise_study(
     short_line = next((line for line in design["kill"] if line["side"] == "short"), None)
     primary_cost = float(long_line["cost_bps"]) if long_line else float(design["cost_bps"][-1])
     short_borrow = float(short_line["borrow_bps"]) if short_line else float(design["borrow_bps"][0])
+    se_method = str(design.get("se_method", DEFAULT_SE_METHOD))
     summary = summarise(
         processed,
         counts,
@@ -342,6 +352,7 @@ def summarise_study(
         short_borrow=short_borrow,
         z=float(design["z"]),
         peer_window=int(design["peer_window"]),
+        se_method=se_method,
     )
     reading_key = {
         "raw": "spread",
@@ -374,9 +385,11 @@ def summarise_study(
                 for row in selected
             ]
             t_values = gross if line["t_metric"] == "gross_spread_bp" else net
-            interval = overlap_result_interval(
+            interval = se_result_interval(
                 t_values,
                 [int(row["entry_index"]) for row in selected],
+                entry_quarters(selected, se_method),
+                method=se_method,
                 max_lag_sessions=horizon - 1 + 2 * int(design["peer_window"]),
                 z=float(design["z"]),
             )
@@ -386,6 +399,7 @@ def summarise_study(
                 "gross_spread_bp": gross_bp,
                 "net_bp": net_bp,
                 **{f"t_{kind}": interval["t"] for kind in (*design["cluster_by"], "min")},
+                **{k: interval[k] for k in ("t_raw", "z_eq", "quarters") if k in interval},
             }
         result = evaluate_kill(
             {
@@ -398,7 +412,13 @@ def summarise_study(
             readings,
         )
         summary["kill"][str(line["name"])] = result
-        summary["secondary"][f"kill_{line['name']}"] = float(result["killed"])
+        killed_by_line[str(line["name"])] = float(result["killed"])
+        summary["secondary"][f"kill_{line['name']}"] = killed_by_line[str(line["name"])]
+    # `summarise`'s kill_long / kill_short judge the max horizon, the first treated
+    # group and the primary cost: the line's own figures only for a line named so. A
+    # side's flag comes from the line `by_side` stood in for, whatever it is called (#3681).
+    for side, name in side_line_name.items():
+        summary["secondary"][f"kill_{side}"] = killed_by_line[name]
     return summary
 
 
@@ -433,11 +453,18 @@ def run_study(
         or int(design.get("configurations", 0)) > run.n_configurations_declared
     ):
         raise ValueError("evaluated configurations exceed declared configurations")
+    for line in design.get("kill", ()):
+        if line.get("t", "min") != "min":  # #3704: the one t, never a clustering kind
+            raise ValueError(f'kill line {line.get("name")!r}: t must be "min" ({line["t"]!r})')
     rows = _events(events, run)
     start = getattr(study, "window_start", None)
     end = getattr(study, "window_end", None)
     if not isinstance(start, date) or not isinstance(end, date) or end < start:
         raise ValueError("registered study window is required")
+    if str(design.get("se_method", DEFAULT_SE_METHOD)) == "quarter_cluster_t":
+        thin = thin_window_reason(start, end, [line.get("entry_start") for line in design["kill"]])
+        if thin is not None:  # knowable from the frozen dates: refuse before any read (#3514)
+            raise ValueError(thin)
     if not isinstance(study, Mapping) and getattr(study, "slug", run.slug) != run.slug:
         raise ValueError("study slug differs from run")
     cfg = settings or get_settings()
@@ -532,7 +559,35 @@ def run_study(
         if not eligible:
             drop(group, "no_mcap")
             continue
-        mcap = float(str(eligible[-1]["value"])) * float(prior_raw["close"])
+        latest = eligible[-1]
+        latest_date = latest["as_of_date"]
+        assert isinstance(latest_date, date)  # `eligible` holds dated facts only
+        # Universe rule 8 (#3681): the raw close is post-split, so a share count dated
+        # before a split is carried over the splits known at the read time.
+        by_date: dict[date, tuple[float, datetime]] = {}
+        for fact in facts:  # sorted by (as_of_date, known_at): the last revision per date wins
+            fact_day, fact_value, fact_known = (
+                fact.get("as_of_date"),
+                fact.get("value"),
+                fact.get("known_at"),
+            )
+            if (
+                isinstance(fact_day, date)
+                and fact_day <= latest_date
+                and isinstance(fact_value, (int, float))
+                and fact_value > 0
+                and isinstance(fact_known, datetime)
+            ):
+                by_date[fact_day] = (float(fact_value), fact_known)
+        shares = float(str(latest["value"])) * reader.split_factor(
+            sid,
+            known_at,
+            as_of=latest_date,
+            through=prior,
+            facts_read=str(design["facts_read"]),
+            history=[(day, *by_date[day]) for day in sorted(by_date)],
+        )
+        mcap = shares * float(prior_raw["close"])
         beta = _beta(
             sid,
             entry_i,
@@ -591,6 +646,7 @@ def run_study(
             counts[key] += value
     counts.update(count_study_events(event_rows, design, counts, derived))
     summary = summarise_study(processed, counts, design)
+    se_method = str(design.get("se_method", DEFAULT_SE_METHOD))
     matching = design.get("matching", "entry_known")
     summary["exploratory"]["matching"] = matching
     summary["exploratory"]["delisted_exit_note"] = (
@@ -608,6 +664,11 @@ def run_study(
             "slug": run.slug,
             "max_read_t": reader.max_read_t,
             "matching": matching,
+            # Under the default nothing is added, so a pre-amendment artifact is byte-identical.
+            **({} if se_method == DEFAULT_SE_METHOD else {"se_method": se_method}),
+            # #3701: the live setting changes the market cap, so the artifact records it
+            # (only when on, so every earlier artifact keeps its bytes).
+            **({"shares_split_dating": True} if cfg.universe.shares_split_dating else {}),
         },
         "events": processed,
         "summary": summary,

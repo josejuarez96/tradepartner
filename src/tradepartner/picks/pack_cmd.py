@@ -16,8 +16,9 @@ import polars as pl
 
 from tradepartner.calendar import next_session, previous_session, session_close
 from tradepartner.config import Settings
-from tradepartner.discovery import screens
-from tradepartner.picks import record
+from tradepartner.discovery import memory, screens
+from tradepartner.discovery import records as findings
+from tradepartner.picks import journal, reconcile, record
 from tradepartner.picks.commands import eligible_rows, picks_dir, resolve_ids
 from tradepartner.picks.pack import (
     FACT_BASES,
@@ -271,17 +272,25 @@ def _write_pack(
     stmt = conn.execute(
         "SELECT max(known_at) FROM statement_facts WHERE known_at <= ?", [t]
     ).fetchone()
-    held = _holdings(conn, s, cfg, day, t)
+    held, holds_unknown = _holdings(conn, s, cfg, day, t)
     sources, tbill = _source_ages(conn, s, t)
     events = _events(conn, cfg, rows, adj, vol, names, day, t) if cfg.profile.event_section else ""
+    memory_md = _memory_text(s, cfg, t)
     md = summary(
         as_of=day, n_universe=len(rows), price_session=price_row[0] if price_row else None,
         edgar_known_at=edgar[0] if edgar else None, facts_known_at=stmt[0] if stmt else None,
         coverage=coverage, missing_facts=[n for n in FACTS if n not in seen_facts], held=held,
+        holds_unknown=holds_unknown,
         sources=sources,
         tbill=tbill, book=cfg.book, events=events, screens=_screens_text(screen_rows, day),
+        memory=memory_md,
     )  # fmt: skip
     path.with_suffix(".md").write_text(md, encoding="utf-8")
+    memory_file = path.with_suffix(".memory.md")
+    if memory_md:  # the exact section text, for the desk manifest's memory_sha256
+        memory_file.write_text(memory_md, encoding="utf-8")
+    else:  # a leftover from an earlier run with the section on must not be hashed
+        memory_file.unlink(missing_ok=True)
     echo(f"{len(rows)} securities -> {path}\n{path.with_suffix('.md')}")
     echo(md)
 
@@ -295,6 +304,21 @@ def _screen_rows(s: Settings, day: date) -> list[dict[str, object]]:
         raise _fail(f"the screen record is refused: {exc}") from None
 
 
+def _memory_text(s: Settings, cfg: PicksConfig, t: datetime) -> str:
+    """The research-findings section, or "" while `cfg.memory_section` is off (#3915). A
+    missing register is an empty section; a broken chain refuses the pack."""
+    if not cfg.memory_section:
+        return ""
+    path = findings.findings_path(s.store.path)
+    try:
+        rows = findings.verified_rows(path) if path.exists() else []
+    except record.RecordError as exc:
+        raise _fail(f"the findings register is refused: {exc}") from None
+    return memory.memory_section(
+        rows, t, max_lines=cfg.memory_max_lines, statement_chars=cfg.memory_statement_chars
+    )
+
+
 def _screens_text(rows: list[dict[str, object]], day: date) -> str:
     if not rows:
         return f"no screen list was recorded for {day}; the candidates column is empty"
@@ -306,10 +330,10 @@ def _screens_text(rows: list[dict[str, object]], day: date) -> str:
 
 def _holdings(
     conn: duckdb.DuckDBPyConnection, s: Settings, cfg: PicksConfig, day: date, t: datetime
-) -> list[Holding]:
+) -> tuple[list[Holding], bool]:
     lists = [x for x in record.stored_lists(picks_dir(s, cfg)) if x.list_date < day]
     if not lists:
-        return []
+        return [], False
     names = sorted({p.ticker for x in lists for p in x.picks})
     sid_of = {n: resolve_ids(conn, n, lists[0].list_date, t) for n in names}
     ids = sorted({i for v in sid_of.values() for i in v})
@@ -324,14 +348,45 @@ def _holdings(
     for sid, session, o, c in frame.select("security_id", "session", "open", "close").iter_rows():
         opens.setdefault(ticker_of[sid], {})[session] = o
         closes.setdefault(ticker_of[sid], {})[session] = c
-    return holdings(
-        lists,
-        {x.list_date: next_session(x.list_date) for x in lists},
-        opens,
-        closes,
-        day,
-        cfg.profile.max_hold_sessions,
+    costs, qty = _fill_costs(picks_dir(s, cfg), cfg.book, t)
+    # the book's recorded fills decide what is held; a listed name without one is not held
+    return (
+        holdings(
+            lists,
+            {x.list_date: next_session(x.list_date) for x in lists},
+            opens,
+            closes,
+            day,
+            cfg.profile.max_hold_sessions,
+            costs,
+            qty,
+        ),
+        qty is None,
     )
+
+
+def _fill_costs(
+    directory: Path, book: str, t: datetime
+) -> tuple[dict[str, float], dict[str, float] | None]:
+    """The book's recorded average fill price per open name, known by `t` (the fallback
+    entry price when the entry session's bars are not stored yet). A missing record gives
+    no fills: the pack then says the price is not yet available. A record that exists but
+    cannot be read gives `None` for the second value (holdings unknown), so the pack never
+    reads every name as listed and not yet filled when the truth is it cannot tell (#3956).
+    A record the reader would skip lines of (not UTF-8, torn, or a row missing a field) is
+    unreadable too: `fills_file_problem` is the reader's own check, so the two agree."""
+    path = directory / reconcile.FILLS
+    if not path.exists():
+        return {}, {}
+    if reconcile.fills_file_problem(directory, book):
+        return {}, None
+    try:
+        sent = {x.client_order_id: x.symbol for x in reconcile.sent_orders(directory, book)}
+        fills = journal.fill_rows(reconcile.recorded_fills(directory, book, t), sent)
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, record.RecordError):
+        return {}, None
+    held = journal.holdings(fills, None, t.date())
+    return {s: h.avg_cost for s, h in held.items()}, {s: h.shares for s, h in held.items()}
 
 
 def _events(

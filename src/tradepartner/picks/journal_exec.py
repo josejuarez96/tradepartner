@@ -23,13 +23,15 @@ EXIT = "sell_condition_exit"
 
 #: how an exit is classed: the written condition, or one of the mechanical exits
 STATED = "stated_condition"
-MECHANICAL = ("aged_out", "dropped_from_list", "side_flip", "liquidation", "guard")
+MECHANICAL = ("aged_out", "stated_hold", "dropped_from_list", "side_flip", "liquidation", "guard")
 UNKNOWN = "unknown"
 
 #: condition states
 MET, NOT_MET, UNCHECKED, UNKNOWN_STATE = "met", "not_met", "unchecked", "unknown"
 
 _PRICE = re.compile(r"close\s+(below|above)\s+\$?(\d+(?:\.\d+)?)", re.IGNORECASE)
+#: the analyst's `or at hold_days` tail: a time exit at the pick's own `hold_days: N`
+_HOLD_DAYS = re.compile(r"(?:at|after|on|by)\s+hold_days", re.IGNORECASE)
 _AFTER = re.compile(r"after\s+(\d+)\s+(?:trading\s+)?sessions?", re.IGNORECASE)
 
 
@@ -43,6 +45,9 @@ class Condition:
     above: float | None = None
     sessions: int | None = None
     checked: bool = False
+    #: the time clause came from the pick's own `hold_days: N` (`or at hold_days`): the desk's
+    #: STATED plan, not the book's mechanical exit (`max_hold_sessions`, `aged_out`)
+    stated_time_exit: bool = False
 
 
 def sell_text(reason: str) -> str:
@@ -54,20 +59,45 @@ def sell_text(reason: str) -> str:
     return ""
 
 
-def parse_condition(text: str) -> Condition:
+def hold_days(reason: str) -> int | None:
+    """The pick's own `hold_days: N` segment (a positive whole number), or None."""
+    for part in reason.split("|"):
+        head, sep, rest = part.partition(":")
+        if sep and head.strip().lower() == "hold_days":
+            value = rest.strip()
+            if value.isdecimal() and len(value) <= 4 and int(value) > 0:
+                return int(value)
+            return None
+    return None
+
+
+def parse_condition(text: str, hold: int | None = None) -> Condition:
     """Parse a written sell condition. Only these clauses are checkable, joined by `or`:
     `close below X`, `close above X` (a raw daily close; `$` allowed) and `after N sessions`
     (N completed sessions after the entry session). Anything else, including `and`, a
     repeated clause of the same kind or a non-positive number, leaves the condition
-    unchecked: it is recorded as text and never guessed at. A fast book's `hold_days` is
-    not part of the condition (its exit is the mechanical `aged_out`)."""
+    unchecked: it is recorded as text and never guessed at. An `or at hold_days` clause reads
+    the pick's own `hold_days: N` (`hold`) as `after N sessions`, N completed sessions after
+    the entry session, the same count as the written form. It records the desk's STATED plan
+    (`Condition.stated_time_exit`), never the book's mechanical exit (the profile's
+    `max_hold_sessions`, `aged_out`), and nothing enforces it. Without a valid `hold` the
+    clause cannot be read and the condition stays unchecked."""
     text = text.strip().rstrip(".").strip()
     if not text:
         return Condition("")
     below = above = None
     sessions = None
-    for clause in re.split(r"\s*,?\s+or\s+", text, flags=re.IGNORECASE):
-        clause = clause.strip()
+    stated = False
+    clauses = [c.strip() for c in re.split(r"\s*,?\s+or\s+", text, flags=re.IGNORECASE)]
+    if any(_HOLD_DAYS.fullmatch(c) for c in clauses) and (hold is None or hold <= 0):
+        return Condition(text)
+    for clause in clauses:
+        if _HOLD_DAYS.fullmatch(clause):
+            if sessions is not None or hold is None:
+                return Condition(text)
+            sessions = hold
+            stated = True
+            continue
         price = _PRICE.fullmatch(clause)
         after = _AFTER.fullmatch(clause)
         if price:
@@ -89,13 +119,22 @@ def parse_condition(text: str) -> Condition:
             sessions = n
         else:
             return Condition(text)
-    return Condition(text, below, above, sessions, True)
+    return Condition(text, below, above, sessions, True, stated)
 
 
 def sessions_held(entry: date, session: date) -> int:
     """Completed sessions after the entry session up to `session` (0 on the entry day)."""
     days = all_sessions()
     return max(0, bisect_right(days, session) - bisect_right(days, entry))
+
+
+def stated_time_exit_met(condition: Condition, entry: date, session: date) -> bool | None:
+    """Whether the desk's stated time exit (`or at hold_days`) had come by `session`'s close:
+    N completed sessions after entry. None when the condition has no such clause. This is the
+    desk's plan as written, not an exit the book makes."""
+    if not condition.checked or not condition.stated_time_exit or condition.sessions is None:
+        return None
+    return sessions_held(entry, session) >= condition.sessions
 
 
 def condition_state(condition: Condition, entry: date, session: date, close: float | None) -> str:
@@ -215,7 +254,9 @@ def exit_kind(codes: Sequence[str], state_at_decision: str) -> str:
         return "liquidation"
     if any(c.startswith("guard_") for c in codes):
         return "guard"
-    for code in ("aged_out", "side_flip"):
+    if "sell_condition" in codes:  # `picks run` / `picks manage` enforced the condition (#3941)
+        return STATED
+    for code in ("stated_hold", "aged_out", "side_flip"):
         if code in codes:
             return code
     if "dropped_from_list" in codes:

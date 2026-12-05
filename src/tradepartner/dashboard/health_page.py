@@ -57,8 +57,12 @@ issue 2125).
 from __future__ import annotations
 
 import bisect
+import threading
+import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from pathlib import Path
 from typing import Any, Final
 
 import altair as alt
@@ -82,6 +86,7 @@ from tradepartner.health import (
     stale_sessions,
 )
 from tradepartner.ingest import SEC_FORMS_BACKFILL_SOURCES
+from tradepartner.store.build_fingerprint import build_fingerprint
 from tradepartner.store.classify import COMMON, classifications_as_of
 from tradepartner.store.delistings import LISTED, TRANSFERRED, listing_ends_as_of
 from tradepartner.store.master import securities_as_of
@@ -114,6 +119,59 @@ class HealthView:
     stale_sessions: int | None
     verdict: str
     gap_expected: bool
+
+
+_CACHE_LIMIT: Final = 8
+_health_cache: OrderedDict[tuple[object, ...], tuple[float, HealthView]] = OrderedDict()
+_health_cache_lock = threading.Lock()
+
+
+def _file_signature(path: Path) -> tuple[int, int]:
+    """(mtime_ns, size) of a file, or (-1, -1) when absent (a WAL may not exist)."""
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return (-1, -1)
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+def _cached_health_view(
+    conn: duckdb.DuckDBPyConnection,
+    t: datetime,
+    settings: Settings,
+    window: tuple[date, date] | None,
+    *,
+    with_coverage_reference: bool,
+) -> HealthView:
+    """Keep only fully fetched views, invalidating on store, input or rule changes."""
+    path = Path(settings.store.path).expanduser().resolve()
+    # Commits land in the .wal before a checkpoint moves the main file, so the
+    # WAL's signature belongs in the key too.
+    key: tuple[object, ...] = (
+        str(path),
+        _file_signature(path),
+        _file_signature(path.with_name(path.name + ".wal")),
+        t,
+        window,
+        with_coverage_reference,
+        settings.model_dump_json(),
+        build_fingerprint(settings).hash,
+    )
+    now = time.monotonic()
+    with _health_cache_lock:
+        cached = _health_cache.get(key)
+        if cached is not None and now - cached[0] < settings.dashboard.health_cache_ttl_seconds:
+            _health_cache.move_to_end(key)
+            return cached[1]
+    view = load_health_view(
+        conn, t, settings, window, with_coverage_reference=with_coverage_reference
+    )
+    with _health_cache_lock:
+        _health_cache[key] = (now, view)
+        _health_cache.move_to_end(key)
+        while len(_health_cache) > _CACHE_LIMIT:
+            _health_cache.popitem(last=False)
+    return view
 
 
 def _now() -> datetime:
@@ -423,7 +481,8 @@ def _sources_card(report: HealthReport) -> None:
             else:
                 theme.status_badge(f"latest run: {ingest.latest_status}", "critical")
             if ingest.latest_message:
-                st.caption(ingest.latest_message)
+                # Stored text goes through `st.text`, never markdown (no link or image renders).
+                st.text(ingest.latest_message)
 
 
 def _survivorship_card(report: HealthReport) -> None:
@@ -570,8 +629,8 @@ def _delisting_reasons_card(report: HealthReport) -> None:
         return
     with st.container(border=True):
         st.subheader("Delisting reasons")
-        for line in block.lines():
-            st.markdown(line.strip())
+        # Plain text keeps the block's indentation and renders no link or image.
+        st.text("\n".join(block.lines()))
         for label, frame in (
             ("Unknown episodes", block.unknown),
             ("Conflicted episodes", block.conflicted),
@@ -602,7 +661,9 @@ def _tables(report: HealthReport) -> None:
 def render(conn: duckdb.DuckDBPyConnection) -> None:
     """Draw Data health through the shell's short read-only steps."""
     settings = get_settings()
-    t = _now()
+    # A stable as-of minute lets ordinary reruns share the same snapshot while
+    # the store signature still invalidates it immediately after a write.
+    t = _now().replace(second=0, microsecond=0)
     head, controls = st.columns([3, 2])
     head.subheader("Data health")
     picked = controls.date_input(
@@ -611,7 +672,7 @@ def render(conn: duckdb.DuckDBPyConnection) -> None:
     picked_dates = list(picked) if isinstance(picked, tuple | list) else [picked]
     window = (picked_dates[0], picked_dates[1]) if len(picked_dates) == 2 else None
     asked = bool(st.session_state.get(COVERAGE_BUTTON_KEY, False))
-    view = load_health_view(conn, t, settings, window, with_coverage_reference=asked)
+    view = _cached_health_view(conn, t, settings, window, with_coverage_reference=asked)
     with controls:
         _header(view)
     palette = theme.palette()

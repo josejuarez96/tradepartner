@@ -143,6 +143,8 @@ from tradepartner.cli_record import _configured_secrets, scrub_text
 from tradepartner.config import ENGINE_FAMILIES, Cadence, Settings, get_settings
 from tradepartner.store import lab_registry, lab_schema, registry, schema
 from tradepartner.store.db import open_for_write, open_read_only
+from tradepartner.store.delisting_reasons import reason_rows_known_at
+from tradepartner.store.delistings import form25_episode_rows_known_at
 
 Results = dict[float, BacktestResult]
 Status = Literal[
@@ -442,6 +444,10 @@ def run_hypothesis(
     month, before any trial exists: a forward holdout is never spent before its months
     are complete (#3328).
 
+    A non-`none` delisting failure-return policy also refuses before opening a
+    trial when Form 25 episodes are known at the data cutoff but no reason row
+    is known then.
+
     The results keep no step's marking frame unless `keep_marking_frames` (#1417:
     nothing written reads them, and over a long daily run they grow without bound);
     only the `bt` oracle, through `BacktestResult.stitched_returns`, asks for them.
@@ -501,6 +507,18 @@ def run_hypothesis(
             )
         sessions = gap_sessions(window, cadence)
         cutoff = read_time(sessions[-1], cadence) if sessions else None
+        if params.backtest.delisting_failure_return != "none" and cutoff is not None:
+            episodes = form25_episode_rows_known_at(conn, cutoff)
+            if episodes:
+                reason_rows = reason_rows_known_at(conn, cutoff)
+                if reason_rows == 0:
+                    raise ValueError(
+                        f"{slug}: refused_delisting_reasons: at data cutoff {cutoff.isoformat()}, "
+                        f"{episodes} Form 25 episodes have 0 delisting_reasons rows; "
+                        "populate delisting_reasons via the EDGAR ingest switch "
+                        "for delisting reasons before running "
+                        f"backtest.delisting_failure_return={params.backtest.delisting_failure_return!r}"
+                    )
         refused = decision.outcome not in ("run", "needs_gap")
         holdout = decision.kind == "holdout" and not refused
         if holdout:
