@@ -10,8 +10,12 @@ from datetime import UTC, date, datetime, timedelta
 from math import prod
 from statistics import median
 
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
 from tradepartner.calendar import previous_session
 from tradepartner.picks.rules import PickList, effective_targets
+from tradepartner.store.statement_derivation import DerivedFact
 
 #: Trailing windows in calendar days. A base price more than `BASE_SLACK_DAYS` before the
 #: target date (a stale series) gives no return.
@@ -19,15 +23,45 @@ WINDOWS: dict[str, int] = {"ret_1w": 7, "ret_1m": 30, "ret_3m": 91, "ret_12m": 3
 BASE_SLACK_DAYS = 5
 HIGH_DAYS = 365
 #: The statement facts the pack asks for; any the store lacks is reported, not invented.
-FACTS: tuple[str, ...] = ("revenue", "net_income", "total_assets", "total_equity", "gross_profit")
+FACTS: tuple[str, ...] = (
+    "revenue", "net_income", "total_assets", "book_equity", "gross_profit",
+    "operating_cash_flow", "operating_income", "eps_diluted", "cash", "long_term_debt",
+)  # fmt: skip
+#: Balance-sheet facts (an instant). EPS keeps only the reported year: a sum or difference of
+#: per-share figures over changing share counts is not an EPS.
+INSTANT_FACTS = ("total_assets", "book_equity", "cash", "long_term_debt")
 #: The bases each fact is printed on (#3914): flows as the latest discrete quarter, the
 #: latest trailing twelve months and the latest reported year; balance-sheet values as
 #: the latest instant. Each is its own column group `<fact>_<basis><suffix>`.
 FACT_BASES: dict[str, tuple[str, ...]] = {
-    n: ("instant",) if n in ("total_assets", "total_equity") else ("quarter", "ttm", "annual")
+    n: ("instant",)
+    if n in INSTANT_FACTS
+    else ("annual",)
+    if n == "eps_diluted"
+    else ("quarter", "ttm", "annual")
     for n in FACTS
 }
 FACT_SUFFIXES: tuple[str, ...] = ("", "_period_end", "_period_days", "_known_at", "_reason")
+
+
+class PackConfig(BaseSettings):
+    """The pack's own thresholds, from `PICKS_PACK_*` env vars (#3970): the sorted screen's
+    size, the insider windows, the age past which a source is called stale, and the
+    exhaustion flag's two cut-offs. Nothing here is a literal in the calculations."""
+
+    model_config = SettingsConfigDict(env_prefix="PICKS_PACK_", extra="ignore")
+
+    #: names each screen list (by |1-day return|, volume ratio, 8-K today) contributes
+    screen_per_list: int = Field(default=25, gt=0)
+    insider_short_days: int = Field(default=5, gt=0)
+    insider_long_days: int = Field(default=30, gt=0)
+    #: calendar days between a source's latest `known_at` and the as-of day, past which the
+    #: pack marks the Form 4 and filing columns stale
+    form4_stale_days: int = Field(default=7, ge=0)
+    filings_stale_days: int = Field(default=7, ge=0)
+    #: exhaustion: within this share of the 52-week high AND up at least `exhaustion_ret_3m`
+    exhaustion_near_high: float = Field(default=0.02, ge=0)
+    exhaustion_ret_3m: float = Field(default=0.5, gt=0)
 
 
 def _on_or_before(series: Mapping[date, float], day: date) -> tuple[date, float] | None:
@@ -96,12 +130,162 @@ def insider_net(rows: Sequence[Form4Row], as_of: date) -> dict[str, float]:
     return out
 
 
+def insider_flow(rows: Sequence[Form4Row], as_of: date, days: int) -> dict[str, float]:
+    """Open-market insider buys and sells (unsigned dollars) in the last `days` calendar days
+    by transaction date; a row dated after `as_of` is never counted."""
+    cut = as_of - timedelta(days=days)
+    use = [r for r in rows if r.code in OPEN_MARKET and cut < r.transaction_date <= as_of]
+    usd = {"A": 0.0, "D": 0.0}
+    for r in use:
+        usd[r.acquired_disposed] = usd.get(r.acquired_disposed, 0.0) + r.shares * (r.price or 0.0)
+    return {f"insider_buy_usd_{days}d": usd["A"], f"insider_sell_usd_{days}d": usd["D"]}
+
+
+def staleness(latest: datetime | None, as_of: date, max_age_days: int) -> tuple[str, bool]:
+    """(`known_at` date or "none", stale) for a source whose newest row is `latest`: stale
+    when there is none, or it is more than `max_age_days` before `as_of`."""
+    if latest is None:
+        return "none", True
+    known = latest.astimezone(UTC).date()
+    return known.isoformat(), (as_of - known).days > max_age_days
+
+
+def gap(opens: Mapping[date, float], closes: Mapping[date, float], as_of: date) -> float | None:
+    """The `as_of` open over the previous session's close, minus one (none if either bar is
+    missing: the gap is never stretched over a missing session)."""
+    prior = _back(as_of, 1)
+    if prior is None or as_of not in opens or prior not in closes or closes[prior] <= 0:
+        return None
+    return opens[as_of] / closes[prior] - 1
+
+
+def exhausted(
+    from_high: float | None, ret_3m: float | None, near_high: float, min_ret_3m: float
+) -> str:
+    """ "exhausted" when the close is within `near_high` of the 52-week high after a trailing
+    3-month gain of at least `min_ret_3m`; blank otherwise, or when either input is missing."""
+    if from_high is None or ret_3m is None:
+        return ""
+    return "exhausted" if from_high >= -near_high and ret_3m >= min_ret_3m else ""
+
+
+#: SIC divisions by two-digit major group (the SEC's SIC manual): a coarse sector so the
+#: analyst never has to guess one; the four-digit code sits beside it.
+_SIC_DIVISIONS: tuple[tuple[int, str], ...] = (
+    (9, "agriculture"), (14, "mining"), (17, "construction"), (39, "manufacturing"),
+    (49, "transport/comms/utilities"), (51, "wholesale"), (59, "retail"),
+    (67, "finance/insurance/real estate"), (89, "services"), (99, "public administration"),
+)  # fmt: skip
+
+
+def sic_division(sic: int | None) -> str:
+    """The SIC division of a four-digit code, blank when there is none."""
+    if sic is None or sic <= 0:
+        return ""
+    group = sic // 100 if sic >= 100 else sic
+    return next((name for top, name in _SIC_DIVISIONS if group <= top), "")
+
+
+def quarter_trend(derived: Sequence[DerivedFact], name: str) -> tuple[float, float] | None:
+    """(latest quarter, the quarter just before it) of `name` from the discrete quarters
+    known at the as-of; none unless both have a value and abut (a gap is not a trend)."""
+    qs = sorted(
+        (d for d in derived if d.name == name and d.basis == "quarter"),
+        key=lambda d: d.period_end,
+    )
+    if len(qs) < 2:
+        return None
+    last, prev = qs[-1], qs[-2]  # the latest quarter even when null: no older trend stands in
+    if last.value is None or prev.value is None or last.period_start is None:
+        return None
+    if (last.period_start - prev.period_end).days != 1:
+        return None
+    return last.value, prev.value
+
+
+@dataclass(frozen=True)
+class ScreenRow:
+    """One name's inputs to the day's screen."""
+
+    ticker: str
+    ret_1d: float | None
+    volume_ratio: float | None
+    n_8k_today: int
+
+
+def candidate_screen(rows: Sequence[ScreenRow], per_list: int) -> list[tuple[str, str]]:
+    """The day's screen over the whole universe: the `per_list` largest |1-day return|, the
+    `per_list` highest volume ratios, and the `per_list` largest movers among the names with an
+    8-K today. Returns (ticker, why) sorted by |1-day return| (no return last), so the first
+    rows are the day's biggest reactions; ties break on the ticker."""
+
+    def top(use: list[ScreenRow], key: str) -> list[str]:
+        if key == "ret":
+            order = sorted(use, key=lambda r: (-abs(r.ret_1d or 0.0), r.ticker))
+        else:
+            order = sorted(use, key=lambda r: (-(r.volume_ratio or 0.0), r.ticker))
+        return [r.ticker for r in order[:per_list]]
+
+    moved = [r for r in rows if r.ret_1d is not None]
+    lists = {
+        "move": top(moved, "ret"),
+        "volume": top([r for r in rows if r.volume_ratio is not None], "vol"),
+        "8-K": top([r for r in moved if r.n_8k_today > 0], "ret"),
+    }
+    why: dict[str, list[str]] = {}
+    for label, names in lists.items():
+        for t in names:
+            why.setdefault(t, []).append(label)
+    by = {r.ticker: r for r in rows}
+    keep = sorted(why, key=lambda t: (by[t].ret_1d is None, -abs(by[t].ret_1d or 0.0), t))
+    return [(t, "+".join(why[t])) for t in keep]
+
+
+def screen_section(
+    screen: Sequence[tuple[str, str]],
+    by_ticker: Mapping[str, Mapping[str, object]],
+    n_universe: int,
+    per_list: int,
+) -> str:
+    """The markdown screen table: every name in `screen` with its day columns and flags."""
+    lines = [
+        "",
+        f"## Candidate screen (the whole universe of {n_universe}, {len(screen)} names)",
+        "",
+        f"Top {per_list} by |ret_1d|, top {per_list} by volume_ratio and the {per_list} biggest"
+        " movers with an 8-K today, sorted by |ret_1d|. `screen_rank` in the CSV is the row"
+        " number here; every number is in the CSV row.",
+        "",
+        "| # | ticker | why | ret_1d | gap | volume_ratio | 8-K today | sector | flags |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+
+    def pct(v: object) -> str:
+        return f"{v:+.1%}" if isinstance(v, float) else ""
+
+    for i, (t, why) in enumerate(screen, 1):
+        r = by_ticker[t]
+        vr = r.get("volume_ratio")
+        lines.append(
+            f"| {i} | {t} | {why} | {pct(r.get('ret_1d'))} | {pct(r.get('gap'))} "
+            f"| {f'{vr:.1f}x' if isinstance(vr, float) else ''} | {r.get('n_8k_today') or ''} "
+            f"| {r.get('sic_division') or ''} | {r.get('exhaustion') or ''} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
 def recent_filings(rows: Sequence[tuple[datetime, str]], as_of: date, days: int) -> tuple[int, str]:
     """Count and the sorted distinct item codes of (known_at, items) rows in the last `days`."""
     cut = as_of - timedelta(days=days)
     use = [items for known, items in rows if cut < known.astimezone(UTC).date() <= as_of]
     codes = sorted({c for items in use for c in items.split(",") if c})
     return len(use), ",".join(codes)
+
+
+def filings_since(known_ats: Sequence[datetime], since: datetime, until: datetime) -> int:
+    """Filings accepted after `since` (the previous session's close) and by `until` (the
+    pack's as-of instant): the day's own, including those filed after the close."""
+    return sum(1 for k in known_ats if since < k <= until)
 
 
 @dataclass(frozen=True)
@@ -330,6 +514,16 @@ def summary(
         " 90 a quarter, about 364 a year, 0 an instant) and `_known_at` (the latest filing"
         " it uses). A blank figure with a `_reason` could not be derived from what was"
         " known; nothing is estimated. All blank: the store has no such figure.",
+        "",
+        "Day columns: `ret_1d` (last session's return), `gap` (open over the previous close),"
+        " `volume_ratio` (volume over the prior-session median), `n_8k_today` (8-Ks accepted"
+        " since the previous close). `sic`/`sic_division` are the stored SEC industry code and"
+        " its division. `insider_buy_usd_*` and `insider_sell_usd_*` are open-market dollars;"
+        " `form4_stale` and `filings_stale` say the source's newest row is too old. `exhaustion`"
+        " flags a close near its 52-week high after a large 3-month gain. `revenue_qoq` and"
+        " `operating_cash_flow_qoq_change` compare the latest two abutting quarters. A blank is"
+        " unknown (no stored row), never zero. `screen_rank` is the name's row in the candidate"
+        " screen below.",
         "",
         "## Data age",
         f"- latest price session: {price_session}",
