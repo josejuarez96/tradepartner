@@ -50,12 +50,17 @@ EDGAR_DERIVED_TABLES = (
 #: bump and a note here. Add the new version's line when `CURRENT_SCHEMA_VERSION` moves.
 REVIEWED_SCHEMA_VERSIONS = {
     49: "retracted_rows added; EDGAR_SCHEMA_VERSION 49 is the seeded version",
+    50: (
+        "v50: retracted_rows table_name CHECK admits securities and successor_chains (T425). "
+        "No column, default or derivation rule changed, so the EDGAR build's output for the "
+        "same inputs is unchanged and EDGAR_SCHEMA_VERSION stays 49 (orchestrator, 2026-12-05)."
+    ),
 }
 
 #: (EDGAR_SCHEMA_VERSION, sha256 of the derived tables' shape) as reviewed.
 REVIEWED_SHAPE = (
     49,
-    "21e7083fc18bc576d94219afab649a9dbc4ba6f2765b9a15ec72bd0daaada449",
+    "afed31cfb0382672f44b0adb8f92920ca499a69a7c5d202ab6e3877761d2d1bf",
 )
 
 
