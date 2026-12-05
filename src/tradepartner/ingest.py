@@ -445,6 +445,9 @@ def show_ingest_progress() -> None:
 
 
 ACTIONS_FILLED = "filled"
+#: A run that did no work because another runner held its lease (the SEC forms
+#: lock, #4058): recorded, never `ok`, and never a failure.
+SKIPPED = "skipped"
 ACTIONS_MODE = "actions"  # the actions backfill's run rows (#1676)
 #: The run rows of `tradepartner action-retract` (#2092): a cancel stamped at
 #: such a run's `started_at` is the owner's, and `_add_actions` keeps it.
@@ -646,7 +649,9 @@ class IngestResult:
 
     @property
     def ok(self) -> bool:
-        return all(run.status in (OK, ACTIONS_FILLED) for run in self.runs)
+        """True when every run is `ok`; a `skipped` run (another runner held the
+        lease) is recorded and shown by health, but is not a failure (#4058)."""
+        return all(run.status in (OK, ACTIONS_FILLED, SKIPPED) for run in self.runs)
 
     @property
     def exit_code(self) -> int:
@@ -1114,22 +1119,17 @@ def ingest_session(
                 if callable(release):
                     release()
         runs.append(run)
-        if run.status == LOCKED:  # the store, not the source: the next would wait out the same lock
+        # A locked price chunk means the store: the next would wait out the same lock.
+        # A locked, failed or refused EDGAR chunk never stops the daily sources after
+        # it; each acquires the store itself (#4058, data-processing v2 req 9).
+        if run.status == LOCKED and name != "edgar":
             break
-    if (
-        source == "all"
-        and rates is not None
-        and all(run.status != LOCKED for run in runs)
-        and rates_seeded(settings)
-    ):
+    daily_locked = any(run.status == LOCKED for run in runs if run.source != "edgar")
+    if source == "all" and rates is not None and not daily_locked and rates_seeded(settings):
         runs.extend(ingest_rates(settings, rates, clock=clock, dry_run=dry_run).runs)
     if snapshot is not None and all(run.status == OK for run in runs):
         runs.append(_ingest_assets(settings, snapshot, now, clock, dry_run))
-    if (
-        source in ("all", "edgar")
-        and settings.events.sec_forms_enabled
-        and all(run.status != LOCKED for run in runs)
-    ):
+    if source in ("all", "edgar") and settings.events.sec_forms_enabled and not daily_locked:
         edgar_ok = next((run.status == OK for run in runs if run.source == "edgar"), False)
         runs.append(
             _ingest_13d_chunk(
@@ -5037,7 +5037,14 @@ def _with_sec_forms_lock(
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             locked = True
         except BlockingIOError:
-            return SourceRun(SEC_FORMS_SOURCE, OK, 0, cursor, "sec_forms skipped: lock held")
+            # Another runner holds the lease: record `skipped`, never `ok`, so
+            # health can see the night's SEC forms did not run (#4058).
+            run = SourceRun(SEC_FORMS_SOURCE, SKIPPED, 0, cursor, "sec_forms skipped: lock held")
+            return (
+                run
+                if dry_run
+                else _record_only(settings, uuid.uuid4().hex, now or clock(), clock, run, mode)
+            )
         return work()
     finally:
         if locked:
