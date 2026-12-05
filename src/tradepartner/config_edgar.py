@@ -202,9 +202,8 @@ class EdgarConfig(BaseModel):
     #: Statement scale guard (#4124): a stored value is flagged, and research never
     #: reads it, when its ratio to the same filer's prior figure of the same field and
     #: period length is within `statement_scale_tolerance` (a fraction) of
-    #: `statement_scale_factor` or of its inverse. A value within
-    #: `statement_scale_recover_factor` of the figure before that one is a recovery from
-    #: a bad prior, never flagged.
+    #: `statement_scale_factor` or of its inverse, and only when the two figures before it
+    #: agree within `statement_scale_recover_factor` (a stable baseline).
     statement_scale_guard_enabled: bool = True
     statement_scale_factor: float = Field(default=1000.0, gt=1)
     statement_scale_tolerance: float = Field(default=0.10, gt=0, lt=1)
