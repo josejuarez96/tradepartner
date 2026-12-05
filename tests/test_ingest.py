@@ -110,6 +110,7 @@ from tradepartner.ingest import (
     statement_fact_rows,
     statement_frame,
 )
+from tradepartner.progress import Progress
 from tradepartner.store.asof import (
     ASSETS_SOURCE,
     facts_as_of,
@@ -12787,3 +12788,48 @@ def test_sec_forms_lock_open_error_records_failure_and_work_raise_releases_lock(
         ingest_module._with_sec_forms_lock(enabled, "c", raises)
     run = SourceRun("sec_forms", OK, 0, "c", "acquired")
     assert ingest_module._with_sec_forms_lock(enabled, "c", lambda: run) == run
+
+
+class _PhaseLog:
+    """A fake `Progress`: the phases and ticks `_build_filings` reports (#4016)."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, int, int | None]] = []
+        self._phase = ""
+
+    def phase(self, name: str, done: int = 0, total: int | None = None) -> None:
+        self._phase = name
+        self.events.append((name, done, total))
+
+    def tick(self, done: int, total: int | None = None) -> None:
+        self.events.append((self._phase, done, total))
+
+
+def test_build_filings_ticks_every_cik_loop_under_its_own_phase(settings: Settings) -> None:
+    """Each per-CIK loop has its own phase and a last tick at the total, so the
+    label is never stale and the final partial batch is reported (#4016)."""
+    on = settings.model_copy(
+        update={
+            "edgar": settings.edgar.model_copy(
+                update={"statement_facts_enabled": True, "filing_events_enabled": True}
+            ),
+            "progress": settings.progress.model_copy(update={"fetch_companies_per_tick": 2}),
+        }
+    )
+    log = _PhaseLog()
+    _build_filings(_filings(), on, NOW, fetch=True, progress=cast(Progress, log))
+    phases = list(dict.fromkeys(name for name, _, _ in log.events))
+    assert phases == [
+        "build master",
+        "build delistings",
+        "build classifications",
+        "fetch companies",
+        "fetch statement facts",
+        "fetch filing events",
+        "build facts",
+    ]
+    for loop in ("fetch companies", "fetch statement facts", "fetch filing events"):
+        ticks = [(d, t) for name, d, t in log.events if name == loop and t is not None]
+        assert ticks[-1][0] == ticks[-1][1] > 0  # the last tick reaches the total
+    plain = _build_filings(_filings(), on, NOW)  # progress=None: unchanged
+    assert plain[0] is not None
