@@ -100,6 +100,7 @@ class Progress:
             "rate": rate,
             "eta": eta,
             "status": self._status,
+            "stack_dump": _STACK_FILE is not None,
         }
         temp: str | None = None
         try:

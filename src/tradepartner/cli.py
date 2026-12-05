@@ -2877,6 +2877,8 @@ def make_app(
             ]
             if not matches:
                 raise _fail(f"no running progress file for pid {stack}", USAGE_ERROR)
+            if matches[0].get("stack_dump") is not True:
+                raise _fail(f"pid {stack} has no stack dump handler installed", USAGE_ERROR)
             if not same_process(stack, matches[0].get("started_at")):
                 raise _fail(f"progress file does not identify pid {stack}", USAGE_ERROR)
             path = progress_data_dir(s) / "logs" / f"stack-{stack}.txt"

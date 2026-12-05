@@ -111,3 +111,14 @@ cli.main()
     finally:
         child.terminate()
         child.wait(timeout=5)
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="SIGUSR1 unavailable")
+def test_jobs_refuses_stack_without_handler(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    with Progress("edgar_seed", settings):  # no stack dump registered in this process
+        result = CliRunner().invoke(
+            make_app(settings=lambda: settings), ["jobs", "--stack", str(os.getpid())]
+        )
+    assert result.exit_code != 0
+    assert "no stack dump handler" in result.output
