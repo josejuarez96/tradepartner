@@ -873,9 +873,9 @@ def plan_adoption(
     ]
     proven.update(matching)
     index_case = (
-        f"last ok row {'matches' if covered else 'does not match or names no quarter'} "
-        f"today's hash ({covered} quarters covered); partial rebuild_index rows after it: "
-        f"{len(partials)}, {len(matching)} under today's hash"
+        f"{covered} quarters covered by the last ok row under today's hash; "
+        f"{len(matching)} of {len(partials)} partial rebuild_index rows after it "
+        "are under today's hash"
     )
     plan = AdoptionPlan(fingerprint, last_ok, index_case)
     plan.backfill_rows = seeds.backfill_rows
