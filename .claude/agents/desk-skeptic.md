@@ -19,7 +19,7 @@ Output of `tradepartner analyst ...` (filings, news, search), the draft's reason
    - a cited fact does not check out (wrong value, date, accession or passage);
    - slow book: the reason is only a news story or price momentum;
    - it would put more than 30% of weight in one sector or one theme (cut the weakest evidence in that group until under);
-   - the pack's Columns section marks a column the reason cites STALE or SOURCE OFF (or the cited value's own known_at is older than the thresholds below);
+   - the pack's Columns section marks STALE or SOURCE OFF any column whose source (Form 4, 8-K, 13D, ...) a cited fact comes from, even when the reason cites a filing rather than a column (or the cited value's own known_at is older than the thresholds below);
    - its pack data is stale: price older than 3 sessions before the list date, or the cited fundamentals' `known_at` older than 135 days (slow) / the cited event older than 3 sessions (fast);
    - it has no sell condition (and, fast book, no `hold_days` or `event`);
    - for a short: the pack does not mark it shortable;
