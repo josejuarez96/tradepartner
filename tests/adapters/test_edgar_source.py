@@ -4717,24 +4717,41 @@ def test_gc_paused_restores_the_collector() -> None:
         gc.enable()
 
 
+#: #4085's delisting index: (lister CIK, accession, form, list position).
+_TOUCHED, _SHARED_FIRST, _OTHER, _EXCHANGE = "0000000001", "0000000009", "0000000005", "0000000007"
+_OWN, _SHARED, _ELSE = "0000000001-26-000001", "0000000009-26-000001", "0000000005-26-000001"
+_EXCHANGE_ONLY, _CACHED_ELSEWHERE = "0000000007-26-000001", "0000000005-26-000002"
+_FAILING = "0000000005-26-000003"
+_LISTINGS = (
+    (_TOUCHED, _OWN, "25", 0),
+    (_SHARED_FIRST, _SHARED, "25", 0),
+    (_TOUCHED, _SHARED, "25", 1),
+    (_OTHER, _ELSE, "25", 0),
+    (_EXCHANGE, _EXCHANGE_ONLY, "25-NSE", 0),  # only the exchange lists it
+    (_OTHER, _CACHED_ELSEWHERE, "25", 0),
+    (_OTHER, _FAILING, "25", 0),
+)
+#: The issuer each document names (the parser reads it from the XML, not the index).
+_ISSUER = {_EXCHANGE_ONLY: _TOUCHED, _CACHED_ELSEWHERE: _TOUCHED}
+
+
 def _delisting_index(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **bind: Any
 ) -> tuple[EdgarFilingSource, list[str]]:
-    """#4085: three delisting accessions. CIK 1 (touched) files its own; CIK 9
-    lists a Form 25 first and CIK 1 lists it second (a shared accession, served
-    from CIK 9); CIK 5 (not touched) files its own. Returns the source bound with
-    `bind` and the CIKs whose stamps were loaded."""
+    """#4085's index: the touched CIK's own Form 25; one CIK 9 lists first and the
+    touched CIK second; an untouched CIK's own; an exchange-only 25-NSE whose
+    document names the touched CIK; an untouched CIK's Form 25 whose cached parse
+    names the touched CIK; and an untouched CIK's Form 25 in the failure store.
+    Returns the source bound with `bind` and the CIKs whose stamps were loaded."""
     settings = edgar_settings(tmp_path)
     source = EdgarFilingSource(settings, clock=lambda: CLOCK)
     conn = duckdb.connect(":memory:")
     schema.init_schema(conn)
-    touched, shared_first, other = "0000000001", "0000000009", "0000000005"
-
-    def listing(cik: str, accession: str, position: int = 0) -> stored_index.Listing:
-        return stored_index.Listing(
+    rows = [
+        stored_index.Listing(
             cik,
             accession,
-            "25",
+            form,
             "Issuer",
             date(2026, 9, 24),
             CLOCK - timedelta(days=1),
@@ -4742,12 +4759,7 @@ def _delisting_index(
             True,
             position,
         )
-
-    rows = [
-        listing(touched, "0000000001-26-000001"),
-        listing(shared_first, "0000000009-26-000001", 0),
-        listing(touched, "0000000009-26-000001", 1),
-        listing(other, "0000000005-26-000001"),
+        for cik, accession, form, position in _LISTINGS
     ]
     stored_index.insert_listings(conn, rows, CLOCK)
     for cik in {row.cik for row in rows}:
@@ -4761,12 +4773,29 @@ def _delisting_index(
                 if row.cik == cik
             },
         )
+    accepted = CLOCK - timedelta(days=1)
+    source._save_delisting_cache(
+        _CACHED_ELSEWHERE,
+        DelistingFiling(_TOUCHED, "25", "Common", "NYSE", _CACHED_ELSEWHERE, accepted),
+    )
+    source._failed_filings_cache = {
+        _FAILING: {
+            "error_class": "ValueError",
+            "base_form": "25",
+            "message_hash": "x",
+            "message": "m",
+            "count": 1,
+            "last_counted_day": "2026-09-20",
+            "accepted": False,
+            "kind": "fetch",
+        }
+    }
     source.use_index(conn, **bind)
     monkeypatch.setattr(
         source,
         "_fetch_delisting",
         lambda cik, accession, form, _document, accepted: DelistingFiling(
-            cik, form, "Common", "NYSE", accession, accepted
+            _ISSUER.get(accession, cik), form, "Common", "NYSE", accession, accepted
         ),
     )
     loaded: list[str] = []
@@ -4780,26 +4809,50 @@ def _delisting_index(
     return source, loaded
 
 
-def test_a_touched_only_binding_stamps_only_the_accessions_its_ciks_list(
+def test_a_touched_only_binding_returns_every_row_naming_a_touched_cik(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """#4085: maintain's batch binding (`touched_only`) never reads the stamps of a
-    delisting CIK sharing no accession with the batch, and returns the same rows
-    for every accession a touched CIK lists, the shared one still served from its
-    first-listed CIK."""
+    """#4085: maintain's batch binding (`touched_only`) returns exactly the rows an
+    unrestricted pass returns for its CIKs, by the rule `_Recorded` keeps them
+    (`row.cik` touched): its own Form 25, an exchange-only 25-NSE whose document
+    names it, and a Form 25 another CIK lists whose cached parse names it. The
+    shared accession is still served from its first-listed CIK, and an
+    untouched CIK's own Form 25 is never stamped."""
+    touched = frozenset({_TOUCHED})
     full, _ = _delisting_index(monkeypatch, tmp_path / "full")
+    batch, loaded = _delisting_index(
+        monkeypatch, tmp_path / "batch", touched_ciks=touched, touched_only=True
+    )
+    expected = [row for row in full.delistings() if row.cik in touched]
+    got = [row for row in batch.delistings() if row.cik in touched]
+    assert got == expected
+    assert {row.accession for row in got} == {_OWN, _EXCHANGE_ONLY, _CACHED_ELSEWHERE}
+    served = {row.accession: row.cik for row in batch.delistings()}
+    assert served[_SHARED] == _SHARED_FIRST
+    assert _ELSE not in served
+    # The failure store's accession is still stamped (its bookkeeping is unchanged).
+    assert _OTHER in loaded
+    assert batch._pre_floor_accessions == full._pre_floor_accessions
+
+
+def test_a_touched_only_binding_skips_untouched_accessions_it_cannot_need(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """#4085: with no failure-store entry and no cached parse naming the batch, an
+    untouched CIK's own delisting is never stamped by a `touched_only` binding."""
     batch, loaded = _delisting_index(
         monkeypatch,
         tmp_path / "batch",
-        touched_ciks=frozenset({"0000000001"}),
+        touched_ciks=frozenset({_TOUCHED}),
         touched_only=True,
     )
-    mine = {"0000000001-26-000001", "0000000009-26-000001"}
-    got = batch.delistings()
-    assert got == [row for row in full.delistings() if row.accession in mine]
-    assert {row.accession: row.cik for row in got}["0000000009-26-000001"] == "0000000009"
-    assert "0000000005" not in loaded
-    assert set(loaded) == {"0000000001", "0000000009"}
+    batch._failed_filings_cache = {}
+    (
+        Path(batch._settings.edgar.cache_dir) / "delisting" / "v1" / f"{_CACHED_ELSEWHERE}.json"
+    ).unlink()
+    batch.delistings()
+    assert _OTHER not in loaded
+    assert set(loaded) == {_TOUCHED, _SHARED_FIRST, _EXCHANGE}
 
 
 def test_a_touched_binding_without_touched_only_reads_every_delisting_as_before(
@@ -4809,10 +4862,10 @@ def test_a_touched_binding_without_touched_only_reads_every_delisting_as_before(
     stamped, and the rows and counters equal an unrestricted binding's."""
     full, _ = _delisting_index(monkeypatch, tmp_path / "full")
     nightly, loaded = _delisting_index(
-        monkeypatch, tmp_path / "nightly", touched_ciks=frozenset({"0000000001"})
+        monkeypatch, tmp_path / "nightly", touched_ciks=frozenset({_TOUCHED})
     )
     assert nightly.delistings() == full.delistings()
-    assert "0000000005" in loaded
+    assert _OTHER in loaded
     counters = ("pre_xml_delistings", "pre_floor_delistings", "unstamped_delistings")
     assert [getattr(nightly, c) for c in counters] == [getattr(full, c) for c in counters]
     with pytest.raises(ValueError):

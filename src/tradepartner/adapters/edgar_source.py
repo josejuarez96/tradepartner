@@ -3914,14 +3914,7 @@ class EdgarFilingSource(FilingSource):
                 accession: row.cik for accession, row in first_per_accession(selected).items()
             }
             if self._index_touched_only and self._index_touched_ciks is not None:
-                # #4085: a batch keeps only its own CIKs' delistings, so only the
-                # accessions a touched CIK lists are stamped, each with every CIK
-                # listing it (the preferred-CIK order and the one-CIK HTML rule see
-                # the same candidates). Any other accession's result names none of
-                # the batch's CIKs, and the caller drops it.
-                touched = self._index_touched_ciks
-                listed = {filing.accession for filing in selected if filing.cik in touched}
-                selected = [filing for filing in selected if filing.accession in listed]
+                selected = self._batch_delisting_rows(selected, self._index_touched_ciks)
             pending_kept: dict[str, dict[str, tuple[UnstampedFiling, Quarter]]] = {}
             for filing in selected:
                 # Settle by the first-known filed_on's quarter, pending or not.
@@ -4205,6 +4198,45 @@ class EdgarFilingSource(FilingSource):
             )
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None
+
+    def _batch_delisting_rows(
+        self, selected: Sequence[UnstampedFiling], touched: frozenset[str]
+    ) -> list[UnstampedFiling]:
+        """The delisting rows a `touched_only` binding stamps (#4085): every row of
+        each accession whose result could name a touched CIK, or whose handling
+        moves the failure check. The caller keeps a result only when its `cik`
+        is touched, and that `cik` is the cached parse's, else the document's
+        issuer. An accession is kept when:
+
+        - a touched CIK lists it (every lister is kept, so the preferred-CIK
+          order and the one-CIK HTML rule see the same candidates);
+        - its delisting cache names a touched CIK;
+        - it is an exchange form listed only by its filer (an exchange-only
+          25-NSE, which `issuer_delistings` keeps): its issuer is known only from
+          the document;
+        - the failure store holds it, so its pre-floor and re-parse bookkeeping
+          (`_check_cross_day_pairs`) is what an unrestricted pass records.
+
+        Any other accession is uncached or cached under an untouched CIK, and is
+        listed by untouched issuers only: its result names no touched CIK."""
+        failing = self._failure_store().keys()
+        listers: dict[str, set[str]] = defaultdict(set)
+        forms: dict[str, set[str]] = defaultdict(set)
+        for filing in selected:
+            listers[filing.accession].add(filing.cik)
+            forms[filing.accession].add(filing.form)
+        keep: set[str] = set()
+        for accession, ciks in listers.items():
+            exchange_only = forms[accession] <= _EXCHANGE_FORMS and all(
+                int(cik) == int(accession[:10]) for cik in ciks
+            )
+            if ciks & touched or accession in failing or exchange_only:
+                keep.add(accession)
+                continue
+            cached = self._load_delisting_cache(accession)
+            if cached is not None and cached.cik in touched:
+                keep.add(accession)
+        return [filing for filing in selected if filing.accession in keep]
 
     def _delisting_cache_path(self, accession: str) -> Path:
         edgar_raw.validate_accession(accession)
