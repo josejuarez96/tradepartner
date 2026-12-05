@@ -242,3 +242,70 @@ def test_a_successor_not_yet_known_cuts_nothing(settings: Settings) -> None:
     result = repair_resolution(store, clock=lambda: RUN, dry_run=True)
     assert not [key for key in result.found.bars if key[0] == OLD]
     assert not result.moves
+
+
+# #4127: the old id's dividends from the successor's start move like its bars.
+DIV_LACKED = date(2019, 3, 6)  # judged on 03-05: the successor's, which has none
+DIV_SHARED = date(2019, 3, 5)  # judged on 03-04: the successor already holds one
+
+
+def _dividend(sid: str, ex_date: date, *, amount: float = 0.08, aid: str = "") -> dict[str, Any]:
+    return {
+        "security_id": sid,
+        "action_type": "dividend",
+        "ex_date": ex_date,
+        "ratio_or_amount": amount,
+        "announced_at": None,
+        "source_action_id": aid or f"div-{sid}-{ex_date}",
+        "cancelled": False,
+        "known_at": datetime(2019, 2, 20, 21, tzinfo=UTC),
+        "ingested_at": RUN,
+        "source": "alpaca",
+        "provenance": "action",
+    }
+
+
+def _with_dividends(settings: Settings, *, successor_known: datetime | None = None) -> Settings:
+    store = _build(settings, successor_known=successor_known)
+    with open_for_write(store) as conn:
+        insert_row(conn, "corporate_actions", _dividend(OLD, BEFORE[1], aid="own"))
+        insert_row(conn, "corporate_actions", _dividend(OLD, DIV_LACKED, aid="lacked"))
+        insert_row(conn, "corporate_actions", _dividend(OLD, DIV_SHARED, aid="shared-old"))
+        insert_row(conn, "corporate_actions", _dividend(NEW, DIV_SHARED, aid="shared-new"))
+    return store
+
+
+def test_the_dry_run_lists_the_dividend_the_successor_lacks_as_moved(settings: Settings) -> None:
+    store = _with_dividends(settings)
+    result = repair_resolution(store, clock=lambda: RUN, dry_run=True)
+    assert set(result.found.actions) == {(OLD, DIV_LACKED), (OLD, DIV_SHARED)}
+    assert dict(result.action_moves) == {(OLD, DIV_LACKED): NEW}
+    assert "1 action keys to move to a repair successor that lacks them" in result.summary()
+
+
+def test_the_apply_moves_the_lacked_dividend_to_the_successor(settings: Settings) -> None:
+    store = _with_dividends(settings)
+    repair_resolution(store, clock=lambda: RUN, expect=(4, 2), release=REL)
+    assert _rows(
+        store,
+        "SELECT security_id, ex_date, ratio_or_amount, source_action_id, known_at "
+        "FROM corporate_actions ORDER BY security_id, ex_date",
+    ) == [
+        (OLD, BEFORE[1], 0.08, "own", datetime(2019, 2, 20, 21, tzinfo=UTC)),
+        (NEW, DIV_SHARED, 0.08, "shared-new", datetime(2019, 2, 20, 21, tzinfo=UTC)),
+        (NEW, DIV_LACKED, 0.08, "lacked", datetime(2019, 2, 20, 21, tzinfo=UTC)),
+    ]
+    rules = _rows(
+        store,
+        "SELECT rule FROM retracted_rows WHERE table_name = 'corporate_actions'",
+    )
+    assert any(f"copied first to {NEW}" in rule for (rule,) in rules)
+
+
+def test_a_successor_not_yet_known_moves_no_dividend(settings: Settings) -> None:
+    """No look-ahead: a successor listed after the run receives nothing, and
+    the old id keeps its dividends."""
+    store = _with_dividends(settings, successor_known=datetime(2019, 3, 11, 21, tzinfo=UTC))
+    result = repair_resolution(store, clock=lambda: RUN, dry_run=True)
+    assert not [key for key in result.found.actions if key[0] == OLD]
+    assert not result.action_moves

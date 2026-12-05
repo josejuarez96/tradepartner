@@ -161,6 +161,7 @@ from tradepartner.store.restamp_precheck import (
 )
 from tradepartner.store.retracted_rows import retract
 from tradepartner.store.spinoff_splits import SpinoffSplit, spinoff_splits
+from tradepartner.store.successor_actions import copy_actions, holds_action
 from tradepartner.timeutil import ensure_tz_aware_utc
 
 REPAIR = "repair"
@@ -411,6 +412,31 @@ def successor_moves(
         owners = bar_owners(resolver, tickers(sid, day), day, holds_bar) - {sid}
         if len(owners) == 1 and _succeeds(owner := next(iter(owners)), sid):
             out[(sid, day)] = owner
+    return out
+
+
+def successor_action_moves(
+    resolver: ListingResolver,
+    action_keys: Iterable[Key],
+    successor_holds: Callable[[str, date], bool],
+) -> dict[Key, str]:
+    """The misattributed split and dividend keys `(security_id, ex_date)`
+    whose company's repair successor owns the session before the ex-date
+    (`resolver.successor_from`, the day an action is judged on, #843), is
+    assigned that session by the resolver, and holds no split or dividend of
+    its own on the ex-date (`successor_holds`) (#4127). A real run copies
+    every revision of such a key to the successor before it retracts it, as
+    `successor_moves` does for bars. Returns `{key: successor}`. Pure."""
+    out: dict[Key, str] = {}
+    for sid, ex_date in action_keys:
+        day = previous_session(ex_date)
+        successor = resolver.successor_from(sid, day)
+        if (
+            successor is not None
+            and resolver.holds(successor, day, actions=True)
+            and not successor_holds(successor, ex_date)
+        ):
+            out[(sid, ex_date)] = successor
     return out
 
 
@@ -690,6 +716,9 @@ class RepairResult:
     #: The securities whose keys the run judged (#3541), sorted; `None` for the
     #: whole store.
     scope: tuple[str, ...] | None = None
+    #: The split and dividend keys a real run copies to their company's repair
+    #: successor before retracting them (#4127, `successor_action_moves`).
+    action_moves: Mapping[Key, str] = field(default_factory=dict)
 
     @property
     def scope_text(self) -> str:
@@ -736,6 +765,12 @@ class RepairResult:
                 f"; {len(self.moves)} bar keys {'to move' if self.dry_run else 'moved'} "
                 "to a repair successor that lacks them"
                 if self.moves
+                else ""
+            )
+            + (
+                f"; {len(self.action_moves)} action keys "
+                f"{'to move' if self.dry_run else 'moved'} to a repair successor that lacks them"
+                if self.action_moves
                 else ""
             )
             + (f"; {len(self.wider)} extra rows held by the same keys" if self.wider else "")
@@ -787,6 +822,16 @@ class RepairResult:
             name = self.names.get(_base_id(sid), "?")
             out.append(
                 f"  MOVE {sid} ({name}): {len(days)} bar keys {min(days)}..{max(days)} "
+                f"to {owner}, which lacks them"
+            )
+        moved_actions: dict[tuple[str, str], list[date]] = defaultdict(list)
+        for (sid, day), owner in self.action_moves.items():
+            moved_actions[(sid, owner)].append(day)
+        for sid, owner in sorted(moved_actions):
+            days = moved_actions[(sid, owner)]
+            name = self.names.get(_base_id(sid), "?")
+            out.append(
+                f"  MOVE ACTIONS {sid} ({name}): {len(days)} ex-dates {min(days)}..{max(days)} "
                 f"to {owner}, which lacks them"
             )
         out += [f"  WIDER {line}" for line in self.wider]
@@ -1284,6 +1329,13 @@ def repair_resolution(
             held_tickers,
             holds_bar,
         )
+        action_moves = successor_action_moves(
+            resolver,
+            ordinary,
+            lambda sid, ex_date: holds_action(
+                conn, sid, ex_date, ACTIONS_SOURCE, ("split", "dividend")
+            ),
+        )
         names = {
             _base_id(str(sid)): str(name)
             for sid, name in conn.execute(
@@ -1313,6 +1365,7 @@ def repair_resolution(
             wider=wider,
             moves=moves,
             scope=scope,
+            action_moves=action_moves,
         )
         if not dry_run:
             if result.orphan_keys != (allow_orphans or 0):
@@ -1345,6 +1398,31 @@ def repair_resolution(
                     f"repair copied {copied} bar rows to successors where it counted "
                     f"{sum(found.bars[key] for key in moves)}; rolled back"
                 )
+            want = sum(found.actions[key] for key in action_moves)
+            copied_actions = copy_actions(
+                conn, action_moves, ACTIONS_SOURCE, ("split", "dividend"), started
+            )
+            if copied_actions != want:  # never a partial move
+                raise RuntimeError(
+                    f"repair copied {copied_actions} action rows to successors where it "
+                    f"counted {want}; rolled back"
+                )
+            actions_to: dict[str, set[str]] = defaultdict(set)
+            for (sid, _), owner in action_moves.items():
+                actions_to[sid].add(owner)
+
+            def action_rule(sid: str, days: Sequence[date]) -> str:
+                text = why_rule(
+                    "the session before ex-date", sid, [previous_session(d) for d in days]
+                )
+                if sid in actions_to:
+                    count = sum(1 for key in action_moves if key[0] == sid)
+                    text += (
+                        f"; {count} of these ex-dates copied first to "
+                        f"{', '.join(sorted(actions_to[sid]))}, which lacked them (#4127)"
+                    )
+                return text
+
             moved_to: dict[str, set[str]] = defaultdict(set)
             for (sid, _), owner in moves.items():
                 moved_to[sid].add(owner)
@@ -1379,9 +1457,7 @@ def repair_resolution(
                     action_types=("split", "dividend"),
                     reason=reason,
                     release=release,
-                    rule=lambda sid, days: why_rule(
-                        "the session before ex-date", sid, [previous_session(d) for d in days]
-                    ),
+                    rule=action_rule,
                 )
                 + _delete_spinoffs(
                     conn,
