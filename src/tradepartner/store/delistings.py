@@ -643,6 +643,21 @@ def _reopened(
     return out
 
 
+def _bars_by_security(bar_sessions: pl.DataFrame) -> dict[str, list[date]]:
+    """Each security's bar sessions in the frame's row order, from one grouped
+    pass rather than a Python append per bar row (#3343). A missing id reads
+    as an empty list, as the `defaultdict` it replaces."""
+    bars: dict[str, list[date]] = defaultdict(list)
+    for security_id, sessions in (
+        bar_sessions.select("security_id", "session")
+        .group_by("security_id", maintain_order=True)
+        .agg(pl.col("session"))
+        .iter_rows()
+    ):
+        bars[security_id] = sessions
+    return bars
+
+
 def derive_listing_ends(
     listings: pl.DataFrame,
     delistings: pl.DataFrame,
@@ -663,9 +678,7 @@ def derive_listing_ends(
     for index, row in enumerate(listing_rows):
         by_security[row["security_id"]].append({**row, "_index": index})
 
-    bars: dict[str, list[date]] = defaultdict(list)
-    for security_id, session in bar_sessions.select("security_id", "session").iter_rows():
-        bars[security_id].append(session)
+    bars = _bars_by_security(bar_sessions)
 
     ended: dict[int, Row] = {}  # listing index -> the filing that ends it
     counted: set[tuple[str, str]] = set()  # (security_id, exchange) with a filing
