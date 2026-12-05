@@ -196,7 +196,9 @@ def test_maintain_is_recorded_at_1x_and_4x(measured: dict[str, dict[str, Any]]) 
         result = measured[label]
         assert result["ciks"] == size
         assert result["batches"] >= size // BENCH_BATCH_CIKS
-        assert result["peak_rss_bytes"] > result["baseline_rss_bytes"] > 0
+        # ru_maxrss is a high-water mark: on CI the import baseline can already be the
+        # peak (growth 0), so equal is allowed; the ratio test reads the growth.
+        assert result["peak_rss_bytes"] >= result["baseline_rss_bytes"] > 0
         assert result["lock_seconds_max"] < MAX_LOCK_SECONDS  # req 7
         assert result["read_hold_max"] < MAX_READ_SECONDS
     cph = {

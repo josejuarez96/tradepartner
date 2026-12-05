@@ -25,6 +25,7 @@ INIT_SCHEMA_CALLERS = {
     "execution/window.py": (1, 0, "fail-closed"),
     "ingest.py": (4, 0, "fail-closed"),
     "ingest_units.py": (1, 0, "fail-closed"),
+    "maintain.py": (2, 0, "fail-closed"),
     "retract.py": (1, 0, "fail-closed"),
     "store/migrate.py": (1, 0, "migrate-adopting"),
 }
