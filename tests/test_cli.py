@@ -331,7 +331,10 @@ def test_scheduled_ingest_waits_for_network_before_sources(
 
     def wait(hosts: Sequence[str], **kwargs: Any) -> str | None:
         order.append("wait")
-        assert list(hosts) == secrets_set.ingest.network_wait_hosts
+        # #4153: EDGAR is the EDGAR job's, so the price job never waits on SEC's DNS.
+        assert list(hosts) == [
+            h for h in secrets_set.ingest.network_wait_hosts if not h.endswith("sec.gov")
+        ]
         assert kwargs["max_wait_seconds"] == secrets_set.ingest.network_wait_seconds
         return None
 
@@ -344,6 +347,22 @@ def test_scheduled_ingest_waits_for_network_before_sources(
     result = _invoke(secrets_set, ["ingest"])
     assert result.exit_code == 0, result.output
     assert order == ["wait", "ingest_session"]
+
+
+@pytest.mark.parametrize("session_edgar", [False, True])
+def test_scheduled_ingest_passes_the_session_edgar_switch(
+    monkeypatch: pytest.MonkeyPatch, secrets_set: Settings, session_edgar: bool
+) -> None:
+    """#4153: `ingest` runs EDGAR only under `ingest.session_edgar`; `--source edgar`
+    (the EDGAR job) always does, whatever `edgar` says (`ingest_session`)."""
+    s = secrets_set.model_copy(
+        update={"ingest": secrets_set.ingest.model_copy(update={"session_edgar": session_edgar})}
+    )
+    session = _patched(monkeypatch, "ingest_session", _ok("alpaca"))
+    assert _invoke(s, ["ingest"]).exit_code == 0
+    assert _invoke(s, ["ingest", "--source", "edgar"]).exit_code == 0
+    assert [call["source"] for call in session.calls] == ["all", "edgar"]
+    assert session.calls[0]["edgar"] is session_edgar
 
 
 def test_scheduled_ingest_runs_anyway_after_a_network_timeout(

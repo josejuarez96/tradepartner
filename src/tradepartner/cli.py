@@ -3193,9 +3193,18 @@ def make_app(
             if scheduled_ingest:
                 heartbeat.ping(s, "ingest", ok=False)  # same shape as the scheduled job (#2155)
             raise _fail(refusal, 1)
+        # #4153: under `all` EDGAR runs only with `ingest.session_edgar` (or a rebuild
+        # flag, which needs it); otherwise it is the EDGAR job's, after this one.
+        session_edgar = s.ingest.session_edgar or (
+            rebuild_statement_facts or rebuild_filing_events or rebuild_classifications
+        )
         if scheduled_ingest and (
             unreachable := wait_for_hosts(
-                s.ingest.network_wait_hosts,
+                [
+                    host
+                    for host in s.ingest.network_wait_hosts
+                    if session_edgar or not host.endswith("sec.gov")
+                ],
                 max_wait_seconds=s.ingest.network_wait_seconds,
                 initial_delay_seconds=s.ingest.network_wait_initial_delay_seconds,
             )
@@ -3402,6 +3411,7 @@ def make_app(
                     on_restamp=restamped.append,
                     restamp_window_ok=window_ok,
                     assets=lambda: assets_source(base, clock),
+                    edgar=session_edgar,
                 )
             except Exception:
                 if scheduled_shape:

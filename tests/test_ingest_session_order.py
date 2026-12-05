@@ -17,14 +17,19 @@ from typing import Any
 
 import duckdb
 import pytest
+from pydantic import SecretStr
 from test_ingest import (  # noqa: F401  (the autouse store guard)
     NOW,
     _filings,
+    _new_gap_filing,
+    _Prices,
     _run,
     _store_under_tmp,
 )
+from typer.testing import CliRunner
 
 import tradepartner.ingest as ingest_module
+from tradepartner import cli
 from tradepartner.adapters.fixture_rates import FixtureRateSource
 from tradepartner.adapters.rates import RateObservation
 from tradepartner.config import Settings
@@ -274,3 +279,93 @@ def test_a_skip_never_hides_how_a_longer_run_ended(settings: Settings) -> None:
     assert during.latest_status == SKIPPED
     # Once it ended, its failure is the latest run, not the earlier-written skip.
     assert (after.latest_status, after.latest_message) == (FAILED, "boom")
+
+
+# --- EDGAR out of the price job (#4153) ----------------------------------------
+
+
+def _edgar_broken(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Any EDGAR fetch, statements included, raises: the price job must not reach one."""
+
+    def broken(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("EDGAR statements: 502 Bad Gateway")
+
+    monkeypatch.setattr(ingest_module, "_prefetch", broken)
+
+
+def test_the_price_session_without_edgar_commits_prices_and_exits_zero(
+    settings: Settings, read: Read, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`edgar=False`: no EDGAR chunk and no row; prices and FRED commit; exit 0."""
+    _seeded(settings)
+    _edgar_broken(monkeypatch)
+    result = _run(settings, source="all", edgar=False, rates=FixtureRateSource([NEW]), now=TONIGHT)
+    assert [(run.source, run.status) for run in result.runs] == [("alpaca", OK), ("fred", OK)]
+    assert result.ok and result.exit_code == 0
+    assert read(
+        "SELECT count(*) FROM ingestion_runs WHERE source = 'edgar' AND chunk_cursor = '2019-07-01'"
+    ) == [(0,)]
+    _assert_daily_committed(read)
+
+
+def test_the_price_session_without_edgar_skips_sec_forms_too(settings: Settings) -> None:
+    """SEC forms are an EDGAR leg (#3888): they run in the EDGAR job, not the price job."""
+    enabled = _sec_forms_on(settings)
+    _seeded(enabled)
+    result = _run(enabled, source="all", edgar=False, rates=FixtureRateSource([NEW]), now=TONIGHT)
+    assert [run.source for run in result.runs] == ["alpaca", "fred"]
+
+
+def test_scheduled_ingest_with_edgar_down_still_pings_ok(
+    settings: Settings, read: Read, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The 18:30 job (`tradepartner ingest`, default config) never runs EDGAR, so an
+    EDGAR statements failure leaves the price run `ok` and its heartbeat green."""
+    assert settings.ingest.session_edgar is False
+    _seeded(settings)
+    keyed = settings.model_copy(
+        update={
+            "sec_edgar_user_agent": SecretStr("Test Owner test-owner-ua@example.com"),
+            "alpaca_api_key": SecretStr("test-key-id"),
+            "alpaca_api_secret": SecretStr("test-key-secret"),
+        }
+    )
+    _edgar_broken(monkeypatch)
+    pings: list[tuple[str, bool]] = []
+    monkeypatch.setattr(cli.heartbeat, "ping", lambda _s, job, *, ok: pings.append((job, ok)))
+    waited: list[list[str]] = []
+    monkeypatch.setattr(
+        cli, "wait_for_hosts", lambda hosts, **_k: waited.append(list(hosts)) or None
+    )
+    app = cli.make_app(
+        settings=lambda: keyed, clock=lambda: TONIGHT, price_source=lambda _s: _Prices()
+    )
+    result = CliRunner().invoke(app, ["ingest"])
+    assert result.exit_code == 0, result.output
+    assert pings == [("ingest", True)]
+    assert waited and not any(host.endswith("sec.gov") for host in waited[0])
+    assert read("SELECT source, status FROM ingestion_runs WHERE chunk_cursor = '2019-07-01'") == [
+        ("alpaca", OK)
+    ]
+
+
+def test_a_listing_the_later_edgar_job_adds_gets_its_missed_bar_next_night(
+    settings: Settings, read: Read
+) -> None:
+    """Prices run before EDGAR now, so a name EDGAR lists after the price fetch has no
+    bar for that session; the next price run fetches it (#2196's gap rule, #4153)."""
+    x = "0000000003"
+    first_day, second_day = date(2019, 7, 1), date(2019, 7, 2)
+    first_at = datetime(2019, 7, 2, 2, tzinfo=UTC)
+    second_at = datetime(2019, 7, 3, 2, tzinfo=UTC)
+    new = _filings(**_new_gap_filing(x, f"{x}-19-000001", datetime(2019, 7, 1, 14, tzinfo=UTC)))
+    assert _run(settings).ok
+    assert _run(settings, now=first_at, source="all", edgar=False).ok
+    edgar_job = _run(settings, now=first_at + timedelta(minutes=15), source="edgar", filings=new)
+    assert edgar_job.ok, edgar_job.runs
+    prices = _Prices()
+    assert _run(settings, prices, now=second_at, source="all", edgar=False).ok
+    assert ("bars", (x,), first_day, first_day) in prices.calls
+    assert [
+        day for (day,) in read(f"SELECT session FROM prices_daily WHERE security_id = '{x}'")
+    ] == [first_day, second_day]

@@ -7,8 +7,10 @@ order, `edgar` then `alpaca` (the price side fetches the names the master
 lists, read from the store as last committed), and every source runs whatever
 an earlier one did (#2180, bar a locked store): a failed EDGAR chunk leaves the master as the last
 good run wrote it, so the price side still ingests, and the run exits non-zero
-if any source was not `ok`. Rates run whatever an earlier source did, bar a
-locked store; the assets snapshot still waits for all `ok`.
+if any source was not `ok`. The scheduled CLI job runs `all` without EDGAR
+(`edgar=False`, `ingest.session_edgar` off, #4153): EDGAR is its own later job.
+Rates run whatever an earlier source did, bar a locked store; the assets
+snapshot still waits for all `ok`.
 
 **One atomic chunk per source.** Each source is fetched before its write
 transaction: EDGAR with no store connection open (a recording pass), the
@@ -894,9 +896,13 @@ def ingest_session(
     on_restamp: Callable[[RestampResult], None] | None = None,
     restamp_window_ok: WindowEarlierOk | None = None,
     assets: Callable[[], AssetsFetch] | None = None,
+    edgar: bool = True,
 ) -> IngestResult:
     """Ingest the expected session from `source` (`edgar`, `alpaca`, `fred`,
-    `alpaca_assets` or `all`); see the module docstring. `clock` gives the
+    `alpaca_assets` or `all`); see the module docstring. With `edgar` False
+    (#4153, the scheduled job's `ingest.session_edgar`), `all` runs no EDGAR
+    chunk and no SEC forms chunk: prices, rates and the snapshot only, so the
+    result's status never depends on EDGAR, which runs as its own job. `clock` gives the
     run's instant, used for the expected session, `ingested_at` and the run
     row's times (the snapshot's `ingested_at` is a later reading). A dry
     run rolls every chunk back and writes no run row.
@@ -976,6 +982,11 @@ def ingest_session(
         raise ValueError("rebuild_filing_events needs the edgar source")
     if rebuild_classifications and source == "alpaca":
         raise ValueError("rebuild_classifications needs the edgar source")
+    with_edgar = source == "edgar" or (source == "all" and edgar)
+    if not with_edgar and (
+        rebuild_statement_facts or rebuild_filing_events or rebuild_classifications
+    ):
+        raise ValueError("the rebuild flags need the edgar source")
     if rebuild_index:
         index_fenced: set[str] = set()
         with Progress("edgar_seed", settings) as progress:
@@ -1097,7 +1108,11 @@ def ingest_session(
         )
 
     runs: list[SourceRun] = []
-    for name in ("edgar", "alpaca") if source == "all" else (source,):
+    if source == "all":
+        order: tuple[str, ...] = ("edgar", "alpaca") if with_edgar else ("alpaca",)
+    else:
+        order = (source,)
+    for name in order:
         try:
             run = _run_source(
                 name,
@@ -1129,7 +1144,7 @@ def ingest_session(
         runs.extend(ingest_rates(settings, rates, clock=clock, dry_run=dry_run).runs)
     if snapshot is not None and all(run.status == OK for run in runs):
         runs.append(_ingest_assets(settings, snapshot, now, clock, dry_run))
-    if source in ("all", "edgar") and settings.events.sec_forms_enabled and not daily_locked:
+    if with_edgar and settings.events.sec_forms_enabled and not daily_locked:
         edgar_ok = next((run.status == OK for run in runs if run.source == "edgar"), False)
         runs.append(
             _ingest_13d_chunk(
@@ -7603,6 +7618,12 @@ def _edgar_gap_names(
     A listing is attempted once, after the last OK price fetch, unless that
     fetch reported an exception for its gap day. Empty provider answers are
     not retried. Existing bars and the current master enforce eligibility.
+
+    Every `ok` price evening in the lookback is a candidate, not only one whose
+    run's EDGAR chunk failed (#4153): the scheduled price job runs before the
+    EDGAR job, so a listing that job adds after the price fetch (`ingested_at`
+    past the fetch) missed that evening's bar, as one a failed EDGAR chunk
+    held back did. A listing stored before the fetch is never new to it.
     """
     sessions = all_sessions()
     index = bisect_left(sessions, session)
@@ -7613,15 +7634,12 @@ def _edgar_gap_names(
         return {}, []
     earliest = expiring or prior[0]
     evenings = conn.execute(
-        "SELECT TRY_CAST(a.chunk_cursor AS DATE), a.finished_at "
-        "FROM ingestion_runs a JOIN ingestion_runs e ON e.started_at = a.started_at "
-        "AND e.chunk_cursor = a.chunk_cursor "
-        "WHERE a.source = ? AND a.mode = ? AND a.status = ? "
-        "AND e.source = 'edgar' AND e.mode = ? AND e.status = ? "
-        "AND TRY_CAST(a.chunk_cursor AS DATE) >= ? "
-        "AND TRY_CAST(a.chunk_cursor AS DATE) < ? "
-        "ORDER BY TRY_CAST(a.chunk_cursor AS DATE) DESC, a.finished_at DESC",
-        [PRICE_SOURCE, MODE, OK, MODE, FAILED, earliest, session],
+        "SELECT TRY_CAST(chunk_cursor AS DATE), finished_at FROM ingestion_runs "
+        "WHERE source = ? AND mode = ? AND status = ? "
+        "AND TRY_CAST(chunk_cursor AS DATE) >= ? "
+        "AND TRY_CAST(chunk_cursor AS DATE) < ? "
+        "ORDER BY TRY_CAST(chunk_cursor AS DATE) DESC, finished_at DESC",
+        [PRICE_SOURCE, MODE, OK, earliest, session],
     ).fetchall()
     latest = conn.execute(
         "SELECT finished_at, message FROM ingestion_runs "
