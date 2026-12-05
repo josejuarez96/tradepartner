@@ -1806,9 +1806,12 @@ def sec_form4_transactions_as_of(
 
     Bulk share counts may be rounded to two decimal places. A 4/A has its own
     accession and coexists with its original; a consumer must decide how to
-    treat amendments. Transaction and deemed execution dates are filer-entered
-    dates, not clocks. By default, exclude impossible dates: before
-    `events.form4_min_transaction_date` or after the filing's own New York acceptance day
+    treat amendments, and every row carries its filing's `form` (from
+    `sec_filing_events`, NULL when no event is stored) so it can key on `4/A`
+    rather than `date_of_original_submission` (#4107). Transaction and deemed
+    execution dates are filer-entered dates, not clocks. By default, exclude impossible
+    dates: before `events.form4_min_transaction_date` or after the filing's own New York
+    acceptance day
     plus `events.form4_after_acceptance_days`. The upper bound is deliberate (a trade
     cannot postdate its own filing); late filings stay readable.
     Request `with_excluded_count` for the count removed. A clock-suspect filing
@@ -1839,14 +1842,44 @@ def sec_form4_transactions_as_of(
         count_row = conn.execute(f"SELECT count(*) {base} AND NOT ({predicate})", params).fetchone()
         excluded = int(count_row[0]) if count_row is not None else 0
     plausible_filter = "" if include_implausible else f" AND ({predicate})"
+    # The form is a fact of the accession (every event row of one filing carries the
+    # same form), so the join is by accession alone; the event is gated at `t` too.
     rows = conn.execute(
-        f"SELECT * {base}{plausible_filter} ORDER BY known_at, accession, filer_cik, line_no",
-        params,
+        f"SELECT tx.*, ev.form FROM (SELECT * {base}{plausible_filter}) tx LEFT JOIN ("
+        "SELECT accession, max(form) AS form FROM sec_filing_events WHERE known_at <= ? "
+        "GROUP BY accession) ev ON ev.accession = tx.accession "
+        "ORDER BY tx.known_at, tx.accession, tx.filer_cik, tx.line_no",
+        [*params, t],
     ).pl()
     rows = _apply_clock_overrides(
         rows, overrides, "issuer_cik", t, ("known_at", "accession", "filer_cik", "line_no")
     )
     return (rows, excluded) if with_excluded_count else rows
+
+
+FORM4_AMENDMENT_FORM = "4/A"
+
+
+def form4_is_amendment(form: str) -> bool:
+    """Whether a Form 4 filing's type (`sec_filing_events.form`) names an amendment, `4/A`.
+
+    The only test: `dateOfOriginalSubmission` is optional, so a 4/A without it is still an
+    amendment and never a second trade (#4107)."""
+    return form.strip().upper() == FORM4_AMENDMENT_FORM
+
+
+def form4_original_expr(form_column: str = "form") -> pl.Expr:
+    """A polars predicate keeping original Form 4 filings only, by `form_column`'s form
+    type: the `form4_is_amendment` test as an expression (#4107). The form decides; only
+    a row with no stored filing event (a NULL form) falls back to
+    `date_of_original_submission`, which only an amendment carries, so such a row
+    counts as an original unless that date is present."""
+    form = pl.col(form_column).str.strip_chars().str.to_uppercase()
+    return (
+        pl.when(form.is_null())
+        .then(pl.col("date_of_original_submission").is_null())
+        .otherwise(form != FORM4_AMENDMENT_FORM)
+    )
 
 
 def sec_form4_newest_known_at(conn: duckdb.DuckDBPyConnection, t: datetime) -> datetime | None:
