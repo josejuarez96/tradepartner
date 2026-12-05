@@ -50,6 +50,8 @@ def unregister_stack_dump() -> None:
         return
     with suppress(OSError, ValueError):
         faulthandler.unregister(signal.SIGUSR1)
+        # A late `jobs --stack` must not kill the process: ignore the signal from here on.
+        signal.signal(signal.SIGUSR1, signal.SIG_IGN)
     with suppress(OSError):
         name = handle.name
         handle.close()
