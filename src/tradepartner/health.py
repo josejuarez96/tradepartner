@@ -541,12 +541,12 @@ from tradepartner.store.asof import (
     _traded,
     _validate_t,
     borrow_status_as_of,
+    chained_read_ids,
     count_clock_suspect_sec_forms,
     filing_events_as_of,
     form4_date_plausibility_sql,
     listings_as_of,
     live_actions_as_of,
-    live_chains,
     mergers_as_of,
     price_jumps_as_of,
     prices_as_of,
@@ -1728,7 +1728,11 @@ def _missing_consideration(
         if "mergers" in _present_tables(conn)
         else pl.DataFrame()
     )
-    chains = dict(live_chains(conn, t))
+    chains, forked = chained_read_ids(
+        conn,
+        t,
+        rows["acquirer_security_id"].drop_nulls().to_list() if not rows.is_empty() else (),
+    )
     out: list[dict[str, Any]] = []
     pending: list[tuple[int, str, date]] = []
     for reason in mergers_wanted.iter_rows(named=True):
@@ -1758,6 +1762,8 @@ def _missing_consideration(
                 acquirer = found[0]["acquirer_security_id"]
                 if acquirer is None:
                     detail = "no acquirer raw close on the effective date"
+                elif acquirer in forked:
+                    detail = f"acquirer chain forked: {', '.join(forked[acquirer])}"
                 else:
                     pending.append(
                         (len(out), chains.get(acquirer, acquirer), found[0]["effective_date"])
