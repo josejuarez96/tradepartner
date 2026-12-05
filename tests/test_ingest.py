@@ -87,6 +87,7 @@ from tradepartner.ingest import (
     FAILED,
     LOCKED,
     OK,
+    SKIPPED,
     STALE,
     STALE_LISTINGS,
     ConflictKey,
@@ -754,10 +755,11 @@ def test_source_all_runs_fred_when_prices_are_stale(settings: Settings) -> None:
     assert not result.ok and result.exit_code != 0
 
 
-def test_source_all_a_locked_edgar_stops_before_fred(
+def test_source_all_a_locked_store_stops_before_fred(
     settings: Settings, read: Callable[[str], list[tuple[Any, ...]]]
 ) -> None:
-    """A locked store would only wait out the same lock, so FRED stays skipped."""
+    """A locked EDGAR chunk no longer stops prices (#4058); a locked price chunk means
+    the store itself is held, so FRED would only wait out the same lock and stays skipped."""
     old = RateObservation("DTB3", date(2019, 6, 26), 0.1, date(2019, 6, 26))
     new = RateObservation("DTB3", date(2019, 6, 27), 0.2, date(2019, 6, 27))
     ingest_module.ingest_rates(
@@ -772,7 +774,10 @@ def test_source_all_a_locked_edgar_stops_before_fred(
     finally:
         proc.terminate()
         proc.wait(timeout=10)
-    assert [(run.source, run.status) for run in result.runs] == [("edgar", LOCKED)]
+    assert [(run.source, run.status) for run in result.runs] == [
+        ("edgar", LOCKED),
+        ("alpaca", LOCKED),
+    ]
     assert read("SELECT count(*) FROM rates") == [(1,)]
 
 
@@ -3259,7 +3264,8 @@ def test_a_writer_that_never_closes_fails_after_the_retry_window(settings: Setti
         proc.terminate()
         proc.wait(timeout=10)
     assert result.exit_code != 0
-    assert [(r.source, r.status) for r in result.runs] == [("edgar", LOCKED)]
+    # Each source acquires the store itself (#4058): the price chunk tries too.
+    assert [(r.source, r.status) for r in result.runs] == [("edgar", LOCKED), ("alpaca", LOCKED)]
 
 
 # --- facts: XBRL concept to store fact, class member to security ------------
@@ -10397,10 +10403,11 @@ def test_sec_forms_lock_skips_nightly_and_backfill(
     assert [(run.source, run.status) for run in nightly.runs] == [
         ("edgar", OK),
         ("alpaca", OK),
-        ("sec_forms", OK),
+        ("sec_forms", SKIPPED),
     ]
     assert "lock held" in nightly.runs[-1].message
-    assert alone.runs[0].source == "sec_forms" and "lock held" in alone.runs[0].message
+    assert (alone.runs[0].source, alone.runs[0].status) == ("sec_forms", SKIPPED)
+    assert "lock held" in alone.runs[0].message
     assert calls == []
 
 

@@ -23,6 +23,9 @@ here is this module's and is stated once:
   #2728). A source that never ran shows `None`s. A maintenance or repair mode (`retract`,
   `actions`, `holes`, `repair`, `action_retract`, or any mode added later) is
   not an ingest and is left out, so it never hides the latest ingest's status.
+  A latest run whose status is `skipped` (another runner held its lease, e.g.
+  the SEC forms lock; #4058) is listed in `HealthReport.skipped` and named in
+  `health_verdict`: it is not a failure, and never counts as an `ok` run.
 - **Coverage** (`coverage`): the population of ingest's staleness check
   (spec req 10): securities whose current listing (latest `valid_from` on or
   before `session`) is live at `session`, i.e. listed, or transferred with its
@@ -532,7 +535,7 @@ from tradepartner.config import (
 )
 from tradepartner.config_backtest import DELISTING_POLICIES
 from tradepartner.gap import SurvivorshipGap, survivorship_gap
-from tradepartner.ingest import ASSETS_IMPORT_MODE, DERIVED_FACTS, MODE, OK, SOURCES
+from tradepartner.ingest import ASSETS_IMPORT_MODE, DERIVED_FACTS, MODE, OK, SKIPPED, SOURCES
 from tradepartner.store.asof import (
     _FACT_KEY,
     _PRICE_KEY,
@@ -2681,6 +2684,12 @@ class HealthReport:
         return not self.failures
 
     @property
+    def skipped(self) -> tuple[str, ...]:
+        """Sources whose latest ingest run was `skipped` (#4058), in `ingests`
+        order. Shown, never a failure: no `failures` or `check_failures` entry."""
+        return tuple(i.source for i in self.ingests if i.latest_status == SKIPPED)
+
+    @property
     def check_failures(self) -> tuple[str, ...]:
         """What `health --check` fails on: `failures`, then `store_stale` when
         the store has no price bars or is more than `health.max_stale_sessions`
@@ -2769,6 +2778,8 @@ def health_verdict(report: HealthReport, warnings: int = 0) -> str:
             body = f"{stale} session{plural} behind (last bar {last}); run `tradepartner ingest`"
     if stale_sources:
         body += "; stale: " + ", ".join(stale_sources)
+    if skipped := report.skipped:
+        body += "; skipped: " + ", ".join(skipped) + " (latest run did no work, lock held)"
     return f"Data: {body}. Paper run readiness and halts: `tradepartner paper status`."
 
 
