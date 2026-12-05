@@ -177,6 +177,26 @@ def test_insider_flow_windows_freshness_and_no_look_ahead(tmp_path: Path) -> Non
     assert "STALE" not in md.split("sec_form4_transactions:")[1].splitlines()[0]
 
 
+def test_a_form4_amendment_is_not_counted_as_a_second_trade(tmp_path: Path) -> None:
+    """A 4/A restates its original's lines; counting both doubles the insider flow
+    (explore/frame.py already reads originals only)."""
+    st = _settings(tmp_path)
+    _build(st)
+    with duckdb.connect(st.store.path) as conn:
+        _f4(conn, "b", "P", "A", "2026-12-09", datetime(2026, 12, 9, 15, tzinfo=UTC))
+        known = datetime(2026, 12, 10, 15, tzinfo=UTC)
+        conn.execute(  # the 4/A copy of the same purchase
+            "INSERT INTO sec_form4_transactions VALUES ('b-amend', '0001', 'ins1', 0, TRUE, "
+            "FALSE, FALSE, FALSE, '2026-12-09', NULL, 'P', 'A', 100, 10, NULL, 'D', 'Common', "
+            "'2026-12-09', ?, ?, ?, 'x', 'filing')",
+            [known, known, known],
+        )
+    row, _ = _run(st, tmp_path)
+    assert float(row["insider_buy_usd_5d"]) == 1000.0
+    assert float(row["insider_net_shares_30d"]) == 100.0
+    assert float(row["insider_net_usd_90d"]) == 1000.0
+
+
 def test_old_form4_data_is_marked_stale(tmp_path: Path) -> None:
     st = _settings(tmp_path)
     _build(st)

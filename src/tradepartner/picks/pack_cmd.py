@@ -580,7 +580,8 @@ def _other_sources(
     try:
         f4: dict[str, list[Form4Row]] = {}
         for r in sec_form4_transactions_as_of(conn, t, settings=s).iter_rows(named=True):
-            if r["issuer_cik"] in wanted:
+            # originals only: a 4/A restates its original's lines, not a second trade
+            if r["issuer_cik"] in wanted and r["date_of_original_submission"] is None:
                 f4.setdefault(r["issuer_cik"], []).append(
                     Form4Row(
                         r["filer_cik"], r["transaction_code"], r["acquired_disposed"],
