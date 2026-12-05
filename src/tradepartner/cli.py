@@ -98,7 +98,7 @@ Phase 3 plan T42, backtest spec reqs 10-12 and 16).
   digest it retracts them (refused, writing nothing, on another set, or on a
   traded name without `--allow-traded`). Needs the EDGAR user agent.
   `--apply` also needs `--release <name>`, the open data release.
-- `tradepartner repair-resolution [--dry-run | --expect-bar-rows N
+- `tradepartner repair-resolution [--security ID ...] [--dry-run | --expect-bar-rows N
   --expect-action-rows M --release <name>]` runs `repair.repair_resolution`
   (#819), and `tradepartner repair-bars --security <id> --from <session> --to
   <session> --release <name> [--dry-run | --expect-bar-rows N
@@ -3704,6 +3704,14 @@ def make_app(
                 "refused unless it equals the dry run's orphan count"
             ),
         ] = None,
+        security: Annotated[
+            list[str] | None,
+            typer.Option(
+                "--security",
+                help="judge only this security id's keys (repeatable, #3541); "
+                "a real run takes the same ids as its dry run",
+            ),
+        ] = None,
     ) -> None:
         """Delete Alpaca bars and actions the resolver no longer assigns to their security."""
         if dry_run and allow_orphans is not None:
@@ -3725,6 +3733,7 @@ def make_app(
                 expect=expect,
                 release=release,
                 allow_orphans=allow_orphans,
+                securities=security or None,
             )
         except StoreLockedError as exc:
             raise _fail(_scrubbed(f"store busy: {exc}", s), 1) from None
