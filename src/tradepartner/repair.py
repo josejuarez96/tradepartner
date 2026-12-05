@@ -1936,7 +1936,11 @@ def _combined_dividends(
     stale: list[str] = []
     for c in found:
         revisions = len(_select_actions(conn, "dividend", [(c.security_id, c.source_action_id)]))
-        if revisions > 1:
+        if revisions == 0:  # the live view re-keyed it to a successor: leave it, say so
+            skipped.append(
+                f"{c.security_id} {c.ex_date} {c.source_action_id}: held under a predecessor id"
+            )
+        elif revisions > 1:
             stale.append(f"  combined {c.describe()}: the identity has {revisions} revisions")
         else:
             kept.append(c)
