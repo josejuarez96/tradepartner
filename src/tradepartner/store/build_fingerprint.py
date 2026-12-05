@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date
 from typing import Any
@@ -205,6 +205,249 @@ def build_fingerprint(settings: Settings) -> BuildFingerprint:
             REVIEWED_LISTINGS_KEY: [row.entry for row in reviewed_listings()],
         },
     )
+
+
+# --- Per-stage rules digests (data processing v2, #4035 req 3, DP4a) -----------------
+#
+# Each unit stage of `docs/specs/data-processing-v2.md` gets its own rules digest, so a
+# rule change makes only its own stage's units stale (plus the per-CIK stages downstream
+# of `master` when it is a master rule). They sit beside the global `build_fingerprint`,
+# which is unchanged and stays for the legacy `edgar_index` row (req 15).
+#
+# `BUILD_RULES_VERSION` splits into these constants, all starting at 13. While
+# `edgar.units_enabled` is off, a builder PR bumps BUILD_RULES_VERSION as today *and* its
+# stage's constant here; the pinned stage digests in tests/store/test_build_fingerprint.py
+# make either bump a reviewed edit.
+INDEX_RULES_VERSION = 13
+MASTER_RULES_VERSION = 13
+FACTS_RULES_VERSION = 13
+STATEMENTS_RULES_VERSION = 13
+EVENTS_RULES_VERSION = 13
+SEC_FORMS_RULES_VERSION = 13
+CROSS_RULES_VERSION = 13
+
+#: Length of a stage rules digest in hex characters (the `work_units` column).
+STAGE_DIGEST_HEX = 16
+
+_SEC_FORMS_SETTINGS = (
+    "events.sec_forms",
+    "events.sec_forms_enabled",
+    "events.sec_forms_backfill_start",
+    "events.form4_xml_price_below",
+    "events.form4_zero_price_xml_codes",
+    # Which accessions are XML-sampled and checked against bulk; a disagreeing sample
+    # is written from the XML (`form4_bulk_route`), so it changes stored Form 4 rows.
+    "events.form4_bulk_order_sample",
+    "events.form4_multi_owner_xml",
+    "events.form4_compare_trusted",
+    "events.form4_compare_decimals",
+    "events.form4_compare_tolerance",
+    "events.form4_compare_threshold",
+)
+
+#: `events.*` keys no stage digest takes, each with its reason. A test requires every
+#: `EventsConfig` field to be in a stage or here, so a new writer key is decided.
+STAGE_EXCLUDED_EVENTS_KEYS = (
+    "events.sec_forms_read_enabled",  # read side only (store/asof.py)
+    "events.form4_min_transaction_date",  # read side only (asof, explore frame)
+    "events.form4_after_acceptance_days",  # read side only (asof, explore frame)
+    "events.sec_forms_max_requests",  # fetch budget (spec: kept out of every digest)
+    "events.form4_bulk_max_member_bytes",  # refusal cap on a member, not a derivation
+)
+
+
+@dataclass(frozen=True)
+class StageRules:
+    """What one unit stage's rules digest covers (the spec's "Rules digest" column).
+
+    `settings` are dotted settings keys, `cache_versions` are `edgar_source`
+    constants, `rules_version` names a module constant here, `edgar_schema` folds in
+    `EDGAR_SCHEMA_VERSION`, and `upstream` names stages whose rules digest is folded
+    in, so a change to their rules makes this stage stale too.
+    """
+
+    settings: tuple[str, ...]
+    cache_versions: tuple[str, ...]
+    rules_version: str
+    edgar_schema: bool
+    upstream: tuple[str, ...] = ()
+
+
+#: Stage -> rules. `master` takes every hashed `master.*` key, `benchmarks`, the
+#: calendar and the master-side `edgar.*` keys; `facts`, `statements` and `events`
+#: carry the master digest (req 3). `cross` carries the master and facts digests: its
+#: chain-candidate and unmatched clauses are computed from their builds, so a rule
+#: change there must restale it although no input digest moves.
+#: `EDGAR_SCHEMA_VERSION` enters every stage that writes an EDGAR-derived table,
+#: `index` and the SEC-forms stages included, so a schema change never leaves a unit
+#: falsely current; `cross` writes no table.
+STAGE_RULES: dict[str, StageRules] = {
+    "index": StageRules(
+        settings=(
+            "edgar.index_first_year",
+            "edgar.index_settle_days",
+            "master.issuer_forms",
+            "events.sec_forms",
+        ),
+        cache_versions=("STAMPS_LAYOUT",),
+        rules_version="INDEX_RULES_VERSION",
+        edgar_schema=True,
+    ),
+    "master": StageRules(
+        settings=(
+            "benchmarks",
+            "calendar.start",
+            "calendar.end",
+            "master.transfer_window_sessions",
+            "master.reorganisation_window_sessions",
+            "master.snapshot_relisting_lag_days",
+            "master.issuer_forms",
+            "master.static_columns",
+            "master.chain_window_sessions",
+            "edgar.cover_page_forms",
+            "edgar.fsn_first_year",
+            "edgar.header_forms",
+            "edgar.header_first_year",
+            "edgar.title_fallback",
+            "edgar.exchange_axis_listings",
+            "edgar.cover_split_contexts",
+            "edgar.filename_listings",
+            "edgar.filename_listings_since",
+            "edgar.filename_listing_forms",
+            "edgar.filename_document_max_bytes",
+            "edgar.form25_html_max_bytes",
+            "edgar.delisting_documents_since",
+        ),
+        cache_versions=(
+            "COVER_VERSION",
+            "HEADER_VERSION",
+            "DELISTING_VERSION",
+            "DELISTING_HTML_VERSION",
+            "FSN_VERSION",
+            "FILENAME_VERSION",
+        ),
+        rules_version="MASTER_RULES_VERSION",
+        edgar_schema=True,
+    ),
+    "facts": StageRules(
+        settings=(
+            "edgar.class_member_link",
+            "edgar.dead_class_filings",
+            "edgar.lettered_member_max_minor_share",
+        ),
+        cache_versions=("PARSER_VERSION",),
+        rules_version="FACTS_RULES_VERSION",
+        edgar_schema=True,
+        upstream=("master",),
+    ),
+    "statements": StageRules(
+        settings=(
+            "edgar.statement_facts_enabled",
+            "edgar.statement_tags",
+            "edgar.statement_forms",
+            "edgar.statement_units",
+            "edgar.statement_fact_units",
+        ),
+        cache_versions=("STATEMENT_VERSION",),
+        rules_version="STATEMENTS_RULES_VERSION",
+        edgar_schema=True,
+        upstream=("master",),
+    ),
+    "events": StageRules(
+        settings=("edgar.filing_events_enabled", "edgar.event_forms"),
+        cache_versions=(),
+        rules_version="EVENTS_RULES_VERSION",
+        edgar_schema=True,
+        upstream=("master",),
+    ),
+    "sec_forms_13d": StageRules(
+        settings=_SEC_FORMS_SETTINGS,
+        cache_versions=(),
+        rules_version="SEC_FORMS_RULES_VERSION",
+        edgar_schema=True,
+    ),
+    "form4": StageRules(
+        settings=_SEC_FORMS_SETTINGS,
+        cache_versions=(),
+        rules_version="SEC_FORMS_RULES_VERSION",
+        edgar_schema=True,
+    ),
+    "sec_forms_subject": StageRules(
+        settings=_SEC_FORMS_SETTINGS,
+        cache_versions=(),
+        rules_version="SEC_FORMS_RULES_VERSION",
+        edgar_schema=True,
+    ),
+    "cross": StageRules(
+        settings=(
+            "master.chain_window_sessions",
+            "master.chain_max_price_ratio",
+            "benchmarks",
+        ),
+        cache_versions=(),
+        rules_version="CROSS_RULES_VERSION",
+        edgar_schema=False,
+        upstream=("master", "facts"),
+    ),
+}
+
+#: Each rules constant by name, read at call time (so a patched constant is seen).
+_RULES_VERSIONS: dict[str, Callable[[], int]] = {
+    "INDEX_RULES_VERSION": lambda: INDEX_RULES_VERSION,
+    "MASTER_RULES_VERSION": lambda: MASTER_RULES_VERSION,
+    "FACTS_RULES_VERSION": lambda: FACTS_RULES_VERSION,
+    "STATEMENTS_RULES_VERSION": lambda: STATEMENTS_RULES_VERSION,
+    "EVENTS_RULES_VERSION": lambda: EVENTS_RULES_VERSION,
+    "SEC_FORMS_RULES_VERSION": lambda: SEC_FORMS_RULES_VERSION,
+    "CROSS_RULES_VERSION": lambda: CROSS_RULES_VERSION,
+}
+
+#: The unit stages, in dependency order (every `upstream` stage precedes its users).
+STAGES = tuple(STAGE_RULES)
+
+
+def _stage_settings(settings: Settings, keys: tuple[str, ...]) -> dict[str, Any]:
+    """The keys' values, under the global hash's when-non-empty/non-default rules."""
+    hashed: dict[str, Any] = {}
+    for key in keys:
+        value = _setting(settings, key)
+        if key in _HASHED_WHEN_NON_EMPTY and not value:
+            continue
+        if key in _HASHED_WHEN_NON_DEFAULT and value == _HASHED_WHEN_NON_DEFAULT[key]:
+            continue
+        hashed[key] = value
+    return hashed
+
+
+def stage_rules_digests(settings: Settings) -> dict[str, str]:
+    """Return every unit stage's rules digest (16 hex), keyed by stage.
+
+    Pure: reads the settings, the `edgar_source` cache versions and this module's
+    rules constants at call time. A stage's digest moves when one of its own keys or
+    versions moves, or when an `upstream` stage's digest moves. The global
+    `build_fingerprint` is not an input, so neither moves the other.
+    """
+    digests: dict[str, str] = {}
+    for stage, rules in STAGE_RULES.items():
+        payload: dict[str, Any] = {
+            "stage": stage,
+            "rules_version": _RULES_VERSIONS[rules.rules_version](),
+            "cache_versions": {n: getattr(edgar_source, n) for n in rules.cache_versions},
+            "settings": _stage_settings(settings, rules.settings),
+            "upstream": {name: digests[name] for name in rules.upstream},
+        }
+        if rules.edgar_schema:
+            payload["schema_version"] = EDGAR_SCHEMA_VERSION
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+        digests[stage] = hashlib.sha256(encoded.encode()).hexdigest()[:STAGE_DIGEST_HEX]
+    return digests
+
+
+def stage_rules_digest(settings: Settings, stage: str) -> str:
+    """Return one stage's rules digest; raises `KeyError` for an unknown stage."""
+    if stage not in STAGE_RULES:
+        raise KeyError(f"unknown unit stage {stage!r}")
+    return stage_rules_digests(settings)[stage]
 
 
 @dataclass(frozen=True)
