@@ -19,7 +19,7 @@ from typer.testing import CliRunner
 
 from tradepartner import cli, repair
 from tradepartner.adapters.filings import FilingHeader
-from tradepartner.calendar import previous_session, session_close
+from tradepartner.calendar import next_session, previous_session, session_close
 from tradepartner.config import Settings
 from tradepartner.health import last_ingests
 from tradepartner.repair import (
@@ -33,6 +33,7 @@ from tradepartner.repair import (
 from tradepartner.store import registry
 from tradepartner.store.asof import adjusted_prices_as_of, prices_as_of
 from tradepartner.store.db import insert_row, open_for_write
+from tradepartner.store.delistings import listing_ends_as_of
 from tradepartner.store.dividend_reviews import ReviewedGroup
 from tradepartner.store.retracted_rows import restore
 from tradepartner.store.retraction import retraction
@@ -651,6 +652,113 @@ def test_a_live_name_with_a_bar_hole_keeps_every_bar(seagate: Settings) -> None:
     result = repair_resolution(seagate, clock=lambda: RUN, dry_run=True)
     assert (result.bar_rows, result.action_rows) == (0, 0)
     assert result.found.securities == ()
+
+
+GRINDROD = "0001725293"
+GRIN_FILED = datetime(2024, 8, 16, 6, 40, tzinfo=UTC)
+GRIN_EFFECTIVE = date(2024, 8, 26)
+#: Grindrod's own last bars, then an ETF's GRIN bars stored on it before its
+#: Form 25 reached the store (#4100: 14.20, then 25.45 from 2025-06-26).
+GRIN_OWN = (date(2024, 8, 22), date(2024, 8, 23))
+GRIN_REUSED = (date(2025, 6, 26), date(2025, 8, 29), date(2026, 12, 4))
+RUN_4100 = datetime(2026, 12, 5, 18, tzinfo=UTC)
+
+
+@pytest.fixture
+def grindrod(settings: Settings) -> Settings:
+    """#4100, GRIN-shaped: Grindrod lists GRIN on NASDAQ from 2020-06-05; its
+    Form 25 (filed 2024-08-16, effective 08-26) ends it; nobody in the master
+    lists GRIN after (the new holder, an ETF, files no cover page). The
+    ETF's bars sit on Grindrod's id: they were stored before the Form 25
+    reached the store."""
+    with open_for_write(settings) as conn:
+        init_schema(conn)
+        first = {**_listing(GRINDROD, "GRIN", date(2020, 6, 5)), "exchange": "NASDAQ"}
+        insert_row(conn, "listings", first)
+        insert_row(
+            conn,
+            "delistings",
+            {
+                "security_id": GRINDROD,
+                "form": "25",
+                "class_title": "Common Stock",
+                "exchange": "NASDAQ",
+                "filed_at": GRIN_FILED,
+                "effective_on": GRIN_EFFECTIVE,
+                "known_at": GRIN_FILED,
+                "ingested_at": RUN_4100,
+                "source": "edgar",
+                "provenance": "filing",
+            },
+        )
+        for session in GRIN_OWN:
+            insert_row(conn, "prices_daily", _bar(GRINDROD, session, close=14.2))
+        for session in GRIN_REUSED:
+            reused = _bar(GRINDROD, session, close=25.45)
+            insert_row(conn, "prices_daily", {**reused, "ingested_at": RUN_4100})
+    return settings
+
+
+def test_a_reused_tickers_bars_never_resolve_to_the_delisted_line(grindrod: Settings) -> None:
+    # #4100: once its Form 25 is in the store, the ingest gives GRIN after
+    # the effective day to nobody (rule 7, the listing being the span's last
+    # row), however long the ETF trades it; the repair finds the stored bars.
+    with duckdb.connect(grindrod.store.path, read_only=True) as conn:
+        resolver = store_resolver(conn, RUN_4100, grindrod)
+    assert resolver.resolve("GRIN", GRIN_OWN[-1]) == GRINDROD
+    assert resolver.resolve("GRIN", GRIN_EFFECTIVE) is None
+    for session in GRIN_REUSED:
+        assert resolver.resolve("GRIN", session) is None, session
+        assert not resolver.holds(GRINDROD, session)
+    result = repair_resolution(grindrod, clock=lambda: RUN_4100, dry_run=True)
+    assert sorted(day for _, day in result.found.bars) == list(GRIN_REUSED)
+
+
+def test_the_delisting_cut_never_moves_an_earlier_mapping(grindrod: Settings) -> None:
+    # No look-ahead (#4100): a run before the Form 25 was filed cannot see
+    # it, and every session before the effective day keeps its mapping at
+    # every run, before and after the filing is known.
+    before = GRIN_FILED - timedelta(seconds=1)
+    with duckdb.connect(grindrod.store.path, read_only=True) as conn:
+        unknown = store_resolver(conn, before, grindrod)
+        known = store_resolver(conn, RUN_4100, grindrod)
+    assert unknown.resolve("GRIN", GRIN_REUSED[0]) == GRINDROD  # the filing not yet known
+    day = date(2024, 6, 3)
+    while day < GRIN_EFFECTIVE:
+        assert unknown.resolve("GRIN", day) == known.resolve("GRIN", day) == GRINDROD, day
+        day = next_session(day)
+
+
+def test_repair_bars_retracts_the_reused_stretch_and_keeps_the_evidence(
+    grindrod: Settings,
+) -> None:
+    # #4100 data step (ADR 0029, #3275): `repair-bars` over the flagged
+    # sessions moves the ETF's bars to `retracted_rows`, keeps Grindrod's
+    # own, and the line ends at its own last bar again.
+    _open_release(grindrod)
+    first, last = GRIN_REUSED[0], GRIN_REUSED[-1]
+    dry = repair.delete_bars(
+        grindrod, security_id=GRINDROD, sessions_from=first, sessions_to=last, dry_run=True
+    )
+    assert (dry.bar_rows, dry.action_rows) == (3, 0)
+    repair.delete_bars(
+        grindrod,
+        security_id=GRINDROD,
+        sessions_from=first,
+        sessions_to=last,
+        clock=lambda: RUN_4100,
+        expect=(3, 0),
+        release=REL,
+    )
+    assert [(sid, day) for sid, day, _, _ in _bars(grindrod)] == [
+        (GRINDROD, day) for day in GRIN_OWN
+    ]
+    assert _rows(
+        grindrod, "SELECT count(*) FROM retracted_rows WHERE table_name = 'prices_daily'"
+    ) == [(3,)]
+    with duckdb.connect(grindrod.store.path, read_only=True) as conn:
+        ends = listing_ends_as_of(conn, RUN_4100, grindrod)
+    assert ends["end_session"].to_list() == [GRIN_OWN[-1]]
 
 
 META, REUSER = "0001326801", "0000000099"
