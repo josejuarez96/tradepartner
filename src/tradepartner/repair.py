@@ -1164,9 +1164,9 @@ def repair_resolution(
 
     `securities` scopes the run to those ids' keys (#4120: the bare ids a
     rename row gave a sibling class's bars); the resolver is still the whole
-    store's. A scoped real run retracts only duplicates (#3463: a bar its
+    store's. A scoped real run retracts only duplicate bars (#3463: a bar its
     owner already holds as its own) and refuses, retracting nothing, when
-    any found bar key is not one.
+    any found bar key is not one or any action row is found.
 
     A real run deletes only what a dry run showed: `expect` is that dry
     run's `(bar_rows, action_rows)`, and any other count raises
@@ -1282,6 +1282,11 @@ def repair_resolution(
                 raise RepairRefused(
                     f"a scoped run retracts only duplicates, and {len(not_duplicates)} found "
                     f"bar keys are not (first {min(not_duplicates)}); nothing retracted"
+                )
+            if scope is not None and result.action_rows:
+                raise RepairRefused(
+                    f"a scoped run retracts only duplicate bars, and it found "
+                    f"{result.action_rows} action rows; nothing retracted"
                 )
             if result.orphan_keys != (allow_orphans or 0):
                 raise RepairRefused(

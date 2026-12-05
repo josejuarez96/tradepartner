@@ -3644,7 +3644,7 @@ def make_app(
             Path | None,
             typer.Option(
                 help="scope the run to the security ids in this file, one per line (#4120); "
-                "a scoped real run retracts only duplicates"
+                "a scoped real run retracts only duplicate bars, never actions"
             ),
         ] = None,
     ) -> None:

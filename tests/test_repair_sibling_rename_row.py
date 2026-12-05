@@ -292,3 +292,63 @@ def test_a_scoped_repair_refuses_a_key_that_is_no_duplicate(store: Settings) -> 
             securities=[BASE, OTHER],
         )
     assert _bar_keys(store) == before
+
+
+def test_a_scoped_repair_refuses_an_action_it_would_retract(store: Settings) -> None:
+    """A scoped run retracts duplicate bars only: an action on a listed id
+    the resolver no longer gives it is left for an unscoped run."""
+    _add_other_and_release(store)
+    with open_for_write(store) as conn:
+        insert_row(
+            conn,
+            "corporate_actions",
+            {
+                "security_id": BASE,
+                "action_type": "dividend",
+                "ex_date": date(2026, 12, 2),
+                "ratio_or_amount": 0.25,
+                "announced_at": None,
+                "source_action_id": "div-4120",
+                "cancelled": False,
+                "known_at": bar_known_at(date(2026, 12, 1)),
+                "ingested_at": DUPLICATED,
+                "source": "alpaca",
+                "provenance": "action",
+            },
+        )
+    dry = repair_resolution(store, clock=lambda: RUN, dry_run=True, securities=[BASE])
+    assert dry.action_rows == 1
+    before = _bar_keys(store)
+    with pytest.raises(RepairRefused, match="action rows"):
+        repair_resolution(
+            store,
+            clock=lambda: RUN,
+            expect=(dry.bar_rows, dry.action_rows),
+            release=REL,
+            securities=[BASE],
+        )
+    assert _bar_keys(store) == before
+
+
+def test_the_cli_scopes_a_dry_run_to_the_securities_file(store: Settings, tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    from tradepartner import cli
+
+    _add_other_and_release(store)
+    app = cli.make_app(settings=lambda: store, clock=lambda: RUN)
+    listed = tmp_path / "ids.txt"
+    listed.write_text(f"{BASE}\n\n", encoding="utf-8")
+    result = CliRunner().invoke(
+        app, ["repair-resolution", "--dry-run", "--securities-file", str(listed)]
+    )
+    assert result.exit_code == 0, result.output
+    assert f"would retract {len(_sessions(*DUPLICATE_SESSIONS))} bar rows" in result.output
+    assert OTHER not in result.output
+    empty = tmp_path / "empty.txt"
+    empty.write_text("\n", encoding="utf-8")
+    refused = CliRunner().invoke(
+        app, ["repair-resolution", "--dry-run", "--securities-file", str(empty)]
+    )
+    assert refused.exit_code != 0
+    assert "lists no security id" in refused.output
