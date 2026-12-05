@@ -24,6 +24,7 @@ INIT_SCHEMA_CALLERS = {
     "dashboard/trials_page.py": (1, 1, "read-only"),
     "execution/window.py": (1, 0, "fail-closed"),
     "ingest.py": (4, 0, "fail-closed"),
+    "ingest_units.py": (1, 0, "fail-closed"),
     "retract.py": (1, 0, "fail-closed"),
     "store/migrate.py": (1, 0, "migrate-adopting"),
 }

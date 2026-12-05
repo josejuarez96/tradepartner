@@ -1678,7 +1678,15 @@ def test_driver_peak_rss_is_flat_from_2_to_20_years_of_history(tmp_path: Path) -
             "from lookahead.test_incremental_edgar import _measure_night; "
             f"_measure_night({str(tmp_path)!r}, {years})"
         )
-        subprocess.run([sys.executable, "-c", code], check=True, timeout=600)
+        # Through a small launcher: on Linux a child's `ru_maxrss` keeps the
+        # high-water mark of the memory it was (v)forked from across exec, so a
+        # night spawned straight from a large pytest worker reports the worker's
+        # peak, not its own (#4068).
+        launcher = (
+            "import subprocess, sys; "
+            f"sys.exit(subprocess.run([sys.executable, '-c', {code!r}]).returncode)"
+        )
+        subprocess.run([sys.executable, "-c", launcher], check=True, timeout=600)
         message = _rows(
             settings,
             "SELECT message FROM ingestion_runs WHERE source = 'edgar_index' "

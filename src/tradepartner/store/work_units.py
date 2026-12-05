@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import time
 import zipfile
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
@@ -536,4 +537,130 @@ def census(conn: duckdb.DuckDBPyConnection) -> dict[str, dict[tuple[str, str], i
         "SELECT stage, status, rules_digest, count(*) FROM work_units GROUP BY ALL ORDER BY ALL"
     ).fetchall():
         out.setdefault(stage, {})[(status, rules)] = int(count)
+    return out
+
+
+# --- batch reads and budgets (DP5, `ingest_units`) ------------------------------------
+
+#: A DuckDB size string as `MaintenanceConfig` validates it; checked again here,
+#: since it is interpolated into a `SET` statement.
+_DUCKDB_SIZE = re.compile(r"\d+(\.\d+)?(KB|MB|GB|TB|KiB|MiB|GiB|TiB)", re.IGNORECASE)
+
+
+def configure_budget(
+    conn: duckdb.DuckDBPyConnection, *, memory_limit: str, threads: int, temp_limit: str
+) -> None:
+    """Cap one units-path connection (req 12): DuckDB's memory, threads and temp spill.
+
+    Applied to every connection `ingest_units` opens, never to a daily path's, so a
+    temp cap can never fail a price, FRED or paper query. Raises `ValueError` for a
+    size that is not a DuckDB size string or a thread count below 1 (bad input
+    never reaches the `SET`)."""
+    for name, value in (("memory_limit", memory_limit), ("temp_limit", temp_limit)):
+        if not _DUCKDB_SIZE.fullmatch(value):
+            raise ValueError(f"{name} must be a DuckDB size string, got {value!r}")
+    if int(threads) < 1:
+        raise ValueError(f"threads must be at least 1, got {threads!r}")
+    conn.execute(f"SET memory_limit='{memory_limit}'")
+    conn.execute(f"SET threads={int(threads)}")
+    conn.execute(f"SET max_temp_directory_size='{temp_limit}'")
+
+
+class ReadProxy:
+    """The adapter's store-read interface (`_IndexReadProxy`'s shape): one short
+    read-only connection per query, opened by `connect` (which applies the budget),
+    each hold appended to `holds` in seconds (req 7: no connection is held for a
+    build, and every read hold is recorded)."""
+
+    def __init__(self, connect: Connect, holds: list[float]) -> None:
+        self._connect = connect
+        self.holds = holds
+
+    def execute(self, sql: str, params: Sequence[object] | None = None) -> _Buffered:
+        """Run one query on its own connection and return its rows, buffered."""
+        started = time.monotonic()
+        try:
+            with self._connect() as conn:
+                cursor = conn.execute(sql, params or [])
+                return _Buffered(cursor.fetchall(), cursor.description)
+        finally:
+            self.holds.append(time.monotonic() - started)
+
+
+class _Buffered:
+    """A fetched result with the cursor methods the adapter's readers call."""
+
+    def __init__(self, rows: list[tuple[Any, ...]], description: Any) -> None:
+        self._rows = rows
+        self.description = description
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        rows, self._rows = self._rows, []
+        return rows
+
+    def fetchone(self) -> tuple[Any, ...] | None:
+        return self._rows.pop(0) if self._rows else None
+
+
+#: Stored rows per CIK in the tables that size a batch (req 7): `facts` by its
+#: security's CIK, `statement_facts` and `filing_index` by `cik`.
+_PREDICTED_SQL = """
+SELECT cik, sum(n) FROM (
+    SELECT substr(security_id, 1, 10) AS cik, count(*) AS n FROM facts
+    WHERE list_contains($ciks::VARCHAR[], substr(security_id, 1, 10)) GROUP BY 1
+    UNION ALL
+    SELECT cik, count(*) FROM statement_facts
+    WHERE list_contains($ciks::VARCHAR[], cik) GROUP BY 1
+    UNION ALL
+    SELECT cik, count(*) FROM filing_index
+    WHERE list_contains($ciks::VARCHAR[], cik) GROUP BY 1
+) GROUP BY cik
+"""
+
+
+def predicted_rows(conn: duckdb.DuckDBPyConnection, ciks: Collection[str]) -> dict[str, int]:
+    """Each CIK's predicted batch rows (req 7): its stored rows in `facts`,
+    `statement_facts` and `filing_index`. A CIK with none is 0. Read in CIK slices
+    by the caller, so each hold stays short."""
+    wanted = sorted(set(ciks))
+    out = dict.fromkeys(wanted, 0)
+    if wanted:
+        for cik, count in conn.execute(_PREDICTED_SQL, {"ciks": wanted}).fetchall():
+            out[cik] = int(count)
+    return out
+
+
+#: The tables each per-CIK stage writes, and how a row names its CIK.
+STAGE_TABLES: dict[str, tuple[tuple[str, str], ...]] = {
+    "master": (
+        ("securities", "substr(security_id, 1, 10)"),
+        ("listings", "substr(security_id, 1, 10)"),
+        ("delistings", "substr(security_id, 1, 10)"),
+        ("classifications", "substr(security_id, 1, 10)"),
+    ),
+    "facts": (("facts", "substr(security_id, 1, 10)"),),
+    "statements": (("statement_facts", "cik"),),
+    "events": (("filing_events", "cik"),),
+}
+
+
+def stamped_rows(
+    conn: duckdb.DuckDBPyConnection, ingested_at: datetime, ciks: Collection[str]
+) -> dict[tuple[str, str], int]:
+    """Rows stamped `ingested_at` per (stage, CIK) among `ciks`: what one batch wrote,
+    read under its own lock (its stamp is unique to it, and the newest in the store,
+    so the scan prunes to the newest row groups)."""
+    at = ensure_tz_aware_utc(ingested_at, field_name="ingested_at")
+    wanted = sorted(set(ciks))
+    out: dict[tuple[str, str], int] = {}
+    if not wanted:
+        return out
+    for stage, tables in STAGE_TABLES.items():
+        for table, cik_sql in tables:
+            for cik, count in conn.execute(
+                f"SELECT {cik_sql}, count(*) FROM {table} WHERE ingested_at = $at "
+                f"AND list_contains($ciks::VARCHAR[], {cik_sql}) GROUP BY 1",
+                {"at": at, "ciks": wanted},
+            ).fetchall():
+                out[(stage, cik)] = out.get((stage, cik), 0) + int(count)
     return out

@@ -100,6 +100,7 @@ from tradepartner.config_data import GapConfig as GapConfig
 from tradepartner.config_data import HealthConfig as HealthConfig
 from tradepartner.config_data import IndexCheckConfig as IndexCheckConfig
 from tradepartner.config_data import IngestConfig as IngestConfig
+from tradepartner.config_data import MaintenanceConfig as MaintenanceConfig
 from tradepartner.config_data import OpenfigiConfig as OpenfigiConfig
 from tradepartner.config_data import ProgressConfig as ProgressConfig
 from tradepartner.config_data import RatesConfig as RatesConfig
@@ -1607,6 +1608,9 @@ class Settings(BaseSettings):
     # #3784 (engine PR 1): the explore looks' fence, eras and pass rule; last of the sections.
     explore: ExploreConfig = Field(default_factory=ExploreConfig)
     progress: ProgressConfig = Field(default_factory=ProgressConfig)
+    # DP5 (#4065): data processing v2's batch, memory and disk budgets; transport and
+    # budget settings in no digest. Last of the sections, so none shifts.
+    maintenance: MaintenanceConfig = Field(default_factory=MaintenanceConfig)
 
     alpaca_api_key: SecretStr | None = Field(default=None)
     alpaca_api_secret: SecretStr | None = Field(default=None)
