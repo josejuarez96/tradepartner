@@ -217,6 +217,9 @@ class EdgarConfig(BaseModel):
     # reconciles this many of the latest settled quarters, beside the HEAD-ETag test.
     reconcile_recent_quarters: int = Field(default=8, ge=1)
     incremental_index: bool = False
+    # Data processing v2 (#4035 req 15, DP6): with it on, `ingest --rebuild-index` and
+    # `--statement-backfill` route to `tradepartner maintain`. Off until DP6e's evidence.
+    units_enabled: bool = False
     # T365 (#2826): issuer CIKs per `ingest --statement-backfill` chunk, each one
     # transaction and one `partial` run row; changes no derived row.
     statement_backfill_chunk_ciks: int = Field(default=1000, gt=0)

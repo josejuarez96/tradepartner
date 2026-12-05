@@ -465,6 +465,7 @@ import polars as pl
 import typer
 
 from tradepartner import heartbeat, research_tools
+from tradepartner import maintain as maintain_module
 from tradepartner import ops_health as ops_health_module
 from tradepartner.action_retract import retract_action
 from tradepartner.adapters import alpaca_raw, edgar_raw, fred_raw
@@ -3234,6 +3235,17 @@ def make_app(
                     "Set them in .env (see .env.example).",
                     USAGE_ERROR,
                 )
+        if base.edgar.units_enabled and (rebuild_index or statement_backfill):
+            # #4035 req 15: v2 routes the seed to the index quarters then every CIK's
+            # units, and the statement backfill to the statements units.
+            _maintain_run(
+                base,
+                stages=(maintain_module.STAGES if rebuild_index else ("statements",)),
+                max_minutes=None,
+                dry_run=dry_run,
+                adopt=False,
+                bulk_from_cache=bulk_from_cache,
+            )
         if statement_backfill:
             # #2826: before the migration, so a refused backfill writes nothing.
             try:
@@ -3403,6 +3415,149 @@ def make_app(
         for done in restamped:
             _print_restamp(done, committed=result.ok and not dry_run)
         raise typer.Exit(result.exit_code)
+
+    def _maintain_run(
+        s: Settings,
+        *,
+        stages: Sequence[str],
+        max_minutes: float | None,
+        dry_run: bool,
+        adopt: bool,
+        bulk_from_cache: bool,
+    ) -> None:
+        """`maintain`, and the flag-on routes of `ingest --rebuild-index` and
+        `--statement-backfill` (#4035 req 15): one process of its own, since its DuckDB
+        caps apply to the whole process (#4067)."""
+        if not dry_run and (refusal := ingest_floor_refusal(s)) is not None:
+            raise _fail(refusal, 1)
+        if not Path(s.store.path).is_file() and (adopt or dry_run):
+            raise _fail(f"refused: no store at {s.store.path}", 1)
+        try:
+            if dry_run:
+                with open_read_only(s) as conn:
+                    stored = schema.stored_version(conn)
+                if stored != schema.CURRENT_SCHEMA_VERSION:
+                    raise schema.SchemaVersionError(
+                        f"store at schema {stored}, code at {schema.CURRENT_SCHEMA_VERSION}: "
+                        "run `tradepartner maintain` without --dry-run first"
+                    )
+            else:
+                store_migrate.migrate(s)
+        except (
+            schema.SchemaVersionError,
+            store_backup_module.BackupError,
+            StoreLockedError,
+        ) as exc:
+            raise _fail(_scrubbed(f"refused: {exc}", s), 1) from None
+        if adopt:
+            try:
+                maintain_module.adopt(s, clock=clock, dry_run=dry_run, echo=typer.echo)
+            except StoreLockedError as exc:
+                raise _fail(_scrubbed(f"refused: {exc}", s), 1) from None
+            raise typer.Exit(0)
+        missing = _missing_secrets(s, "edgar")
+        if missing:
+            raise _fail(
+                f"missing required secret(s): {', '.join(missing)}. "
+                "Set them in .env (see .env.example).",
+                USAGE_ERROR,
+            )
+        filings = EdgarFilingSource(
+            s,
+            client=edgar_client,
+            clock=clock,
+            reuse_cached=bulk_from_cache,
+            event_forms=s.edgar.event_forms,
+        )
+        try:
+            result = maintain_module.run_maintain(
+                s,
+                filings,
+                clock=clock,
+                stages=stages,
+                max_minutes=max_minutes,
+                dry_run=dry_run,
+                echo=typer.echo,
+            )
+        except StoreLockedError as exc:
+            raise _fail(_scrubbed(f"refused: {exc}", s), 1) from None
+        finally:
+            _close_source(filings)
+        raise typer.Exit(result.exit_code)
+
+    @app.command("maintain")
+    def maintain_(
+        stage: Annotated[
+            list[str] | None,
+            typer.Option(
+                "--stage",
+                help=f"only these stages (repeatable): {', '.join(maintain_module.STAGES)}",
+            ),
+        ] = None,
+        max_minutes: Annotated[
+            float | None,
+            typer.Option("--max-minutes", help="stop between batches after this many minutes"),
+        ] = None,
+        adopt: Annotated[
+            bool,
+            typer.Option("--adopt", help="one-time: ledger rows for what the store proves"),
+        ] = False,
+        dry_run: Annotated[
+            bool, typer.Option("--dry-run", help="report the queue or adoption; write nothing")
+        ] = False,
+        bulk_from_cache: Annotated[
+            bool,
+            typer.Option(
+                "--bulk-from-cache",
+                help="company facts from the cached companyfacts.zip, no request for it",
+            ),
+        ] = False,
+    ) -> None:
+        """Process stale and pending EDGAR units in small, resumable, yielding batches."""
+        stages = tuple(stage or maintain_module.STAGES)
+        if unknown := sorted(set(stages) - set(maintain_module.STAGES)):
+            raise _fail(
+                f"--stage must be among {', '.join(maintain_module.STAGES)}; got {unknown}",
+                USAGE_ERROR,
+            )
+        if max_minutes is not None and max_minutes <= 0:
+            raise _fail(f"--max-minutes must be positive, got {max_minutes}", USAGE_ERROR)
+        if adopt and (stage or max_minutes is not None or bulk_from_cache):
+            raise _fail("--adopt takes only --dry-run", USAGE_ERROR)
+        _maintain_run(
+            settings(),
+            stages=stages,
+            max_minutes=max_minutes,
+            dry_run=dry_run,
+            adopt=adopt,
+            bulk_from_cache=bulk_from_cache,
+        )
+
+    data_app = typer.Typer(no_args_is_help=True, help="Data processing state.")
+
+    @data_app.command("units")
+    def data_units(
+        stage: Annotated[
+            list[str] | None,
+            typer.Option("--stage", help="only these stages (repeatable)"),
+        ] = None,
+    ) -> None:
+        """Print the unit ledger's census: units by stage, status and rules digest."""
+        s = settings()
+        stages = tuple(stage or maintain_module.STAGES)
+        if unknown := sorted(set(stages) - set(maintain_module.STAGES)):
+            raise _fail(f"--stage: unknown stage(s) {unknown}", USAGE_ERROR)
+        if not Path(s.store.path).is_file():
+            raise _fail(f"refused: no store at {s.store.path}", 1)
+        try:
+            with open_read_only(s, retry=True) as conn:
+                lines = maintain_module.census_lines(conn, s, stages, clock())
+        except StoreLockedError as exc:
+            raise _fail(_scrubbed(f"refused: {exc}", s), 1) from None
+        for line in lines:
+            typer.echo(line)
+
+    app.add_typer(data_app, name="data")
 
     @app.command("backfill-benchmark")
     def backfill_benchmark_(

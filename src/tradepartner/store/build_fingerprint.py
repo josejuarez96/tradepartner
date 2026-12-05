@@ -121,6 +121,7 @@ EXCLUDED_SETTINGS_KEYS = (
     "edgar.max_failed_filing_share",
     "edgar.max_validation_listed",
     "edgar.incremental_index",  # T323 adds the gate's on/off switch.
+    "edgar.units_enabled",  # #4035 req 15: v2 or today's path, not a derivation rule.
     "edgar.reconcile_recent_quarters",  # T319b: which quarters to re-read, not a build rule.
     "edgar.verify_rotation_days",  # Health sampling window, not a derivation rule.
     "edgar.statement_backfill_chunk_ciks",  # T365: chunk size, not a derivation rule.
