@@ -1,6 +1,6 @@
 """The data-processing v2 resource budget, measured (DP3 #4035, DP6 #4069; spec P2, P3).
 
-DP6 measures `tradepartner maintain` (`tradepartner.maintain`) over a synthetic store at
+DP6 measures `tradepartner maintain` (`tradepartner.ingest_maintain`) over a synthetic store at
 1x and 4x CIKs (`tests/bench/synthetic_store.py`): the index quarters are read first in
 their own process (`maintain --stage index`), then the per-CIK stages run in a fresh
 process, so `ru_maxrss` is that pass's alone. P3 compares peak RSS **growth over the

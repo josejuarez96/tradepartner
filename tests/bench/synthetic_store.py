@@ -549,14 +549,14 @@ def maintain_settings(root: Path, spec: Spec) -> Any:
 
 
 def _edges() -> Any:
-    from tradepartner import maintain
+    from tradepartner import ingest_maintain as maintain
 
     return maintain.Edges(now=lambda: FREE_WALL, waiters=lambda settings: ())
 
 
 def run_index(root: Path, spec: Spec) -> dict[str, Any]:
     """`maintain --stage index` over the synthetic SEC: the quarters only."""
-    from tradepartner import maintain
+    from tradepartner import ingest_maintain as maintain
 
     settings = maintain_settings(root, spec)
     source = make_source(settings, root, lambda: SEED_NIGHT)
@@ -626,7 +626,8 @@ def run_maintain(root: Path, spec: Spec) -> dict[str, Any]:
     holds, wall time and the closing row's fields."""
     import time as clock_module
 
-    from tradepartner import ingest, maintain
+    from tradepartner import ingest
+    from tradepartner import ingest_maintain as maintain
     from tradepartner.progress import parse_fields, peak_rss_bytes
     from tradepartner.store.db import open_read_only
     from tradepartner.store.work_units import PER_CIK_STAGES

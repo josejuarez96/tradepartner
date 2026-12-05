@@ -40,8 +40,9 @@ from test_ingest_units_batches import (
 )
 from typer.testing import CliRunner
 
-from tradepartner import cli, diskfloor, maintain
+from tradepartner import cli, diskfloor
 from tradepartner import ingest as ingest_module
+from tradepartner import ingest_maintain as maintain
 from tradepartner.config import Settings
 from tradepartner.ingest import ingest_session
 from tradepartner.store import work_units

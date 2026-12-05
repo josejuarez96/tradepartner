@@ -465,7 +465,7 @@ import polars as pl
 import typer
 
 from tradepartner import heartbeat, research_tools
-from tradepartner import maintain as maintain_module
+from tradepartner import ingest_maintain as maintain_module
 from tradepartner import ops_health as ops_health_module
 from tradepartner.action_retract import retract_action
 from tradepartner.adapters import alpaca_raw, edgar_raw, fred_raw
