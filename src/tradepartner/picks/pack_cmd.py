@@ -56,6 +56,7 @@ from tradepartner.store.asof import (
     adjusted_prices_as_of,
     borrow_status_as_of,
     filing_events_as_of,
+    form4_original_expr,
     live_actions_as_of,
     rates_as_of,
     sec_filing_events_as_of,
@@ -596,9 +597,10 @@ def _other_sources(
     parsed_subjects: dict[str, set[str]] = {}
     try:
         f4: dict[str, list[Form4Row]] = {}
-        for r in sec_form4_transactions_as_of(conn, t, settings=s).iter_rows(named=True):
+        f4_rows = sec_form4_transactions_as_of(conn, t, settings=s).filter(form4_original_expr())
+        for r in f4_rows.iter_rows(named=True):
             # originals only: a 4/A restates its original's lines, not a second trade
-            if r["issuer_cik"] in wanted and r["date_of_original_submission"] is None:
+            if r["issuer_cik"] in wanted:
                 f4.setdefault(r["issuer_cik"], []).append(
                     Form4Row(
                         r["filer_cik"], r["transaction_code"], r["acquired_disposed"],
