@@ -29,7 +29,7 @@ from conftest import (
 from lookahead.harness import PROBE_EPSILON, TruncatedStore, probe_timestamps
 from pydantic import ValidationError
 
-from tradepartner import health
+from tradepartner import health, ingest
 from tradepartner.calendar import (
     all_sessions,
     last_completed_session,
@@ -805,6 +805,61 @@ def test_coverage_counts_common_and_benchmark_names_only(
     cov = coverage(fixture_store, T_END, settings)
     assert "SEC_UNCLASSIFIABLE" not in cov.live
     assert cov.missing == ()
+
+
+def test_coverage_leaves_an_otc_common_name_out_and_reports_it(
+    fixture_store: duckdb.DuckDBPyConnection, settings: Settings
+) -> None:
+    """#4106: the denominator is the ingest's (`ingest.staleness_population`):
+    an OTC common listing is never fetched, so it is not a coverage miss; it
+    is reported in its own bucket, as are NONE and off-list exchanges."""
+    for sid, exchange in (
+        ("SEC_DUAL_B", "OTC"),
+        ("SEC_DUAL_A", "NONE"),
+        ("SEC_SPLIT_PLAIN", "CBOE_BZX"),
+    ):
+        fixture_store.execute(
+            "UPDATE listings SET exchange = ? WHERE security_id = ?", [exchange, sid]
+        )
+        fixture_store.execute(
+            "DELETE FROM prices_daily WHERE security_id = ? AND session = ?",
+            [sid, date(2020, 6, 30)],
+        )
+    cov = coverage(fixture_store, T_END, settings)
+    assert {"SEC_DUAL_B", "SEC_DUAL_A", "SEC_SPLIT_PLAIN"}.isdisjoint(cov.live)
+    assert cov.missing == ()
+    assert cov.excluded == {
+        "OTC": ("SEC_DUAL_B",),
+        "NONE": ("SEC_DUAL_A",),
+        "other exchange": ("SEC_SPLIT_PLAIN",),
+    }
+
+
+def test_coverage_names_missing_names_with_no_alpaca_symbol(
+    fixture_store: duckdb.DuckDBPyConnection, settings: Settings
+) -> None:
+    """#4106: a counted name whose ticker is a note (`AXP/20`) stays a miss,
+    and is named apart so the reader sees why it has no bar."""
+    fixture_store.execute("UPDATE listings SET ticker = 'AXP/20' WHERE security_id = 'SEC_DUAL_B'")
+    fixture_store.execute(
+        "DELETE FROM prices_daily WHERE security_id = 'SEC_DUAL_B' AND session = ?",
+        [date(2020, 6, 30)],
+    )
+    cov = coverage(fixture_store, T_END, settings)
+    assert cov.missing == ("SEC_DUAL_B",)
+    assert cov.no_symbol == ("SEC_DUAL_B",)
+    assert cov.stale == ()
+
+
+def test_coverage_live_names_are_the_ingest_staleness_population(
+    fixture_store: duckdb.DuckDBPyConnection, settings: Settings
+) -> None:
+    """#4106: one definition: health's live names are exactly the names the
+    daily ingest's staleness check counts (`ingest._price_names`' `listed`)."""
+    fixture_store.execute("UPDATE listings SET exchange = 'OTC' WHERE security_id = 'SEC_DUAL_B'")
+    cov = coverage(fixture_store, T_END, settings)
+    listed = ingest._price_names(fixture_store, T_END, cov.session, settings)[1]
+    assert set(cov.live) == listed
 
 
 def test_coverage_ignores_bars_known_after_t(
@@ -5947,3 +6002,21 @@ def test_health_report_counts_clock_suspect_ownership_rows(
         "sec_filing_events": 0,
         "sec_form4_transactions": 0,
     }
+
+
+def test_health_print_shows_excluded_buckets_on_their_own_lines(
+    fixture_store: duckdb.DuckDBPyConnection,
+    settings: Settings,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#4106: `tradepartner health` prints each never-fetched bucket as its
+    own line beside the coverage line, so nothing hides in the denominator."""
+    from tradepartner import cli
+
+    fixture_store.execute("UPDATE listings SET exchange = 'OTC' WHERE security_id = 'SEC_DUAL_B'")
+    report = health.health_report(fixture_store, T_END, settings, with_coverage_reference=False)
+    cov = report.coverage
+    cli._print_report(report)
+    out = capsys.readouterr().out
+    assert f"coverage: {len(cov.live)} of {len(cov.live)} live names" in out
+    assert "  not counted, OTC (1): off the ingest's exchange list" in out

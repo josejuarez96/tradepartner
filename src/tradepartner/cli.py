@@ -1041,6 +1041,17 @@ def _print_report(report: HealthReport) -> None:
     )
     if c.missing:
         echo(f"  missing: {', '.join(c.missing)}")
+    if c.no_symbol:
+        echo(f"  missing, no Alpaca symbol ({len(c.no_symbol)}): {', '.join(c.no_symbol)}")
+    if c.stale:
+        echo(f"  missing, stale listings ({len(c.stale)}): {', '.join(c.stale)}")
+        rest = len(c.live) - len(c.stale)
+        echo(
+            f"  less stale listings (as the ingest counts): {rest - len(c.missing) + len(c.stale)}"
+            f" of {rest} have a bar"
+        )
+    for bucket, ids in c.excluded.items():
+        echo(f"  not counted, {bucket} ({len(ids)}): off the ingest's exchange list")
     echo(
         f"gaps: {report.gaps.names_with_gaps} names, "
         f"{report.gaps.missing_sessions} missing sessions"
