@@ -2897,3 +2897,11 @@ def unvalued_spin_offs_as_of(
         with _sessions_registered(conn, include_dividends=True):
             _raise_on_invalid_factor(conn, common_ctes, params, spin_offs=True)
             return conn.execute(sql, params).pl()
+
+
+def last_bar_session(conn: duckdb.DuckDBPyConnection, t: datetime) -> date | None:
+    """#4102: the latest `prices_daily` session with a bar known at `t`
+    (any security); `None` with no such bar."""
+    t = _validate_t(t)
+    row = conn.execute("SELECT max(session) FROM prices_daily WHERE known_at <= ?", [t]).fetchone()
+    return None if row is None else row[0]

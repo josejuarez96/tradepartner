@@ -186,7 +186,7 @@ from tradepartner.ingest import (
     expected_session,
 )
 from tradepartner.repair import _held_tickers, bar_owners, store_resolver
-from tradepartner.store.asof import listings_as_of
+from tradepartner.store.asof import last_bar_session, listings_as_of
 from tradepartner.store.benchmarks import (
     BenchmarkIdentityError,
     benchmark_candidates,
@@ -637,10 +637,7 @@ def _frontier(settings: Settings, clock: Callable[[], datetime]) -> date | None:
         return None
     t = ensure_tz_aware_utc(clock(), field_name="clock()")
     with _read(settings) as conn:
-        row = conn.execute(
-            "SELECT max(session) FROM prices_daily WHERE known_at <= ?", [t]
-        ).fetchone()
-    return None if row is None else row[0]
+        return last_bar_session(conn, t)
 
 
 def _retracted_at(settings: Settings, clock: Callable[[], datetime]) -> list[tuple[str, date]]:
