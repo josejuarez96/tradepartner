@@ -579,6 +579,8 @@ def _evidence(
     ends: list[dict[str, object]] | None = None,
     as_of: date = RUN_DAY,
     filed_bars: dict[tuple[str, date], date] | None = None,
+    listed_symbols: tuple[str, ...] = (),
+    asset_symbols: tuple[str, ...] = (),
 ) -> RegistrantEvidence:
     return registrant_evidence(
         facts,
@@ -587,6 +589,8 @@ def _evidence(
         quiet_after_days=180,
         transfer_window_sessions=5,
         filed_bars=filed_bars,
+        listed_symbols=listed_symbols,
+        asset_symbols=asset_symbols,
     )
 
 
@@ -6023,3 +6027,127 @@ class TestMergerSource:
         assert mixed.last_actions_report == plain.last_actions_report
         assert mixed.last_actions_report is not None
         assert mixed.last_actions_report.mergers == ()
+
+
+class TestReturnLead:
+    """#4103: a stored change into a symbol the security never filed under
+    (Vroom's `VRM -> VRMMQ` in bankruptcy) ended its span under the old
+    symbol, and Alpaca serves the old symbol again once the line relists
+    under it (Vroom emerged on NASDAQ as `VRM`). While no other security of
+    the master lists the old symbol after the change and the registrant
+    still files, the old symbol leads to it from the change on."""
+
+    VRM = "0001580864"
+    CHANGED = date(2024, 12, 2)
+    LISTINGS: ClassVar[list[dict[str, object]]] = [
+        _listing(VRM, "VRM", date(2020, 5, 18)),
+        _listing(VRM, "VRM", date(2020, 8, 12), "Common Stock, $0.001 par value"),
+    ]
+    FACTS: ClassVar[list[dict[str, object]]] = [
+        _shares(VRM, date(2024, 10, 31), 1786000, date(2024, 11, 6)),
+        _shares(VRM, date(2026, 7, 31), 5480000, date(2026, 8, 5)),
+    ]
+
+    def _resolver(
+        self,
+        listings: list[dict[str, object]] | None = None,
+        facts: list[dict[str, object]] | None = None,
+        as_of: date = RUN_DAY,
+        listed: tuple[str, ...] = ("VRM",),
+        assets: tuple[str, ...] = ("VRM",),
+    ) -> ListingResolver:
+        return ListingResolver(
+            listings if listings is not None else self.LISTINGS,
+            _evidence(
+                facts if facts is not None else self.FACTS,
+                as_of=as_of,
+                listed_symbols=listed,
+                asset_symbols=assets,
+            ),
+            symbol_changes=[_change(self.VRM, "VRM", "VRMMQ", self.CHANGED)],
+        )
+
+    def test_the_old_symbol_leads_to_the_relisted_registrant(self) -> None:
+        resolver = self._resolver()
+        day = date(2026, 9, 15)
+        assert resolver.resolve("VRM", day) is None  # the change ended the span
+        assert resolver.resolve("VRMMQ", day) == self.VRM
+        assert resolver.lead("VRM", day) == self.VRM
+        assert resolver.lead("VRM", day, actions=True) == self.VRM
+        assert resolver.holds(self.VRM, day)
+        assert resolver.holds(self.VRM, day, actions=True)
+        assert resolver.symbols(self.VRM, date(2026, 9, 1), date(2026, 9, 30)) == ["VRMMQ", "VRM"]
+        assert resolver.returned_from(self.VRM, "VRM") == self.CHANGED
+        assert resolver.report.return_leads == 1
+        # Before the change the span answers, not the lead.
+        assert resolver.resolve("VRM", date(2024, 11, 29)) == self.VRM
+        assert resolver.lead("VRM", date(2024, 11, 29)) is None
+
+    def test_another_registrant_listing_the_old_symbol_takes_no_lead(self) -> None:
+        other = "0009999999"
+        listings = [*self.LISTINGS, _listing(other, "VRM", date(2025, 6, 2), "Common Stock")]
+        resolver = self._resolver(listings)
+        assert resolver.lead("VRM", date(2026, 9, 15)) is None
+        assert resolver.resolve("VRM", date(2026, 9, 15)) == other
+        assert resolver.report.return_leads == 0
+
+    def test_a_symbol_alpaca_does_not_list_takes_no_lead(self) -> None:
+        # Howard Hughes' HHC -> HHH (2023-08-14) is a rename: Alpaca's assets
+        # snapshot does not list HHC, so no lead, however the company files.
+        resolver = self._resolver(listed=())
+        assert resolver.lead("VRM", date(2026, 9, 15)) is None
+        assert resolver.report.return_leads == 0
+
+    def test_an_asset_still_trading_as_the_new_symbol_takes_no_lead(self) -> None:
+        # quant-auditor on #4149: HLTH -> HLTHQ, HLTHQ still an (OTC) asset
+        # while another issuer lists HLTH on NASDAQ: HLTH is not the
+        # bankrupt line's, whatever the master knows of its new holder.
+        resolver = self._resolver(assets=("VRM", "VRMMQ"))
+        assert resolver.lead("VRM", date(2026, 9, 15)) is None
+        assert resolver.report.return_leads == 0
+
+    def test_a_registrant_that_stopped_filing_takes_no_lead(self) -> None:
+        # A liquidated name: no count since the change, quiet by the run.
+        resolver = self._resolver(facts=self.FACTS[:1])
+        assert resolver.lead("VRM", date(2026, 9, 15)) is None
+        assert resolver.report.return_leads == 0
+
+    def test_a_rename_its_cover_pages_show_takes_no_lead(self) -> None:
+        listings = [*self.LISTINGS, _listing(self.VRM, "VRMMQ", date(2025, 2, 3), "Common Stock")]
+        resolver = self._resolver(listings)
+        assert resolver.lead("VRM", date(2026, 9, 15)) is None
+        assert resolver.report.return_leads == 0
+
+    def test_a_count_filed_after_the_run_gives_no_lead(self) -> None:
+        # No look-ahead: on 2026-08-04 the registrant's first count since the
+        # change (known 2026-08-05) is not yet filed, and it went quiet.
+        resolver = self._resolver(as_of=date(2026, 8, 4))
+        assert resolver.lead("VRM", date(2026, 8, 3)) is None
+        assert resolver.report.return_leads == 0
+
+    def test_the_old_symbol_is_asked_without_asof_after_the_change(self) -> None:
+        sid, changed = "SEC_OLDX", date(2020, 6, 1)
+        resolver = ListingResolver(
+            [_listing(sid, "KOX", date(2019, 1, 2), "Common Stock")],
+            _evidence(
+                [_shares(sid, date(2020, 6, 30), 1000, date(2020, 7, 15))],
+                as_of=date(2020, 8, 10),
+                listed_symbols=("KOX",),
+            ),
+            symbol_changes=[_change(sid, "KOX", "KOXQ", changed)],
+        )
+        calls: list[tuple[list[str], date | None]] = []
+
+        def fetch(
+            symbols: list[str], start: date, end: date, *, asof: date | None = None
+        ) -> dict[str, Any]:
+            calls.append((symbols, asof))
+            payload = _json("daily_bars.json")
+            payload["bars"] = {"KOX": copy.deepcopy(payload["bars"]["KO"])}
+            return payload
+
+        source = AlpacaPriceSource(resolver, fetch_bars=fetch, settings=_settings())
+        bars = source.bars([sid], date(2020, 8, 3), date(2020, 8, 7))
+        assert (["KOX", "KOXQ"], None) in calls
+        assert {b.security_id for b in bars} == {sid}
+        assert len(bars) == 5

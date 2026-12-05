@@ -169,6 +169,7 @@ from tradepartner.store.successor_actions import (
     identity_ex_dates,
 )
 from tradepartner.timeutil import ensure_tz_aware_utc
+from tradepartner.universe import alpaca_asset_symbols, alpaca_listed_symbols
 
 REPAIR = "repair"
 REPAIRED = "repaired"
@@ -201,6 +202,8 @@ def store_resolver(
         transfer_window_sessions=settings.master.transfer_window_sessions,
         class_symbols=settings.alpaca.class_symbols,
         filed_bars=filed_bars(conn, at),
+        listed_symbols=alpaca_listed_symbols(conn, at, settings.universe.exchanges),
+        asset_symbols=alpaca_asset_symbols(conn, at),
     )
     return ListingResolver(
         listings_as_of(conn, at).iter_rows(named=True),
