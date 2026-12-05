@@ -151,6 +151,7 @@ list_date = date.fromisoformat(sys.argv[1])
 text = open(sys.argv[2], encoding="utf-8").read()
 session = list_date if is_session(list_date) else previous_session(list_date)
 price = re.search(r"^- latest price session: (\d{4}-\d{2}-\d{2})$", text, re.M)
+universe = re.search(r"^## Universe: (\d+) eligible securities$", text, re.M)
 problems = []
 if price is None:
     problems.append("pack summary has no latest price session")
@@ -158,7 +159,9 @@ elif date.fromisoformat(price.group(1)) < session:
     problems.append(
         f"pack's latest price session {price.group(1)} is older than the list date's session {session}"
     )
-if re.search(r"^## Universe: 0 eligible securities$", text, re.M):
+if universe is None:
+    problems.append("pack summary has no eligible-securities count")
+elif int(universe.group(1)) == 0:
     problems.append("pack has 0 eligible securities")
 if problems:
     print("; ".join(problems))

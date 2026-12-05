@@ -488,8 +488,6 @@ def test_a_summary_without_a_price_session_stops_before_the_analyst(tmp_path: Pa
 def _pack_stop(date: str, pack_md: str, tmp_path: Path) -> str:
     """Run the script's own pack-stop snippet, so a date that the live-run guard refuses
     (a market holiday) can still be checked."""
-    import sys
-
     lines = SCRIPT.read_text().splitlines()
     i = next(n for n, ln in enumerate(lines) if ln.startswith('PACK_STOP="$(uv run python -'))
     assert lines[i].endswith("<<'PY'"), lines[i]
@@ -517,6 +515,11 @@ def test_a_list_date_that_is_not_a_session_compares_against_the_prior_session(
     assert _pack_stop("2026-11-26", _pack_md("2026-11-25", 3), tmp_path) == ""
     stale = _pack_stop("2026-11-26", _pack_md("2026-11-24", 3), tmp_path)
     assert "2026-11-24" in stale and "2026-11-25" in stale
+
+
+def test_a_summary_without_a_universe_line_stops(tmp_path: Path) -> None:
+    stop = _pack_stop("2026-11-25", "## Data age\n- latest price session: 2026-11-25\n", tmp_path)
+    assert "no eligible-securities count" in stop
 
 
 def test_a_failed_run_raises_one_alert_and_keeps_its_exit_code(tmp_path: Path) -> None:
