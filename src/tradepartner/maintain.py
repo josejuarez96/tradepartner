@@ -57,7 +57,6 @@ backtest, and no row it writes carries a `known_at`.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import time
@@ -71,7 +70,6 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import duckdb
-import polars as pl
 
 from tradepartner import ingest as _ingest
 from tradepartner import ingest_units as units
@@ -201,29 +199,18 @@ class MaintainResult:
 # --- the index quarters ---------------------------------------------------------------
 
 
-def _digest(payload: Any) -> str:
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(encoded.encode()).hexdigest()[:16]
-
-
 def quarter_key(year: int, number: int) -> str:
     """The `index` unit key of a quarter: `2026Q4`."""
     return f"{year}Q{number}"
 
 
 def quarter_digest(conn: duckdb.DuckDBPyConnection, key: str) -> str | None:
-    """The `index` unit's input digest: the quarter's stored index files (path,
-    last_modified, size, sha256), or None when the store holds none."""
+    """The `index` unit's input digest from the quarter's stored index files, or
+    None when the store holds none (`work_units.quarter_digest`)."""
     found = _QUARTER.match(key)
     if found is None:
         raise ValueError(f"not a quarter key: {key!r}")
-    pattern = f"%/{found.group(1)}/QTR{found.group(2)}/%"
-    rows = conn.execute(
-        "SELECT path, epoch_us(last_modified), size, sha256 FROM edgar_index_files "
-        "WHERE path LIKE ? ORDER BY path",
-        [pattern],
-    ).fetchall()
-    return _digest([list(row) for row in rows]) if rows else None
+    return work_units.quarter_digest(conn, int(found.group(1)), int(found.group(2)))
 
 
 def index_queue(
@@ -858,15 +845,6 @@ def _fingerprint_of(message: object) -> str | None:
     return found.group(1) if found else None
 
 
-def _stored_ciks(conn: duckdb.DuckDBPyConnection) -> frozenset[str]:
-    """CIKs with stored derived rows (securities, statement facts or filing events)."""
-    found = conn.execute(
-        "SELECT cik FROM securities UNION SELECT cik FROM statement_facts "
-        "UNION SELECT cik FROM filing_events"
-    ).fetchall()
-    return frozenset(cik for (cik,) in found if cik is not None)
-
-
 def plan_adoption(
     conn: duckdb.DuckDBPyConnection, settings: Settings, now: datetime, run_id: str
 ) -> AdoptionPlan:
@@ -875,21 +853,13 @@ def plan_adoption(
     stored rows `UNKNOWN_DIGEST`."""
     fingerprint = build_fingerprint(settings).hash
     rules = stage_rules_digests(settings)
-    last = conn.execute(
-        "SELECT rowid, message, chunk_cursor FROM ingestion_runs "
-        "WHERE source = 'edgar_index' AND status = 'ok' ORDER BY rowid DESC LIMIT 1"
-    ).fetchone()
-    floor = last[0] if last is not None else -1
-    partials = conn.execute(
-        "SELECT rowid, message, chunk_cursor FROM ingestion_runs WHERE source = 'edgar_index' "
-        "AND mode = 'rebuild_index' AND status = 'partial' AND rowid > ? ORDER BY rowid",
-        [floor],
-    ).fetchall()
+    seeds = work_units.seed_rows(conn)
+    last, partials = seeds.last_ok, seeds.partials
     proven: set[str] = set()
     last_ok = "none"
     covered = 0
     if last is not None:
-        last_fp, through = _fingerprint_of(last[1]), _row_quarter(last[2])
+        last_fp, through = _fingerprint_of(last[0]), _row_quarter(last[1])
         last_ok = f"fingerprint {str(last_fp)[:8]}, cursor {through or '?'}"
         if last_fp == fingerprint and through is not None:
             for year, number in _ingest._index_quarters(settings.edgar.index_first_year, now):
@@ -897,7 +867,7 @@ def plan_adoption(
                     proven.add(quarter_key(year, number))
                     covered += 1
     matching = [
-        q for _, m, c in partials if _fingerprint_of(m) == fingerprint and (q := _row_quarter(c))
+        q for m, c in partials if _fingerprint_of(m) == fingerprint and (q := _row_quarter(c))
     ]
     proven.update(matching)
     index_case = (
@@ -906,13 +876,7 @@ def plan_adoption(
         f"{len(partials)}, {len(matching)} under today's hash"
     )
     plan = AdoptionPlan(fingerprint, last_ok, index_case)
-    plan.backfill_rows = int(
-        conn.execute(
-            "SELECT count(*) FROM ingestion_runs WHERE source = 'edgar_index' "
-            "AND mode = 'statement_backfill' AND rowid > ?",
-            [floor],
-        ).fetchone()[0]  # type: ignore[index]
-    )
+    plan.backfill_rows = seeds.backfill_rows
     counts = {stage: dict.fromkeys(_REPORT_KEYS, 0) for stage in STAGES}
     ledger = work_units.read_units(conn, "index")
     for year, number in _ingest._index_quarters(settings.edgar.index_first_year, now):
@@ -928,11 +892,8 @@ def plan_adoption(
         plan.index_rows.append(
             UnitRow("index", key, digest, rules["index"], "done", 0, run_id, now)
         )
-    ciks = [
-        cik
-        for (cik,) in conn.execute("SELECT DISTINCT cik FROM filing_index ORDER BY 1").fetchall()
-    ]
-    stored = _stored_ciks(conn)
+    ciks = work_units.index_ciks(conn)
+    stored = work_units.stored_ciks(conn)
     for stage in PER_CIK_STAGES:
         have = work_units.read_units(conn, stage)
         for cik in ciks:
@@ -947,42 +908,6 @@ def plan_adoption(
                 counts[stage]["pending"] += 1
     plan.counts = counts
     return plan
-
-
-def _insert_absent(conn: duckdb.DuckDBPyConnection, rows: Sequence[UnitRow]) -> int:
-    """Insert `rows` whose (stage, key) has no ledger row, in one statement."""
-    if not rows:
-        return 0
-    frame = pl.DataFrame(
-        {
-            "stage": [r.stage for r in rows],
-            "unit_key": [r.unit_key for r in rows],
-            "input_digest": [r.input_digest for r in rows],
-            "rules_digest": [r.rules_digest for r in rows],
-            "status": [r.status for r in rows],
-            "rows_written": [r.rows_written for r in rows],
-            "run_id": [r.run_id for r in rows],
-            "committed_at": [
-                ensure_tz_aware_utc(r.committed_at, field_name="committed_at") for r in rows
-            ],
-            "attempts": [r.attempts for r in rows],
-        }
-    )
-    conn.register("_adopt_units", frame)
-    try:
-        before = int(conn.execute("SELECT count(*) FROM work_units").fetchone()[0])  # type: ignore[index]
-        conn.execute(
-            "INSERT INTO work_units (stage, unit_key, input_digest, rules_digest, status, "
-            "rows_written, run_id, committed_at, attempts, last_error) "
-            "SELECT a.stage, a.unit_key, a.input_digest, a.rules_digest, a.status, "
-            "a.rows_written, a.run_id, a.committed_at, a.attempts, NULL FROM _adopt_units a "
-            "WHERE NOT EXISTS (SELECT 1 FROM work_units w "
-            "WHERE w.stage = a.stage AND w.unit_key = a.unit_key)"
-        )
-        after = int(conn.execute("SELECT count(*) FROM work_units").fetchone()[0])  # type: ignore[index]
-    finally:
-        conn.unregister("_adopt_units")
-    return after - before
 
 
 def adopt(
@@ -1014,7 +939,7 @@ def adopt(
         # Re-planned under the lock, so a concurrent writer's rows are never replaced.
         plan = plan_adoption(conn, settings, now, run_id)
         rows = [*plan.index_rows, *plan.unit_rows]
-        written = _insert_absent(conn, rows)
+        written = work_units.insert_absent(conn, rows)
         if written:
             by_stage = ", ".join(
                 f"{stage}={sum(1 for r in rows if r.stage == stage)}" for stage in STAGES
@@ -1056,11 +981,6 @@ def census_lines(
             have = set(work_units.read_units(conn, "index"))
             pending = len(listed - have)
         else:
-            found = conn.execute(
-                "SELECT count(DISTINCT cik) FROM filing_index WHERE cik NOT IN "
-                "(SELECT unit_key FROM work_units WHERE stage = ?)",
-                [stage],
-            ).fetchone()
-            pending = int(found[0]) if found is not None else 0
+            pending = work_units.ciks_without_row(conn, stage)
         out.append(f"edgar_units {stage}: {pending} pending (no ledger row)")
     return out
