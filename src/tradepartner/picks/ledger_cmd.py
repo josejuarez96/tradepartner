@@ -13,9 +13,17 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 
 import duckdb
+import polars as pl
 
+from tradepartner.backtest.delisting_value import (
+    delisting_exit_factor,
+    delisting_exit_valuation,
+    ended_listings,
+    merger_exit_frame,
+)
 from tradepartner.calendar import is_session, next_session, session_close, session_open
-from tradepartner.config import Settings
+from tradepartner.config import Settings, get_settings
+from tradepartner.config_backtest import DELISTING_POLICIES
 from tradepartner.execution.lock import LockHeld, run_lock
 from tradepartner.picks import journal, journal_exec, journal_risk
 from tradepartner.picks import ledger as lg
@@ -38,7 +46,9 @@ from tradepartner.picks.score import (
     score_forecasts,
     simulate,
 )
-from tradepartner.store.asof import adjusted_prices_as_of
+from tradepartner.store.asof import adjusted_prices_as_of, prices_as_of, refuse_forked_chains
+from tradepartner.store.delisting_reasons import delisting_reasons_as_of
+from tradepartner.store.delistings import listing_ends_as_of
 
 
 def sectors_of(
@@ -943,13 +953,62 @@ def _forecast_prices(
     for row in bars.iter_rows(named=True):
         name = by_id.get(str(row["security_id"]))
         day = row["session"]
-        if name is not None and day in (entry, exit_):
+        if name is not None and entry <= day <= exit_:
             out[name][day] = (float(row["open"]), float(row["close"]))
     return out
 
 
+def _delisted_close(
+    conn: duckdb.DuckDBPyConnection,
+    p: lg.Prediction,
+    entry: date,
+    exit_: date,
+    at: datetime,
+    prices: Mapping[str, Mapping[date, tuple[float, float]]],
+    settings: Settings,
+) -> tuple[bool, float | None]:
+    """Whether the name ended inside the horizon, and its adjusted exit value if known."""
+    ends = ended_listings(listing_ends_as_of(conn, at, settings, [p.security_id]), exit_)
+    listing = ends.get(p.security_id)
+    if listing is None:
+        return False, None
+    end = listing.get("end_session")
+    if not isinstance(end, date) or not entry <= end < exit_:
+        return False, None
+    adjusted = prices.get(p.ticker, {}).get(end)
+    if adjusted is None:
+        return True, None
+    raw = prices_as_of(conn, at, [p.security_id], sessions_from=end).filter(
+        pl.col("session") == end
+    )
+    if raw.is_empty() or float(raw["close"][0]) <= 0:
+        return True, None
+    reasons = delisting_reasons_as_of(conn, at, [p.security_id]).to_dicts()
+    mergers = merger_exit_frame(
+        conn, at, [p.security_id], lambda t, ids: refuse_forked_chains(conn, t, ids)
+    ).to_dicts()
+    try:
+        valuation = delisting_exit_valuation(
+            p.security_id,
+            listing,
+            reasons,
+            mergers,
+            end,
+            DELISTING_POLICIES[settings.backtest.delisting_failure_return],
+            settings.backtest.delisting_failure_return,
+            defaultdict(int),
+        )
+    except ValueError:
+        return True, None
+    factor = delisting_exit_factor(valuation, float(raw["close"][0]))
+    return True, adjusted[1] * factor
+
+
 def resolve_forecast(
-    conn: duckdb.DuckDBPyConnection, p: lg.Prediction, now: datetime
+    conn: duckdb.DuckDBPyConnection,
+    p: lg.Prediction,
+    now: datetime,
+    settings: Settings | None = None,
 ) -> int | None:
     """Resolve a SPY claim only when its exit close and both price windows exist."""
     if p.comparison != "SPY" or p.ticker == "SPY" or p.probability is None:
@@ -959,15 +1018,25 @@ def resolve_forecast(
     if now < at:
         return None
     prices = _forecast_prices(conn, p, entry, exit_, at)
-    returns = []
-    for name in (p.ticker, "SPY"):
-        series = prices.get(name, {})
-        start, end = series.get(entry), series.get(exit_)
-        if start is None or end is None or start[0] <= 0:
+    name = prices.get(p.ticker, {})
+    spy = prices.get("SPY", {})
+    if name.get(entry) is None or spy.get(entry) is None or spy.get(exit_) is None:
+        return None
+    if name[entry][0] <= 0 or spy[entry][0] <= 0:
+        return None
+    name_close = name.get(exit_)
+    if name_close is None:
+        delisted, value = _delisted_close(
+            conn, p, entry, exit_, at, prices, settings or get_settings()
+        )
+        if not delisted or value is None:
             return None
-        returns.append(end[1] / start[0] - 1)
+        name_return = value / name[entry][0] - 1
+    else:
+        name_return = name_close[1] / name[entry][0] - 1
+    spy_return = spy[exit_][1] / spy[entry][0] - 1
     sign = -1 if p.direction == "short" else 1
-    return int(sign * (returns[0] - returns[1]) > 0)
+    return int(sign * (name_return - spy_return) > 0)
 
 
 def _reason_text(reasons: Mapping[str, int] | None) -> str:
@@ -986,12 +1055,35 @@ def _status(p: lg.Prediction) -> str:
     )
 
 
-def unresolved_reason(p: lg.Prediction, now: datetime) -> str:
+def unresolved_reason(
+    p: lg.Prediction,
+    now: datetime,
+    conn: duckdb.DuckDBPyConnection | None = None,
+    settings: Settings | None = None,
+) -> str:
     """Why a forecast has no outcome: not due, not scorable, or missing (incl. delisted) data."""
     if p.comparison != "SPY" or p.ticker == "SPY":
         return "unsupported"
     if now < session_close(lg.exit_session(p.asof, p.horizon)[1]):
         return "pending"
+    if conn is not None and p.probability is not None:
+        entry, exit_ = lg.exit_session(p.asof, p.horizon)
+        at = session_close(exit_)
+        prices = _forecast_prices(conn, p, entry, exit_, at)
+        name, spy = prices.get(p.ticker, {}), prices.get("SPY", {})
+        if (
+            name.get(entry) is not None
+            and name[entry][0] > 0
+            and spy.get(entry) is not None
+            and spy[entry][0] > 0
+            and spy.get(exit_) is not None
+            and name.get(exit_) is None
+        ):
+            delisted, value = _delisted_close(
+                conn, p, entry, exit_, at, prices, settings or get_settings()
+            )
+            if delisted and value is None:
+                return "delisted_unvalued"
     return "no_data"
 
 
@@ -1031,7 +1123,7 @@ def score_book(
     unresolved: list[lg.Prediction] = []
     with read_store(s) as conn:
         for p in predictions:
-            outcome = resolve_forecast(conn, p, now)
+            outcome = resolve_forecast(conn, p, now, s)
             if outcome is None:
                 unresolved.append(p)
                 continue
@@ -1041,10 +1133,10 @@ def score_book(
             resolved.append(
                 Forecast(p.probability, outcome, p.known_at, session_close(exit_), p.book, category)
             )
+        why = {id(p): unresolved_reason(p, now, conn, s) for p in unresolved}
 
     edges = lcfg.probability_bucket_edges
     out(f"probability scores as of {now.isoformat()} (lower is better; gross of costs)")
-    why = {id(p): unresolved_reason(p, now) for p in unresolved}
 
     def counts(group: list[lg.Prediction]) -> dict[str, int]:
         found: dict[str, int] = {}
