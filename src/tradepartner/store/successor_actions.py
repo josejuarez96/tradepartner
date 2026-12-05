@@ -51,6 +51,30 @@ def holds_identity(
     )
 
 
+def identity_ex_dates(
+    conn: duckdb.DuckDBPyConnection,
+    security_id: str,
+    source_action_id: str,
+    source: str,
+    action_types: Sequence[str],
+) -> frozenset[date]:
+    """Every ex-date on which `security_id` stores a `source` row of
+    `action_types` with identity `source_action_id` (a `<type>@<ex_date>`
+    stand-in for an id-less row names that one date)."""
+    kind, at, day = source_action_id.partition("@")
+    if at and kind in action_types:
+        try:
+            return frozenset({date.fromisoformat(day)})
+        except ValueError:
+            pass
+    rows = conn.execute(
+        "SELECT DISTINCT ex_date FROM corporate_actions WHERE security_id = ? "
+        "AND source_action_id = ? AND source = ? AND action_type IN (SELECT unnest(?))",
+        [security_id, source_action_id, source, list(action_types)],
+    ).fetchall()
+    return frozenset(d for (d,) in rows)
+
+
 def action_identities(
     conn: duckdb.DuckDBPyConnection,
     keys: Iterable[Key],

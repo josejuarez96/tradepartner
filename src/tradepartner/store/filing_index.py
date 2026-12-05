@@ -144,6 +144,22 @@ def by_form(conn: duckdb.DuckDBPyConnection, form: str, t: datetime) -> list[Fil
     return _rows(conn, _LATEST_FORM + _ORDER, [_utc(t), form])
 
 
+def accepted_by_forms(
+    conn: duckdb.DuckDBPyConnection, forms: Collection[str], t: datetime
+) -> list[tuple[str, str, datetime]]:
+    """Distinct `(cik, accession, accepted_at)` of the listings of `forms` the index knew
+    and that were accepted by `t`. Raises `duckdb.CatalogException` when the store has no
+    `filing_index` table."""
+    return [
+        (cik, accession, accepted)
+        for cik, accession, accepted in conn.execute(
+            "SELECT DISTINCT cik, accession, accepted_at FROM filing_index "
+            "WHERE known_at <= ? AND accepted_at <= ? AND form = ANY(?)",
+            [t, t, list(forms)],
+        ).fetchall()
+    ]
+
+
 def by_quarter(
     conn: duckdb.DuckDBPyConnection, year: int, quarter: int, t: datetime
 ) -> list[FilingRow]:

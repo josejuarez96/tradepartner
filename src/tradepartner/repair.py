@@ -166,6 +166,7 @@ from tradepartner.store.successor_actions import (
     copy_actions,
     holds_action,
     holds_identity,
+    identity_ex_dates,
 )
 from tradepartner.timeutil import ensure_tz_aware_utc
 
@@ -427,6 +428,7 @@ def successor_action_moves(
     identities: Callable[[str, date], frozenset[str]],
     successor_holds_day: Callable[[str, date], bool],
     successor_holds_identity: Callable[[str, str], bool],
+    identity_days: Callable[[str, str], frozenset[date]] = lambda _sid, _i: frozenset(),
 ) -> dict[Key, str]:
     """The misattributed split and dividend keys `(security_id, ex_date)` a
     real run copies to their company's repair successor before retracting
@@ -444,8 +446,10 @@ def successor_action_moves(
       identities on any ex-date (`successor_holds_identity`), so a re-dated
       payment it already holds is not copied back at a superseded date;
     - every other key of the old id carrying one of those identities moves
-      too (all of an identity's revisions or none), and no key moved earlier
-      in this run already claims the successor's ex-date or identity.
+      too (all of an identity's revisions or none), including any the old id
+      keeps (`identity_days`: every ex-date the old id stores the identity
+      on), and no key moved earlier in this run, from this or another old
+      id, already claims the successor's ex-date or identity.
 
     Returns `{key: successor}`. Pure."""
     candidates: dict[Key, str] = {}
@@ -471,19 +475,21 @@ def successor_action_moves(
             keys_of[(sid, i)].add((sid, ex_date))
     out: dict[Key, str] = {}
     claimed_days: set[tuple[str, date]] = set()
-    claimed_ids: set[tuple[str, str]] = set()
+    claimed_ids: dict[tuple[str, str], str] = {}
     for key in sorted(candidates):
         sid, ex_date = key
         successor = candidates[key]
         ids = identities(sid, ex_date)
-        if any(other not in candidates for i in ids for other in keys_of[(sid, i)]):
+        if any(other not in candidates for i in ids for other in keys_of[(sid, i)]) or any(
+            not identity_days(sid, i) <= {d for _, d in keys_of[(sid, i)]} for i in ids
+        ):
             continue  # an identity's other revision stays: move none of it
         if (successor, ex_date) in claimed_days or any(
-            (successor, i) in claimed_ids and key not in keys_of[(sid, i)] for i in ids
+            claimed_ids.get((successor, i), sid) != sid for i in ids
         ):
             continue
         claimed_days.add((successor, ex_date))
-        claimed_ids.update((successor, i) for i in ids)
+        claimed_ids.update({(successor, i): sid for i in ids})
         out[key] = successor
     return out
 
@@ -1387,6 +1393,9 @@ def repair_resolution(
                 conn, sid, ex_date, ACTIONS_SOURCE, ("split", "dividend")
             ),
             lambda sid, identity: holds_identity(conn, sid, identity, ACTIONS_SOURCE),
+            lambda sid, identity: identity_ex_dates(
+                conn, sid, identity, ACTIONS_SOURCE, ("split", "dividend")
+            ),
         )
         names = {
             _base_id(str(sid)): str(name)
