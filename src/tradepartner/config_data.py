@@ -357,6 +357,13 @@ class UniverseConfig(_ClosedConfig):
         return value
 
 
+class ProgressConfig(_ClosedConfig):
+    """How often a running job refreshes its operator heartbeat."""
+
+    interval_seconds: float = Field(default=30.0, gt=0)
+    fetch_companies_per_tick: int = Field(default=100, ge=1)
+
+
 class HealthConfig(_ClosedConfig):
     """Data-health thresholds (spec req 11), read only by `health`.
 

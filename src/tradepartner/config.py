@@ -101,6 +101,7 @@ from tradepartner.config_data import HealthConfig as HealthConfig
 from tradepartner.config_data import IndexCheckConfig as IndexCheckConfig
 from tradepartner.config_data import IngestConfig as IngestConfig
 from tradepartner.config_data import OpenfigiConfig as OpenfigiConfig
+from tradepartner.config_data import ProgressConfig as ProgressConfig
 from tradepartner.config_data import RatesConfig as RatesConfig
 from tradepartner.config_data import ReferenceName as ReferenceName
 from tradepartner.config_data import StoreConfig as StoreConfig
@@ -1604,6 +1605,7 @@ class Settings(BaseSettings):
     raw_archive: RawArchiveConfig = Field(default_factory=RawArchiveConfig)
     # #3784 (engine PR 1): the explore looks' fence, eras and pass rule; last of the sections.
     explore: ExploreConfig = Field(default_factory=ExploreConfig)
+    progress: ProgressConfig = Field(default_factory=ProgressConfig)
 
     alpaca_api_key: SecretStr | None = Field(default=None)
     alpaca_api_secret: SecretStr | None = Field(default=None)
