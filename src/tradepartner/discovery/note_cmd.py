@@ -27,6 +27,7 @@ from tradepartner.picks import ledger as lg
 from tradepartner.picks.commands import load_series, picks_dir
 from tradepartner.picks.record import RecordError
 from tradepartner.picks.rules import PicksConfig, Refused
+from tradepartner.store.db import StoreLockedError, configure_connection, open_read_only
 
 NOTES_DIR = "notes"
 _READ_ERRORS = (
@@ -38,6 +39,7 @@ _READ_ERRORS = (
     TypeError,
     AttributeError,
     duckdb.Error,
+    StoreLockedError,
 )
 
 
@@ -214,6 +216,7 @@ def read_invested(
         return None
     first = date.fromisoformat(str(min(str(r["session"]) for r in snaps)))
     with duckdb.connect(store_path, read_only=True) as conn:
+        configure_connection(conn)
         spy = load_series(conn, ["SPY"], first, now).closes.get("SPY", {})
     return journal_risk.invested_return(snaps, spy)
 
@@ -328,7 +331,7 @@ def gather(
             )
             continue
         try:
-            with duckdb.connect(s.store.path, read_only=True) as conn:
+            with open_read_only(s) as conn:
                 rows, left = attribution_cmd.read_rows(
                     conn, directory, pcfg.select(book), at.AttributionConfig(), now
                 )
@@ -358,7 +361,7 @@ def gather(
     if Path(s.store.path).exists():
         try:
             base = PicksConfig()
-            with duckdb.connect(s.store.path, read_only=True) as conn:
+            with open_read_only(s) as conn:
                 views = desk_data.build_desk(conn, s, now)
                 pending_books = desk_data.pending_books(
                     conn, s, picks_dir(s, base), base.book_id,
