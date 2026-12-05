@@ -18,6 +18,7 @@ from typing import Any, Protocol
 
 import polars as pl
 
+from tradepartner.store.asof import form4_original_expr
 from tradepartner.store.statement_derivation import DerivedFact, QuarterBook, ReportedFact
 
 _REQ: Any = object()  # marks a required parameter
@@ -157,7 +158,7 @@ def _insider(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
     rows = (
         once.filter(
             pl.col("transaction_code").is_in(["P", "S"])
-            & pl.col("date_of_original_submission").is_null()  # originals, not 4/A copies
+            & form4_original_expr()  # originals, not 4/A copies
         )
         .select(
             pl.col("issuer_cik").alias("cik"),
