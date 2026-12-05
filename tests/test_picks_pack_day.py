@@ -319,3 +319,90 @@ def test_the_pack_builds_from_a_new_york_shell_with_borrow_rows(
         time.tzset()
     assert zones == ["UTC"]  # the pack's own connection is pinned, not only the reader
     assert row["shortable"] == "True" and row["easy_to_borrow"] == "False"
+
+
+def _index(
+    conn: duckdb.DuckDBPyConnection,
+    cik: str,
+    acc: str,
+    form: str,
+    at: datetime,
+    known: datetime | None = None,
+) -> None:
+    known = known or at
+    conn.execute(
+        "INSERT INTO filing_index (cik, accession, form, company_name, filed_on, accepted_at, "
+        "listed_on, known_at, ingested_at, source, provenance) "
+        "VALUES (?, ?, ?, 'x', ?, ?, ?, ?, ?, 'x', 'filing')",
+        [cik, acc, form, at.date(), at, known.date(), known, known],
+    )
+
+
+def test_n_13d_falls_back_to_the_filing_index_for_the_subject_only(tmp_path: Path) -> None:
+    """#4108: with the parsed 13D read off, the index counts each 13D accession once, under
+    the subject company; the row listed under the submitting CIK (the accession number's
+    prefix) is the filer's, not counted."""
+    st = _settings(tmp_path, forms=False)
+    _build(st)
+    nov = datetime(2026, 11, 1, 14, tzinfo=UTC)
+    with duckdb.connect(st.store.path) as conn:
+        _index(conn, "0001", "0000000999-26-000001", "SC 13D", nov)  # AAA is the subject
+        _index(conn, "0000000999", "0000000999-26-000001", "SC 13D", nov)  # the filer's row
+        _index(conn, "0001", "0000000001-26-000002", "SC 13D/A", nov)  # AAA filed it: filer
+        _index(conn, "0001", "0000000999-26-000003", "SC 13D/A", nov)  # a second subject row
+        _index(conn, "0001", "0000000999-26-000004", "SC 13D", datetime(2026, 8, 1, tzinfo=UTC))
+        _index(conn, "0001", "0000000999-26-000005", "8-K", nov)
+    row, md = _run(st, tmp_path)
+    assert row["n_13d_90d"] == "2"
+    assert "n_13d_90d" in md and "filing_index" in md.split("n_13d_90d")[1].splitlines()[0]
+
+
+def test_n_13d_from_the_index_never_sees_a_filing_known_after_the_as_of(tmp_path: Path) -> None:
+    st = _settings(tmp_path, forms=False)
+    _build(st)
+    with duckdb.connect(st.store.path) as conn:
+        _index(conn, "0001", "0000000999-26-000001", "SC 13D", JUST_AFTER)
+        late = datetime(2026, 12, 9, tzinfo=UTC)  # accepted before, listed after the as-of
+        _index(conn, "0001", "0000000999-26-000002", "SC 13D", late, known=JUST_AFTER)
+    row, _ = _run(st, tmp_path)
+    assert row["n_13d_90d"] == ""
+
+
+def test_n_13d_counts_a_parsed_accession_once(tmp_path: Path) -> None:
+    """A parsed 13D with two reporting persons, also in the index, is one filing."""
+    st = _settings(tmp_path)
+    _build(st)
+    nov = datetime(2026, 11, 1, 14, tzinfo=UTC)
+    with duckdb.connect(st.store.path) as conn:
+        for filer in ("0000000999", "0000000888"):
+            conn.execute(
+                "INSERT INTO sec_filing_events VALUES ('0000000999-26-000001', 'SC 13D', ?, ?, "
+                "'0001', ?, ?, ?, 'x', 'filing')",
+                [nov, nov.date(), filer, nov, nov],
+            )
+        _index(conn, "0001", "0000000999-26-000001", "SC 13D", nov)
+    row, _ = _run(st, tmp_path)
+    assert row["n_13d_90d"] == "1"
+
+
+def test_n_13d_merges_parsed_and_index_accessions(tmp_path: Path) -> None:
+    """quant-auditor on #4113: an old parsed 13D must not hide a recent index-only one, and a
+    parsed accession whose subject is another company is not counted from the index."""
+    st = _settings(tmp_path)
+    _build(st)
+    old, nov = datetime(2026, 6, 1, 14, tzinfo=UTC), datetime(2026, 11, 1, 14, tzinfo=UTC)
+    with duckdb.connect(st.store.path) as conn:
+        for acc, subject, at in (
+            ("0000000999-26-000001", "0001", old),  # AAA's, outside 90 days
+            ("0000000999-26-000002", "0000000777", nov),  # parsed: AAA is a filer here
+        ):
+            conn.execute(
+                "INSERT INTO sec_filing_events VALUES (?, 'SC 13D', ?, ?, ?, '0000000999', "
+                "?, ?, 'x', 'filing')",
+                [acc, at, at.date(), subject, at, at],
+            )
+        _index(conn, "0001", "0000000999-26-000001", "SC 13D", old)
+        _index(conn, "0001", "0000000999-26-000002", "SC 13D", nov)
+        _index(conn, "0001", "0000000999-26-000003", "SC 13D/A", nov)  # index only, recent
+    row, _ = _run(st, tmp_path)
+    assert row["n_13d_90d"] == "1"
