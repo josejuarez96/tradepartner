@@ -616,6 +616,8 @@ def test_the_budget_caps_refuse_bad_input() -> None:
     conn = duckdb.connect(":memory:")
     work_units.configure_budget(conn, memory_limit="2GB", threads=2, temp_limit="1GB")
     assert conn.execute("SELECT current_setting('threads')").fetchone() == (2,)
+    # Any case, as `MaintenanceConfig` accepts it (#4067).
+    work_units.configure_budget(conn, memory_limit="2gb", threads=2, temp_limit="1gib")
     for bad in ("2GB'; DROP TABLE x; --", "lots"):
         with pytest.raises(ValueError):
             work_units.configure_budget(conn, memory_limit=bad, threads=2, temp_limit="1GB")

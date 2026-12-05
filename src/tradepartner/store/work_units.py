@@ -544,7 +544,7 @@ def census(conn: duckdb.DuckDBPyConnection) -> dict[str, dict[tuple[str, str], i
 
 #: A DuckDB size string as `MaintenanceConfig` validates it; checked again here,
 #: since it is interpolated into a `SET` statement.
-_DUCKDB_SIZE = re.compile(r"\d+(\.\d+)?(KB|MB|GB|TB|KiB|MiB|GiB|TiB)")
+_DUCKDB_SIZE = re.compile(r"\d+(\.\d+)?(KB|MB|GB|TB|KiB|MiB|GiB|TiB)", re.IGNORECASE)
 
 
 def configure_budget(
