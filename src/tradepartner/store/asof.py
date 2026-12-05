@@ -1802,9 +1802,12 @@ def sec_form4_transactions_as_of(
 
     Bulk share counts may be rounded to two decimal places. A 4/A has its own
     accession and coexists with its original; a consumer must decide how to
-    treat amendments. Transaction and deemed execution dates are filer-entered
-    dates, not clocks. By default, exclude impossible dates: before
-    `events.form4_min_transaction_date` or after the filing's own New York acceptance day
+    treat amendments, and every row carries its filing's `form` (from
+    `sec_filing_events`, NULL when no event is stored) so it can key on `4/A`
+    rather than `date_of_original_submission` (#4107). Transaction and deemed
+    execution dates are filer-entered dates, not clocks. By default, exclude impossible
+    dates: before `events.form4_min_transaction_date` or after the filing's own New York
+    acceptance day
     plus `events.form4_after_acceptance_days`. The upper bound is deliberate (a trade
     cannot postdate its own filing); late filings stay readable.
     Request `with_excluded_count` for the count removed. A clock-suspect filing
@@ -1839,10 +1842,41 @@ def sec_form4_transactions_as_of(
         f"SELECT * {base}{plausible_filter} ORDER BY known_at, accession, filer_cik, line_no",
         params,
     ).pl()
+    forms = conn.execute(
+        "SELECT accession, subject_cik, filer_cik, max(form) AS form FROM sec_filing_events"
+        " WHERE known_at <= ? GROUP BY accession, subject_cik, filer_cik",
+        [t],
+    ).pl()
+    rows = rows.join(
+        forms.rename({"subject_cik": "issuer_cik"}),
+        on=["accession", "issuer_cik", "filer_cik"],
+        how="left",
+    )
     rows = _apply_clock_overrides(
         rows, overrides, "issuer_cik", t, ("known_at", "accession", "filer_cik", "line_no")
     )
     return (rows, excluded) if with_excluded_count else rows
+
+
+FORM4_AMENDMENT_FORM = "4/A"
+
+
+def form4_is_amendment(form: str) -> bool:
+    """Whether a Form 4 filing's type (`sec_filing_events.form`) names an amendment, `4/A`.
+
+    The only test: `dateOfOriginalSubmission` is optional, so a 4/A without it is still an
+    amendment and never a second trade (#4107)."""
+    return form.strip().upper() == FORM4_AMENDMENT_FORM
+
+
+def form4_original_expr(form_column: str = "form") -> pl.Expr:
+    """A polars predicate keeping original Form 4 filings only, by `form_column`'s form
+    type: the `form4_is_amendment` test as an expression (#4107). A row with no filing
+    event (a NULL form) counts as an original: only a `4/A` form is excluded."""
+    return (
+        pl.col(form_column).str.strip_chars().str.to_uppercase().fill_null("")
+        != FORM4_AMENDMENT_FORM
+    )
 
 
 def sec_form4_newest_known_at(conn: duckdb.DuckDBPyConnection, t: datetime) -> datetime | None:

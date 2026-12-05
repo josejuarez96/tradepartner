@@ -65,6 +65,7 @@ from tradepartner.explore.engine import (
 )
 from tradepartner.explore.spec import Question, QuestionError
 from tradepartner.store import registry
+from tradepartner.store.asof import form4_original_expr
 
 FRAME_VERSION = "frame_v1"
 ERA_OUTSIDE = "outside_eras"
@@ -224,10 +225,7 @@ def _form4_features(
         .alias("lo")
     )
     rows = (
-        f4.filter(
-            pl.col("transaction_code").is_in(["P", "S"])
-            & pl.col("date_of_original_submission").is_null()
-        )
+        f4.filter(pl.col("transaction_code").is_in(["P", "S"]) & form4_original_expr())
         .select(
             pl.col("issuer_cik").alias("cik"),
             pl.col("transaction_code").alias("side"),
