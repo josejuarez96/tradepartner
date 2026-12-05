@@ -558,6 +558,7 @@ from tradepartner.store.delisting_reasons import (
     UNKNOWN,
     ReasonWindows,
     delisting_reasons_as_of,
+    reason_rows_known_at,
 )
 from tradepartner.store.delistings import (
     DELISTED,
@@ -1558,6 +1559,8 @@ class DelistingReasonsHealth:
     unmatched_items: dict[str, int]
     missing_consideration: pl.DataFrame
     missing_eightk_evidence: pl.DataFrame
+    episode_count: int = 0
+    reason_row_count: int = 0
 
     def lines(self) -> list[str]:
         """The block as text lines."""
@@ -1570,8 +1573,14 @@ class DelistingReasonsHealth:
             f"{row['security_id']} ({row['reason_evidence_accession']})"
             for row in self.missing_eightk_evidence.iter_rows(named=True)
         )
+        first = (
+            f"delisting reasons: EMPTY ({self.episode_count} episodes, 0 reason rows): "
+            "failure-return policies will refuse"
+            if self.episode_count and self.reason_row_count == 0
+            else f"delisting reasons: {counts or 'none'}"
+        )
         return [
-            f"delisting reasons: {counts or 'none'}",
+            first,
             f"  unknown episodes: {self.unknown.height}; conflicted: {self.conflicted.height}",
             f"  unmatched 8-K items: {items}",
             f"  missing merger consideration: {self.missing_consideration.height}",
@@ -1588,19 +1597,6 @@ def delisting_reasons_report(
     t = _validate_t(t)
     tables = _present_tables(conn)
     unmatched = dict.fromkeys(REASON_8K_ITEMS, 0)
-    if "delisting_reasons" not in tables:
-        return DelistingReasonsHealth(
-            {},
-            pl.DataFrame(schema=_EPISODE_SCHEMA),
-            pl.DataFrame(schema=_CONFLICT_SCHEMA),
-            unmatched,
-            pl.DataFrame(schema=_CONSIDERATION_SCHEMA),
-            pl.DataFrame(schema=_MISSING_EIGHTK_SCHEMA),
-        )
-    reasons = delisting_reasons_as_of(conn, t)
-    by_reason_source = dict(
-        Counter(zip(reasons["reason"].to_list(), reasons["reason_source"].to_list(), strict=True))
-    )
     episodes = (
         delistings_as_of(conn, t)
         .rename(
@@ -1613,6 +1609,21 @@ def delisting_reasons_report(
         )
         .select(list(_EPISODE_SCHEMA))
         .unique()
+    )
+    if "delisting_reasons" not in tables:
+        return DelistingReasonsHealth(
+            {},
+            pl.DataFrame(schema=_EPISODE_SCHEMA),
+            pl.DataFrame(schema=_CONFLICT_SCHEMA),
+            unmatched,
+            pl.DataFrame(schema=_CONSIDERATION_SCHEMA),
+            pl.DataFrame(schema=_MISSING_EIGHTK_SCHEMA),
+            episode_count=episodes.height,
+        )
+    reasons = delisting_reasons_as_of(conn, t)
+    reason_row_count = reason_rows_known_at(conn, t)
+    by_reason_source = dict(
+        Counter(zip(reasons["reason"].to_list(), reasons["reason_source"].to_list(), strict=True))
     )
     known = reasons.filter(pl.col("reason") != UNKNOWN).select(list(_EPISODE_SCHEMA))
     unknown = episodes.join(known, on=list(_EPISODE_SCHEMA), how="anti").sort(
@@ -1632,6 +1643,8 @@ def delisting_reasons_report(
         _unmatched_items(conn, t, episodes, reasons, unmatched),
         _missing_consideration(conn, t, reasons, listings),
         _missing_eightk_evidence(conn, t, reasons),
+        episodes.height,
+        reason_row_count,
     )
 
 

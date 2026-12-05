@@ -52,6 +52,15 @@ _EPISODE_KEY = (
 )
 
 
+def reason_rows_known_at(conn: duckdb.DuckDBPyConnection, t: datetime) -> int:
+    """Count of `delisting_reasons` rows with `known_at <= t`."""
+    return int(
+        conn.execute(
+            "SELECT count(*) FROM delisting_reasons WHERE known_at <= ?", [_validate_t(t)]
+        ).fetchall()[0][0]
+    )
+
+
 def delisting_reasons_as_of(
     conn: duckdb.DuckDBPyConnection,
     t: datetime,
