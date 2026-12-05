@@ -212,8 +212,11 @@ class IngestConfig(_ClosedConfig):
         default_factory=lambda: ["www.sec.gov", "data.alpaca.markets", "api.stlouisfed.org"]
     )
     # #4105: listings on these exchanges are fetched for bars like those on
-    # `universe.exchanges` (`ingest._fetched`), without joining the universe (rule 2)
-    # or the staleness denominator. Default none, the behaviour before #4105: a venue
+    # `universe.exchanges` (`ingest._fetched`, daily ingest and backfill alike),
+    # without joining the execution universe (rule 2) or the staleness denominator.
+    # Their bars DO widen every reader of all priced names: the picks eligible set
+    # (`picks.commands.eligible_rows`: pack, ledger, control draws) and the explore and
+    # discovery screens. Default none, the behaviour before #4105: a venue
     # off ADR 0006's rule 2 list is fetched only once the owner turns it on, e.g.
     # `["CBOE_BZX", "NYSE_ARCA"]` (Cboe Global Markets itself lists on Cboe BZX).
     fetch_exchanges: list[str] = Field(default_factory=list)
