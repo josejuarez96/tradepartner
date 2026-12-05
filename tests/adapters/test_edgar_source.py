@@ -4668,3 +4668,50 @@ def test_preload_first_known_without_an_index_is_a_noop(tmp_path: Path) -> None:
     source._index_checked = True
     source.preload_first_known(["0000000001"])
     assert source._stored.loaded == set()
+
+
+def test_first_known_rows_equal_the_driver_built_rows() -> None:
+    """#4009: `first_known` reads UTC timestamps without pytz; every row equals
+    the one the driver's TIMESTAMPTZ path gives, field by field, offset included."""
+    conn, names = _stored_index_fixture(60)
+    conn.execute("SET TimeZone='UTC'")
+    base = (
+        "WITH ranked AS (SELECT *, row_number() OVER (PARTITION BY cik, accession "
+        "ORDER BY known_at ASC) AS rn FROM filing_index WHERE known_at <= ?{} ) "
+        f"SELECT {stored_index._SELECT} FROM ranked WHERE rn = 1" + stored_index._ORDER
+    )
+    cases: list[tuple[dict[str, Any], str, list[Any]]] = [
+        ({}, "", []),
+        ({"ciks": names}, " AND cik IN (SELECT unnest(?::VARCHAR[]))", [sorted(names)]),
+        ({"cik": names[3]}, " AND cik = ?", [names[3]]),
+        ({"form": "10-K"}, " AND form = ?", ["10-K"]),
+    ]
+    for kwargs, clause, params in cases:
+        new = stored_index.first_known(conn, CLOCK, **kwargs)
+        old = stored_index._rows(conn, base.format(clause), [CLOCK, *params])
+        assert new and new == old
+        assert [
+            (r.accepted_at.isoformat(), r.known_at.isoformat(), r.ingested_at.isoformat())
+            for r in new
+        ] == [
+            (r.accepted_at.isoformat(), r.known_at.isoformat(), r.ingested_at.isoformat())
+            for r in old
+        ]
+
+
+def test_gc_paused_restores_the_collector() -> None:
+    import gc
+
+    from tradepartner.ingest import _gc_paused
+
+    assert gc.isenabled()
+    with _gc_paused():
+        assert not gc.isenabled()
+    assert gc.isenabled()
+    gc.disable()
+    try:
+        with _gc_paused():
+            pass
+        assert not gc.isenabled()
+    finally:
+        gc.enable()
