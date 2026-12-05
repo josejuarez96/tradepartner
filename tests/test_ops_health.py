@@ -62,7 +62,12 @@ def test_a_clean_store_passes_and_a_nightly_that_never_ran_is_only_a_line(tmp_pa
     assert "pick book slow: switch open" in result.lines
 
 
-def test_an_unacknowledged_alert_fails_until_noted(tmp_path: Path) -> None:
+def test_an_unacknowledged_alert_fails_until_noted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The note is stamped with the wall clock; pin it inside the test's clock, or the
+    # check at NOW sees a note made in its future once the real date passes NOW (#4006).
+    monkeypatch.setattr(registry, "utc_now", lambda: NOW - timedelta(hours=1))
     s = _settings(tmp_path)
     alert_id = _alert(s, "pick_guard", NOW - timedelta(hours=2))
     result = _check(s)
