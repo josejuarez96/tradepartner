@@ -9088,13 +9088,17 @@ def test_form4_backfill_mode_only_on_explicit_edgar_backfill(settings: Settings)
     assert not ingest_module._FORM4_BACKFILL.get()
 
 
-def test_form4_bulk_ingest_call_is_disabled_by_default_and_backfill_only(
+def test_form4_bulk_ingest_call_is_disabled_by_default_and_windowed_at_night(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Off: never called. On: the nightly's final chunk calls it with the current
+    window only (#4096; until then the nightly had no Form 4 path at all), the
+    backfill's EDGAR chunk with the whole history (no window)."""
     from tradepartner.adapters import edgar_source
     from tradepartner.backfill import backfill
 
     calls: list[datetime] = []
+    windows: list[object] = []
 
     def bulk_call(
         _conn: duckdb.DuckDBPyConnection,
@@ -9104,9 +9108,11 @@ def test_form4_bulk_ingest_call_is_disabled_by_default_and_backfill_only(
         now: datetime,
         *,
         provenance: object = None,
+        window: object = None,
     ) -> tuple[int, str]:
         assert provenance is None  # the archive is off in this test
         calls.append(now)
+        windows.append(window)
         return 0, "Form 4 bulk called"
 
     monkeypatch.setattr(edgar_source, "EdgarFilingSource", FixtureFilingSource)
@@ -9127,7 +9133,12 @@ def test_form4_bulk_ingest_call_is_disabled_by_default_and_backfill_only(
         update={"events": settings.events.model_copy(update={"sec_forms_enabled": True})}
     )
     ordinary = _run(enabled, filings=source, source="edgar")
-    assert ordinary.ok and calls == []
+    assert ordinary.ok and len(calls) == 1
+    assert windows == [ingest_module.FilingWindow(SESSION - timedelta(days=7))]
+    assert [run.source for run in ordinary.runs] == ["edgar", "sec_forms"]
+    assert "Form 4 bulk called" in ordinary.runs[-1].message
+    calls.clear()
+    windows.clear()
     on = backfill(
         enabled,
         prices=_Prices(),
@@ -9136,7 +9147,7 @@ def test_form4_bulk_ingest_call_is_disabled_by_default_and_backfill_only(
         source="edgar",
         clock=lambda: NOW,
     )
-    assert on.ok and calls == [NOW]
+    assert on.ok and calls == [NOW] and windows == [None]
     assert "Form 4 bulk called" in on.runs[0].message
 
 
@@ -10194,7 +10205,9 @@ def test_ingest_all_13d_chunk_writes_same_rows_after_prices(
     original = source.sec_forms_13d
     requested: list[frozenset[str] | None] = []
 
-    def fetch(subjects: frozenset[str] | None = None) -> list[SecFormFiling]:
+    def fetch(
+        subjects: frozenset[str] | None = None, _window: object = None
+    ) -> list[SecFormFiling]:
         with duckdb.connect(enabled.store.path, read_only=True) as conn:
             assert conn.execute("SELECT count(*) FROM prices_daily").fetchone() == (len(IDS),)
         requested.append(subjects)
@@ -10381,33 +10394,43 @@ def test_sec_forms_failure_scope_checks_only_its_own_fetches(
             source.check_failures()
 
 
-def test_sec_forms_lock_skips_nightly_and_backfill(
+def test_sec_forms_history_lock_never_blocks_the_nightly_current_step(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """#4096: a held history lock (`--sec-forms-only` running) skips another history
+    run but not the nightly's current step, which has its own lock; a held current
+    lock skips the nightly's step (two current runs never overlap)."""
     enabled = settings.model_copy(
         update={"events": settings.events.model_copy(update={"sec_forms_enabled": True})}
     )
     source = _filings()
     calls: list[object] = []
 
-    def fetch(subjects: frozenset[str] | None = None) -> list[SecFormFiling]:
-        calls.append(subjects)
+    def fetch(subjects: frozenset[str] | None = None, window: object = None) -> list[SecFormFiling]:
+        calls.append(window)
         return []
 
     monkeypatch.setattr(source, "sec_forms_13d", fetch)
-    lock_path = Path(f"{enabled.store.path}.sec_forms.lock")
-    with lock_path.open("w") as held:
+    history = Path(f"{enabled.store.path}.sec_forms.lock")
+    with history.open("w") as held:
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         nightly = _run(enabled, filings=source, source="all")
         alone = ingest_module.ingest_sec_forms(enabled, source, clock=lambda: NOW)
     assert [(run.source, run.status) for run in nightly.runs] == [
         ("edgar", OK),
         ("alpaca", OK),
-        ("sec_forms", SKIPPED),
+        ("sec_forms", OK),
     ]
-    assert "lock held" in nightly.runs[-1].message
     assert (alone.runs[0].source, alone.runs[0].status) == ("sec_forms", SKIPPED)
     assert "lock held" in alone.runs[0].message
+    assert calls == [(SESSION - timedelta(days=7), None)]
+    calls.clear()
+    current = Path(f"{enabled.store.path}.sec_forms_current.lock")
+    with current.open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        skipped = _run(enabled, filings=source, source="all", now=NOW + timedelta(days=1))
+    assert (skipped.runs[-1].source, skipped.runs[-1].status) == ("sec_forms", SKIPPED)
+    assert "lock held" in skipped.runs[-1].message
     assert calls == []
 
 
@@ -12747,7 +12770,9 @@ def test_13d_fetch_and_write_use_only_priced_subjects(settings: Settings, backfi
         ("0000222222",),
     )
 
-    def fetch(subjects: frozenset[str] | None = None) -> list[SecFormFiling]:
+    def fetch(
+        subjects: frozenset[str] | None = None, _window: object = None
+    ) -> list[SecFormFiling]:
         assert subjects is not None
         seen.append(subjects)
         return [filing]
@@ -12775,7 +12800,7 @@ def test_sec_forms_lock_open_error_records_failure_and_work_raise_releases_lock(
     real_open = os.open
 
     def broken_open(path: str | Path, flags: int, mode: int = 0o777, **kwargs: Any) -> int:
-        if str(path).endswith(".sec_forms.lock"):
+        if str(path).endswith((".sec_forms.lock", ".sec_forms_current.lock")):
             raise OSError("lock file denied")
         return cast(int, real_open(path, flags, mode, **kwargs))
 
