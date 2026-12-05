@@ -583,7 +583,9 @@ class ResolverReport:
     security lost to a `filing_name` span; and (#1696) the stored symbol
     changes followed, those refused and those matching no listing
     (`_follow_changes`), and (#3471) the refused ones that still end their
-    old ticker because a sibling class lists the new one."""
+    old ticker because a sibling class lists the new one; (#4120) the rename
+    rows read as their change because a sibling class lists the ticker later
+    (`_drop_sibling_renames`)."""
 
     placeholder: int = 0
     non_equity: Mapping[str, int] = field(default_factory=dict)
@@ -612,6 +614,7 @@ class ResolverReport:
     symbol_changes_ended: int = 0
     chain_early_starts: int = 0
     successor_cut_spans: int = 0
+    sibling_renames_dropped: int = 0
 
     def summary(self) -> str:
         """One line for an `ingestion_runs` message."""
@@ -643,7 +646,9 @@ class ResolverReport:
             "lists the new one), "
             f"{self.symbol_changes_unmatched} matching no listing; "
             f"{self.chain_early_starts} chained spans started early (rule 9); "
-            f"{self.successor_cut_spans} old-id spans ended at a repair successor's start"
+            f"{self.successor_cut_spans} old-id spans ended at a repair successor's start; "
+            f"{self.sibling_renames_dropped} rename rows read as their change (a sibling "
+            "class lists the ticker later)"
         )
 
 
@@ -956,6 +961,9 @@ _DISPUTED = "disputed"
 _FILING_NAME = "filing_name"
 #: A listing row taken from today's snapshot and dated back (`store.master`).
 _SNAPSHOT_STATIC = "snapshot_static"
+#: The `provenance` of a rename row `store.master.derive_rename_listings`
+#: writes (#3057), among other companies-snapshot rows.
+_SNAPSHOT = "snapshot"
 
 
 class ListingResolver:
@@ -1011,6 +1019,11 @@ class ListingResolver:
             for change in symbol_changes
         ]
         changes = _carry_orphan_changes(listings, changes, class_symbols)
+        # #4120: a rename row on an id whose sibling class lists the new
+        # ticker later is read as the change itself (#3471 then ends it at
+        # the sibling's first row), never as a span that makes the
+        # sibling's own cover pages later-class.
+        listings, sibling_renames = _drop_sibling_renames(listings, changes, class_symbols)
         alias_changes = list(changes)
         options: dict[str, Any] = {
             "rename_lead_days": rename_lead_days,
@@ -1063,6 +1076,8 @@ class ListingResolver:
                 if sibling is not None:
                     ends.add((security_id, day, old, new, sibling if sibling > day else None))
         self._ends = frozenset(ends)  # #3471, for an audit of which changes ended
+        if sibling_renames:
+            self.report = replace(self.report, sibling_renames_dropped=sibling_renames)
         if refused:
             self.report = replace(
                 self.report,
@@ -2565,6 +2580,51 @@ def _equity_rows_under(
             continue
         if same_alpaca_symbol(master_symbol(row, class_symbols) or ticker, symbol):
             yield str(row["security_id"]), row["valid_from"]
+
+
+def _drop_sibling_renames(
+    listings: Sequence[Mapping[str, Any]],
+    changes: Sequence[tuple[str, date, str, str]],
+    class_symbols: Mapping[str, str] | None,
+) -> tuple[list[Mapping[str, Any]], int]:
+    """`listings` without each `snapshot` row that only restates a stored
+    symbol change of its security into a ticker another id of its issuer
+    lists from a later day (#4120), and how many were dropped.
+
+    `store.master.derive_rename_listings` (#3057) writes a change's new
+    ticker as a `snapshot` row on the changed security from the change's
+    session, open-ended. When the change was SPAC-era (the bare id's
+    `DCRC -> SLDP` of 2021-12-09) and the company's common later got its
+    own class id listing the ticker from its first cover page (`:common-stock`
+    from 2022-03-23), that row makes the bare id the earlier holder, so the
+    later-class rule (`_holds_before`) took every session of the ticker from
+    the class id: one company-class priced under two ids. Without the row
+    the change is followed and refused for the sibling, and #3471's window
+    gives the bare id the ticker only up to the sibling's first row, as the
+    resolver did before the row was written. A row is dropped only when
+    its security has a stored change into its ticker (same Alpaca symbol)
+    whose session it starts on (`process_date`, or the next session), and
+    the sibling's first row under the ticker (`_sibling_start`) is later
+    than the row. Pure: the listings and changes are those known at the run."""
+    starts: dict[str, list[tuple[date, str]]] = defaultdict(list)
+    for security_id, day, _old, new in changes:
+        session = day if is_session(day) else next_session(day)
+        starts[security_id].append((session, new))
+    out: list[Mapping[str, Any]] = []
+    dropped = 0
+    for row in listings:
+        security_id = str(row["security_id"])
+        ticker = str(row["ticker"])
+        if row.get("provenance") == _SNAPSHOT and any(
+            row["valid_from"] == session and same_alpaca_symbol(ticker, new)
+            for session, new in starts.get(security_id, ())
+        ):
+            sibling = _sibling_start(listings, security_id, ticker, class_symbols)
+            if sibling is not None and sibling > row["valid_from"]:
+                dropped += 1
+                continue
+        out.append(row)
+    return out, dropped
 
 
 def _sibling_start(

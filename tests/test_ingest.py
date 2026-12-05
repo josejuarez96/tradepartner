@@ -4445,6 +4445,35 @@ def test_notes_preferreds_and_otc_listings_are_not_fetched(
     assert "0 of 3 listed names missing" in result.runs[-1].message
 
 
+BZX_B = (
+    CoverListing("Class A Common Stock", "DUA", "NASDAQ"),
+    CoverListing("Class B Common Stock", "DUB", "CBOE_BZX"),
+)
+
+
+def test_a_cboe_bzx_common_listing_is_not_fetched_by_default(settings: Settings) -> None:
+    # #4105: today's behaviour: CBOE_BZX is off `universe.exchanges`, so a common
+    # listing there is not fetched and not in the staleness denominator.
+    assert settings.ingest.fetch_exchanges == []
+    prices = _Prices()
+    result = _run(settings, prices, filings=_filings(dual_listings=BZX_B))
+    assert result.ok, result.runs[-1].message
+    assert DUAL_B not in set(next(c for c in prices.calls if c[0] == "bars")[1])
+
+
+def test_a_cboe_bzx_common_listing_is_fetched_with_fetch_exchanges(settings: Settings) -> None:
+    # #4105: `ingest.fetch_exchanges` fetches its listings' bars without adding
+    # them to the universe's rule 2 or to the ingest's staleness denominator.
+    tuned = settings.model_copy(
+        update={"ingest": settings.ingest.model_copy(update={"fetch_exchanges": ["CBOE_BZX"]})}
+    )
+    prices = _Prices()
+    result = _run(tuned, prices, filings=_filings(dual_listings=BZX_B))
+    assert result.ok, result.runs[-1].message
+    assert {ACME, SPY, DUAL_B} <= set(next(c for c in prices.calls if c[0] == "bars")[1])
+    assert "0 of 3 listed names missing" in result.runs[-1].message
+
+
 def test_the_fetched_security_types_come_from_config(settings: Settings) -> None:
     # #794: a type the universe admits is fetched; a note still is not.
     types = [*settings.universe.security_types, "preferred"]
