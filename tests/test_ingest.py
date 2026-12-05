@@ -11629,7 +11629,7 @@ def test_statement_backfill_refuses_a_non_additive_change_before_any_write(
     read: Callable[[str], list[tuple[Any, ...]]],
     change: str,
 ) -> None:
-    from tradepartner.store import schema
+    from tradepartner.store import build_fingerprint as fingerprint_module
 
     _, added = _seeded_for_backfill(settings)
     if change == "list":
@@ -11638,7 +11638,9 @@ def test_statement_backfill_refuses_a_non_additive_change_before_any_write(
             update={"edgar": added.edgar.model_copy(update={"statement_tags": tags})}
         )
     else:
-        monkeypatch.setattr(schema, "CURRENT_SCHEMA_VERSION", schema.CURRENT_SCHEMA_VERSION + 1)
+        monkeypatch.setattr(
+            fingerprint_module, "EDGAR_SCHEMA_VERSION", fingerprint_module.EDGAR_SCHEMA_VERSION + 1
+        )
     before = (_statement_rows(read), read("SELECT count(*) FROM ingestion_runs"))
     source = _NamedStatements(added)
     result = _backfill(added, source)
