@@ -142,9 +142,20 @@ _EXCHANGE_COPY = (
 
 #: Accessions with an issuer-form row listed under two or more CIKs at `$at`,
 #: exchange copies not counted, with the exchange-copy CIKs to drop.
+#: `candidates` first narrows `filing_index` with cheap aggregates keyed on the
+#: accession's hash: an issuer-form row and two CIKs at all. A hash collision only
+#: adds a candidate, and the outer aggregate decides on the accession itself, so
+#: the rows are the same; the distinct-count and list aggregates then run over the
+#: candidates alone, not every row (#4075: 5.2 s to 0.7 s on the 340k-CIK store).
 _SHARED_ACCESSIONS = f"""
+    WITH candidates AS (
+        SELECT hash(accession) AS h FROM filing_index WHERE known_at <= $at
+        GROUP BY 1
+        HAVING min(cik) <> max(cik) AND bool_or(list_contains($forms::VARCHAR[], form))
+    )
     SELECT accession, coalesce(list(DISTINCT cik) FILTER (WHERE {_EXCHANGE_COPY}), [])
-    FROM filing_index WHERE known_at <= $at
+    FROM filing_index
+    WHERE known_at <= $at AND hash(accession) IN (SELECT h FROM candidates)
     GROUP BY accession
     HAVING count(DISTINCT cik) FILTER (WHERE NOT {_EXCHANGE_COPY}) >= 2
        AND bool_or(list_contains($forms::VARCHAR[], form))

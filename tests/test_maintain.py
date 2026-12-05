@@ -14,6 +14,7 @@ import json
 import shutil
 import uuid
 from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -375,6 +376,42 @@ def test_every_connection_carries_the_maintenance_caps(base: _Base, tmp_path: Pa
         assert conn.execute("SELECT current_setting('threads')").fetchone() == (3,)
         limit = conn.execute("SELECT current_setting('memory_limit')").fetchone()
         assert limit is not None and "GiB" in str(limit[0]) and str(limit[0]).startswith("1.8")
+
+
+def test_planning_reads_predicted_rows_on_one_connection_whatever_the_queue(
+    base: _Base, tmp_path: Path
+) -> None:
+    """#4075: the predicted rows of a 340k-CIK queue were read in 170 slices, each
+    re-reading `facts`, `statement_facts` and `filing_index` whole. One grouped read
+    serves the whole queue, and equals the per-CIK counts."""
+    settings = _copy(base, tmp_path / "s")
+    opened: list[int] = []
+    reader = maintain._reader(settings)
+
+    @contextmanager
+    def counted() -> Iterator[duckdb.DuckDBPyConnection]:
+        opened.append(1)
+        with reader() as conn:
+            yield conn
+
+    stored = [cik for (cik,) in _rows(settings, "SELECT DISTINCT cik FROM filing_index")]
+    queue = stored + [f"{n:010d}" for n in range(9_000_000_000, 9_000_005_000)]
+    got = maintain._predicted(counted, queue)
+    assert len(opened) == 1
+    assert set(got) == set(queue)
+    for cik in stored:
+        expected = sum(
+            int(count)
+            for (count,) in _rows(
+                settings,
+                "SELECT count(*) FROM facts WHERE substr(security_id, 1, 10) = ? "
+                "UNION ALL SELECT count(*) FROM statement_facts WHERE cik = ? "
+                "UNION ALL SELECT count(*) FROM filing_index WHERE cik = ?",
+                (cik, cik, cik),
+            )
+        )
+        assert got[cik] == expected
+    assert sum(got.values()) > 0
 
 
 # --- adoption (Migration 1-3) ---------------------------------------------------------

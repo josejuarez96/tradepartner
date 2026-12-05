@@ -312,6 +312,62 @@ def test_the_scan_reads_only_named_ciks(tmp_path: Path) -> None:
     assert set(result.signals) == {"0000000002", "0000000009"}
 
 
+def _predicted_tables(ciks: int) -> duckdb.DuckDBPyConnection:
+    """The three tables `predicted_rows` counts, with only the columns it reads: CIK
+    n has n `filing_index` rows, n % 3 `statement_facts` rows, and n % 4 `facts` rows
+    over two share classes; CIKs 1-5 of each table also hold rows of other CIKs."""
+    conn = duckdb.connect()
+    conn.execute("CREATE TABLE facts (security_id VARCHAR)")
+    conn.execute("CREATE TABLE statement_facts (cik VARCHAR)")
+    conn.execute("CREATE TABLE filing_index (cik VARCHAR)")
+    for n in range(1, ciks + 1):
+        cik = f"{n:010d}"
+        conn.executemany("INSERT INTO filing_index VALUES (?)", [(cik,)] * n)
+        if n % 3:
+            conn.executemany("INSERT INTO statement_facts VALUES (?)", [(cik,)] * (n % 3))
+        for k in range(n % 4):
+            conn.execute("INSERT INTO facts VALUES (?)", [f"{cik}:{'AB'[k % 2]}"])
+    return conn
+
+
+def test_predicted_rows_equal_the_per_cik_counts_of_the_three_tables() -> None:
+    conn = _predicted_tables(40)
+    wanted = [f"{n:010d}" for n in range(3, 41, 2)] + ["0000099999"]
+    got = work_units.predicted_rows(conn, wanted)
+    expected = {f"{n:010d}": n + n % 3 + n % 4 for n in range(3, 41, 2)} | {"0000099999": 0}
+    assert got == expected
+    assert work_units.predicted_rows(conn, []) == {}
+
+
+def test_predicted_rows_is_one_grouped_read_per_table_with_no_cik_list_parameter() -> None:
+    """#4075: a `list_contains($ciks, ...)` filter cannot prune, so each slice re-read
+    every table (2.4 s x 170 slices on the 340k-CIK store). The read is one grouped
+    pass per table whatever the number of CIKs asked for, and no statement carries
+    the CIK list."""
+    conn = _predicted_tables(30)
+    executed: list[tuple[str, Any]] = []
+
+    class Watched:
+        def execute(self, sql: str, params: Any = None) -> Any:
+            executed.append((sql, params))
+            return conn.execute(sql, params) if params is not None else conn.execute(sql)
+
+    every = [f"{n:010d}" for n in range(1, 31)]
+    whole = work_units.predicted_rows(Watched(), every)  # type: ignore[arg-type]
+    calls = len(executed)
+    assert 1 <= calls <= 3
+    sliced: dict[str, int] = {}
+    for i in range(0, len(every), 7):
+        sliced.update(work_units.predicted_rows(conn, every[i : i + 7]))
+    assert whole == sliced
+    executed.clear()
+    work_units.predicted_rows(Watched(), every[:2])  # type: ignore[arg-type]
+    assert len(executed) == calls
+    for sql, params in executed:
+        assert "list_contains" not in sql
+        assert not params
+
+
 # --- input digests and propagation ----------------------------------------------------
 
 _SIGNAL = IndexSignal("m" * 32, 2, 3, 0, datetime(2026, 3, 11, 3, tzinfo=UTC))
