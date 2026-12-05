@@ -271,6 +271,7 @@ multiplies `open`/`high`/`low`/`close` by that factor directly in SQL.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -341,6 +342,8 @@ _ACTION_IDENTITY_PARTITION = """
 #: is exchange-local, not UTC") for why `ex_date <= t` is compared in this
 #: timezone's calendar date, not `t`'s UTC calendar date.
 _EXCHANGE_TZ = ZoneInfo("America/New_York")
+
+_LOG = logging.getLogger(__name__)
 
 #: Name of the temporary view `_sessions_registered` exposes the XNYS
 #: sessions under, for a dividend's prior-close gap (#72).
@@ -480,6 +483,14 @@ def live_chains(conn: duckdb.DuckDBPyConnection, t: datetime) -> tuple[tuple[str
         [t],
     ).fetchall()
     return tuple((str(predecessor), str(successor)) for predecessor, successor in rows)
+
+
+def _successor_sets(pairs: Iterable[tuple[str, str]]) -> dict[str, set[str]]:
+    """Each predecessor of `pairs` with the set of its successors."""
+    successors: dict[str, set[str]] = {}
+    for predecessor, successor in pairs:
+        successors.setdefault(predecessor, set()).add(successor)
+    return successors
 
 
 def chained_read_ids(
@@ -714,6 +725,20 @@ def _live_chains_at(conn: duckdb.DuckDBPyConnection, t: datetime) -> LiveChains:
     exchange matched by the successor's earliest such row (as
     `store.master.build_chains`)."""
     pairs = live_chains(conn, t)
+    forked = {pred for pred, found in _successor_sets(pairs).items() if len(found) > 1}
+    if forked:
+        # A forked predecessor is read under its own id, never re-keyed to an
+        # arbitrary successor (#3368). A scoped caller that names it has refused
+        # first (`refuse_forked_chains`); a store-wide read cannot name it, so
+        # it counts the skip instead of halting every reader.
+        _LOG.warning(
+            "%d forked predecessor(s) read under their own ids at %s (no live "
+            "successor chosen): %s",
+            len(forked),
+            t.isoformat(),
+            ", ".join(sorted(forked)),
+        )
+        pairs = tuple(pair for pair in pairs if pair[0] not in forked)
     if not pairs:
         return _NO_CHAINS
     listings = listings_as_of(conn, t).select("security_id", "ticker", "exchange", "valid_from")
@@ -2343,6 +2368,42 @@ def _dividend_gate_registered(
         conn.unregister(_DIVIDEND_GATE_VIEW)
 
 
+def _refuse_forked_spin_off_children(
+    conn: duckdb.DuckDBPyConnection, t: datetime, security_ids: Sequence[str] | None
+) -> None:
+    """Raise `ForkedChainError` when a scoped spin-off read names a parent whose
+    spin-off child (effective by `t`) is a forked predecessor (#3368): the
+    child's close, which values the distribution, cannot be filed under one
+    successor. A store-wide read (`None`) cannot name the child, so it values
+    the spin-off under the child's own id and `_live_chains_at` counts the fork.
+    Call it before `_chains_registered` (it reads through its own)."""
+    if security_ids is None:
+        return
+    forked = forked_chains(conn, t)
+    if not forked:
+        return
+    parents = set(security_ids)
+    effective = t.astimezone(_EXCHANGE_TZ).date()
+    spin_offs = live_actions_as_of(conn, t).filter(
+        (pl.col("action_type") == "spinoff") & (pl.col("ex_date") <= effective)
+    )
+    hit = sorted(
+        {
+            child
+            for child, parent in spin_offs.select("security_id", "source_action_id").iter_rows()
+            if child in forked and parent in parents
+        }
+    )
+    if hit:
+        raise ForkedChainError(
+            "; ".join(
+                f"{child}: spin-off child with more than one live successor chain known at "
+                f"{t.isoformat()} ({', '.join(forked[child])}), so its close cannot be filed"
+                for child in hit
+            )
+        )
+
+
 def _adjustment_events_as_of(
     conn: duckdb.DuckDBPyConnection,
     t: datetime,
@@ -2557,6 +2618,8 @@ def adjusted_prices_as_of(
         )
     if isinstance(sessions_from, datetime):
         raise TypeError(f"sessions_from must be a session date, not a datetime: {sessions_from!r}")
+    if include_spin_offs:
+        _refuse_forked_spin_off_children(conn, t, security_ids)
     gate = (
         _dividend_gate(conn, t, security_ids, dividend_reviews)
         if include_dividends and dividend_reviews is not None
@@ -2756,6 +2819,7 @@ def unvalued_spin_offs_as_of(
     does (a non-positive or non-finite ratio or child close).
     """
     t = _validate_t(t)
+    _refuse_forked_spin_off_children(conn, t, security_ids)
     with _chains_registered(conn, t) as chains:
         common_ctes, params = _adjusted_params(
             t,
