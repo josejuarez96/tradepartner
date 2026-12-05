@@ -114,7 +114,10 @@ cli.main()
 
 
 @pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="SIGUSR1 unavailable")
-def test_jobs_refuses_stack_without_handler(tmp_path: Path) -> None:
+def test_jobs_refuses_stack_without_handler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("tradepartner.progress._STACK_FILE", None)
     settings = _settings(tmp_path)
     with Progress("edgar_seed", settings):  # no stack dump registered in this process
         result = CliRunner().invoke(
