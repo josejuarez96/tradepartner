@@ -7,7 +7,7 @@ import hashlib
 import random
 import re
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -952,7 +952,7 @@ def resolve_forecast(
     conn: duckdb.DuckDBPyConnection, p: lg.Prediction, now: datetime
 ) -> int | None:
     """Resolve a SPY claim only when its exit close and both price windows exist."""
-    if p.comparison != "SPY" or p.probability is None:
+    if p.comparison != "SPY" or p.ticker == "SPY" or p.probability is None:
         return None
     entry, exit_ = lg.exit_session(p.asof, p.horizon)
     at = session_close(exit_)
@@ -970,12 +970,39 @@ def resolve_forecast(
     return int(sign * (returns[0] - returns[1]) > 0)
 
 
-def _score_line(label: str, scores: ForecastScores, unresolved: int) -> str:
+def _reason_text(reasons: Mapping[str, int] | None) -> str:
+    if not reasons:
+        return ""
+    return " (" + " ".join(f"{k}={v}" for k, v in sorted(reasons.items())) + ")"
+
+
+def _status(p: lg.Prediction) -> str:
+    return (
+        p.source
+        if p.source in ("analyst_pass", "skeptic_cut")
+        else "candidate"
+        if p.source == "screen"
+        else "pick"
+    )
+
+
+def unresolved_reason(p: lg.Prediction, now: datetime) -> str:
+    """Why a forecast has no outcome: not due, not scorable, or missing (incl. delisted) data."""
+    if p.comparison != "SPY" or p.ticker == "SPY":
+        return "unsupported"
+    if now < session_close(lg.exit_session(p.asof, p.horizon)[1]):
+        return "pending"
+    return "no_data"
+
+
+def _score_line(
+    label: str, scores: ForecastScores, unresolved: int, reasons: Mapping[str, int] | None = None
+) -> str:
     def f(value: float | None) -> str:
         return "n/a" if value is None else f"{value:.4f}"
 
     return (
-        f"{label}: n={scores.n} unresolved={unresolved} "
+        f"{label}: n={scores.n} unresolved={unresolved}{_reason_text(reasons)} "
         f"brier={f(scores.brier)} log_loss={f(scores.log_loss)} "
         f"half_brier={f(scores.half_brier)} half_log_loss={f(scores.half_log_loss)} "
         f"base_brier={f(scores.base_brier)} base_log_loss={f(scores.base_log_loss)}"
@@ -1009,31 +1036,24 @@ def score_book(
                 unresolved.append(p)
                 continue
             exit_ = lg.exit_session(p.asof, p.horizon)[1]
-            category = (
-                p.source
-                if p.source in ("analyst_pass", "skeptic_cut")
-                else "candidate"
-                if p.source == "screen"
-                else "pick"
-            )
+            category = _status(p)
             assert p.probability is not None
             resolved.append(
                 Forecast(p.probability, outcome, p.known_at, session_close(exit_), p.book, category)
             )
 
-    def status(p: lg.Prediction) -> str:
-        return (
-            p.source
-            if p.source in ("analyst_pass", "skeptic_cut")
-            else "candidate"
-            if p.source == "screen"
-            else "pick"
-        )
-
     edges = lcfg.probability_bucket_edges
-    out(f"probability scores as of {now.isoformat()} (lower is better)")
+    out(f"probability scores as of {now.isoformat()} (lower is better; gross of costs)")
+    why = {id(p): unresolved_reason(p, now) for p in unresolved}
+
+    def counts(group: list[lg.Prediction]) -> dict[str, int]:
+        found: dict[str, int] = {}
+        for p in group:
+            found[why[id(p)]] = found.get(why[id(p)], 0) + 1
+        return found
+
     all_scores = score_forecasts(resolved, edges)
-    out(_score_line("all", all_scores, len(unresolved)))
+    out(_score_line("all", all_scores, len(unresolved), counts(unresolved)))
     for name in books:
         subset = [r for r in resolved if r.book == name]
         out(
@@ -1041,6 +1061,7 @@ def score_book(
                 f"book {name}",
                 score_forecasts(subset, edges, history=resolved),
                 sum(p.book == name for p in unresolved),
+                counts([p for p in unresolved if p.book == name]),
             )
         )
     for name in ("pick", "analyst_pass", "skeptic_cut", "candidate"):
@@ -1049,7 +1070,8 @@ def score_book(
             _score_line(
                 f"status {name}",
                 score_forecasts(subset, edges, history=resolved),
-                sum(status(p) == name for p in unresolved),
+                sum(_status(p) == name for p in unresolved),
+                counts([p for p in unresolved if _status(p) == name]),
             )
         )
     out("reliability: bucket n mean_probability observed")

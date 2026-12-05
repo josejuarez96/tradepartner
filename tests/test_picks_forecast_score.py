@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import cast
 from unittest.mock import Mock
@@ -77,6 +77,7 @@ def test_unresolved_horizon_and_late_close_excluded(monkeypatch: pytest.MonkeyPa
     assert ledger_cmd.resolve_forecast(Mock(), p, at.replace(hour=19)) is None
     assert not read.called
     assert ledger_cmd.resolve_forecast(Mock(), p, at) == 1
+    assert ledger_cmd.resolve_forecast(Mock(), p, at + timedelta(days=3)) == 1
     assert read.call_args.args[-1] == at
     read.return_value = {"AAA": {}, "SPY": {date(2026, 12, 7): (10.0, 10.0)}}
     assert ledger_cmd.resolve_forecast(Mock(), p, at) is None
@@ -116,6 +117,7 @@ def test_price_known_after_exit_close_is_not_used() -> None:
                 [name, entry, close, known, known],
             )
         assert ledger_cmd.resolve_forecast(conn, p, at) is None
+        assert ledger_cmd.resolve_forecast(conn, p, at + timedelta(days=1)) is None
 
 
 def test_score_command_splits_books_and_statuses(
@@ -151,3 +153,13 @@ def test_score_command_splits_books_and_statuses(
     assert any(line.startswith("book slow: n=1") for line in lines)
     assert any(line.startswith("status pick: n=1") for line in lines)
     assert any(line.startswith("status analyst_pass: n=1") for line in lines)
+
+
+def test_unresolved_reasons_are_split() -> None:
+    p = _prediction()
+    at = session_close(date(2026, 12, 7))
+    assert ledger_cmd.unresolved_reason(p, at.replace(hour=15)) == "pending"
+    assert ledger_cmd.unresolved_reason(p, at) == "no_data"
+    from dataclasses import replace
+
+    assert ledger_cmd.unresolved_reason(replace(p, comparison="QQQ"), at) == "unsupported"
