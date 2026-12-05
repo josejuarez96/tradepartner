@@ -396,6 +396,7 @@ from tradepartner.store.master import (
     build_chains,
     build_master,
     chain_candidates,
+    newest_listing_stamp,
     primary_security_id,
     record_snapshot_sightings,
     securities_as_of,
@@ -7509,8 +7510,7 @@ def _fetch_prices(
             )
             # #4153: the newest listing this read saw, so a later gap scan treats as new
             # exactly the listings this run could not see (`_edgar_gap_names`).
-            seen_row = conn.execute("SELECT max(ingested_at) FROM listings").fetchone()
-            master_seen = seen_row[0] if seen_row else None
+            master_seen = newest_listing_stamp(conn)
             missed = _missed_sessions(conn, settings, session, reference, fetch)
             if missed:
                 # #1572: a name delisted inside the gap is fetched for the missed

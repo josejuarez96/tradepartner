@@ -2460,6 +2460,15 @@ def write_master(
     return inserted
 
 
+def newest_listing_stamp(conn: duckdb.DuckDBPyConnection) -> datetime | None:
+    """The newest `listings.ingested_at` the connection sees, None on an empty table.
+    The price run records it as its master watermark (#4153, `ingest._master_seen`)."""
+    row = conn.execute("SELECT max(ingested_at) FROM listings").fetchone()
+    if row is None or row[0] is None:
+        return None
+    return ensure_tz_aware_utc(row[0], field_name="ingested_at")
+
+
 def securities_as_of(
     conn: duckdb.DuckDBPyConnection,
     t: datetime,
