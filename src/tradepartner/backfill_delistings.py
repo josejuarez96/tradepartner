@@ -1,15 +1,16 @@
 """One bounded batch of the scoped Form 25 backfill (#4104).
 
 `uv run python -m tradepartner.backfill_delistings [--limit N] [--after ACC]
-[--dry-run]` reads the Form 25/25-NSE accessions in `filing_index` that have
+[--transfers] [--dry-run]` reads the Form 25/25-NSE accessions in `filing_index` that have
 no `delistings` row and whose CIK still has a live exchange listing
 (`store.delisting_backfill.candidate_accessions`, accession order), reads
 their documents through the EDGAR adapter (cache first, the shared SEC
 throttle otherwise), derives their `delistings` rows and paired-8-A transfer
 listings with the nightly's own builders, and writes them in one transaction.
 Run again with `--after` set to the printed `next_after` to resume. A batch
-whose documents do not all read writes nothing. Never a full rebuild: only the
-selected accessions and their CIKs are read.
+with a failed document read writes nothing; a document the nightly also
+skips (pre-2015, pre-XML, unstamped, unread HTML) is reported as unread.
+Never a full rebuild: only the selected accessions and their CIKs are read.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ from tradepartner.store.delisting_backfill import (
     candidate_accessions,
     scratch_index,
     security_ids_for_ciks,
+    transfer_candidate_accessions,
     write_batch,
 )
 from tradepartner.store.delistings import (
@@ -61,17 +63,24 @@ def run_batch(
     after: str = "",
     since: date | None = None,
     accessions: Sequence[str] = (),
+    transfers: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Select, read, derive and (unless `dry_run`) write one batch; return its
     summary (`selected`, `derived`, `transfer_listings`, `unmatched`, `added`,
-    `next_after`). Raises when a selected document does not read."""
+    `next_after`). `transfers` selects instead the Form 25s that already have a
+    `delistings` row and a nearby 8-A (`transfer_candidate_accessions`), for
+    the paired-8-A transfer listings alone. Raises when a selected document
+    read fails."""
     with open_read_only(settings) as conn:
-        selected = (
-            tuple(dict.fromkeys(accessions))
-            if accessions
-            else candidate_accessions(conn, settings, now, after=after, since=since, limit=limit)
-        )
+        if accessions:
+            selected = tuple(dict.fromkeys(accessions))
+        elif transfers:
+            selected = transfer_candidate_accessions(conn, settings, now, after=after, limit=limit)
+        else:
+            selected = candidate_accessions(
+                conn, settings, now, after=after, since=since, limit=limit
+            )
         if not selected:
             return {"selected": 0, "derived": 0, "added": 0, "next_after": after}
         index_rows = filing_index.first_known(conn, now, accessions=selected)
@@ -81,7 +90,7 @@ def run_batch(
             raise ValueError("every explicit accession must name a visible Form 25/25-NSE")
         ciks = sorted({row.cik for row in index_rows})
         window = settings.master.transfer_window_sessions
-        registrations = [
+        paired_8a = [
             row
             for form in _TRANSFER_FORMS
             for row in filing_index.first_known(conn, now, ciks=ciks, form=form)
@@ -98,21 +107,41 @@ def run_batch(
             unmatched_snapshot=(),
             missing_benchmarks=(),
         )
-    index = scratch_index([*index_rows, *registrations])
+    index = scratch_index([*index_rows, *paired_8a])
     source = EdgarFilingSource(settings, clock=lambda: now)
     source.use_index(index)
+    # A successor id (`<cik>@<date>`, #820) means the CIK's Form 25s resolve
+    # against successions only the full master build derives: those are left
+    # to the nightly's master unit, never guessed here.
+    successor_ciks = {sid[:10] for sid in ids if "@" in sid}
     try:
-        filings = source.delistings(accessions=set(selected))
+        read = source.delistings(accessions=set(selected))
+        filings = [row for row in read if row.cik not in successor_ciks]
         build = build_delistings(filings, master, ingested_at=now)
         resolved = resolved_filings(filings, build)
-        transfers = source.transfer_registrations(resolved) if resolved else []
+        registrations = source.transfer_registrations(resolved) if resolved else []
+        failed = sorted(source.failed_filings_this_run())
+        skipped = {
+            name: getattr(source, name)
+            for name in (
+                "pre_floor_delistings",
+                "pre_xml_delistings",
+                "unstamped_delistings",
+                "unread_html_delistings",
+                "quarantined",
+            )
+        }
     finally:
         source.close()
         index.close()
-    missing = sorted(set(selected) - {row.accession for row in filings})
-    if missing:
-        raise RuntimeError(f"batch incomplete; resume with --after {after!r}; missing {missing}")
-    new_listings = transfer_listing_rows(master, build, resolved, transfers, ingested_at=now)
+    if failed:
+        # A read that failed (network, 5xx, parse) may succeed later: write nothing.
+        raise RuntimeError(f"batch incomplete; resume with --after {after!r}; failed {failed}")
+    # The adapter's own skips (pre-2015, pre-XML, unstamped, unread HTML) are
+    # the nightly's too: reported, never retried here.
+    unread = sorted(set(selected) - {row.accession for row in read})
+    left_to_nightly = sorted(row.accession for row in read if row.cik in successor_ciks)
+    new_listings = transfer_listing_rows(master, build, resolved, registrations, ingested_at=now)
     added = 0
     if not dry_run:
         with open_for_write(settings) as conn:
@@ -138,6 +167,9 @@ def run_batch(
         "derived": len(build.delistings),
         "transfer_listings": len(new_listings),
         "unmatched": sorted(row.accession for row in build.unmatched),
+        "unread": unread,
+        "successor_ciks": left_to_nightly,
+        "skipped": skipped,
         "added": added,
         "next_after": selected[-1] if not dry_run else after,
     }
@@ -152,6 +184,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument(
         "--accession", action="append", default=[], help="an explicit Form 25 accession"
     )
+    parser.add_argument(
+        "--transfers", action="store_true", help="Form 25s already derived, with a nearby 8-A"
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     if len(args.accession) > args.limit:
@@ -163,6 +198,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         after=args.after,
         since=args.since,
         accessions=tuple(args.accession),
+        transfers=args.transfers,
         dry_run=args.dry_run,
     )
     print(json.dumps(summary, default=str))

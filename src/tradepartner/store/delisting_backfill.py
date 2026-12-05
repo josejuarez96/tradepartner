@@ -133,31 +133,62 @@ def write_batch(
     last_accession: str,
     message: Mapping[str, Any],
 ) -> int:
-    """One backfill batch in one transaction: `write` (the ingest's
+    """One backfill batch on `conn`, inside the caller's one write
+    transaction (`open_for_write`): `write` (the ingest's
     as-of-changing row writer) adds the transfer listings and the delistings,
     and an `ok` `ingestion_runs` row (source `edgar_delisting_backfill`,
     cursor the batch's last accession) records it. Returns delistings added."""
-    conn.execute("BEGIN TRANSACTION")
-    try:
-        write("listings", listings)
-        added = write("delistings", delistings)
-        insert_row(
-            conn,
-            "ingestion_runs",
-            {
-                "run_id": uuid.uuid4().hex,
-                "started_at": started_at,
-                "finished_at": datetime.now(UTC),
-                "status": "ok",
-                "source": "edgar_delisting_backfill",
-                "mode": "delisting_backfill",
-                "rows_added": added,
-                "chunk_cursor": last_accession,
-                "message": json.dumps(dict(message), sort_keys=True),
-            },
-        )
-        conn.execute("COMMIT")
-    except BaseException:
-        conn.execute("ROLLBACK")
-        raise
+    write("listings", listings)
+    added = write("delistings", delistings)
+    insert_row(
+        conn,
+        "ingestion_runs",
+        {
+            "run_id": uuid.uuid4().hex,
+            "started_at": started_at,
+            "finished_at": datetime.now(UTC),
+            "status": "ok",
+            "source": "edgar_delisting_backfill",
+            "mode": "delisting_backfill",
+            "rows_added": added,
+            "chunk_cursor": last_accession,
+            "message": json.dumps(dict(message), sort_keys=True),
+        },
+    )
     return added
+
+
+def transfer_candidate_accessions(
+    conn: duckdb.DuckDBPyConnection,
+    settings: Settings,
+    t: datetime,
+    *,
+    after: str = "",
+    limit: int = 100,
+) -> tuple[str, ...]:
+    """Form 25 accessions that already have a `delistings` row and an 8-A12B
+    or 8-A12G from the same CIK accepted within a calendar superset of
+    `master.transfer_window_sessions` sessions (#4114): the exchange
+    transfers a run before the paired-8-A rule never read. The adapter
+    applies the exact session window and reads the 8-A document."""
+    t = ensure_tz_aware_utc(t, field_name="t")
+    if limit <= 0:
+        raise ValueError("limit must be positive")
+    # Sessions to calendar days, generously: every weekend and a holiday.
+    days = 2 * settings.master.transfer_window_sessions + 4
+    floor = settings.edgar.delisting_documents_since
+    rows = conn.execute(
+        "SELECT DISTINCT f.accession FROM filing_index f "
+        "JOIN filing_index r ON r.cik = f.cik AND r.form IN ('8-A12B', '8-A12G') "
+        "AND r.known_at <= ? AND r.accepted_at <= ? "
+        "AND abs(date_diff('day', r.accepted_at, f.accepted_at)) <= ? "
+        "WHERE f.form IN ('25', '25-NSE', '25/A', '25-NSE/A') "
+        "AND f.known_at <= ? AND f.accepted_at <= ? AND f.accession > ? "
+        "AND CAST(f.accepted_at AT TIME ZONE 'America/New_York' AS DATE) >= ? "
+        "AND EXISTS (SELECT 1 FROM delistings d "
+        "WHERE substr(d.security_id, 1, 10) = f.cik AND d.form = f.form "
+        "AND d.filed_at = f.accepted_at AND d.known_at <= ?) "
+        "ORDER BY f.accession LIMIT ?",
+        [t, t, days, t, t, after, floor, t, limit],
+    ).fetchall()
+    return tuple(row[0] for row in rows)

@@ -5039,6 +5039,10 @@ class EdgarFilingSource(FilingSource):
             self._transient_failures.add(accession)
         self._update_failed_filings_count()
 
+    def failed_filings_this_run(self) -> frozenset[str]:
+        """The accessions whose read failed in this adapter's run so far."""
+        return frozenset(self._pending_failures)
+
     def _update_failed_filings_count(self) -> None:
         self.failed_filings = len(self._pending_failures) + self._fsn_extraction_failures_this_run
 
