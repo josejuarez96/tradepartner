@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import subprocess
+import sys
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "desk_run.sh"
@@ -364,6 +365,150 @@ def _run_failing(
         },
     )
     return out.returncode, log.read_text().splitlines() if log.exists() else []
+
+
+def _run_with_pack(
+    tmp_path: Path, pack_md: str, date: str = "2026-12-04"
+) -> tuple[int, list[str], str, str]:
+    """Run the real script past step 1 with a fake pack and fake agents; the pack summary is
+    written by the fake `uv`. A good pack reaches the analyst and then stops under the minimum,
+    so the analyst call is the signal. Returns (exit code, uv calls, stderr, claude calls)."""
+    fake = tmp_path / "fake"
+    fake.mkdir(parents=True)
+    # Not "uv": this sandbox answers a `uv` found on PATH from another directory with the real one,
+    # so the fakes are `uvx` and `claudex` (the script's calls renamed below).
+    log = tmp_path / "uv.log"
+    claude_log = tmp_path / "claude.log"
+    pack = tmp_path.resolve() / "pack.md"
+    pack.write_text(pack_md, encoding="utf-8")
+    (fake / "claudex").write_text(
+        f'#!/bin/bash\necho "$*" >> {claude_log}\nexit 0\n', encoding="utf-8"
+    )
+    (fake / "git").write_text(f"#!/bin/bash\necho {tmp_path.resolve()}\n", encoding="utf-8")
+    agents = tmp_path / ".claude" / "agents"
+    agents.mkdir(parents=True)
+    for name in ("desk-analyst.md", "desk-skeptic.md"):
+        (agents / name).write_text(f"prompt_version: test-{name}\n", encoding="utf-8")
+    (fake / "uvx").write_text(
+        f'#!/bin/bash\necho "$*" >> {log}\n'
+        # The pack-stop snippet is a stdin `python -` heredoc: run it with the real interpreter.
+        f'if [[ "$1" == "run" && "$2" == "python" && "$3" == "-" ]]; then shift 3;'
+        f' exec {sys.executable} - "$@"; fi\n'
+        f'if [[ "$*" == *"pack --help"* ]]; then echo "--book NAME"; exit 0; fi\n'
+        f'if [[ "$*" == *"--as-of"* ]]; then\n'
+        f'  out=""; prev=""\n'
+        f'  for a in "$@"; do if [[ "$prev" == "--out" ]]; then out="$a"; fi; prev="$a"; done\n'
+        f'  if [[ -n "$out" ]]; then cp {pack} "${{out%.csv}}.md"; : > "$out"; fi\n'
+        f"fi\n"
+        "exit 0\n"
+    )
+    for f in fake.iterdir():
+        f.chmod(0o755)
+    script = tmp_path / "desk_run.sh"
+    script.write_text(
+        SCRIPT.read_text(encoding="utf-8")
+        .replace("uv run ", "uvx run ")
+        .replace("claude ", "claudex "),
+        encoding="utf-8",
+    )
+    out = subprocess.run(
+        ["bash", str(script), "--book", "fast", "--date", date],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env={
+            "PATH": f"{fake}:/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "DESK_MODEL": "m",
+            "DESK_PICKS_DIR": str(tmp_path / "picks"),
+        },
+    )
+    calls = log.read_text().splitlines() if log.exists() else []
+    claude = claude_log.read_text().splitlines() if claude_log.exists() else []
+    return out.returncode, calls, out.stderr, "\n".join(claude)
+
+
+def _sessions() -> tuple[str, str]:
+    """The latest list date the script accepts (a session, today or back to the prior one) and the
+    session before it, so the pack-stop tests do not depend on the day they run."""
+    from datetime import UTC, datetime
+
+    from tradepartner import calendar
+
+    today = datetime.now(UTC).date()
+    session = today if calendar.is_session(today) else calendar.previous_session(today)
+    return session.isoformat(), calendar.previous_session(session).isoformat()
+
+
+def _pack_md(price: str, universe: int) -> str:
+    return (
+        "## Data age\n"
+        f"- latest price session: {price}\n\n"
+        f"## Universe: {universe} eligible securities\n"
+    )
+
+
+def test_a_fresh_non_empty_pack_goes_on_to_the_analyst(tmp_path: Path) -> None:
+    session, _ = _sessions()
+    code, _, stderr, claude = _run_with_pack(tmp_path, _pack_md(session, 3), date=session)
+    assert code == 1, stderr  # dies later, past the analyst
+    assert "--agent desk-analyst" in claude and "older than" not in stderr
+
+
+def test_a_stale_price_session_stops_before_the_analyst(tmp_path: Path) -> None:
+    session, prior = _sessions()
+    code, calls, stderr, claude = _run_with_pack(tmp_path, _pack_md(prior, 3), date=session)
+    assert code == 1
+    assert claude == ""
+    assert f"latest price session {prior} is older than the list date's session {session}" in stderr
+    assert len([ln for ln in stderr.splitlines() if ln.startswith("desk: ")]) == 1
+    alerts = [c for c in calls if c.startswith("run tradepartner discovery alert desk")]
+    assert len(alerts) == 1 and "exited 1" in alerts[0]
+    assert any(c.startswith("run python -m tradepartner.picks.archive seal") for c in calls)
+
+
+def test_zero_eligible_securities_stops_before_the_analyst(tmp_path: Path) -> None:
+    session, _ = _sessions()
+    code, calls, stderr, claude = _run_with_pack(tmp_path, _pack_md(session, 0), date=session)
+    assert code == 1
+    assert claude == ""
+    assert "pack has 0 eligible securities" in stderr
+    assert len([ln for ln in stderr.splitlines() if ln.startswith("desk: ")]) == 1
+    assert len([c for c in calls if c.startswith("run tradepartner discovery alert desk")]) == 1
+
+
+def _pack_stop(date: str, pack_md: str, tmp_path: Path) -> str:
+    """Run the script's own pack-stop snippet, so a date that the live-run guard refuses
+    (a market holiday) can still be checked."""
+    import sys
+
+    lines = SCRIPT.read_text().splitlines()
+    i = next(n for n, ln in enumerate(lines) if ln.startswith('PACK_STOP="$(uv run python -'))
+    assert lines[i].endswith("<<'PY'"), lines[i]
+    j = next(n for n in range(i + 1, len(lines)) if lines[n] == "PY")
+    summary = tmp_path / "pack.md"
+    summary.write_text(pack_md)
+    out = subprocess.run(
+        [sys.executable, "-c", "\n".join(lines[i + 1 : j]), date, str(summary)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return out.stdout.strip()
+
+
+def test_a_list_date_that_is_not_a_session_compares_against_the_prior_session(
+    tmp_path: Path,
+) -> None:
+    from datetime import date
+
+    from tradepartner import calendar
+
+    holiday = date(2026, 11, 26)  # Thanksgiving: XNYS closed
+    assert not calendar.is_session(holiday)
+    assert _pack_stop("2026-11-26", _pack_md("2026-11-25", 3), tmp_path) == ""
+    stale = _pack_stop("2026-11-26", _pack_md("2026-11-24", 3), tmp_path)
+    assert "2026-11-24" in stale and "2026-11-25" in stale
 
 
 def test_a_failed_run_raises_one_alert_and_keeps_its_exit_code(tmp_path: Path) -> None:
