@@ -7483,7 +7483,18 @@ def _stored_sessions(
     bar must not hide a missed session. Only the `recent` sessions before
     `session` are held to that (the window a daily run can re-fetch, from
     `alpaca.max_catchup_sessions`); an older session with any bar stays stored,
-    so history thinner than today's share is not re-fetched."""
+    so history thinner than today's share is not re-fetched.
+
+    The names still trading are those with a bar in that window plus those on
+    the latest session before it that holds a bar of any `names` entry other
+    than `reference` (#3377). Without the second part a window holding only
+    the reference's bars would shrink the trading set to the reference alone,
+    every such session would pass the share test, and a price outage that
+    left only the reference bar would never be caught up. A name that went
+    dark before that anchor session still is not counted missing; one that
+    stopped on it is, which can only make a session read as missed (a refetch
+    of a session, never a skipped one). The anchor is a bar already stored at
+    or before `session`, so nothing after the run's moment is read."""
     stored = {
         row[0]
         for row in conn.execute(
@@ -7495,15 +7506,19 @@ def _stored_sessions(
     wanted = set(names)
     sessions = all_sessions()
     oldest = sessions[max(0, bisect_left(sessions, session) - recent)]
-    # Name lists are read only for the window, never the whole history.
+    # Name lists are read only for the window and the anchor session (#3377),
+    # never the whole history. The anchor is the latest session before the
+    # window holding a bar of a name other than the reference.
     rows = conn.execute(
         "SELECT session, list(DISTINCT security_id) FROM prices_daily "
-        "WHERE session >= ? AND session <= ? GROUP BY session",
-        [oldest, session],
+        "WHERE (session >= ? AND session <= ?) OR session = ("
+        "SELECT max(session) FROM prices_daily WHERE session < ? "
+        "AND security_id IN (SELECT unnest(?))) GROUP BY session",
+        [oldest, session, oldest, sorted(wanted - {reference})],
     ).fetchall()
-    # The names still trading: those with a bar inside the window. A name dark
-    # since before it is not "missing" from a session (the daily check leaves
-    # dark names out of its share too, #784).
+    # The names still trading: those with a bar inside the window or on the
+    # anchor. A name dark since before it is not "missing" from a session (the
+    # daily check leaves dark names out of its share too, #784).
     active: set[str] = set().union(*(wanted.intersection(held) for _, held in rows))
     firsts = conn.execute(
         "SELECT min(session) FROM prices_daily WHERE session <= ? "
@@ -7513,7 +7528,7 @@ def _stored_sessions(
     starts = sorted(row[0] for row in firsts)
     whole = {day for day in stored if day < oldest}
     for day, held in rows:
-        if reference not in held:
+        if day < oldest or reference not in held:
             continue
         base = bisect_right(starts, day)
         present = len(active.intersection(held))
