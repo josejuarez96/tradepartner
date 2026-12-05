@@ -249,8 +249,9 @@ def test_insider_filing_known_after_the_event_day_never_triggers() -> None:
             "shares": [1000.0],
             "known_at": [late],
             "date_of_original_submission": [None],
+            "form": ["4"],
         },
-        schema_overrides={"date_of_original_submission": pl.Date},
+        schema_overrides={"date_of_original_submission": pl.Date, "form": pl.String},
     )
     ctx = _ctx(f4=f4)
     flag = CONDITIONS["insider_net"].build(ctx, {"n": 5, "side": "buy", "min_shares": 0.0})
@@ -268,8 +269,9 @@ def test_insider_filing_known_before_the_panel_starts_never_triggers() -> None:
             "shares": [1000.0],
             "known_at": [session_close(S[0]) - timedelta(days=2000)],
             "date_of_original_submission": [None],
+            "form": ["4"],
         },
-        schema_overrides={"date_of_original_submission": pl.Date},
+        schema_overrides={"date_of_original_submission": pl.Date, "form": pl.String},
     )
     flag = CONDITIONS["insider_net"].build(_ctx(f4=f4), {"n": 5, "side": "buy", "min_shares": 0.0})
     assert not any(flag.to_list())
@@ -713,7 +715,10 @@ def test_event_set_is_unchanged_when_later_bars_are_removed() -> None:
 
 
 def _f4(rows: list[dict[str, object]]) -> pl.DataFrame:
-    return pl.DataFrame(rows, schema_overrides={"date_of_original_submission": pl.Date})
+    return pl.DataFrame(
+        rows,
+        schema_overrides={"date_of_original_submission": pl.Date, "form": pl.String},
+    )
 
 
 def _f4row(owner: str, shares: float, code: str = "P", line: int = 1) -> dict[str, object]:
@@ -726,6 +731,7 @@ def _f4row(owner: str, shares: float, code: str = "P", line: int = 1) -> dict[st
         "shares": shares,
         "known_at": session_close(S[10]),
         "date_of_original_submission": None,
+        "form": "4",
     }
 
 
@@ -736,6 +742,23 @@ def test_joint_form4_transaction_counts_once() -> None:
     assert not any(CONDITIONS["insider_net"].build(_ctx(f4=f4), args).to_list())
     two_lines = _f4([_f4row("OWNER_1", 50.0, line=1), _f4row("OWNER_1", 50.0, line=2)])
     assert any(CONDITIONS["insider_net"].build(_ctx(f4=two_lines), args).to_list())
+
+
+def test_a_4a_with_no_original_date_is_not_counted_as_insider_shares() -> None:
+    """The form type says 4/A; `dateOfOriginalSubmission` may be missing (#4107)."""
+    f4 = _f4([_f4row("OWNER_1", 100.0)])
+    f4 = f4.with_columns(pl.lit("4/A").alias("form"))
+    args = {"n": 5, "side": "buy", "min_shares": 0.0}
+    assert not any(CONDITIONS["insider_net"].build(_ctx(f4=f4), args).to_list())
+
+
+def test_with_no_filing_event_the_original_date_still_marks_an_amendment() -> None:
+    """A NULL form (no stored event) falls back to `dateOfOriginalSubmission` (#4107)."""
+    f4 = _f4([_f4row("OWNER_1", 100.0)]).with_columns(pl.lit(None, pl.String).alias("form"))
+    args = {"n": 5, "side": "buy", "min_shares": 0.0}
+    assert any(CONDITIONS["insider_net"].build(_ctx(f4=f4), args).to_list())
+    amended = f4.with_columns(pl.lit(date(2026, 1, 2)).alias("date_of_original_submission"))
+    assert not any(CONDITIONS["insider_net"].build(_ctx(f4=amended), args).to_list())
 
 
 def test_a_loss_report_replaces_the_earlier_growth_signal() -> None:

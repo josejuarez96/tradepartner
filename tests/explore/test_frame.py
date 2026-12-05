@@ -486,6 +486,30 @@ def test_adjust_settings_and_split_eras_change_what_the_fingerprint_names(
     assert eras == {fm.ERA_OUTSIDE}
 
 
+def test_a_4a_with_no_original_date_is_not_a_second_buy(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    """The filing's form type says 4/A; `dateOfOriginalSubmission` may be missing (#4107)."""
+    before = _build(store).frame
+    d50 = before.filter((pl.col("security_id") == "SEC_A") & (pl.col("event_date") == S[50])).row(
+        0, named=True
+    )
+    _form4(store, "a1-amend", "F1", session_close(S[49]) - 30 * MIN, roles=(True, False, False))
+    known = session_close(S[49]) - 30 * MIN
+    store.execute(
+        "INSERT INTO sec_filing_events VALUES ('a1-amend', '4/A', ?, ?, 'CIK_A', 'F1', ?, ?, "
+        "'x', 'filing')",
+        [known, S[40], known, known],
+    )
+    after = _build(store).frame
+    d50_after = after.filter(
+        (pl.col("security_id") == "SEC_A") & (pl.col("event_date") == S[50])
+    ).row(0, named=True)
+    assert d50_after["ins_buy_filers"] == d50["ins_buy_filers"] == 1
+    assert d50_after["ins_buy_value"] == pytest.approx(d50["ins_buy_value"])
+    assert d50_after["ins_buy_days_since"] == pytest.approx(d50["ins_buy_days_since"])
+
+
 def test_the_form4_join_only_pairs_filings_inside_each_events_window(
     store: duckdb.DuckDBPyConnection,
 ) -> None:
