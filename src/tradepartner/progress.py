@@ -62,6 +62,18 @@ def unregister_stack_dump() -> None:
             os.unlink(name)
 
 
+@contextmanager
+def stack_dump(settings: Settings) -> Iterator[None]:
+    """The SIGUSR1 stack dump for the block (#4074): installed on entry unless
+    already installed, removed on exit only if this call installed it."""
+    owns = register_stack_dump(settings)
+    try:
+        yield
+    finally:
+        if owns:
+            unregister_stack_dump()
+
+
 def peak_rss_bytes() -> int:
     """This process's peak resident set size in bytes (`getrusage`, one syscall)."""
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
