@@ -6,11 +6,12 @@ temp bytes and wall time, each in its own process so `ru_maxrss` is that pass's 
 The memory-ratio check (P3: peak RSS at 4x <= 1.15 x peak RSS at 1x) is `xfail` until
 DP6 makes the pass follow the batch, not the store; DP6 removes the mark.
 
-Size: `TP_BENCH_CIKS` is the 1x CIK count (default 400: the spec's 1,000 shrunk, 4:1 kept,
-to fit the 6-minute CI budget as the spec directs; 4x is four times it). Set it small for a
-local run, for example `TP_BENCH_CIKS=25`. `TP_BENCH_REPORT` names a file the measured
-numbers are written to as JSON. The measured pass runs once per session: under xdist the
-first worker takes a file lock and the rest read its result.
+Size: `TP_BENCH_CIKS` is the 1x CIK count (default 120; 4x is four times it). The spec's
+1x is 1,000 and the budget is 6 minutes, so the size is shrunk with 4:1 kept: CI measured
+1x = 400 (4x = 1,600) at 898 s on one shard, about 0.45 s per CIK over both runs. Set it
+small for a local run, for example `TP_BENCH_CIKS=25`. `TP_BENCH_REPORT` names a file the
+measured numbers are written to as JSON. The measured pass runs once per session: under
+xdist the first worker takes a file lock and the rest read its result.
 
 Marked `slow` (#3647): `-m "not slow"` leaves it out. CI selects it by `ci_scope` when a
 PR touches a module this file imports, and the full suite on every push to main.
@@ -35,7 +36,7 @@ from tradepartner.progress import ResourceProbe, parse_fields
 pytestmark = pytest.mark.slow
 
 HERE = Path(__file__).resolve().parent
-BASE_CIKS = int(os.environ.get("TP_BENCH_CIKS", "400"))
+BASE_CIKS = int(os.environ.get("TP_BENCH_CIKS", "120"))
 #: Spec P3: memory follows the batch, not the store.
 MAX_RSS_RATIO = 1.15
 
