@@ -1013,6 +1013,21 @@ class EdgarFilingSource(FilingSource):
         self._filing_index_entries = None
         self._stored = _StoredReads()
 
+    def index_from_store(self) -> None:
+        """The bound stored index is this instance's filing index (#4079).
+
+        For a per-CIK reader of the stored index (`maintain`): each CIK's history
+        comes from `filing_index_for_cik`, so the full-history `filing_index()`
+        (minutes and gigabytes on the production store) never runs, yet
+        `_ensure_fsn` asks that the index be in place first. Raises unless a
+        stored index is bound (`use_index`) and holds a committed quarter.
+        """
+        if self._index_conn is None:
+            raise RuntimeError("index_from_store: use_index() must bind the stored index first")
+        if stored_index.snapshot_id(self._index_conn) is None:
+            raise RuntimeError("index_from_store: the stored index has no committed quarter")
+        self._filing_index_ran = True
+
     def close(self) -> None:
         """Release a store connection opened for an explicit full repair, and
         the open `companyfacts.zip` handle (#4027; a later read reopens it)."""

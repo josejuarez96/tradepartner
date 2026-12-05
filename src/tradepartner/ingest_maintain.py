@@ -323,8 +323,10 @@ def run_quarter(
 
 
 def _refresh_fsn(source: object, connect: units.Connect, holds: list[float]) -> None:
-    """Refresh the adapter's FSN periods once, before any skip check (#4067 item 3).
-    The adapter reads the stored index through short connections while it does."""
+    """Refresh the adapter's FSN periods once, before any skip check (#4067 item 3),
+    and on every renewed adapter. The adapter reads the stored index through short
+    connections; the bound stored index stands in for the full `filing_index()` walk
+    `_ensure_fsn` otherwise asks for first (#4079), so no index is walked or read whole."""
     unwrapped: object = _ingest._unwrap(cast(FilingSource, source))
     ensure = getattr(unwrapped, "_ensure_fsn", None)
     if not callable(ensure):
@@ -335,6 +337,9 @@ def _refresh_fsn(source: object, connect: units.Connect, holds: list[float]) -> 
             cast(duckdb.DuckDBPyConnection, work_units.ReadProxy(connect, holds)),
             touched_ciks=frozenset(),
         )
+        from_store = getattr(unwrapped, "index_from_store", None)
+        if callable(from_store):
+            from_store()
     ensure()
 
 
@@ -730,6 +735,7 @@ def _batch_phase(
         served += 1
         if run.renew is not None and served >= RENEW_SOURCE_BATCHES:
             source = _renewed(run, source)
+            _refresh_fsn(source, _reader(settings, run.probe, gate=run.wait_for_waiters), [])
             served = 0
 
 
