@@ -737,7 +737,7 @@ def _source_states(
         ("form4", "SELECT max(known_at) FROM sec_form4_transactions WHERE known_at <= ?", [t],
          pc.form4_stale_days),
         ("13d", "SELECT max(known_at) FROM sec_filing_events WHERE known_at <= ? "
-         "AND form = ANY(?)", [t, _13D], pc.filings_stale_days),
+         "AND form = ANY(?)", [t, _13d_forms(s)], pc.filings_stale_days),
     ):  # fmt: skip
         try:
             row = conn.execute(sql, args).fetchone()
