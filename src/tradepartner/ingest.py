@@ -7283,6 +7283,7 @@ def _fetch_prices(
     session = expected_session(now, settings)
     symbol = settings.ingest.reference_symbol
     reference: str | None = None
+    master_seen: datetime | None = None
     fetch: set[str] = set()
     listed: set[str] = set()
     static_only: set[str] = set()
@@ -7298,6 +7299,10 @@ def _fetch_prices(
             fetch, listed, static_only, may_count, reference = _price_names(
                 conn, read_at, session, settings
             )
+            # #4153: the newest listing this read saw, so a later gap scan treats as new
+            # exactly the listings this run could not see (`_edgar_gap_names`).
+            seen_row = conn.execute("SELECT max(ingested_at) FROM listings").fetchone()
+            master_seen = seen_row[0] if seen_row else None
             missed = _missed_sessions(conn, settings, session, reference, fetch)
             if missed:
                 # #1572: a name delisted inside the gap is fetched for the missed
@@ -7432,6 +7437,10 @@ def _fetch_prices(
     )
     if gap_notes:
         message = "; ".join(gap_notes) + "; " + message
+    if master_seen is not None:
+        # First, so the message cap never cuts it (#4153, `_master_seen`).
+        stamp = ensure_tz_aware_utc(master_seen, field_name="master_seen")
+        message = f"{_MASTER_SEEN}{stamp.isoformat()}; {message}"
     if action_summary:
         message += f"; {action_summary}"
     # The name-change call repeats the resolver's line; keep only its own parts.
@@ -7606,6 +7615,23 @@ def _missed_sessions(
     return missed
 
 
+#: The price run message's lead clause: the newest `listings.ingested_at` its master
+#: read saw (#4153).
+_MASTER_SEEN = "master_seen="
+
+
+def _master_seen(message: str | None, finished_at: datetime | None) -> datetime | None:
+    """The newest listing stamp a price run's master read saw, from its message; a row
+    written before #4153 has none and falls back to the run's `finished_at`."""
+    if message and message.startswith(_MASTER_SEEN):
+        text = message[len(_MASTER_SEEN) :].split(";", 1)[0].strip()
+        try:
+            return ensure_tz_aware_utc(datetime.fromisoformat(text), field_name="master_seen")
+        except (ValueError, TypeError):
+            pass
+    return finished_at
+
+
 def _edgar_gap_names(
     conn: duckdb.DuckDBPyConnection,
     settings: Settings,
@@ -7623,7 +7649,11 @@ def _edgar_gap_names(
     run's EDGAR chunk failed (#4153): the scheduled price job runs before the
     EDGAR job, so a listing that job adds after the price fetch (`ingested_at`
     past the fetch) missed that evening's bar, as one a failed EDGAR chunk
-    held back did. A listing stored before the fetch is never new to it.
+    held back did. "New" is past the newest listing stamp that run's master
+    read saw (`_master_seen`), not past its finish: the EDGAR job stamps its
+    rows at its fetch time, before it waits for the store, so a listing can be
+    stamped before a price run finished yet committed after its read. A
+    listing that read saw is never new to it.
     """
     sessions = all_sessions()
     index = bisect_left(sessions, session)
@@ -7634,7 +7664,7 @@ def _edgar_gap_names(
         return {}, []
     earliest = expiring or prior[0]
     evenings = conn.execute(
-        "SELECT TRY_CAST(chunk_cursor AS DATE), finished_at FROM ingestion_runs "
+        "SELECT TRY_CAST(chunk_cursor AS DATE), finished_at, message FROM ingestion_runs "
         "WHERE source = ? AND mode = ? AND status = ? "
         "AND TRY_CAST(chunk_cursor AS DATE) >= ? "
         "AND TRY_CAST(chunk_cursor AS DATE) < ? "
@@ -7647,13 +7677,14 @@ def _edgar_gap_names(
         "ORDER BY finished_at DESC LIMIT 1",
         [PRICE_SOURCE, MODE, OK],
     ).fetchone()
-    last_fetch = latest[0] if latest else None
     last_message = (latest[1] or "") if latest else ""
+    last_fetch = _master_seen(last_message, latest[0]) if latest else None
     retry_scan = "edgar-gap scan skipped:" in last_message
     days: dict[date, datetime] = {}
-    for day, fetched_at in evenings:
-        if day is not None and fetched_at is not None:
-            days.setdefault(day, fetched_at)
+    for day, finished_at, message in evenings:
+        seen = _master_seen(message, finished_at)
+        if day is not None and finished_at is not None and seen is not None:
+            days.setdefault(day, seen)
     stored = {
         (day, sid)
         for day, sid in conn.execute(

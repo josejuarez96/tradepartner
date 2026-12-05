@@ -366,6 +366,29 @@ def test_a_listing_the_later_edgar_job_adds_gets_its_missed_bar_next_night(
     prices = _Prices()
     assert _run(settings, prices, now=second_at, source="all", edgar=False).ok
     assert ("bars", (x,), first_day, first_day) in prices.calls
-    assert [
-        day for (day,) in read(f"SELECT session FROM prices_daily WHERE security_id = '{x}'")
-    ] == [first_day, second_day]
+    rows = read(
+        f"SELECT session, known_at FROM prices_daily WHERE security_id = '{x}' ORDER BY session"
+    )
+    assert [day for day, _ in rows] == [first_day, second_day]
+    assert rows[0][1] == second_at  # the gap bar is known when fetched, never earlier
+
+
+def test_a_listing_stamped_before_the_price_run_but_committed_after_its_read_is_not_lost(
+    settings: Settings, read: Read
+) -> None:
+    """An EDGAR job stamps its rows at its fetch time, before it waits for the store: a
+    listing stamped before the price run finished but committed after its master read was
+    never seen by that run, so the next run still fetches its missed bar (quant-auditor
+    on #4156). The rule keys on what the price run read, not on when it finished."""
+    x = "0000000003"
+    first_day = date(2019, 7, 1)
+    first_at = datetime(2019, 7, 2, 2, tzinfo=UTC)
+    new = _filings(**_new_gap_filing(x, f"{x}-19-000001", datetime(2019, 7, 1, 14, tzinfo=UTC)))
+    assert _run(settings).ok
+    assert _run(settings, now=first_at, source="all", edgar=False).ok
+    # Committed after the price run, stamped a minute before it began.
+    late = _run(settings, now=first_at - timedelta(minutes=1), source="edgar", filings=new)
+    assert late.ok, late.runs
+    prices = _Prices()
+    assert _run(settings, prices, now=first_at + timedelta(days=1), edgar=False).ok
+    assert ("bars", (x,), first_day, first_day) in prices.calls
