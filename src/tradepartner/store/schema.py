@@ -638,7 +638,16 @@ registry; #83 took version 2 first, so the registry is version 3):
   migration creates the table and changes no row; a read-only version-48
   store opens and simply has no retraction (`store.retracted_rows` reads
   nothing there).
-- **A later DDL change goes to version 50**, with its own migration and a
+- **Version 50** (#4024, T425, #3526 option A, ADR 0029): the
+  `retracted_rows.table_name` `CHECK` also takes `securities` and
+  `successor_chains`, so `master-retract --apply` voids a never-true master row
+  for every T (moves every revision of its key into `retracted_rows`, keys
+  `(security_id)` and `(successor_id)`) instead of writing a forward-only
+  `retracted` revision. DuckDB cannot alter a `CHECK`, so `_migrate_retracted_rows_check`
+  rebuilds the table through a staging copy that keeps every row and its
+  `retraction_id`. A read-only version-49 store opens as before (the old `CHECK`
+  only matters to a write). Existing flag-retracted rows read unchanged.
+- **A later DDL change goes to version 51**, with its own migration and a
   note here, never a silent edit of the DDL below.
 
 Registry tables are not fact tables: like `ingestion_runs` they carry no
@@ -974,9 +983,11 @@ STATEMENT_FACT_BASIS_VALUES: tuple[str, ...] = ("reported", "derived")
 #: - 47 (#2490): nullable `resume_invocations.book_id`.
 #: - 48 (#3076): nullable `classifications.issuer_class`.
 #: - 49 (#3281, T389): additive `retracted_rows` side table.
-#: - A later DDL change goes to version 50, with its own migration and a
+#: - 50 (#4024, T425, #3526 option A): `retracted_rows.table_name` also takes
+#:   `securities` and `successor_chains`.
+#: - A later DDL change goes to version 51, with its own migration and a
 #:   note here, never a silent edit of the DDL below.
-CURRENT_SCHEMA_VERSION = 49
+CURRENT_SCHEMA_VERSION = 50
 
 #: The last version without `delisting_reasons` (T326, version 43): the
 #: `snapshot_sightings` version (#2665). A named constant, not
@@ -1008,6 +1019,11 @@ _PRE_ISSUER_CLASS_VERSION = 47
 #: The last version without `retracted_rows` (#3281, T389, version 49): the
 #: `classifications.issuer_class` version. Named, never `CURRENT_SCHEMA_VERSION - 1`.
 _PRE_RETRACTED_ROWS_VERSION = 48
+
+#: The last version whose `retracted_rows` `CHECK` lacks `securities` and
+#: `successor_chains` (#4024, T425, version 50): the `retracted_rows` version.
+#: Named, never `CURRENT_SCHEMA_VERSION - 1`.
+_PRE_RETRACTED_MASTER_VERSION = 49
 
 #: Last version without the owner-entered Form 8937 allocation table.
 _PRE_SPINOFF_ALLOCATIONS_VERSION = 38
@@ -1538,6 +1554,8 @@ RETRACTED_SOURCE_TABLES: tuple[str, ...] = (
     "corporate_actions",
     "listings",
     "delistings",
+    "securities",
+    "successor_chains",
 )
 
 # ADR 0029 (#3281, T389): rows a repair moved out of a fact table, kept whole.
@@ -1556,7 +1574,8 @@ CREATE TABLE IF NOT EXISTS retracted_rows (
     rule VARCHAR NOT NULL,
     retracted_at TIMESTAMPTZ NOT NULL,
     restored_at TIMESTAMPTZ,
-    CHECK (table_name IN ('prices_daily', 'corporate_actions', 'listings', 'delistings')),
+    CHECK (table_name IN ('prices_daily', 'corporate_actions', 'listings', 'delistings',
+                          'securities', 'successor_chains')),
     CHECK (reason <> '' AND release <> '' AND rule <> ''),
     CHECK (restored_at IS NULL OR restored_at >= retracted_at)
 )
@@ -3608,6 +3627,7 @@ def _check_read_only(conn: duckdb.DuckDBPyConnection) -> None:
         _PRE_RESUME_BOOK_VERSION,
         _PRE_ISSUER_CLASS_VERSION,
         _PRE_RETRACTED_ROWS_VERSION,
+        _PRE_RETRACTED_MASTER_VERSION,
         CURRENT_SCHEMA_VERSION,
     ):
         # Version 4 serves fact and registry reads; versions 5 to 8 every journal
@@ -3657,7 +3677,8 @@ def _check_read_only(conn: duckdb.DuckDBPyConnection) -> None:
         # and `collect` read; version 47 every read (`classifications_as_of`
         # returns no `issuer_class` column there, which readers take as no tag,
         # #3076); version 48 every read (no `retracted_rows` until 49, #3281:
-        # `store.retracted_rows` finds no table there and reports no retraction).
+        # `store.retracted_rows` finds no table there and reports no retraction);
+        # version 49 every read (only a write needs the widened `CHECK`, #4024).
 
         return
     if max_version == _PRE_ACTION_IDENTITY_VERSION:
@@ -4053,6 +4074,25 @@ def _migrate_resume_book(conn: duckdb.DuckDBPyConnection) -> None:
     }
     if "book_id" not in existing:
         conn.execute("ALTER TABLE resume_invocations ADD COLUMN book_id VARCHAR")
+
+
+def _migrate_retracted_rows_check(conn: duckdb.DuckDBPyConnection) -> None:
+    """Version 50 (module docstring, "Schema versions"; #4024, T425): rebuild
+    `retracted_rows` with its `table_name` `CHECK` widened by `securities` and
+    `successor_chains`, every row kept with its `retraction_id`. Runs on a
+    version-49 store only, inside `init_schema`'s transaction after the DDL pass
+    (which leaves the old table in place); a fresh store is created widened."""
+    staging = "retracted_rows_v50"
+    conn.execute(f"DROP TABLE IF EXISTS {staging}")
+    conn.execute(
+        _CREATE_RETRACTED_ROWS.replace(
+            "CREATE TABLE IF NOT EXISTS retracted_rows (", f"CREATE TABLE {staging} (", 1
+        )
+    )
+    conn.execute(f"INSERT INTO {staging} BY NAME SELECT * FROM retracted_rows ORDER BY rowid")
+    conn.execute("DROP TABLE retracted_rows")
+    conn.execute(f"ALTER TABLE {staging} RENAME TO retracted_rows")
+    forget_column_types(conn)
 
 
 def _migrate_issuer_class(conn: duckdb.DuckDBPyConnection) -> None:
@@ -4931,6 +4971,7 @@ def init_schema(conn: duckdb.DuckDBPyConnection) -> None:
         _PRE_RESUME_BOOK_VERSION,
         _PRE_ISSUER_CLASS_VERSION,
         _PRE_RETRACTED_ROWS_VERSION,
+        _PRE_RETRACTED_MASTER_VERSION,
     )
     if max_version not in (None, *migratable, CURRENT_SCHEMA_VERSION):
         raise SchemaVersionError(
@@ -4989,6 +5030,8 @@ def init_schema(conn: duckdb.DuckDBPyConnection) -> None:
         ):
             conn.execute(ddl)
         _migrate_retracted(conn)
+        if max_version == _PRE_RETRACTED_MASTER_VERSION:
+            _migrate_retracted_rows_check(conn)
         _migrate_filing_name(conn)
         _migrate_n_research(conn)
         _migrate_n_exposure(conn)

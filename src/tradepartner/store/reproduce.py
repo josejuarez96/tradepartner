@@ -48,8 +48,11 @@ after the trial (`known_at <= ingested_at`) and a re-run would see it, so every 
 with `ingested_at` after the trial's `store_max_ingested_at` is deleted from the copy. A
 data release whose `made_at` is after S is left out of the copy's vintage (the repair's
 own closed release is the change being undone, so counting it would refuse every real
-reproduction). Revisions that withdraw a `securities` or `listings` row
-(`retraction.py`) are already reproducible by `known_at` and are out of this module. A
+reproduction). A `securities`, `listings` or `successor_chains` row a
+`master-retract` voided (#4024) is a `retracted_rows` row like any other here, so a trial
+that started before the void gets it back; a forward-only `retracted` revision
+(`retraction.py`, written before version 50) is already reproducible by `known_at` and
+is out of this module. A
 store changed by a means that keeps no row (a raw delete outside T390 and T392) reports a
 vintage mismatch or, when the delete moved no maximum, a `differs`.
 

@@ -65,7 +65,7 @@ def _as_version_48(conn: duckdb.DuckDBPyConnection) -> None:
 
 
 def test_the_table_is_a_state_table_outside_the_fact_tables() -> None:
-    assert schema.CURRENT_SCHEMA_VERSION == schema._PRE_RETRACTED_ROWS_VERSION + 1 == 49
+    assert schema.CURRENT_SCHEMA_VERSION == schema._PRE_RETRACTED_MASTER_VERSION + 1 == 50
     assert "retracted_rows" not in schema.TABLE_NAMES
     assert schema.RETRACTED_ROWS_TABLE_NAMES == ("retracted_rows",)
     conn = duckdb.connect(":memory:")
@@ -98,10 +98,10 @@ def test_version_49_adds_the_table_to_a_version_48_store_and_changes_no_row() ->
         schema.init_schema(conn)
         assert {t: _rows(conn, t) for t in schema.TABLE_NAMES if t != "schema_version"} == before
         assert _rows(conn, "retracted_rows") == []
-        assert conn.execute("SELECT max(version) FROM schema_version").fetchone() == (49,)
+        assert conn.execute("SELECT max(version) FROM schema_version").fetchone() == (50,)
         schema.init_schema(conn)
         assert conn.execute(
-            "SELECT count(*) FROM schema_version WHERE version = 49"
+            "SELECT count(*) FROM schema_version WHERE version = 50"
         ).fetchone() == (1,)
     finally:
         conn.close()
@@ -120,6 +120,72 @@ def test_a_read_only_version_48_store_opens(tmp_path: Path) -> None:
     with duckdb.connect(str(path), read_only=True) as ro:
         schema.init_schema(ro)
         assert schema.stored_version(ro) == 48
+
+
+def _v49_table(conn: duckdb.DuckDBPyConnection, rows: list[tuple[Any, ...]]) -> None:
+    """`retracted_rows` as version 49 made it: the old `CHECK`, the given rows."""
+    wide = "'delistings',\n                          'securities', 'successor_chains')"
+    assert wide in schema._CREATE_RETRACTED_ROWS
+    conn.execute("DROP TABLE retracted_rows")
+    conn.execute(schema._CREATE_RETRACTED_ROWS.replace(wide, "'delistings')"))
+    for row in rows:
+        conn.execute("INSERT INTO retracted_rows VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", list(row))
+
+
+_NEW_ROW = (
+    "INSERT INTO retracted_rows VALUES (?, ?, ['x'], MAP {'a': 'b'}, 'r', 'rel', 'rule', "
+    "TIMESTAMPTZ '2026-11-11 00:00:00+00', NULL)"
+)
+
+
+def test_version_50_widens_the_check_of_a_version_49_store_and_keeps_every_row() -> None:
+    conn = _fixture_conn()
+    try:
+        retracted_rows.retract(conn, "prices_daily", [_BAR], "r", "rel", RULE, at=T0)
+        [listing] = conn.execute(
+            "SELECT security_id, ticker, exchange, valid_from FROM listings ORDER BY ALL LIMIT 1"
+        ).fetchall()
+        retracted_rows.retract(conn, "listings", [listing], "r", "rel", RULE, at=T0)
+        old = _rows(conn, "retracted_rows")
+        assert len(old) >= 2
+        _v49_table(conn, old)
+        with pytest.raises(duckdb.ConstraintException):
+            conn.execute(_NEW_ROW, [99, "securities"])
+        conn.execute("DELETE FROM schema_version")
+        conn.execute("INSERT INTO schema_version VALUES (49, TIMESTAMPTZ '2026-11-20 00:00:00+00')")
+        schema.init_schema(conn)
+        assert _rows(conn, "retracted_rows") == old
+        conn.execute(_NEW_ROW, [100, "securities"])
+        conn.execute(_NEW_ROW, [101, "successor_chains"])
+        with pytest.raises(duckdb.ConstraintException):
+            conn.execute(_NEW_ROW, [102, "orders"])
+        assert conn.execute("SELECT max(version) FROM schema_version").fetchone() == (50,)
+    finally:
+        conn.close()
+
+
+def test_a_security_is_voided_and_restored_and_a_held_key_refuses_the_restore() -> None:
+    assert retracted_rows.KEY_COLUMNS["securities"] == ("security_id",)
+    assert retracted_rows.KEY_COLUMNS["successor_chains"] == ("successor_id",)
+    conn = _fixture_conn()
+    try:
+        [(sid,)] = conn.execute("SELECT min(security_id) FROM securities").fetchall()
+        before = _rows(conn, "securities")
+        copies = conn.execute("SELECT * FROM securities WHERE security_id = ?", [sid]).fetchall()
+        moved = retracted_rows.retract(conn, "securities", [(sid,)], "r", "rel", RULE, at=T0)
+        assert moved == len(copies) >= 1
+        assert sid not in {r[0] for r in _rows(conn, "securities")}
+        retracted_rows.restore(conn, release="rel", at=T1)
+        assert _rows(conn, "securities") == before  # every column, `known_at` included
+        conn.execute(
+            "CREATE TEMP TABLE keep AS SELECT * FROM securities WHERE security_id = ?", [sid]
+        )
+        retracted_rows.retract(conn, "securities", [(sid,)], "r", "rel2", RULE, at=T0)
+        conn.execute("INSERT INTO securities SELECT * FROM keep")  # a later ingest re-adds it
+        with pytest.raises(retracted_rows.RestoreRefused, match="held by a row"):
+            retracted_rows.restore(conn, release="rel2", at=T1)
+    finally:
+        conn.close()
 
 
 # --- retract then restore ------------------------------------------------------------
@@ -246,6 +312,8 @@ def test_a_retract_that_names_a_missing_key_or_no_reason_moves_nothing() -> None
         with pytest.raises(retracted_rows.RetractionRefused, match="reason"):
             retracted_rows.retract(conn, "prices_daily", [_BAR], " ", "rel", RULE)
         with pytest.raises(ValueError, match="only"):
+            retracted_rows.retract(conn, "prices_intraday", [("x",)], "r", "rel", RULE)
+        with pytest.raises(retracted_rows.RetractionRefused, match="match no row"):
             retracted_rows.retract(conn, "securities", [("x",)], "r", "rel", RULE)
         assert _rows(conn, "prices_daily") == before
         assert _rows(conn, "retracted_rows") == []

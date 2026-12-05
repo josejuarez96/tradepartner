@@ -2,7 +2,8 @@
 into `retracted_rows` instead of deleting them, and `restore` puts them back.
 
 `retract(conn, table, keys, reason, release, rule)` moves **every revision** of each
-logical key out of `prices_daily`, `corporate_actions`, `listings` or `delistings`.
+logical key out of `prices_daily`, `corporate_actions`, `listings`, `delistings`,
+`securities` or `successor_chains`.
 The table then holds exactly what a `DELETE` of those keys would leave, so every
 as-of reader (which never reads `retracted_rows`) returns what it returned after a
 delete; the side table keeps the whole row (every column, `known_at` included) as
@@ -24,7 +25,10 @@ The logical keys (`KEY_COLUMNS`) are the tables' natural identities without
 `known_at`: a bar is `(security_id, session)`; an action with a `source_action_id`
 is `(security_id, source_action_id)` (a re-dated event is one event), else
 `(security_id, action_type, ex_date)`; a listing is `(security_id, ticker, exchange,
-valid_from)`; a delisting is `(security_id, form, class_title, exchange, filed_at)`.
+valid_from)`; a delisting is `(security_id, form, class_title, exchange, filed_at)`; a
+security is `(security_id)` and a successor chain `(successor_id)` (`master-retract`
+voids them for every T, #4024). A void is not a deletion: `restore` puts the rows back
+with their original `known_at`.
 
 Both functions run in one transaction (the caller's if one is open). Inside a caller's
 transaction DuckDB may refuse to re-insert a key it deleted in the same transaction:
@@ -50,6 +54,9 @@ KEY_COLUMNS: dict[str, tuple[str, ...]] = {
     "corporate_actions": ("security_id", "source_action_id", "action_type", "ex_date"),
     "listings": ("security_id", "ticker", "exchange", "valid_from"),
     "delistings": ("security_id", "form", "class_title", "exchange", "filed_at"),
+    # Master rows a `master-retract` voids (#4024, T425): the key names every revision.
+    "securities": ("security_id",),
+    "successor_chains": ("successor_id",),
 }
 
 

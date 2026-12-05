@@ -28,8 +28,11 @@ names its predecessor or successor.
   `[traded]` row unless the owner passes `allow_traded` (`--allow-traded`):
   retracting a held name's listing would leave its window unable to price
   or exit it, or fall back to an older ticker. Then, in one transaction: a
-  retraction of each row (`store.retraction.retraction`: `retracted =
-  TRUE`), one `ingestion_runs` row (source `edgar`, mode `retract`, status
+  void of each row for every T (#4024, T425, #3526 option A: every revision of
+  its key moves into `retracted_rows`, rule `master_rule:underived`, inside the
+  open release, so no as-of read returns it and `repair restore` puts it back
+  with its original `known_at`; nothing is deleted outright), one `ingestion_runs`
+  row (source `edgar`, mode `retract`, status
   `retracted`, never `ok`, so it never reads as a fresh ingest), and the
   rows it retracted in `master_underived` under that run, so health's
   `underived_master_rows` shows none still live.
@@ -60,8 +63,10 @@ names its predecessor or successor.
   was quarantined this run is not judged at all (`ingest._unjudged_ciks`):
   the build may lack its rows for that reason alone. Failures are never
   recorded here (the ingest's job).
-- **Point in time.** A retraction is a revision, not a delete: an as-of read
-  of the master at T before the run returns what it did. Bars filed under a
+- **Void for all T, never a delete.** A row our own derivation got wrong was
+  never true, so no read at any T returns it (#3526 option A); the whole row
+  stays in `retracted_rows`. Rows already flag-retracted (`retracted = TRUE`
+  revisions written before version 50) read unchanged. Bars filed under a
   retracted successor id are not touched here: `repair-resolution` (#819)
   deletes them once its resolver no longer assigns them (a trial that
   priced them reproduces from its own export only), and `ingest --backfill
@@ -98,6 +103,7 @@ from tradepartner.repair import (
 from tradepartner.store.classify import build_classifications
 from tradepartner.store.db import open_for_write, utc_now
 from tradepartner.store.master import build_chains, build_master
+from tradepartner.store.retracted_rows import retract as void_rows
 from tradepartner.store.retraction import (
     EDGAR,
     RETRACT,
@@ -109,9 +115,8 @@ from tradepartner.store.retraction import (
     split_kept,
     stored_underived,
     underived_chains,
-    write_retractions,
 )
-from tradepartner.store.schema import has_retracted, init_schema
+from tradepartner.store.schema import atomic, has_retracted, init_schema
 from tradepartner.timeutil import ensure_tz_aware_utc
 
 #: CIKs not judged that the summary names; the rest are counted.
@@ -229,6 +234,22 @@ def _traded(conn: duckdb.DuckDBPyConnection, found: tuple[Underived, ...]) -> fr
     return frozenset(sid for (sid,) in rows)
 
 
+def _void(
+    conn: duckdb.DuckDBPyConnection,
+    found: tuple[Underived, ...],
+    at: datetime,
+    release: str | None,
+) -> None:
+    """Move every revision of each found key into `retracted_rows` (#4024, T425):
+    one `retracted_rows.retract` per table, all in the caller's transaction."""
+    if release is None:
+        raise ValueError("a void is written only inside a named data release")
+    reason = f"master-retract: no entry derives this row at {at.isoformat()}"
+    for table in sorted({u.table for u in found}):
+        keys = [u.key for u in found if u.table == table]
+        void_rows(conn, table, keys, reason, release, rule="master_rule:underived", at=at)
+
+
 def master_retract(
     settings: Settings,
     *,
@@ -342,10 +363,13 @@ def master_retract(
                 refuse_inside_open_window(conn, known_dates(u.row["known_at"] for u in found))
             except RepairRefused as exc:
                 raise RetractRefused(f"{exc}") from exc
-            write_retractions(conn, found, at)
-            run_id = uuid.uuid4().hex
-            record_underived(conn, run_id, at, [u for u in found if u.table != "successor_chains"])
-            message = clean_message(f"{result.summary()}; release {release}", settings)
-            run = SourceRun(EDGAR, RETRACTED, result.rows, "", message)
-            _write_run(conn, run_id, started, clock(), run, RETRACT)
+            with atomic(conn):
+                _void(conn, found, at, release)
+                run_id = uuid.uuid4().hex
+                record_underived(
+                    conn, run_id, at, [u for u in found if u.table != "successor_chains"]
+                )
+                message = clean_message(f"{result.summary()}; release {release}", settings)
+                run = SourceRun(EDGAR, RETRACTED, result.rows, "", message)
+                _write_run(conn, run_id, started, clock(), run, RETRACT)
     return result
