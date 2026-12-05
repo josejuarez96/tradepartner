@@ -231,6 +231,43 @@ def test_a_quiet_interval_opening_within_the_horizon_holds_every_batch(
     ]
 
 
+def test_a_fresh_adapter_serves_every_renew_interval(
+    base: _Base, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P3: the adapter's per-CIK memos live as long as it does, so it is replaced."""
+    settings = _copy(base, tmp_path / "s")
+    _empty_derived(settings)
+    monkeypatch.setattr(maintain, "RENEW_SOURCE_BATCHES", 1)
+    made: list[_UnitsSource] = []
+    closed: list[_UnitsSource] = []
+
+    class Tracked(_UnitsSource):
+        def close(self) -> None:
+            closed.append(self)
+            super().close()
+
+    def renew() -> _UnitsSource:
+        made.append(Tracked(settings, _sec(base.night)))
+        return made[-1]
+
+    source = _UnitsSource(settings, _sec(base.night))
+    try:
+        result = maintain.run_maintain(
+            settings,
+            source,
+            clock=_Clock(base.night),
+            stages=PER_CIK_STAGES,
+            edges=_Edges().edges(),
+            echo=lambda line: None,
+            renew=renew,
+        )
+    finally:
+        source.close()
+    assert result.status == "ok", result.message
+    assert len(made) == len(result.batches) >= 2
+    assert closed == made  # every adapter the run made is closed by it
+
+
 def test_inside_a_quiet_interval_nothing_is_written(base: _Base, tmp_path: Path) -> None:
     settings = _copy(base, tmp_path / "s")
     _empty_derived(settings)

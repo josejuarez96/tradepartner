@@ -3462,13 +3462,17 @@ def make_app(
                 "Set them in .env (see .env.example).",
                 USAGE_ERROR,
             )
-        filings = EdgarFilingSource(
-            s,
-            client=edgar_client,
-            clock=clock,
-            reuse_cached=bulk_from_cache,
-            event_forms=s.edgar.event_forms,
-        )
+
+        def adapter() -> EdgarFilingSource:
+            return EdgarFilingSource(
+                s,
+                client=edgar_client,
+                clock=clock,
+                reuse_cached=bulk_from_cache,
+                event_forms=s.edgar.event_forms,
+            )
+
+        filings = adapter()
         try:
             result = maintain_module.run_maintain(
                 s,
@@ -3478,6 +3482,7 @@ def make_app(
                 max_minutes=max_minutes,
                 dry_run=dry_run,
                 echo=typer.echo,
+                renew=adapter,
             )
         except StoreLockedError as exc:
             raise _fail(_scrubbed(f"refused: {exc}", s), 1) from None

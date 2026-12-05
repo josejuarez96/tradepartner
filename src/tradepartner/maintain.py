@@ -35,6 +35,8 @@ where the last one stopped (P2).
   `maintenance`'s caps. DuckDB applies a `SET memory_limit` to the whole database
   instance of the process, so `maintain` runs only as its own command, never inside
   a daily job's process.
+- **A fresh adapter every `RENEW_SOURCE_BATCHES` batches** when the caller passes
+  `renew`: the adapter's per-CIK memos live as long as it does (P3).
 - **The closing row.** One `edgar_units` run row (`mode = 'maintain'`) closes the
   run with its status (`ok`, `partial`, `paused_quiet`, `paused_disk`, `failed`,
   `locked`), the units by stage, peak RSS, the longest write and read holds and the
@@ -112,6 +114,11 @@ QUIET_POLL_SECONDS = 60.0
 HORIZON_STEP_SECONDS = 30.0
 #: Consecutive `locked` attempts at one batch before the run stops `locked`.
 MAX_LOCKED_RETRIES = 3
+#: Batches one adapter serves before `renew` replaces it: the adapter keeps per-CIK
+#: memos for its whole life (`_submissions`, header text, statement keys), so one adapter
+#: over 58k CIKs grows with the store. Each batch's failures are recorded at its commit,
+#: so a fresh adapter loses nothing; renewing costs one FSN validator pass.
+RENEW_SOURCE_BATCHES = 25
 
 _QUARTER = re.compile(r"^(\d{4})Q([1-4])$")
 _FINGERPRINT = re.compile(r"rule_fingerprint: ([0-9a-f]+)")
@@ -406,7 +413,9 @@ def legacy_gate_open(conn: duckdb.DuckDBPyConnection, settings: Settings) -> boo
     return True
 
 
-def _legacy_cursor(settings: Settings, source: FilingSource, now: datetime) -> str:
+def _legacy_cursor(
+    settings: Settings, source: FilingSource, now: datetime, retry: Collection[str]
+) -> str:
     """The cursor a seed's final `ok` row carries: the last quarter, the snapshot
     values and the touch state the flag-off nightly diffs against."""
     unwrapped = _ingest._unwrap(source)
@@ -418,7 +427,9 @@ def _legacy_cursor(settings: Settings, source: FilingSource, now: datetime) -> s
         for key in ("failures", "fsn_periods", "lag_start", "filename_incomplete")
         if key in state
     }
-    touch = _ingest._touch_after_build(settings, unwrapped, touch, ())
+    # Every `RETRY_DIGEST` CIK is re-asked by the flag-off nightly too (a superset of
+    # the filename-incomplete CIKs: only ever more touched, never fewer).
+    touch = _ingest._touch_after_build(settings, unwrapped, touch, sorted(retry))
     quarters = _ingest._index_quarters(settings.edgar.index_first_year, now)
     last = quarter_key(*quarters[-1]) if quarters else ""
     snapshot = _ingest._snapshot_values(list(source.companies_snapshot()))
@@ -435,7 +446,14 @@ def write_legacy_row(
     complete and the legacy gate is closed; re-checked under the write lock. Returns
     whether a row was written."""
     now = ensure_tz_aware_utc(clock(), field_name="clock()")
-    cursor = _legacy_cursor(settings, source, now)
+    with _reader(settings)() as conn:
+        retry = {
+            row.unit_key
+            for stage in PER_CIK_STAGES
+            for row in work_units.read_units(conn, stage).values()
+            if row.input_digest == RETRY_DIGEST
+        }
+    cursor = _legacy_cursor(settings, source, now, retry)
     with open_for_write(settings) as conn:
         _budget(conn, settings)
         if legacy_gate_open(conn, settings) or not legacy_complete(settings, conn, digests, now):
@@ -476,6 +494,8 @@ class _Run:
     done: int = 0
     total: int = 0
     units_by_stage: dict[str, int] = field(default_factory=dict)
+    renew: Callable[[], FilingSource] | None = None
+    renewed: list[FilingSource] = field(default_factory=list)
 
     def expired(self) -> bool:
         return self.deadline is not None and self.edges.monotonic() >= self.deadline
@@ -606,6 +626,7 @@ def _batch_phase(
     exhausted = False
     locked = 0
     number = 0
+    served = 0
     run.progress.phase("batches", run.done, run.total)
     while True:
         if retry is not None:
@@ -650,6 +671,23 @@ def _batch_phase(
         for stage in PER_CIK_STAGES:
             run.units_by_stage[stage] = run.units_by_stage.get(stage, 0) + len(outcome.ciks)
         run.heartbeat(f"batch {number}", len(outcome.ciks), "ok", seconds)
+        served += 1
+        if run.renew is not None and served >= RENEW_SOURCE_BATCHES:
+            source = _renewed(run, source)
+            served = 0
+
+
+def _renewed(run: _Run, old: FilingSource) -> FilingSource:
+    """A fresh adapter from `run.renew`; the old one is closed when this run made it."""
+    assert run.renew is not None
+    if old in run.renewed:
+        run.renewed.remove(old)
+        close = getattr(old, "close", None)
+        if callable(close):
+            close()
+    fresh = run.renew()
+    run.renewed.append(fresh)
+    return fresh
 
 
 def run_maintain(
@@ -663,6 +701,7 @@ def run_maintain(
     touched: Collection[str] = (),
     edges: Edges | None = None,
     echo: Callable[[str], None] = print,
+    renew: Callable[[], FilingSource] | None = None,
 ) -> MaintainResult:
     """Work through the selected stages' stale and pending units (module docstring).
 
@@ -692,7 +731,14 @@ def run_maintain(
             mono,
             settings.maintenance.batch_max_seconds,
         )
-        result = _maintain(settings, source, clock, chosen, run, dry_run, touched)
+        run.renew = renew
+        try:
+            result = _maintain(settings, source, clock, chosen, run, dry_run, touched)
+        finally:
+            for made in run.renewed:  # the caller closes `source`; these are this run's
+                close = getattr(made, "close", None)
+                if callable(close):
+                    close()
         result.dry_run = dry_run
         if result.exit_code != 0:
             progress.fail()
