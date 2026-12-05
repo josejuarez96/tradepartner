@@ -111,7 +111,7 @@ import csv
 import functools
 import uuid
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time
@@ -814,12 +814,18 @@ class _Counted:
         day: str,
         sources: list[str],
         action_types: Sequence[str] | None = None,
+        securities: Sequence[str] | None = None,
     ) -> None:
         extra = " AND action_type IN (SELECT unnest(?))" if action_types is not None else ""
+        extra += " AND security_id IN (SELECT unnest(?))" if securities is not None else ""
         self._cursor = conn.execute(
             f"SELECT security_id, {day}, count(*) FROM {table} "
             f"WHERE source IN (SELECT unnest(?)){extra} GROUP BY ALL",
-            [sources, *([list(action_types)] if action_types is not None else [])],
+            [
+                sources,
+                *([list(action_types)] if action_types is not None else []),
+                *([list(securities)] if securities is not None else []),
+            ],
         )
         self.seen = 0
 
@@ -1149,11 +1155,18 @@ def repair_resolution(
     expect: tuple[int, int] | None = None,
     release: str | None = None,
     allow_orphans: int | None = None,
+    securities: Collection[str] | None = None,
 ) -> RepairResult:
     """Delete the Alpaca bars and actions that the resolver built as of
     `clock()` does not assign to their security, and record the run (module
     docstring); with `dry_run`, find and count them on a read-only
     connection and change nothing.
+
+    `securities` scopes the run to those ids' keys (#4120: the bare ids a
+    rename row gave a sibling class's bars); the resolver is still the whole
+    store's. A scoped real run retracts only duplicates (#3463: a bar its
+    owner already holds as its own) and refuses, retracting nothing, when
+    any found bar key is not one.
 
     A real run deletes only what a dry run showed: `expect` is that dry
     run's `(bar_rows, action_rows)`, and any other count raises
@@ -1176,7 +1189,8 @@ def repair_resolution(
         if release is not None and not dry_run and (why := release_refusal(conn, release)):
             raise RepairRefused(f"{why}; nothing retracted")
         resolver = store_resolver(conn, started, settings)
-        bars = _Counted(conn, "prices_daily", "session", bar_sources)
+        scope = None if securities is None else sorted(set(securities))
+        bars = _Counted(conn, "prices_daily", "session", bar_sources, securities=scope)
         found_bars = misattributed(resolver, bars, ()).bars
         actions = _Counted(
             conn,
@@ -1184,13 +1198,18 @@ def repair_resolution(
             "ex_date",
             [ACTIONS_SOURCE],
             action_types=("split", "dividend"),
+            securities=scope,
         )
         ordinary = misattributed(resolver, (), actions).actions
-        spin_rows = conn.execute(
-            "SELECT security_id, ex_date, source_action_id, count(*) "
-            "FROM corporate_actions WHERE source = ? AND action_type = 'spinoff' GROUP BY ALL",
-            [ACTIONS_SOURCE],
-        ).fetchall()
+        spin_rows = [
+            row
+            for row in conn.execute(
+                "SELECT security_id, ex_date, source_action_id, count(*) "
+                "FROM corporate_actions WHERE source = ? AND action_type = 'spinoff' GROUP BY ALL",
+                [ACTIONS_SOURCE],
+            ).fetchall()
+            if scope is None or str(row[0]) in scope
+        ]
         spinoffs: dict[Key, int] = defaultdict(int)
         bad_spins: list[tuple[str, date, str]] = []  # (child, ex_date, parent)
         for child, ex_date, parent, count in spin_rows:
@@ -1257,6 +1276,13 @@ def repair_resolution(
             moves=moves,
         )
         if not dry_run:
+            if scope is not None and (
+                not_duplicates := [key for key in found_bars if key not in duplicates]
+            ):
+                raise RepairRefused(
+                    f"a scoped run retracts only duplicates, and {len(not_duplicates)} found "
+                    f"bar keys are not (first {min(not_duplicates)}); nothing retracted"
+                )
             if result.orphan_keys != (allow_orphans or 0):
                 raise RepairRefused(
                     f"{result.orphan_keys} bar keys on "
@@ -1345,7 +1371,8 @@ def repair_resolution(
                 record_approved_orphans(
                     conn, release=release, allow_orphans=allow_orphans or 0, keys=orphans
                 )
-            message = f"{result.summary()}; release {release}"
+            scoped = "" if scope is None else f"; scoped to {len(scope)} securities (#4120)"
+            message = f"{result.summary()}; release {release}{scoped}"
             run = SourceRun("alpaca", REPAIRED, 0, "", message)
             _write_run(conn, uuid.uuid4().hex, started, clock(), run, REPAIR)
     return result
