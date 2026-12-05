@@ -326,7 +326,9 @@ def scan(
         work_units.settled_through(now, settings.edgar.index_settle_days),
         units._fsn_starts(unwrapped),
     )
-    signals = work_units.scan_index(connect, clock).signals
+    signals = work_units.scan_index(
+        connect, clock, slice_ciks=settings.maintenance.batch_ciks
+    ).signals
     ciks = frozenset(signals)
     digests = units.unit_digests(settings, unwrapped, ciks, clock, signals, snapshot, connect)
     rules = stage_rules_digests(settings)
