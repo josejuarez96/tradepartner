@@ -42,7 +42,7 @@ import duckdb
 
 from tradepartner.config import Settings
 from tradepartner.store import registry
-from tradepartner.store.db import StoreLockedError, open_read_only
+from tradepartner.store.db import StoreLockedError, configure_connection, open_read_only
 
 STAMP_FORMAT = "%Y%m%d-%H%M"
 _CHUNK = 1 << 20
@@ -135,6 +135,7 @@ def _test_open(copy: Path) -> None:
     not prove DuckDB can open it with its WAL."""
     try:
         conn = duckdb.connect(str(copy), read_only=True)
+        configure_connection(conn)
         try:
             conn.execute("SELECT count(*) FROM duckdb_tables()").fetchone()
         finally:
