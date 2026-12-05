@@ -349,7 +349,6 @@ def _current_listings(
     whether any row of the security at or before `session`, whatever its
     `valid_from`, is live at `session` on a venue in `universe.exchanges`."""
     exchanges = frozenset(settings.universe.exchanges)
-    listed = alpaca_listed_symbols(conn, t, exchanges)  # #4103
     current: dict[str, dict[str, Any]] = {}
     on_list: set[str] = set()
     for row in listing_ends_as_of(conn, t, settings).iter_rows(named=True):
@@ -368,6 +367,10 @@ def _current_listings(
                 current[row["security_id"]] = row
         elif prefer_current_listing(row, held, session, exchanges):
             current[row["security_id"]] = row
+    # #4103: the assets snapshot is read only when a current row names no
+    # exchange (the only rows its flag can let through rule 2).
+    unnamed = any((row["exchange"] or "") in _UNNAMED_VENUES for row in current.values())
+    listed = alpaca_listed_symbols(conn, t, exchanges) if unnamed else frozenset()
     return {
         sid: {
             **row,

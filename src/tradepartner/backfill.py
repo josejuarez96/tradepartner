@@ -1260,7 +1260,11 @@ def _window_names(
         return row["status"] in (LISTED, DELISTED, TRANSFERRED) and not gone
 
     on_list = on_list_ids(listed_rows, settings.universe.exchanges, last, live=in_window)
-    alpaca = alpaca_listed_symbols(conn, t, settings.universe.exchanges)  # #4103
+    alpaca = (
+        alpaca_listed_symbols(conn, t, settings.universe.exchanges)
+        if any(not (row["exchange"] or "") or row["exchange"] == "NONE" for row in listed_rows)
+        else frozenset()
+    )  # #4103
     rows = [
         {
             **row,

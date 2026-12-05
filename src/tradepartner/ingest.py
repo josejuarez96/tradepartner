@@ -7973,7 +7973,11 @@ def _price_names(
     on_list = on_list_ids(rows, settings.universe.exchanges, session)
     # #4103: a row naming no exchange keeps a listed line on the fetch while
     # Alpaca's assets snapshot known now lists its symbol on the list.
-    alpaca = alpaca_listed_symbols(conn, now, settings.universe.exchanges)
+    alpaca = (
+        alpaca_listed_symbols(conn, now, settings.universe.exchanges)
+        if any(not (row["exchange"] or "") or row["exchange"] == "NONE" for row in rows)
+        else frozenset()
+    )
     for listed_row in rows:
         row = {
             **listed_row,
