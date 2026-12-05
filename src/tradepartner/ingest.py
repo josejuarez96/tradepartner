@@ -7378,7 +7378,7 @@ def _fetch_prices(
     try:
         with _price_read(settings) as conn:
             plan = _replay_plan(conn, actions, action_window)
-            stale_ids = _stale_listed(conn, read_at, session, listed - have, reference, settings)
+            stale_ids = stale_listed(conn, read_at, session, listed - have, reference, settings)
         actions, covered = _replay_actions(prices, actions, action_window, plan)
     except Exception as exc:
         if not gap_names:
@@ -7393,7 +7393,7 @@ def _fetch_prices(
         actions = prices.corporate_actions(every, *action_window)
         with _price_read(settings) as conn:
             plan = _replay_plan(conn, actions, action_window)
-            stale_ids = _stale_listed(conn, read_at, session, listed - have, reference, settings)
+            stale_ids = stale_listed(conn, read_at, session, listed - have, reference, settings)
         actions, covered = _replay_actions(prices, actions, action_window, plan)
     ingested_at = ensure_tz_aware_utc(clock(), field_name="clock()")  # revisions: when fetched
     bars.extend(replace(bar, known_at=ingested_at) for bar in gap_bars)
@@ -7781,6 +7781,50 @@ def _counted(
     )
 
 
+def current_listings(rows: Iterable[Row], session: date, settings: Settings) -> dict[str, Row]:
+    """Each security's current listing at `session` from listing-end `rows`
+    (`listing_ends_as_of`): the one `prefer_current_listing` picks among
+    rows starting on or before `session`, carrying `on_listed_exchange`
+    (`on_list_ids`), so a newer secondary-quote row (`NYSE_CHICAGO`,
+    `NYSETX`) does not take a security off the list while a row on it is
+    live (universe rule 2; #2937)."""
+    rows = list(rows)
+    on_list = on_list_ids(rows, settings.universe.exchanges, session)
+    current: dict[str, Row] = {}
+    for listed_row in rows:
+        sid = listed_row["security_id"]
+        row = {**listed_row, "on_listed_exchange": sid in on_list}
+        if row["valid_from"] <= session and prefer_current_listing(row, current.get(sid), session):
+            current[sid] = row
+    return current
+
+
+def is_live(row: Mapping[str, Any], session: date) -> bool:
+    """Whether a current listing `row` is live at `session`: listed, or
+    transferred with no end or an end on or after `session`."""
+    status, end = row["status"], row["end_session"]
+    return bool(status == LISTED or (status == TRANSFERRED and (end is None or end >= session)))
+
+
+def staleness_population(
+    current: Mapping[str, Row],
+    session: date,
+    benchmarks: set[str],
+    kinds: dict[str, str],
+    settings: Settings,
+) -> set[str]:
+    """The daily ingest's staleness denominator at `session` (spec req 10;
+    #784): the securities whose `current_listings` row is live and passes
+    `_counted` (a benchmark, or a common name on `universe.exchanges`).
+    `health.coverage` reads the same set (#4106), so the two never
+    disagree on what "live" means."""
+    return {
+        sid
+        for sid, row in current.items()
+        if is_live(row, session) and _counted(sid, row, benchmarks, kinds, settings)
+    }
+
+
 def _types_known(conn: duckdb.DuckDBPyConnection, t: datetime) -> dict[str, set[str]]:
     """Every `security_type` of each security in a `classifications` row
     known at `t`: every revision, not only the latest, so a window before a
@@ -7813,11 +7857,14 @@ def _fetched(
     benchmark, or a listing on one of `universe.exchanges` whose security
     has no classification yet or a `types` entry outside `NOT_EQUITY` (or
     in `universe.security_types`). Common, unclassifiable, spac, foreign,
-    fund and depositary names are fetched; no OTC listing. Wider than
-    `_counted`, so every counted name is fetched."""
+    fund and depositary names are fetched; no OTC listing. A listing on one
+    of `ingest.fetch_exchanges` (#4105; default none) is fetched the same
+    way, without joining the universe or the staleness denominator. Wider
+    than `_counted`, so every counted name is fetched."""
     if sid in benchmarks:
         return True
-    if not on_universe_exchange(row, settings.universe.exchanges):
+    on_list = on_universe_exchange(row, settings.universe.exchanges)
+    if not on_list and row["exchange"] not in settings.ingest.fetch_exchanges:
         return False
     known = types.get(sid)
     skipped = NOT_EQUITY - set(settings.universe.security_types)
@@ -7876,7 +7923,7 @@ def _staleness(
 ) -> tuple[list[str], list[str], dict[str, list[str]]]:
     """`(counted, missing, reported)`. A listed name with no bar is reported
     by cause, and left out of both sides of the share, if it is in `stale`
-    (`_stale_listed`; #1234), or else if it is in
+    (`stale_listed`; #1234), or else if it is in
     `static_only` (listed only by `snapshot_static` spans, never a
     benchmark: its back-dated ticker may not be the one it traded under
     then; #784, owner option a), or else if `may_count` is not `None` and
@@ -7898,7 +7945,7 @@ def _staleness(
     return counted, missing, {STALE_LISTINGS: old, SNAPSHOT_ONLY: static, DARK: dark}
 
 
-def _stale_listed(
+def stale_listed(
     conn: duckdb.DuckDBPyConnection,
     t: datetime,
     session: date,
@@ -7963,19 +8010,11 @@ def _price_names(
     `snapshot_static` (benchmarks never), `_may_count` over the previous
     session, and the reference symbol's `security_id`, from each
     security's current listing."""
-    current: dict[str, Row] = {}
     earliest: dict[str, date] = {}
     rows = list(listing_ends_as_of(conn, now, settings).iter_rows(named=True))
-    # A newer secondary-quote row (`NYSE_CHICAGO`, `NYSETX`) does not take a
-    # security off the list while a row on it is live (universe rule 2; #2937).
-    on_list = on_list_ids(rows, settings.universe.exchanges, session)
-    for listed_row in rows:
-        row = {**listed_row, "on_listed_exchange": listed_row["security_id"] in on_list}
-        sid = row["security_id"]
+    for row in rows:
         _first_listed(earliest, row, settings)
-        held = current.get(sid)
-        if row["valid_from"] <= session and prefer_current_listing(row, held, session):
-            current[sid] = row
+    current = current_listings(rows, session, settings)
     kinds = {
         row["security_id"]: row["security_type"]
         for row in classifications_as_of(conn, now).iter_rows(named=True)
@@ -7987,16 +8026,14 @@ def _price_names(
     }
     types = _types_known(conn, now)
     fetch: set[str] = set()
-    listed: set[str] = set()
-    static_only: set[str] = set()
+    listed = staleness_population(current, session, benchmarks, kinds, settings)
+    static_only = {
+        sid for sid in listed if current[sid]["provenance"] == STATIC and sid not in benchmarks
+    }
     reference = None
     for sid, row in current.items():
-        status, end = row["status"], row["end_session"]
-        live = status == LISTED or (status == TRANSFERRED and (end is None or end >= session))
-        if live and _counted(sid, row, benchmarks, kinds, settings):
-            listed.add(sid)
-            if row["provenance"] == STATIC and sid not in benchmarks:
-                static_only.add(sid)
+        status = row["status"]
+        live = is_live(row, session)
         if live and row["ticker"] == settings.ingest.reference_symbol:
             reference = sid
         effective = row["effective_on"]

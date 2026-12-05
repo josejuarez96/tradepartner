@@ -1041,6 +1041,14 @@ def _print_report(report: HealthReport) -> None:
     )
     if c.missing:
         echo(f"  missing: {', '.join(c.missing)}")
+    if c.no_symbol:
+        echo(f"  missing, no Alpaca symbol ({len(c.no_symbol)}): {', '.join(c.no_symbol)}")
+    if c.stale:
+        echo(f"  missing, stale listings ({len(c.stale)}): {', '.join(c.stale)}")
+        rest = len(c.live) - len(c.stale)
+        echo(f"  less stale listings: {rest - len(c.missing) + len(c.stale)} of {rest} have a bar")
+    for bucket, ids in c.excluded.items():
+        echo(f"  not counted, {bucket} ({len(ids)}): off the ingest's exchange list")
     echo(
         f"gaps: {report.gaps.names_with_gaps} names, "
         f"{report.gaps.missing_sessions} missing sessions"
@@ -1158,7 +1166,7 @@ def _print_duplicate_dividends(report: HealthReport) -> None:
         typer.echo(f"{label}: {len(groups)}")
         for g in groups:
             ticker = g.reviewed.ticker if g.reviewed is not None and g.reviewed.ticker else "-"
-            ids = ", ".join(i.source_action_id for i in g.identities)
+            ids = ", ".join(i.source_action_id for i in (*g.identities, *g.legs))
             typer.echo(f"  {g.security_id}@{g.ex_date} {ticker} {g.amount!r} ({ids})")
 
 

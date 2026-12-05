@@ -145,18 +145,25 @@ def by_form(conn: duckdb.DuckDBPyConnection, form: str, t: datetime) -> list[Fil
 
 
 def accepted_by_forms(
-    conn: duckdb.DuckDBPyConnection, forms: Collection[str], t: datetime
+    conn: duckdb.DuckDBPyConnection,
+    forms: Collection[str],
+    t: datetime,
+    ciks: Collection[str] | None = None,
 ) -> list[tuple[str, str, datetime]]:
     """Distinct `(cik, accession, accepted_at)` of the listings of `forms` the index knew
-    and that were accepted by `t`. Raises `duckdb.CatalogException` when the store has no
-    `filing_index` table."""
+    and that were accepted by `t`, limited to `ciks` when given. Raises
+    `duckdb.CatalogException` when the store has no `filing_index` table."""
+    sql = (
+        "SELECT DISTINCT cik, accession, accepted_at FROM filing_index "
+        "WHERE known_at <= ? AND accepted_at <= ? AND form = ANY(?)"
+    )
+    params: list[object] = [t, t, list(forms)]
+    if ciks is not None:
+        sql += " AND cik = ANY(?)"
+        params.append(sorted(ciks))
     return [
         (cik, accession, accepted)
-        for cik, accession, accepted in conn.execute(
-            "SELECT DISTINCT cik, accession, accepted_at FROM filing_index "
-            "WHERE known_at <= ? AND accepted_at <= ? AND form = ANY(?)",
-            [t, t, list(forms)],
-        ).fetchall()
+        for cik, accession, accepted in conn.execute(sql, params).fetchall()
     ]
 
 
