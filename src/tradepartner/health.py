@@ -538,7 +538,7 @@ from tradepartner.config import (
     parse_accepted_same_day_pair,
 )
 from tradepartner.config_backtest import DELISTING_POLICIES
-from tradepartner.gap import SurvivorshipGap, stale_listings_at, survivorship_gap
+from tradepartner.gap import SurvivorshipGap, survivorship_gap
 from tradepartner.ingest import (
     ASSETS_IMPORT_MODE,
     DERIVED_FACTS,
@@ -547,6 +547,7 @@ from tradepartner.ingest import (
     SKIPPED,
     SOURCES,
     current_listings,
+    stale_listed,
     staleness_population,
 )
 from tradepartner.ingest import is_live as listing_is_live
@@ -3822,7 +3823,20 @@ def _coverage(
         ).fetchall()
     }
     missing = tuple(sid for sid in live if sid not in with_bar)
-    stale = stale_listings_at(conn, t, session, missing, settings)
+    # The ingest's own rule (#4106): anchored on the reference symbol's last
+    # traded bar, so a store whose ingests lapsed as a whole has no stale names.
+    reference = next(
+        (
+            sid
+            for sid, listing in current.items()
+            if listing_is_live(listing, session)
+            and listing["ticker"] == settings.ingest.reference_symbol
+        ),
+        None,
+    )
+    stale = (
+        set() if reference is None else stale_listed(conn, t, session, missing, reference, settings)
+    )
     row = conn.execute(
         """
         SELECT min(session), max(session), count(DISTINCT security_id)

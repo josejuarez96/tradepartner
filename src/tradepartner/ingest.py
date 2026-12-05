@@ -7378,7 +7378,7 @@ def _fetch_prices(
     try:
         with _price_read(settings) as conn:
             plan = _replay_plan(conn, actions, action_window)
-            stale_ids = _stale_listed(conn, read_at, session, listed - have, reference, settings)
+            stale_ids = stale_listed(conn, read_at, session, listed - have, reference, settings)
         actions, covered = _replay_actions(prices, actions, action_window, plan)
     except Exception as exc:
         if not gap_names:
@@ -7393,7 +7393,7 @@ def _fetch_prices(
         actions = prices.corporate_actions(every, *action_window)
         with _price_read(settings) as conn:
             plan = _replay_plan(conn, actions, action_window)
-            stale_ids = _stale_listed(conn, read_at, session, listed - have, reference, settings)
+            stale_ids = stale_listed(conn, read_at, session, listed - have, reference, settings)
         actions, covered = _replay_actions(prices, actions, action_window, plan)
     ingested_at = ensure_tz_aware_utc(clock(), field_name="clock()")  # revisions: when fetched
     bars.extend(replace(bar, known_at=ingested_at) for bar in gap_bars)
@@ -7920,7 +7920,7 @@ def _staleness(
 ) -> tuple[list[str], list[str], dict[str, list[str]]]:
     """`(counted, missing, reported)`. A listed name with no bar is reported
     by cause, and left out of both sides of the share, if it is in `stale`
-    (`_stale_listed`; #1234), or else if it is in
+    (`stale_listed`; #1234), or else if it is in
     `static_only` (listed only by `snapshot_static` spans, never a
     benchmark: its back-dated ticker may not be the one it traded under
     then; #784, owner option a), or else if `may_count` is not `None` and
@@ -7942,7 +7942,7 @@ def _staleness(
     return counted, missing, {STALE_LISTINGS: old, SNAPSHOT_ONLY: static, DARK: dark}
 
 
-def _stale_listed(
+def stale_listed(
     conn: duckdb.DuckDBPyConnection,
     t: datetime,
     session: date,

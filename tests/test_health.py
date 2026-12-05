@@ -862,6 +862,32 @@ def test_coverage_live_names_are_the_ingest_staleness_population(
     assert set(cov.live) == listed
 
 
+def test_coverage_names_a_stale_listing_by_the_ingest_rule(
+    fixture_store: duckdb.DuckDBPyConnection, settings: Settings
+) -> None:
+    """#4106: a missing name dark longer than `gap.stale_listing_sessions`
+    while the reference symbol trades is a stale listing, as the ingest reads it."""
+    fixture_store.execute(
+        "DELETE FROM prices_daily WHERE security_id = 'SEC_DUAL_B' AND session > ?",
+        [date(2020, 1, 31)],
+    )
+    cov = coverage(fixture_store, T_END, settings)
+    assert cov.missing == ("SEC_DUAL_B",)
+    assert cov.stale == ("SEC_DUAL_B",)
+
+
+def test_coverage_has_no_stale_listings_when_the_whole_store_lapsed(
+    fixture_store: duckdb.DuckDBPyConnection, settings: Settings
+) -> None:
+    """#4106: anchored on the reference symbol (`ingest.stale_listed`): when every
+    name, SPY included, stopped at once, every live name is missing and none is
+    a stale listing."""
+    fixture_store.execute("DELETE FROM prices_daily WHERE session > ?", [date(2020, 1, 31)])
+    cov = coverage(fixture_store, T_END, settings)
+    assert cov.missing == cov.live
+    assert cov.stale == ()
+
+
 def test_coverage_ignores_bars_known_after_t(
     fixture_store: duckdb.DuckDBPyConnection, settings: Settings
 ) -> None:
