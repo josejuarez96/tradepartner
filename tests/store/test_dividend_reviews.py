@@ -481,9 +481,13 @@ def test_a_listed_combined_key_is_classed_by_its_verdict() -> None:
     for review, group_class in cases:
         [group] = combined_groups(live, [review])
         assert (group.group_class, group.reviewed) == (group_class, review)
-    # The listed key holds one identity: `equal_amount_groups` leaves it to this rule.
-    for review, _ in cases[:3]:
-        assert equal_amount_groups(live, [review]) == ()
+    # The listed key holds one identity: alone, `equal_amount_groups` fails it closed
+    # (the paper reconciliation's rule); `dividend_groups` leaves it to this rule.
+    for review, group_class in cases[:3]:
+        assert [g.group_class for g in equal_amount_groups(live, [review])] == ["violation"]
+        assert [(g.group_class, bool(g.legs)) for g in dividend_groups(live, [review])] == [
+            (group_class, True)
+        ]
     # Repaired: the combined id deleted, the legs alone are no group and not returned.
     repaired = _live(*rows[:2])
     assert dividend_groups(repaired, [_combined("R", "c", 3.18)]) == ()

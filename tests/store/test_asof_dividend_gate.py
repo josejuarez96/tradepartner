@@ -342,3 +342,16 @@ def test_a_record_in_two_groups_is_reported_once(store: duckdb.DuckDBPyConnectio
     _dividend(store, "d", amount=1.28)
     assert _close(store, ()) == pytest.approx(100.0 * 0.99 * (1 - 0.28 / 100))
     assert _dropped(store, ()) == [(SID, EX, 1.28, UNEXPLAINED_DUPLICATE)] * 2
+
+
+def test_a_duplicate_leg_keeps_the_equal_amount_gate(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    """FCX's shape with one leg stored twice (0.075 x3 beside the combined 0.15): the
+    legs no longer sum to the combined row, so they are not exempt and the equal-amount
+    triple stays unapplied with it; the read never applies more than the payment."""
+    for action_id in ("a", "a2", "b"):
+        _dividend(store, action_id, amount=0.075)
+    _dividend(store, "c", amount=0.15)
+    assert _close(store, ()) == pytest.approx(100.0)
+    assert sorted(r[2] for r in _dropped(store, ())) == [0.075, 0.075, 0.075, 0.15]

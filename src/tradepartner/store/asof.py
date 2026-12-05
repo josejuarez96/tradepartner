@@ -272,6 +272,7 @@ multiplies `open`/`high`/`low`/`close` by that factor directly in SQL.
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -286,6 +287,7 @@ import polars as pl
 from tradepartner.calendar import all_sessions
 from tradepartner.config import Settings, get_settings, parse_accepted_jump
 from tradepartner.store.dividend_reviews import (
+    SUM_REL_TOL,
     EqualAmountGroup,
     ReviewedGroup,
     dividend_groups,
@@ -2392,14 +2394,21 @@ def _gate_rows(
     `pending` or `violation` combined group (whose combined row is skipped or
     left unapplied) is not gated by an equal-amount `violation` either: the legs
     are the payment, applied once (FCX 2026-10-15: equal base and variable legs
-    of 0.075 beside the combined 0.15). A record in two groups (GIC 2026-11-16:
-    an equal pair of 1.28 that is also two combined rows) is one row, its
+    of 0.075 beside the combined 0.15). Only when the legs are one set summing to
+    the combined amount: a duplicate leg (0.075 stored twice beside FCX's legs)
+    leaves the equal-amount gate in place, never applying more than the payment.
+    A record in two groups (GIC 2026-11-16: an equal pair of 1.28 that is also
+    two combined rows) is one row, its
     `unexplained_duplicate` over a `skip`, so the gate's join never doubles it."""
     groups = tuple(groups)
     legs = {
         (group.security_id, group.ex_date, leg.source_action_id)
         for group in groups
-        if group.legs and group.group_class in ("pending", "violation")
+        if group.legs
+        and group.group_class in ("pending", "violation")
+        and math.isclose(
+            math.fsum(leg.amount for leg in group.legs), group.amount, rel_tol=SUM_REL_TOL
+        )
         for leg in group.legs
     }
     gate: dict[tuple[str, str, date, float], str] = {}

@@ -366,12 +366,13 @@ def equal_amount_groups(
       its ex-dates (the kept id gone) is one payment, not returned.
 
     A key with one identity that is not listed, and a listed key with none
-    (a store that never held it), are not returned. A listed key whose one
-    live identity is a combined row of its day (#4098) is `combined_groups`'
-    to class and not returned here. Sorted by key."""
+    (a store that never held it), are not returned. Sorted by key. A listed
+    key whose one live identity is a combined row of its day (#4098) is
+    returned here as before (a `violation` when it names that id), so a caller
+    of this rule alone fails closed on it; `dividend_groups` drops it and
+    leaves it to `combined_groups`."""
     identities = _identities(live_dividend_rows)
     listed: dict[GroupKey, ReviewedGroup] = {group.key: group for group in reviewed}
-    combined = _combined(identities)
     re_sent = _re_sent_retracts(identities, listed.values())
     entries = {e.security_id: e for e in (recurring_pairs() if recurring is None else recurring)}
     on_day: dict[tuple[str, date], int] = defaultdict(int)
@@ -382,8 +383,6 @@ def equal_amount_groups(
         found = identities.get(key, {})
         group = listed.get(key)
         count = len(found)
-        if group is not None and count == 1 and key in combined:
-            continue  # #4098: a reviewed combined row, classed by `combined_groups`
         group_class: GroupClass
         if key in re_sent and count:
             group_class = "violation"  # #2980: one payment, a retract id re-sent beside it
@@ -543,11 +542,22 @@ def dividend_groups(
 ) -> tuple[EqualAmountGroup, ...]:
     """Every group the reviewed list must explain: `equal_amount_groups` and
     `combined_groups` over the same live rows, sorted by key (an equal-amount
-    key sorts before a combined key of the same amount)."""
+    key sorts before a combined key of the same amount). A listed key holding
+    one live identity that is a combined row is `combined_groups`' alone: the
+    equal-amount rule's class for it (a lost leg) is dropped."""
     reviewed = tuple(reviewed)
+    listed = {group.key for group in reviewed}
+    combined = combined_groups(live_dividend_rows, reviewed)
+    combined_keys = {group.key for group in combined}
     groups = (
-        *equal_amount_groups(live_dividend_rows, reviewed, recurring),
-        *combined_groups(live_dividend_rows, reviewed),
+        *(
+            group
+            for group in equal_amount_groups(live_dividend_rows, reviewed, recurring)
+            if not (
+                group.key in listed and len(group.identities) == 1 and group.key in combined_keys
+            )
+        ),
+        *combined,
     )
     return tuple(sorted(groups, key=lambda g: (g.key, bool(g.legs))))
 
