@@ -752,6 +752,7 @@ class EdgarFilingSource(FilingSource):
         self._prefer_stored_index = prefer_stored_index
         self._index_new_rows: tuple[stored_index.FilingRow | stored_index.Listing, ...] = ()
         self._index_touched_ciks: frozenset[str] | None = None
+        self._index_touched_only = False
         self.fsn_duplicates = 0
         self.fsn_reissued = 0
         self.fsn_reissue_undetected = 0
@@ -996,13 +997,21 @@ class EdgarFilingSource(FilingSource):
         new_rows: Sequence[stored_index.FilingRow | stored_index.Listing] = (),
         *,
         touched_ciks: frozenset[str] | None = None,
+        touched_only: bool = False,
     ) -> None:
         """Read stored filings plus this run's uncommitted listings for builds.
 
         The caller owns the connection and keeps it open through the build.
         Rows are read at this source's clock; a later revision cannot enter an
         earlier build. ``new_rows`` is independent of the incremental reader.
+
+        ``touched_only`` (maintain's batch binding, #4085) says the caller keeps
+        only the touched CIKs' rows of every cross-CIK read: `delistings` then
+        stamps only the accessions a touched CIK lists, not every delisting CIK
+        of the store. Every other binding (the nightly's) reads as before.
         """
+        if touched_only and touched_ciks is None:
+            raise ValueError("touched_only needs touched_ciks")
         if self._owned_index_conn is not None:
             self.close()
         self._index_checked = True
@@ -1010,6 +1019,7 @@ class EdgarFilingSource(FilingSource):
         self._index_conn = conn
         self._index_new_rows = tuple(new_rows)
         self._index_touched_ciks = touched_ciks
+        self._index_touched_only = touched_only
         self._filing_index_entries = None
         self._stored = _StoredReads()
 
@@ -3903,6 +3913,15 @@ class EdgarFilingSource(FilingSource):
             preferred_cik = {
                 accession: row.cik for accession, row in first_per_accession(selected).items()
             }
+            if self._index_touched_only and self._index_touched_ciks is not None:
+                # #4085: a batch keeps only its own CIKs' delistings, so only the
+                # accessions a touched CIK lists are stamped, each with every CIK
+                # listing it (the preferred-CIK order and the one-CIK HTML rule see
+                # the same candidates). Any other accession's result names none of
+                # the batch's CIKs, and the caller drops it.
+                touched = self._index_touched_ciks
+                listed = {filing.accession for filing in selected if filing.cik in touched}
+                selected = [filing for filing in selected if filing.accession in listed]
             pending_kept: dict[str, dict[str, tuple[UnstampedFiling, Quarter]]] = {}
             for filing in selected:
                 # Settle by the first-known filed_on's quarter, pending or not.

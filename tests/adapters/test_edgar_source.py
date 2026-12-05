@@ -4715,3 +4715,105 @@ def test_gc_paused_restores_the_collector() -> None:
         assert not gc.isenabled()
     finally:
         gc.enable()
+
+
+def _delisting_index(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **bind: Any
+) -> tuple[EdgarFilingSource, list[str]]:
+    """#4085: three delisting accessions. CIK 1 (touched) files its own; CIK 9
+    lists a Form 25 first and CIK 1 lists it second (a shared accession, served
+    from CIK 9); CIK 5 (not touched) files its own. Returns the source bound with
+    `bind` and the CIKs whose stamps were loaded."""
+    settings = edgar_settings(tmp_path)
+    source = EdgarFilingSource(settings, clock=lambda: CLOCK)
+    conn = duckdb.connect(":memory:")
+    schema.init_schema(conn)
+    touched, shared_first, other = "0000000001", "0000000009", "0000000005"
+
+    def listing(cik: str, accession: str, position: int = 0) -> stored_index.Listing:
+        return stored_index.Listing(
+            cik,
+            accession,
+            "25",
+            "Issuer",
+            date(2026, 9, 24),
+            CLOCK - timedelta(days=1),
+            date(2026, 9, 24),
+            True,
+            position,
+        )
+
+    rows = [
+        listing(touched, "0000000001-26-000001"),
+        listing(shared_first, "0000000009-26-000001", 0),
+        listing(touched, "0000000009-26-000001", 1),
+        listing(other, "0000000005-26-000001"),
+    ]
+    stored_index.insert_listings(conn, rows, CLOCK)
+    for cik in {row.cik for row in rows}:
+        source._save_stamps(
+            cik,
+            {
+                row.accession: SubmissionRecord(
+                    row.accession, row.form, "form25.xml", False, row.accepted_at
+                )
+                for row in rows
+                if row.cik == cik
+            },
+        )
+    source.use_index(conn, **bind)
+    monkeypatch.setattr(
+        source,
+        "_fetch_delisting",
+        lambda cik, accession, form, _document, accepted: DelistingFiling(
+            cik, form, "Common", "NYSE", accession, accepted
+        ),
+    )
+    loaded: list[str] = []
+    load = source._load_stamps
+
+    def counted(cik: str) -> Any:
+        loaded.append(cik)
+        return load(cik)
+
+    monkeypatch.setattr(source, "_load_stamps", counted)
+    return source, loaded
+
+
+def test_a_touched_only_binding_stamps_only_the_accessions_its_ciks_list(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """#4085: maintain's batch binding (`touched_only`) never reads the stamps of a
+    delisting CIK sharing no accession with the batch, and returns the same rows
+    for every accession a touched CIK lists, the shared one still served from its
+    first-listed CIK."""
+    full, _ = _delisting_index(monkeypatch, tmp_path / "full")
+    batch, loaded = _delisting_index(
+        monkeypatch,
+        tmp_path / "batch",
+        touched_ciks=frozenset({"0000000001"}),
+        touched_only=True,
+    )
+    mine = {"0000000001-26-000001", "0000000009-26-000001"}
+    got = batch.delistings()
+    assert got == [row for row in full.delistings() if row.accession in mine]
+    assert {row.accession: row.cik for row in got}["0000000009-26-000001"] == "0000000009"
+    assert "0000000005" not in loaded
+    assert set(loaded) == {"0000000001", "0000000009"}
+
+
+def test_a_touched_binding_without_touched_only_reads_every_delisting_as_before(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """#4085: the nightly's touched binding is unchanged: every delisting CIK is
+    stamped, and the rows and counters equal an unrestricted binding's."""
+    full, _ = _delisting_index(monkeypatch, tmp_path / "full")
+    nightly, loaded = _delisting_index(
+        monkeypatch, tmp_path / "nightly", touched_ciks=frozenset({"0000000001"})
+    )
+    assert nightly.delistings() == full.delistings()
+    assert "0000000005" in loaded
+    counters = ("pre_xml_delistings", "pre_floor_delistings", "unstamped_delistings")
+    assert [getattr(nightly, c) for c in counters] == [getattr(full, c) for c in counters]
+    with pytest.raises(ValueError):
+        nightly.use_index(duckdb.connect(":memory:"), touched_only=True)

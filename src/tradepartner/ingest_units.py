@@ -396,6 +396,7 @@ def _prepare_once(
         bind(
             cast(duckdb.DuckDBPyConnection, work_units.ReadProxy(connect, holds)),
             touched_ciks=ciks,
+            touched_only=True,  # the batch keeps only its CIKs' rows (#4085)
         )
     _ingest._prefetch(recorded, settings, dry_run=False)
     built_at = ensure_tz_aware_utc(clock(), field_name="clock()")
