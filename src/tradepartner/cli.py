@@ -445,7 +445,6 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import math
 import os
 import re
 import subprocess
@@ -3534,7 +3533,7 @@ def make_app(
                 f"--stage must be among {', '.join(maintain_module.STAGES)}; got {unknown}",
                 USAGE_ERROR,
             )
-        if max_minutes is not None and not (math.isfinite(max_minutes) and max_minutes > 0):
+        if max_minutes is not None and not 0 < max_minutes < float("inf"):
             raise _fail(f"--max-minutes must be positive, got {max_minutes}", USAGE_ERROR)
         if adopt and (stage or max_minutes is not None or bulk_from_cache):
             raise _fail("--adopt takes only --dry-run", USAGE_ERROR)
