@@ -1845,6 +1845,16 @@ def sec_form4_transactions_as_of(
     return (rows, excluded) if with_excluded_count else rows
 
 
+def sec_form4_newest_known_at(conn: duckdb.DuckDBPyConnection, t: datetime) -> datetime | None:
+    """The newest stored `known_at` among `sec_form4_transactions` rows at or before `t`,
+    or None when there is none: the freshness stamp the desk pack reports beside its
+    Form 4 columns (#3977, moved here by #4137)."""
+    row = conn.execute(
+        "SELECT max(known_at) FROM sec_form4_transactions WHERE known_at <= ?", [t]
+    ).fetchone()
+    return row[0] if row else None
+
+
 def _latest_assets_observation(conn: duckdb.DuckDBPyConnection, t: datetime) -> datetime | None:
     """The latest `ok` `ASSETS_SOURCE` run cursor at or before `t`, or None
     when there is none (spec Amendment 2026-10-11, #1506, ADR 0021 point 3:
