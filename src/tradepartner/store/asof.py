@@ -295,6 +295,7 @@ from tradepartner.store.dividend_reviews import (
 )
 from tradepartner.store.schema import RETRACTABLE_TABLES, has_retracted
 from tradepartner.store.sec_clock import effective_known_at
+from tradepartner.store.statement_scale_guard import drop_scale_flagged
 from tradepartner.timeutil import ensure_tz_aware_utc
 
 #: Natural key (excluding `known_at`) each table's rows are keyed by for
@@ -1545,9 +1546,12 @@ def statement_facts_as_of(
             WHERE f.known_at <= ?
             ORDER BY {", ".join(_STATEMENT_FACT_KEY)}
         """
-        return conn.execute(sql, [t]).pl()
+        frame = conn.execute(sql, [t]).pl()
     finally:
         conn.unregister(_STATEMENT_SECURITIES_VIEW)
+    # filer scale errors (~1,000x off the prior figure) never reach research (#4124);
+    # the stored rows stay as filed
+    return drop_scale_flagged(frame, get_settings().edgar)
 
 
 def _string_list(value: Sequence[str] | None, *, name: str) -> list[str] | None:
