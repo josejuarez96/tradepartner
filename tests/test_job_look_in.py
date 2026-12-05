@@ -88,12 +88,18 @@ cli.get_settings = lambda: Settings(
     store={"path": str(Path(__import__('sys').argv[1]) / 'data' / 'store.duckdb')},
 )
 def sleeping_command():
-    Path(__import__('sys').argv[1], 'ready').touch()
-    time.sleep(10)
+    from tradepartner.progress import Progress
+    if __import__('sys').argv[2] == 'plain':
+        Path(__import__('sys').argv[1], 'ready').touch()
+        time.sleep(1)
+        return
+    with Progress('t', cli.get_settings()):
+        Path(__import__('sys').argv[1], 'ready').touch()
+        time.sleep(10 if __import__('sys').argv[2] == 'hold' else 1)
 cli.make_app = lambda: sleeping_command
 cli.main()
 """
-    child = subprocess.Popen([sys.executable, "-c", code, str(tmp_path)])
+    child = subprocess.Popen([sys.executable, "-c", code, str(tmp_path), "hold"])
     try:
         ready = tmp_path / "ready"
         for _ in range(100):
@@ -117,7 +123,7 @@ cli.main()
 def test_jobs_refuses_stack_without_handler(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("tradepartner.progress._STACK_FILE", None)
+    monkeypatch.setattr("tradepartner.progress.register_stack_dump", lambda _settings: False)
     settings = _settings(tmp_path)
     with Progress("edgar_seed", settings):  # no stack dump registered in this process
         result = CliRunner().invoke(
@@ -125,3 +131,40 @@ def test_jobs_refuses_stack_without_handler(
         )
     assert result.exit_code != 0
     assert "no stack dump handler" in result.output
+
+
+def _run_child(tmp_path: Path, mode: str) -> int:
+    code = _CHILD
+    child = subprocess.run([sys.executable, "-c", code, str(tmp_path), mode], timeout=30)
+    return child.returncode
+
+
+_CHILD = """
+import sys, time
+from pathlib import Path
+from tradepartner import cli
+from tradepartner.config import Settings
+cli.get_settings = lambda: Settings(
+    _env_file=None,
+    store={"path": str(Path(sys.argv[1]) / 'data' / 'store.duckdb')},
+)
+def command():
+    from tradepartner.progress import Progress
+    if sys.argv[2] == 'progress':
+        with Progress('t', cli.get_settings()):
+            pass
+cli.make_app = lambda: command
+cli.main()
+"""
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="SIGUSR1 unavailable")
+def test_a_command_without_progress_leaves_no_stack_file(tmp_path: Path) -> None:
+    assert _run_child(tmp_path, "plain") == 0
+    assert not list((tmp_path / "data").glob("logs/stack-*.txt"))
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="SIGUSR1 unavailable")
+def test_a_progress_job_removes_its_empty_stack_file_on_clean_exit(tmp_path: Path) -> None:
+    assert _run_child(tmp_path, "progress") == 0
+    assert not list((tmp_path / "data").glob("logs/stack-*.txt"))

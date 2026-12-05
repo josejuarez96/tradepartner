@@ -601,7 +601,6 @@ from tradepartner.picks.rules import Refused as PicksRefused
 from tradepartner.progress import (
     StackRequestError,
     read_jobs,
-    register_stack_dump,
     request_stack,
 )
 from tradepartner.repair import (
@@ -8232,8 +8231,6 @@ def main() -> None:
     and exit codes are untouched."""
     os.umask(_PRIVATE_UMASK)
     try:
-        if len(sys.argv) < 2 or sys.argv[1] != "jobs":
-            register_stack_dump(get_settings())
         make_app()()
     except (typer.Exit, typer.Abort):
         raise

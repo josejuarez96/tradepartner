@@ -25,19 +25,36 @@ def data_dir(settings: Settings) -> Path:
     return Path(settings.store.path).parent
 
 
-def register_stack_dump(settings: Settings) -> None:
-    """Keep SIGUSR1's stack file descriptor alive for the process lifetime."""
+def register_stack_dump(settings: Settings) -> bool:
+    """Install the SIGUSR1 stack dump; True when this call installed it."""
     global _STACK_FILE
     if not hasattr(signal, "SIGUSR1") or _STACK_FILE is not None:
-        return
+        return False
     try:
         folder = data_dir(settings) / "logs"
         folder.mkdir(parents=True, exist_ok=True)
         handle = (folder / f"stack-{os.getpid()}.txt").open("a", encoding="utf-8")
         faulthandler.register(signal.SIGUSR1, file=handle, all_threads=True)
         _STACK_FILE = handle
+        return True
     except OSError as exc:
         print(f"stack dump unavailable: {exc}", file=sys.stderr)
+        return False
+
+
+def unregister_stack_dump() -> None:
+    """Remove the handler and close its file; an empty stack file is deleted."""
+    global _STACK_FILE
+    handle, _STACK_FILE = _STACK_FILE, None
+    if handle is None:
+        return
+    with suppress(OSError, ValueError):
+        faulthandler.unregister(signal.SIGUSR1)
+    with suppress(OSError):
+        name = handle.name
+        handle.close()
+        if os.path.getsize(name) == 0:
+            os.unlink(name)
 
 
 class Progress:
@@ -54,8 +71,11 @@ class Progress:
         self._done = 0
         self._total: int | None = None
         self._status = "running"
+        self._owns_stack = False
+        self._settings = settings
 
     def __enter__(self) -> Self:
+        self._owns_stack = register_stack_dump(self._settings)
         self._write(force=True)
         return self
 
@@ -66,6 +86,9 @@ class Progress:
             else ("complete" if self._status == "running" else self._status)
         )
         self._write(force=True)
+        if self._owns_stack:
+            unregister_stack_dump()
+            self._owns_stack = False
 
     def fail(self) -> None:
         """Record a returned job failure when the job did not raise."""
