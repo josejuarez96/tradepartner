@@ -1453,12 +1453,13 @@ class JumpGuardConfig(_ClosedConfig):
 
     About 145 missing and 75 wrong stored splits make fake +100% / -60% days; research
     excludes exactly the name-months the audit marked suspect (`a_*` and `b_*` buckets),
-    read from `exclusions_path` (a CSV of `security_id`, `month`, `bucket`, `reason`; empty
-    means the packaged `store/research_exclusions.csv`). A listed name-month and the
-    `trailing_sessions` sessions after it (the trailing features that read it) leave the
-    explore frame and runs; the backtest signal reads drop a name with a listed month in its
-    formation window. The list is a data-quality exclusion, not a signal. Paper planning
-    never reads it. `enabled` off restores the unguarded reads. Not frozen into any
+    read from `exclusions_path` (a CSV of `security_id`, `month`, `session`, `bucket`,
+    `reason`; empty means the packaged `store/research_exclusions.csv`). A listed name-month
+    and the `trailing_sessions` sessions after it (the trailing features that read it) leave
+    the explore frame and runs; the backtest signal reads drop a name with a listed jump in
+    its formation window. The list is a data-quality exclusion, not a signal. Paper
+    planning's signal and screen reads never apply it (only opening a trial reads the
+    list's hash). `enabled` off restores the unguarded reads. Not frozen into any
     hypothesis.
     """
 

@@ -196,7 +196,7 @@ def identity(cfg: JumpGuardConfig) -> dict[str, object]:
     sha256 of the list's rows, so a changed list is another look."""
     import hashlib
 
-    rows = load_exclusions(cfg).sort(*MONTH_COLUMNS).select(*MONTH_COLUMNS, "bucket")
+    rows = load_exclusions(cfg).sort(*MONTH_COLUMNS).select(*MONTH_COLUMNS, "session", "bucket")
     digest = hashlib.sha256(repr(rows.rows()).encode()).hexdigest()
     return {
         "enabled": cfg.enabled,
