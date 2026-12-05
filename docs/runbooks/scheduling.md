@@ -187,7 +187,7 @@ A `kickstart` run is a manual run. It writes real rows but does not count toward
 
 ## The EDGAR job
 
-`scripts/launchd/com.tradepartner.edgar.plist` (#4153) runs at **19:00**, after the 18:30 price job, in two steps, each run whatever the other did:
+`scripts/launchd/com.tradepartner.edgar.plist` (#4153) runs at **19:00**, after the 18:30 price job. It first runs `tradepartner ingest --source alpaca`: when the Mac sleeps through both 18:30 and 19:00, launchd fires both jobs together on wake, and this step makes sure that evening's prices are committed before any EDGAR step starts. On an ordinary night it rewrites nothing, takes about 1 to 2 minutes, sends no heartbeat and does not set the job's exit code. Then two steps, each run whatever the other did:
 
 1. `tradepartner ingest --source edgar`: the master, listings, delistings, filing index, filing events and (with `events.sec_forms_enabled`) SEC forms. It writes the `edgar` (and `sec_forms`) `session` rows that `EDGAR data N sessions old` and `health` read.
 2. `tradepartner maintain --stage statements --max-minutes 30`: statement facts, in small resumable batches that stop between batches after 30 minutes and pick up where they stopped the next night.

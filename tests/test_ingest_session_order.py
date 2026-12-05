@@ -10,6 +10,7 @@ not as a silent `ok`.
 from __future__ import annotations
 
 import fcntl
+import re
 from collections.abc import Callable, Iterator
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -392,3 +393,39 @@ def test_a_listing_stamped_before_the_price_run_but_committed_after_its_read_is_
     prices = _Prices()
     assert _run(settings, prices, now=first_at + timedelta(days=1), edgar=False).ok
     assert ("bars", (x,), first_day, first_day) in prices.calls
+
+
+def test_master_seen_is_read_from_any_clause_and_falls_back_to_the_finish() -> None:
+    """The gap-write recovery puts its notes before `master_seen=` (quant-auditor, #4156)."""
+    seen = datetime(2019, 7, 2, 1, 30, tzinfo=UTC)
+    done = datetime(2019, 7, 2, 2, 5, tzinfo=UTC)
+    lead = f"master_seen={seen.isoformat()}; 5 bars"
+    recovered = f"edgar-gap backfill skipped 2019-07-01: ValueError; {lead}"
+    assert ingest_module._master_seen(lead, done) == seen
+    assert ingest_module._master_seen(recovered, done) == seen
+    assert ingest_module._master_seen("5 bars and 2 actions", done) == done
+    assert ingest_module._master_seen(None, done) == done
+
+
+def test_the_edgar_job_commits_prices_before_any_edgar_step() -> None:
+    """#4153: after a sleep through 18:30 and 19:00 launchd fires both jobs at once, so the
+    EDGAR job's first step is a price ingest (idempotent; a no-op on an ordinary night):
+    EDGAR starts only once that evening's prices are committed."""
+    import plistlib
+
+    path = Path(__file__).resolve().parents[1] / "scripts/launchd/com.tradepartner.edgar.plist"
+    job = plistlib.loads(path.read_bytes())
+    shell = job["ProgramArguments"][-1]
+    steps = [step.strip() for step in re.split(r";", shell)]
+    commands = [step.split("tradepartner ", 1)[1] for step in steps if "tradepartner " in step]
+    assert commands == [
+        "ingest --source alpaca",
+        "ingest --source edgar",
+        "maintain --stage statements --max-minutes 30",
+    ]
+    # Sequential: every step runs whatever the one before did (`;`, never `&&` or `&`).
+    assert "&" not in shell
+    assert (job["StartCalendarInterval"]["Hour"], job["StartCalendarInterval"]["Minute"]) == (
+        19,
+        0,
+    )
