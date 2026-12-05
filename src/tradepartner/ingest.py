@@ -7624,9 +7624,10 @@ def _master_seen(message: str | None, finished_at: datetime | None) -> datetime 
     """The newest listing stamp a price run's master read saw, from its message; a row
     written before #4153 has none and falls back to the run's `finished_at`."""
     # Anywhere among the clauses: the gap-write recovery puts its notes in front.
-    found = re.search(rf"(?:^|; ){_MASTER_SEEN}([^;]+)", message or "")
+    # The last match: the run's own clause is the latest one written (safety on #4156).
+    found = re.findall(rf"(?:^|; ){_MASTER_SEEN}([^;]+)", message or "")
     if found:
-        text = found.group(1).strip()
+        text = found[-1].strip()
         try:
             return ensure_tz_aware_utc(datetime.fromisoformat(text), field_name="master_seen")
         except (ValueError, TypeError):

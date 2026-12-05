@@ -405,6 +405,8 @@ def test_master_seen_is_read_from_any_clause_and_falls_back_to_the_finish() -> N
     assert ingest_module._master_seen(recovered, done) == seen
     assert ingest_module._master_seen("5 bars and 2 actions", done) == done
     assert ingest_module._master_seen(None, done) == done
+    older = datetime(2019, 7, 1, 1, 30, tzinfo=UTC)
+    assert ingest_module._master_seen(f"master_seen={older.isoformat()}; {lead}", done) == seen
 
 
 def test_the_edgar_job_commits_prices_before_any_edgar_step() -> None:
@@ -429,3 +431,32 @@ def test_the_edgar_job_commits_prices_before_any_edgar_step() -> None:
         19,
         0,
     )
+
+
+def test_the_edgar_jobs_no_op_price_step_hides_nothing_from_the_next_night(
+    settings: Settings, read: Read
+) -> None:
+    """The 19:00 job's first step writes a second `ok` price row each night, usually a
+    no-op (#4153). The readers keyed on the latest price run stay right: the paper
+    run's last-ok floor is that row's finish (an `ok` row means the session's bars are
+    stored), and the next night's gap scan still fetches the bar of a name EDGAR listed
+    after both price rows."""
+    from tradepartner.execution.wrapper import last_ok_price_ingest
+
+    x = "0000000003"
+    first_day = date(2019, 7, 1)
+    first_at = datetime(2019, 7, 2, 2, tzinfo=UTC)
+    no_op_at = first_at + timedelta(minutes=30)
+    new = _filings(**_new_gap_filing(x, f"{x}-19-000001", datetime(2019, 7, 1, 14, tzinfo=UTC)))
+    assert _run(settings).ok
+    assert _run(settings, now=first_at, edgar=False).ok
+    bars = read("SELECT count(*) FROM prices_daily")
+    no_op = _run(settings, now=no_op_at, source="alpaca")
+    assert [(run.source, run.status) for run in no_op.runs] == [("alpaca", OK)]
+    assert read("SELECT count(*) FROM prices_daily") == bars  # nothing rewritten
+    assert _run(settings, now=no_op_at + timedelta(minutes=5), source="edgar", filings=new).ok
+    with duckdb.connect(settings.store.path, read_only=True) as conn:
+        assert last_ok_price_ingest(conn) == no_op_at
+    prices = _Prices()
+    assert _run(settings, prices, now=first_at + timedelta(days=1), edgar=False).ok
+    assert ("bars", (x,), first_day, first_day) in prices.calls
