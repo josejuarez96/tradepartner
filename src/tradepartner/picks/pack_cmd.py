@@ -554,9 +554,22 @@ def _events(
 
 
 _GATED = (
-    "Form 4 and 13D readers are off (`events.sec_forms_read_enabled` is false, the owner's gate)"
+    "Form 4 and parsed 13D readers are off (`events.sec_forms_read_enabled` is false, the "
+    "owner's gate)"
 )
-_13D = ["SC 13D", "SC 13D/A", "SCHEDULE 13D", "SCHEDULE 13D/A"]
+#: How `n_13d_90d` is counted (#4108), printed with the sources in the pack .md.
+_13D_SOURCE = (
+    "13D counts (n_13d_90d) come from: parsed sec_filing_events rows where an accession is "
+    "parsed (its subjects only), else filing_index (one per accession, under each listed "
+    "company except the CIK the accession number is issued to, the submitter; the index does "
+    "not mark subject and filer, so a filer in the universe that filed through an agent is "
+    "counted too)"
+)
+
+
+def _13d_forms(s: Settings) -> list[str]:
+    """The configured 13D form names (`events.sec_forms` entries naming 13D)."""
+    return [f for f in s.events.sec_forms if "13D" in f.upper()]
 
 
 def _other_sources(
@@ -578,6 +591,8 @@ def _other_sources(
         by_cik.setdefault(cik, []).append(sid)
     out: dict[str, dict[str, object]] = {sid: {} for sid in ids}
     wanted = set(by_cik)
+    parsed_13d: dict[str, dict[str, datetime]] = {}
+    parsed_subjects: dict[str, set[str]] = {}
     try:
         f4: dict[str, list[Form4Row]] = {}
         for r in sec_form4_transactions_as_of(conn, t, settings=s).iter_rows(named=True):
@@ -599,18 +614,24 @@ def _other_sources(
                     out[sid].update(insider_flow(rows, day, days))
                 out[sid]["form4_latest_known_at"] = latest
                 out[sid]["form4_stale"] = "stale" if stale else ""
-        d13: dict[str, int] = {}
-        for r in sec_filing_events_as_of(conn, t, _13D, settings=s).iter_rows(named=True):
-            if (
-                r["subject_cik"] in wanted
-                and (day - r["known_at"].astimezone(UTC).date()).days < 90
-            ):
-                d13[r["subject_cik"]] = d13.get(r["subject_cik"], 0) + 1
-        for cik, n in d13.items():
-            for sid in by_cik[cik]:
-                out[sid]["n_13d_90d"] = n
+        for r in sec_filing_events_as_of(conn, t, _13d_forms(s), settings=s).iter_rows(named=True):
+            parsed_subjects.setdefault(r["accession"], set()).add(r["subject_cik"])
+            if r["subject_cik"] in wanted:
+                parsed_13d.setdefault(r["subject_cik"], {})[r["accession"]] = r["known_at"]
     except PermissionError:
         pass
+    # per accession (#4108): a parsed accession counts for its parsed subjects only; any
+    # other accession counts from the filing index's rows
+    d13 = _index_13ds(conn, t, _13d_forms(s), wanted)
+    for cik in d13:
+        d13[cik] = {a: k for a, k in d13[cik].items() if cik in parsed_subjects.get(a, {cik})}
+    for cik, accs in parsed_13d.items():
+        d13.setdefault(cik, {}).update(accs)
+    for cik, accs in d13.items():
+        n = sum((day - k.astimezone(UTC).date()).days < 90 for k in accs.values())
+        if n:
+            for sid in by_cik[cik]:
+                out[sid]["n_13d_90d"] = n
     for cik, evs in eight_ks.items():
         for sid in by_cik.get(cik, []):
             out[sid]["n_8k_30d"], out[sid]["items_8k_30d"] = recent_filings(evs, day, 30)
@@ -640,6 +661,23 @@ def _index_8ks(conn: duckdb.DuckDBPyConnection, t: datetime) -> dict[str, list[d
     out: dict[str, list[datetime]] = {}
     for cik, _, accepted in got:
         out.setdefault(cik, []).append(accepted)
+    return out
+
+
+def _index_13ds(
+    conn: duckdb.DuckDBPyConnection, t: datetime, forms: list[str], wanted: set[str]
+) -> dict[str, dict[str, datetime]]:
+    """cik -> {accession: acceptance instant} of the 13Ds the filing index knew by `t`,
+    under each company in `wanted` it lists the accession for, except the CIK the accession
+    number is issued to (its 10-digit prefix: the submitter, never the subject)."""
+    try:
+        got = accepted_by_forms(conn, forms, t, wanted)
+    except duckdb.CatalogException:
+        return {}
+    out: dict[str, dict[str, datetime]] = {}
+    for cik, accession, accepted in got:
+        if accession.split("-")[0] != cik.strip().zfill(10):
+            out.setdefault(cik, {})[accession] = accepted
     return out
 
 
@@ -746,8 +784,9 @@ def _source_ages(
             )
         lines.append(f"{table}: {n} rows, {stamp}")
     lines.append(f"8-K counts (n_8k_today, n_8k_30d) come from: {eight_k_source}")
+    lines.append(_13D_SOURCE)
     if not s.events.sec_forms_read_enabled:
-        lines.append(_GATED + "; their columns are left empty")
+        lines.append(_GATED + "; the Form 4 columns are left empty, n_13d_90d reads the index")
     lines.append("not stored, so not shown: short interest, options, analyst data, news")
     try:
         rates = rates_as_of(conn, t, "DTB3")
