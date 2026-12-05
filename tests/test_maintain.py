@@ -1073,3 +1073,25 @@ def test_a_settle_write_after_the_store_moved_writes_nothing(base: _Base, tmp_pa
     done = units.settle_units(settings, [NON_COMPANY], digests, clock, (snapshot, writer))
     assert done.status == "ok" and done.ciks == {NON_COMPANY}
     assert _rows(settings, "SELECT count(*) FROM work_units") == [(len(PER_CIK_STAGES),)]
+
+
+def test_a_settle_write_that_fails_leaves_the_store_unchanged_and_batches_the_cik(
+    base: _Base, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _copy(base, tmp_path / "s")
+    _empty_derived(settings)
+
+    def broken(*args: Any, **kwargs: Any) -> int:
+        raise RuntimeError("disk said no")
+
+    monkeypatch.setattr(work_units, "record_settled", broken)
+    result = _maintain(settings, base.night, _Clock(base.night), stages=PER_CIK_STAGES)
+    assert result.status == "ok", result.message
+    assert result.settled == 0
+    assert NON_COMPANY in {c for o in result.batches for c in o.ciks}  # built as before
+    failed = _rows(
+        settings,
+        "SELECT count(*) FROM ingestion_runs WHERE source = 'edgar_units' AND status = 'failed' "
+        "AND message LIKE '%disk said no%'",
+    )
+    assert failed == [(1,)]
