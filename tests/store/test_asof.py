@@ -2400,3 +2400,27 @@ def test_owner_spinoff_allocation_command_stamps_now_and_refuses_bad_fractions(
     with duckdb.connect(str(store)) as conn:
         assert conn.execute("SELECT count(*) FROM spinoff_allocations").fetchone() == (2,)
         assert spinoff_allocations_as_of(conn, second)["basis_allocation"].to_list() == [0.35]
+
+
+def test_sec_form4_newest_known_at_ignores_rows_known_after_t() -> None:
+    """#4137, no look-ahead: the Form 4 freshness stamp is the newest `known_at <= t`."""
+    from tradepartner.store.asof import sec_form4_newest_known_at
+
+    conn = duckdb.connect(":memory:")
+    schema.init_schema(conn)
+    early = datetime(2026, 3, 2, 21, tzinfo=UTC)
+    late = datetime(2026, 3, 9, 21, tzinfo=UTC)
+    assert sec_form4_newest_known_at(conn, late) is None
+    for n, known in enumerate((early, late)):
+        conn.execute(
+            "INSERT INTO sec_form4_transactions (accession, issuer_cik, filer_cik, line_no, "
+            "is_director, is_officer, is_ten_percent_owner, is_other, transaction_date, "
+            "transaction_code, acquired_disposed, shares, ownership_form, security_title, "
+            "accepted_at, known_at, ingested_at, source, provenance) VALUES "
+            "(?, '1', '2', 1, false, true, false, false, ?, 'P', 'A', 10, 'D', 'Common', "
+            "?, ?, ?, 'edgar', 'filing')",
+            [f"000{n}", known.date(), known, known, known],
+        )
+    assert sec_form4_newest_known_at(conn, early) == early
+    assert sec_form4_newest_known_at(conn, late - timedelta(seconds=1)) == early
+    assert sec_form4_newest_known_at(conn, late) == late
