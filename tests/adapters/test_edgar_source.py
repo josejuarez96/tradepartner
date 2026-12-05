@@ -4922,3 +4922,45 @@ def test_paired_8a_document_names_new_exchange_for_form25(
     monkeypatch.setattr(edgar_raw, "download_filing_file", lambda *args, **kwargs: document)
     found = source.transfer_registrations(filings)
     assert [(row.form25_accession, row.exchange) for row in found] == [(_OWN, "NASDAQ")]
+
+
+def test_a_failed_paired_8a_read_fences_the_form25_cik(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    source, _ = _delisting_index(monkeypatch, tmp_path)
+    assert source._index_conn is not None
+    registration = "0000000001-26-000002"
+    stored_index.insert_listings(
+        source._index_conn,
+        [
+            stored_index.Listing(
+                _TOUCHED,
+                registration,
+                "8-A12B",
+                "Issuer",
+                date(2026, 9, 24),
+                CLOCK - timedelta(days=1),
+                date(2026, 9, 24),
+                True,
+            )
+        ],
+        CLOCK,
+    )
+    filings = source.delistings(accessions={_OWN})
+    monkeypatch.setattr(
+        source,
+        "_read_stamps",
+        lambda _cik: {
+            registration: SubmissionRecord(
+                registration, "8-A12B", "registration.htm", False, CLOCK - timedelta(days=1)
+            )
+        },
+    )
+
+    def broken(*args: object, **kwargs: object) -> Path:
+        raise ValueError("unreadable 8-A")
+
+    monkeypatch.setattr(edgar_raw, "download_filing_file", broken)
+    assert source.transfer_registrations(filings) == []
+    assert {row.cik for row in filings} <= set(source.item_failed_ciks)
+    assert registration in source.failed_filings_this_run()

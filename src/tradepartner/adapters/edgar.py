@@ -1412,7 +1412,7 @@ def parse_cover_page(
 def parse_8a_exchange_transfer(
     html_text: str, *, old_class: str, old_exchange: str, accepted_day: date
 ) -> tuple[str, date] | None:
-    """Read an 8-A's 12(b) class table and transfer note, fail closed on ambiguity.
+    """Read an 8-A's 12(b) class table, fail closed on ambiguity.
 
     The form must name the Form 25 class and one destination exchange in its
     registration table. An explicit first-trading date wins; otherwise the
@@ -1420,9 +1420,10 @@ def parse_8a_exchange_transfer(
     """
     from tradepartner.calendar import next_session
 
+    # No transfer wording is required: the pairing (a Form 25 for the class on
+    # its old exchange within the window) is the transfer; USAC's and SUN's
+    # 2026 8-A12Bs for the Texas Stock Exchange say only the class and venue.
     plain = _form25_html_text(html_text)
-    if re.search(r"transfer of the listing", plain, re.I) is None:
-        return None
     start = re.search(r"securities to be registered pursuant to section\s*12\(b\)", plain, re.I)
     if start is None:
         return None

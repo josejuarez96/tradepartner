@@ -1,8 +1,9 @@
 """One bounded batch of the scoped Form 25 backfill (#4104).
 
 `uv run python -m tradepartner.backfill_delistings [--limit N] [--after ACC]
-[--transfers] [--dry-run]` reads the Form 25/25-NSE accessions in `filing_index` that have
-no `delistings` row and whose CIK still has a live exchange listing
+[--transfers | --any-cik] [--dry-run]` reads the Form 25/25-NSE accessions
+in `filing_index` that have no `delistings` row and whose CIK still has a
+live exchange listing (`--any-cik`: any CIK with a listing row)
 (`store.delisting_backfill.candidate_accessions`, accession order), reads
 their documents through the EDGAR adapter (cache first, the shared SEC
 throttle otherwise), derives their `delistings` rows and paired-8-A transfer
@@ -66,6 +67,7 @@ def run_batch(
     since: date | None = None,
     accessions: Sequence[str] = (),
     transfers: bool = False,
+    any_cik: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Select, read, derive and (unless `dry_run`) write one batch; return its
@@ -81,7 +83,7 @@ def run_batch(
             selected = transfer_candidate_accessions(conn, settings, now, after=after, limit=limit)
         else:
             selected = candidate_accessions(
-                conn, settings, now, after=after, since=since, limit=limit
+                conn, settings, now, after=after, since=since, limit=limit, live_only=not any_cik
             )
         if not selected:
             return {"selected": 0, "derived": 0, "added": 0, "next_after": after}
@@ -200,6 +202,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument(
         "--transfers", action="store_true", help="Form 25s already derived, with a nearby 8-A"
     )
+    parser.add_argument(
+        "--any-cik", action="store_true", help="any CIK with a listing, not only live ones"
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     if len(args.accession) > args.limit:
@@ -212,6 +217,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         since=args.since,
         accessions=tuple(args.accession),
         transfers=args.transfers,
+        any_cik=args.any_cik,
         dry_run=args.dry_run,
     )
     print(json.dumps(summary, default=str))

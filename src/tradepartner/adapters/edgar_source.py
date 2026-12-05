@@ -428,7 +428,7 @@ COVER_VERSION = 7
 HEADER_VERSION = 1
 #: As `COVER_VERSION`, for per-pair `parse_8a_exchange_transfer` results (#4114),
 #: cached under the 8-A accession, keyed by the Form 25 accession and class.
-TRANSFER_8A_VERSION = 1
+TRANSFER_8A_VERSION = 2
 #: The registration forms an exchange transfer pairs with its Form 25 (#4114).
 _TRANSFER_8A_FORMS = ("8-A12B", "8-A12G")
 #: As `COVER_VERSION`, for per-document `parse_delisting` results (T11f).
@@ -4100,8 +4100,9 @@ class EdgarFilingSource(FilingSource):
 
         The index pairs the filings (one read per 8-A form, not one per CIK);
         only a paired 8-A's document is read, once, then cached per Form 25
-        class. A failed read is recorded like any document failure (the CIK
-        is fenced, never judged on a missing pair) and yields no transfer."""
+        class. A failed read is recorded like any document failure and fences
+        the Form 25's CIK (`item_failed_ciks`): it yields no transfer, and the
+        ingest commits nothing for that CIK this run."""
         if self._index_conn is None or not filings:
             return []
         window = self._settings.master.transfer_window_sessions
@@ -4198,6 +4199,11 @@ class EdgarFilingSource(FilingSource):
 
         parsed = self._guarded(row.accession, row.form, guarded_read)
         if failed:
+            # #4104: fence the CIK, so a Form 25 whose transfer pair could not
+            # be read never commits as a plain delisting this run.
+            self._item_failed.setdefault(
+                filing.cik, f"8-A {row.accession} for Form 25 {filing.accession} not read"
+            )
             return None
         edgar_raw.write_atomic(
             cache_path,

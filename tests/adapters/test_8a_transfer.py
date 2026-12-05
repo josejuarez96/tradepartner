@@ -64,3 +64,28 @@ def test_notes_filing_does_not_transfer_common() -> None:
         )
         is None
     )
+
+
+def test_sun_txse_registration_without_transfer_wording() -> None:
+    # Sunoco LP's 8-A12B of 2026-09-28, filed with its NYSE Form 25: the 12(b)
+    # table names the class and the Texas Stock Exchange, and nothing else.
+    html = """<p>Securities to be registered pursuant to Section 12(b) of the Act:</p>
+    <p>Title of each class to be so registered Name of each exchange on which each class
+    is to be registered Common Units Representing Limited Partner Interests Texas Stock
+    Exchange</p><p>If this form relates to the registration of a class of securities</p>"""
+    assert parse_8a_exchange_transfer(
+        html,
+        old_class="Common Units Representing Limited Partner Interests",
+        old_exchange="NYSE",
+        accepted_day=date(2026, 9, 28),
+    ) == ("TXSE", date(2026, 9, 29))
+    # The same registration on the Form 25's own exchange is no transfer.
+    assert (
+        parse_8a_exchange_transfer(
+            html.replace("Texas Stock\n    Exchange", "New York Stock Exchange"),
+            old_class="Common Units Representing Limited Partner Interests",
+            old_exchange="NYSE",
+            accepted_day=date(2026, 9, 28),
+        )
+        is None
+    )

@@ -27,8 +27,11 @@ def candidate_accessions(
     after: str = "",
     since: date | None = None,
     limit: int = 100,
+    live_only: bool = True,
 ) -> tuple[str, ...]:
-    """Missing Form 25 accessions on CIKs with an exchange listing live at `t`.
+    """Missing Form 25 accessions on CIKs with an exchange listing live at `t`
+    (with `live_only=False`, on any CIK with a listing row: the rows a rebuild
+    would add for names already ended by other evidence).
 
     `after` is the last completed accession; a caller commits one bounded batch
     and resumes after it. The as-of listing derivation, rather than raw listing
@@ -61,6 +64,11 @@ def candidate_accessions(
             [ciks, t],
         ).fetchall()
     ]
+    if not live_only:
+        listed = {sid[:10] for sid in ids}
+        return tuple(dict.fromkeys(accession for cik, accession in candidates if cik in listed))[
+            :limit
+        ]
     live_ciks = {
         row["security_id"][:10]
         for row in listing_ends_as_of(conn, t, settings, ids).to_dicts()

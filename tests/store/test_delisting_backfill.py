@@ -84,3 +84,36 @@ def test_candidate_accessions_are_live_missing_and_point_in_time() -> None:
     settings = Settings(_env_file=None)
     assert candidate_accessions(conn, settings, NOW, limit=10) == ("new",)
     assert candidate_accessions(conn, settings, NOW, after="new", limit=10) == ()
+
+
+def test_any_cik_selection_includes_names_already_ended() -> None:
+    conn = configure_connection(duckdb.connect(":memory:"))
+    schema.init_schema(conn)
+    insert_row(
+        conn,
+        "listings",
+        {
+            "security_id": CIK,
+            "ticker": "AAA",
+            "exchange": "OTC",
+            "class_title": "Common Stock",
+            "valid_from": date(2026, 1, 2),
+            "known_at": datetime(2026, 1, 2, tzinfo=UTC),
+            "ingested_at": NOW,
+            "source": "edgar",
+            "provenance": "filing",
+        },
+    )
+    accepted = datetime(2026, 11, 1, tzinfo=UTC)
+    filing_index.insert_listings(
+        conn,
+        [
+            filing_index.Listing(
+                CIK, "acc", "25", "Issuer", accepted.date(), accepted, accepted.date(), True
+            )
+        ],
+        NOW,
+    )
+    settings = Settings(_env_file=None)
+    assert candidate_accessions(conn, settings, NOW, limit=10) == ()
+    assert candidate_accessions(conn, settings, NOW, limit=10, live_only=False) == ("acc",)
