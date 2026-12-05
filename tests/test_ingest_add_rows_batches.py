@@ -224,3 +224,58 @@ def test_a_security_with_no_rows_this_run_is_left_alone(monkeypatch: pytest.Monk
     )
     assert added == 1
     assert conn.execute("SELECT count(*) FROM facts").fetchone() == (2,)
+
+
+def _bar(sec: str, session: date, close: float, known: datetime, at: datetime) -> dict[str, Any]:
+    return {
+        "security_id": sec,
+        "session": session,
+        "open": close,
+        "high": close + 1,
+        "low": close - 1,
+        "close": close,
+        "volume": 100,
+        "known_at": known,
+        "ingested_at": at,
+        "source": "alpaca",
+        "provenance": "bar",
+    }
+
+
+@pytest.mark.parametrize("batch", [1, 3, 100])
+def test_prices_daily_current_with_a_where_window_equals_the_original(
+    batch: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`current=True` plus the price writers' session window, over many securities."""
+    monkeypatch.setattr(ingest_module, "_ADD_ROWS_BATCH", batch)
+    sessions = [date(2019, 3, 4) + timedelta(days=n) for n in range(5)]
+    first, last = sessions[1], sessions[3]
+
+    def play(add: Callable[..., int]) -> tuple[list[int], list[tuple[Any, ...]]]:
+        conn = _store()
+        local = random.Random(7)
+        counts = []
+        for run in range(4):
+            at = BASE + timedelta(days=run + 1)
+            rows = [
+                _bar(f"{s:010d}", d, float(local.choice([10, 11, 12])), at, at)
+                for s in range(8)
+                for d in sessions
+                if first <= d <= last
+            ]
+            counts.append(
+                add(
+                    conn,
+                    "prices_daily",
+                    rows,
+                    ingested_at=at,
+                    current=True,
+                    where="AND session BETWEEN ? AND ?",
+                    params=[first, last],
+                )
+            )
+        return counts, conn.execute("SELECT * FROM prices_daily ORDER BY ALL").fetchall()
+
+    expected = play(_add_rows_reference)
+    assert sum(expected[0]) > 8  # first run writes, later runs revise
+    assert play(_add_rows) == expected
