@@ -598,6 +598,11 @@ from tradepartner.picks import pack_cmd as picks_pack_module
 from tradepartner.picks import shadow_cmd as picks_shadow
 from tradepartner.picks.rules import PicksConfig
 from tradepartner.picks.rules import Refused as PicksRefused
+from tradepartner.progress import (
+    StackRequestError,
+    read_jobs,
+    request_stack,
+)
 from tradepartner.repair import (
     HeaderLookup,
     RepairRefused,
@@ -2853,6 +2858,38 @@ def make_app(
 ) -> typer.Typer:
     """The `tradepartner` Typer app over the given edges (module docstring)."""
     app = typer.Typer(no_args_is_help=True, add_completion=False, pretty_exceptions_enable=False)
+
+    @app.command("jobs")
+    def jobs(
+        stack: Annotated[
+            int | None, typer.Option("--stack", help="dump a running job's stack")
+        ] = None,
+    ) -> None:
+        """Inspect store-free progress files or request a running job's stack."""
+        s = settings()
+        if stack is not None:
+            try:
+                typer.echo(request_stack(s, stack))
+            except StackRequestError as exc:
+                raise _fail(str(exc), USAGE_ERROR if exc.usage else 1) from None
+            return
+        found = read_jobs(s)
+        for job_name, row, stale in found:
+            done, total = row.get("done"), row.get("total")
+            percent = (
+                f"{100 * done / total:.1f}%"
+                if isinstance(done, int) and isinstance(total, int) and total > 0
+                else "—"
+            )
+            rate = row.get("rate")
+            eta = row.get("eta")
+            shown_rate = f"{rate:.2f}/s" if isinstance(rate, (float, int)) else "—"
+            shown_eta = f"{eta:.0f}s" if isinstance(eta, (float, int)) else "—"
+            typer.echo(
+                f"{job_name} pid={row.get('pid')} {row.get('phase')} {percent} "
+                f"rate={shown_rate} ETA={shown_eta} "
+                f"{'stale' if stale else row.get('status', 'running')}"
+            )
 
     @app.command()
     def ingest(
