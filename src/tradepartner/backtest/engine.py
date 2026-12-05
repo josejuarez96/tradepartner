@@ -132,7 +132,7 @@ import math
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
-from typing import Final, TypeVar, cast
+from typing import Any, Final, TypeVar, cast
 
 import polars as pl
 
@@ -1723,6 +1723,8 @@ def _keyed_call(provider: DataProvider, key: _Key, ids: list[str], bound: date |
         return provider.adjusted_prices(t, ids, include_dividends, sessions_from=bound)
     if method == "raw_prices":
         return provider.raw_prices(t, ids, sessions_from=bound)
+    if method == "jump_months":
+        return cast(Any, provider).jump_months(t, ids, sessions_from=bound)
     if method in ("late_dividends", "late_splits", "late_spin_offs"):
         return cast(Callable[[datetime, datetime, list[str]], object], getattr(provider, method))(
             t, cast(datetime, args[1]), ids
@@ -1873,6 +1875,14 @@ class _SharedReads:
     ) -> pl.DataFrame:
         return cast(pl.DataFrame, self._read(("raw_prices", t), ids, sessions_from))
 
+    def jump_months(
+        self, t: datetime, ids: Sequence[str], sessions_from: date | None = None
+    ) -> pl.DataFrame:
+        """The provider's flagged name-months (#4169); empty from a provider with none."""
+        if not hasattr(self._provider, "jump_months"):
+            return pl.DataFrame()
+        return cast(pl.DataFrame, self._read(("jump_months", t), ids, sessions_from))
+
     def listing_ends(self, t: datetime, ids: Sequence[str]) -> pl.DataFrame:
         return cast(pl.DataFrame, self._read(("listing_ends", t), ids))
 
@@ -1988,6 +1998,13 @@ class _Requests:
         self, t: datetime, ids: Sequence[str], sessions_from: date | None = None
     ) -> pl.DataFrame:
         return self._ask(("raw_prices", t), ids, sessions_from)
+
+    def jump_months(
+        self, t: datetime, ids: Sequence[str], sessions_from: date | None = None
+    ) -> pl.DataFrame:
+        if not hasattr(self.view._provider, "jump_months"):
+            return pl.DataFrame()
+        return self._ask(("jump_months", t), ids, sessions_from)
 
     def listing_ends(self, t: datetime, ids: Sequence[str]) -> pl.DataFrame:
         return self._ask(("listing_ends", t), ids)

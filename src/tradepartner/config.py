@@ -1464,6 +1464,26 @@ class ExploreConfig(_ClosedConfig):
         return self
 
 
+class JumpGuardConfig(_ClosedConfig):
+    """The research exclusion list (#4169, from the #4119 adjusted-returns investigation).
+
+    About 145 missing and 75 wrong stored splits make fake +100% / -60% days; research
+    excludes exactly the name-months the audit marked suspect (`a_*` and `b_*` buckets),
+    read from `exclusions_path` (a CSV of `security_id`, `month`, `session`, `bucket`,
+    `reason`; empty means the packaged `store/research_exclusions.csv`). A listed name-month
+    and the `trailing_sessions` sessions after it (the trailing features that read it) leave
+    the explore frame and runs; the backtest signal reads drop a name with a listed jump in
+    its formation window. The list is a data-quality exclusion, not a signal. Paper
+    planning's signal and screen reads never apply it (only opening a trial reads the
+    list's hash). `enabled` off restores the unguarded reads. Not frozen into any
+    hypothesis.
+    """
+
+    enabled: bool = True
+    exclusions_path: str = ""
+    trailing_sessions: int = Field(default=252, ge=1)
+
+
 class RawArchiveConfig(_ClosedConfig):
     """The local raw archive's disk floor (plan T345, #2744; ADR 0028, Upload and
     Disk; data-foundation spec amendment #2714 item 3).
@@ -1623,6 +1643,8 @@ class Settings(BaseSettings):
     raw_archive: RawArchiveConfig = Field(default_factory=RawArchiveConfig)
     # #3784 (engine PR 1): the explore looks' fence, eras and pass rule; last of the sections.
     explore: ExploreConfig = Field(default_factory=ExploreConfig)
+    # #4169: the research jump guard; not frozen, after `explore`.
+    jump_guard: JumpGuardConfig = Field(default_factory=JumpGuardConfig)
     progress: ProgressConfig = Field(default_factory=ProgressConfig)
     # DP5 (#4065): data processing v2's batch, memory and disk budgets; transport and
     # budget settings in no digest. Last of the sections, so none shifts.
