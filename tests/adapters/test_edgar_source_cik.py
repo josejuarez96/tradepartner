@@ -27,6 +27,7 @@ import json
 import zipfile
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -2353,3 +2354,65 @@ def test_a_form_25_before_delisting_documents_since_is_not_fetched(tmp_path: Pat
     assert source._pre_floor_accessions == {old}
     assert not any("Archives/edgar/data/5555561" in u for u in router.urls)
     assert any("Archives/edgar/data/5555562" in u for u in router.urls)
+
+
+def _bulk_zip_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, members: dict[str, bytes]
+) -> tuple[EdgarFilingSource, Path, list[Path]]:
+    """A source whose bulk `companyfacts.zip` is a local file; the third value
+    lists every `ZipFile` construction in `edgar_source` (#4027)."""
+    path = tmp_path / "companyfacts.zip"
+    with zipfile.ZipFile(path, "w") as bulk:
+        for name, body in members.items():
+            bulk.writestr(name, body)
+    monkeypatch.setattr(edgar_source.edgar_raw, "bulk_company_facts", lambda **_: path)
+    opened: list[Path] = []
+    real = zipfile.ZipFile
+
+    class Counting(real):  # type: ignore[misc]
+        def __init__(self, file: Any, *args: Any, **kwargs: Any) -> None:
+            if isinstance(file, Path):
+                opened.append(file)
+            super().__init__(file, *args, **kwargs)
+
+    monkeypatch.setattr(edgar_source.zipfile, "ZipFile", Counting)
+    source = _source(_settings(tmp_path, bulk_stamp_threshold_ciks=1), _facts_router())
+    source._reuse_cached = True
+    return source, path, opened
+
+
+def test_the_bulk_zip_is_opened_once_for_many_ciks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4027: N CIKs read through one adapter open the zip once, not per CIK,
+    and the payloads and shape counts are unchanged."""
+    ciks = [f"{i:010d}" for i in range(1, 41)]
+    facts = {"d": {"c": {"units": {"u": [{"accn": "A"}]}}}}
+    members = {f"CIK{c}.json": json.dumps({"cik": int(c), "facts": facts}).encode() for c in ciks}
+    members[f"CIK{ciks[0]}.json"] = json.dumps({"facts": facts}).encode()  # keyless
+    source, _, opened = _bulk_zip_source(tmp_path, monkeypatch, members)
+    for cik in ciks:
+        payload, complete, origin = source._company_facts_payload(cik, "A")
+        assert complete and origin == "companyfacts.zip member"
+        assert payload["cik"] in (int(cik), cik) and payload["facts"] == facts
+    assert len(opened) == 1
+    assert source.facts_bulk_keyless == 1 and source.facts_bulk_empty == 0
+    source.close()
+
+
+def test_the_bulk_zip_is_reopened_when_the_file_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cik = f"{1:010d}"
+    source, path, opened = _bulk_zip_source(
+        tmp_path, monkeypatch, {f"CIK{cik}.json": b'{"cik": 1, "facts": {"a": 1}}'}
+    )
+    source._decide_facts_bulk()
+    assert source._facts_zip_read(path, f"CIK{cik}.json") == b'{"cik": 1, "facts": {"a": 1}}'
+    assert len(opened) == 1
+    with zipfile.ZipFile(path, "w") as bulk:
+        bulk.writestr(f"CIK{cik}.json", b'{"cik": 1, "facts": {"bb": 22}}')
+    assert source._facts_zip_read(path, f"CIK{cik}.json") == b'{"cik": 1, "facts": {"bb": 22}}'
+    assert len(opened) == 3  # the two opens above plus this test's own rewrite
+    source.close()
+    assert source._facts_zip is None
