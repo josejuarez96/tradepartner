@@ -1936,6 +1936,12 @@ def test_pack_prints_period_days_beside_each_figure(settings: Settings, tmp_path
             "?, ?, 'x', 'filing')",
             [early, early],
         )
+        conn.execute(  # the store's name for equity is book_equity (#3942)
+            "INSERT INTO statement_facts VALUES ('0001', 'book_equity', 'StockholdersEquity', "
+            "NULL, '2026-09-30', 0, 4.0, 'USD', '10-Q', 'acc-be', 'reported', FALSE, "
+            "?, ?, 'x', 'filing')",
+            [early, early],
+        )
     record.store_list(
         tmp_path / "data" / "picks", parse_pick_file(listing("AAA,0.05,why")), NOW, 26
     )
@@ -1959,7 +1965,8 @@ def test_pack_prints_period_days_beside_each_figure(settings: Settings, tmp_path
     assert row["net_income_quarter"] == "" and row["net_income_quarter_period_days"] == ""
     assert row["net_income_quarter_reason"].startswith("no earlier figure of the fiscal year")
     assert row["total_assets_instant"] == "9.0" and row["total_assets_instant_period_days"] == "0"
-    assert all(row[f"book_equity_instant{x}"] == "" for x in ("", "_period_days", "_reason"))
+    assert row["book_equity_instant"] == "4.0" and row["book_equity_instant_period_days"] == "0"
+    assert "total_equity_instant" not in reader.fieldnames
     md = out.with_suffix(".md").read_text()
     assert "`<fact>_ttm` is the sum of the latest four abutting quarters" in md
 
