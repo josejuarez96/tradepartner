@@ -76,6 +76,10 @@ _SENTINELS = frozenset({UNKNOWN_DIGEST, RETRY_DIGEST})
 #: A `failed` unit waits `2 ** attempts` sessions before it is retried, at most this.
 FAILED_BACKOFF_CAP_SESSIONS = 7
 
+#: Tries after which a `failed` unit's backoff sits at the cap (`2 ** attempts` reaches
+#: `FAILED_BACKOFF_CAP_SESSIONS`): the unit is "failed past its retry cap" (#4072).
+FAILED_CAP_ATTEMPTS = next(a for a in range(64) if 2**a >= FAILED_BACKOFF_CAP_SESSIONS)
+
 #: Default CIKs per scan slice: one slice's read stays far under the 5 s hold
 #: (req 7) at 58k CIKs. A keyword argument, so `maintenance` config can pass its own.
 SCAN_SLICE_CIKS = 2000
@@ -529,6 +533,23 @@ def complete_ciks(
         }
         complete = current if complete is None else complete & current
     return frozenset(complete or ())
+
+
+def failed_past_cap(row: UnitRow) -> bool:
+    """Whether `row` is `failed` with its backoff at the cap (#4072)."""
+    return row.status == "failed" and row.attempts >= FAILED_CAP_ATTEMPTS
+
+
+def failed_past_cap_keys(conn: duckdb.DuckDBPyConnection, stage: str) -> set[str]:
+    """The stage's keys whose unit is `failed` past its retry cap: one filtered read."""
+    return {
+        str(r[0])
+        for r in conn.execute(
+            "SELECT unit_key FROM work_units WHERE stage = ? AND status = 'failed' "
+            "AND attempts >= ?",
+            [stage, FAILED_CAP_ATTEMPTS],
+        ).fetchall()
+    }
 
 
 def census(conn: duckdb.DuckDBPyConnection) -> dict[str, dict[tuple[str, str], int]]:

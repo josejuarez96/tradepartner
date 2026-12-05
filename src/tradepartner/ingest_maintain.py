@@ -43,7 +43,9 @@ where the last one stopped (P2).
   temp bytes. It is skipped when a waiter or quiet interval is open at the end.
 - **The legacy row (req 15).** When the run ends with every index quarter and every
   per-CIK unit complete at today's rules (current; or `done` with `RETRY_DIGEST`,
-  #2629's every-night rules the legacy nightly applies itself; or fenced), and the
+  #2629's every-night rules the legacy nightly applies itself; or fenced; or `failed`
+  past its retry cap, #4072: one bad CIK never holds the gate, its CIK rides
+  `filename_incomplete` like a `RETRY_DIGEST` one and the count is reported), and the
   legacy fingerprint gate is closed, it writes the `ok` `edgar_index` row a seed's
   final pass writes (`rule_fingerprint`, the snapshot and touch cursor), so a
   flag-off nightly finds an open gate.
@@ -220,6 +222,7 @@ class MaintainResult:
     skipped_batches: int = 0
     queued: dict[str, int] = field(default_factory=dict)
     legacy_row: bool = False
+    failed_past_cap: int = 0
     dry_run: bool = False
 
     @property
@@ -414,7 +417,8 @@ def legacy_complete(
     """Whether every index quarter and every per-CIK unit of `digests` is complete at
     today's rules: `done` and current, or `done` with `RETRY_DIGEST` (the legacy
     nightly re-reads those every night itself), or `fenced` and current. A pending,
-    stale, adopted or backing-off unit keeps the legacy gate closed."""
+    stale, adopted or backing-off unit keeps the legacy gate closed; a unit `failed`
+    past its retry cap does not (#4072)."""
     if index_queue(conn, settings, now):
         return False
     rules = stage_rules_digests(settings)
@@ -428,8 +432,15 @@ def legacy_complete(
                 continue
             if row.status == "fenced" and row.input_digest == digest:
                 continue
+            if work_units.failed_past_cap(row):  # #4072: counted, never blocking
+                continue
             return False
     return True
+
+
+def failed_past_cap_ciks(conn: duckdb.DuckDBPyConnection) -> set[str]:
+    """The CIKs with a per-CIK unit `failed` past its retry cap (#4072)."""
+    return {cik for stage in PER_CIK_STAGES for cik in work_units.failed_past_cap_keys(conn, stage)}
 
 
 def legacy_gate_open(conn: duckdb.DuckDBPyConnection, settings: Settings) -> bool:
@@ -488,11 +499,13 @@ def write_legacy_row(
             for stage in PER_CIK_STAGES
             for row in work_units.read_units(conn, stage).values()
             if row.input_digest == RETRY_DIGEST
-        }
+        } | failed_past_cap_ciks(conn)  # #4072: asked again by the flag-off nightly
     cursor = _legacy_cursor(settings, source, now, retry)
     with open_for_write(settings) as conn:
         _budget(conn, settings)
         if store_version(conn) != version:
+            return False
+        if not failed_past_cap_ciks(conn) <= retry:  # one failed since the cursor was built
             return False
         if legacy_gate_open(conn, settings) or not legacy_complete(settings, conn, digests, now):
             return False
@@ -602,7 +615,8 @@ def _closing_row(
     message = (
         f"{result.message}; units: {by_stage}; queued: {queued}; quarters: {result.quarters}; "
         f"batches: {len(result.batches)}; skipped_batches: {result.skipped_batches}; "
-        f"legacy_row: {str(result.legacy_row).lower()}; {run.probe.fields()}"
+        f"legacy_row: {str(result.legacy_row).lower()}; "
+        f"failed_past_cap: {result.failed_past_cap}; {run.probe.fields()}"
     )
     status = result.status if result.status != REFUSED else FAILED
     row = _ingest.SourceRun(units.SOURCE, status, 0, "", _ingest._clean(message, settings))
@@ -921,6 +935,10 @@ def _phases(
             version = store_version(conn)
         final = scan(settings, source, snapshot, now, connect, ())
         result.legacy_row = write_legacy_row(settings, source, clock, final.digests, version)
+        with connect() as conn:
+            result.failed_past_cap = len(failed_past_cap_ciks(conn))
+        if result.failed_past_cap:
+            run.echo(f"maintain: {result.failed_past_cap} cik(s) failed past their retry cap")
         if result.legacy_row:
             run.echo("maintain: every unit is complete: legacy ok edgar_index row written")
     return result
@@ -1149,4 +1167,9 @@ def census_lines(
         else:
             pending = work_units.ciks_without_row(conn, stage)
         out.append(f"edgar_units {stage}: {pending} pending (no ledger row)")
+    if any(stage in PER_CIK_STAGES for stage in stages):
+        capped = len(failed_past_cap_ciks(conn))
+        out.append(
+            f"edgar_units: {capped} failed past cap (counted complete; the nightly re-asks them)"
+        )
     return out
