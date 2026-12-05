@@ -5022,8 +5022,8 @@ def _with_sec_forms_lock(
 ) -> SourceRun:
     """Hold the process-wide SEC forms lock through fetch, write and failure recording."""
     path = Path(f"{settings.store.path}.sec_forms.lock")
-    path.parent.mkdir(parents=True, exist_ok=True)
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
     except OSError as exc:
         message = _with_frames(f"{type(exc).__name__}: {exc}", exc, settings)
