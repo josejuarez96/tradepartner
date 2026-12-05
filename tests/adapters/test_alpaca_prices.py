@@ -758,6 +758,39 @@ class TestRegistrantCheck:
         assert resolver.resolve("MGEE", date(2026, 3, 13)) == MGEE
         assert resolver.symbols(MGE, date(2026, 2, 2), date(2026, 3, 13)) == []
 
+    def test_a_subsidiary_whose_count_is_newer_than_the_parents_stays_disputed(self) -> None:
+        # quant-auditor on #4135 (the blocker's shape): the parent's latest
+        # count is for 2025-10-30, the subsidiary's for 2026-02-20 (no shared
+        # date). Replayed before the parent's next count, MGEE is no one's,
+        # never the subsidiary's.
+        facts = [MGEE_FACTS[0], MGEE_FACTS[1], MGEE_FACTS[3]]
+        for run_day in (date(2026, 3, 15), date(2026, 4, 30)):
+            resolver = ListingResolver(MGEE_LISTINGS, _evidence(facts, as_of=run_day))
+            assert resolver.resolve("MGEE", date(2026, 3, 13)) is None
+            assert resolver.symbols(MGE, date(2026, 2, 2), date(2026, 3, 13)) == []
+
+    def test_a_predecessor_filing_as_a_tiny_subsidiary_never_keeps_the_ticker(self) -> None:
+        # quant-auditor on #4135: OLD (50.0M) is replaced by holdco NEW on
+        # XYZ from 2026-03-02 and goes on filing as a 100-share subsidiary;
+        # NEW's first count comes later. At no run does OLD hold XYZ after
+        # 03-02; once NEW's count is known it does.
+        old, new = "0000000901", "0000000902"
+        listings = [
+            _listing(old, "XYZ", date(2015, 1, 2)),
+            _listing(new, "XYZ", date(2026, 3, 2)),
+        ]
+        facts = [
+            _shares(old, date(2026, 1, 31), 50000000, date(2026, 2, 5)),
+            _shares(old, date(2026, 4, 30), 100, date(2026, 5, 6)),
+            _shares(new, date(2026, 7, 31), 50100000, date(2026, 8, 5)),
+        ]
+        for run_day in (date(2026, 4, 1), date(2026, 6, 1)):
+            resolver = ListingResolver(listings, _evidence(facts, as_of=run_day))
+            assert resolver.resolve("XYZ", date(2026, 3, 10)) is None
+        resolver = ListingResolver(listings, _evidence(facts, as_of=date(2026, 9, 1)))
+        assert resolver.resolve("XYZ", date(2026, 3, 10)) in (None, new)
+        assert resolver.resolve("XYZ", date(2026, 2, 27)) == old
+
     def test_a_successor_whose_count_is_far_from_the_holders_stays_disputed(self) -> None:
         # A holder that stopped reporting, but a claimant whose count is not
         # the exchanged float: not proof of a successor.

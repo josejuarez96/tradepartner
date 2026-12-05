@@ -728,7 +728,11 @@ class RegistrantEvidence:
 
         The claimant's count is its latest for a date no more than
         `quiet_after_days` before `start`. With none, the holder keeps the
-        ticker when it reported a count for `start` or later, else `None`.
+        ticker when its latest count for `start` or later lies within
+        `successor_count_tolerance` of its latest count before `start` (the
+        same float still trades under it), else `None`: a predecessor that
+        goes on filing as a 100-share subsidiary of its successor does not
+        keep the ticker.
         A holder that never reported a count of its own (a tracking class
         whose company reports under other ids) yields to the claimant.
         Against the claimant stands the holder's latest count: the claimant
@@ -746,7 +750,7 @@ class RegistrantEvidence:
         fresh = [day for day in mine if day >= start - timedelta(days=self.quiet_after_days)]
         theirs = self._counts(holder)
         if not fresh:
-            return holder if any(day >= start for day in theirs) else None
+            return holder if self._kept_count(theirs, start) else None
         if not theirs:
             return claimant
         day = max(fresh)
@@ -760,6 +764,18 @@ class RegistrantEvidence:
         if shared and theirs[max(shared)] > mine[max(shared)]:
             return holder  # one cover page reported both: the parent's is the listed stock
         return None
+
+    def _kept_count(self, counts: Mapping[date, float], start: date) -> bool:
+        """#4102: whether `counts` hold a count for `start` or later within
+        `successor_count_tolerance` of the latest count before `start`."""
+        after = [day for day in counts if day >= start]
+        before = [day for day in counts if day < start]
+        if not after:
+            return False
+        if not before:
+            return True  # no earlier float to have collapsed (a new registrant)
+        prior = counts[max(before)]
+        return abs(counts[max(after)] - prior) <= self.successor_count_tolerance * prior
 
     def tie_winner(self, one: str, other: str, start: date) -> str | None:
         """#4102: of two securities whose spans of one ticker start on
