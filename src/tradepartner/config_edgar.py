@@ -85,7 +85,12 @@ _STATEMENT_TAGS: dict[str, tuple[str, ...]] = {
     "current_assets": ("us-gaap:AssetsCurrent",),
     "current_liabilities": ("us-gaap:LiabilitiesCurrent",),
     "cash": ("us-gaap:CashAndCashEquivalentsAtCarryingValue",),
-    "capex": ("us-gaap:PaymentsToAcquirePropertyPlantAndEquipment",),
+    # #4123: a filer without the PP&E line reports its capex as productive-asset
+    # purchases, the parent total of the PP&E concept; never a component.
+    "capex": (
+        "us-gaap:PaymentsToAcquirePropertyPlantAndEquipment",
+        "us-gaap:PaymentsToAcquireProductiveAssets",
+    ),
     "depreciation": ("us-gaap:DepreciationDepletionAndAmortization",),
     "income_tax": ("us-gaap:IncomeTaxExpenseBenefit",),
     "buybacks": ("us-gaap:PaymentsForRepurchaseOfCommonStock",),
@@ -108,10 +113,17 @@ _STATEMENT_TAGS: dict[str, tuple[str, ...]] = {
         "us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
     ),
     "depreciation_nonproduction": ("us-gaap:DepreciationAndAmortization",),
-    # #3808 (owner's word on #3797, 2026-12-03): the two debt balances, one tag
-    # each. The mixed `LongTermDebt` (current maturities included) is never
-    # stored; total debt is their sum at read time (`store.total_debt`).
-    "long_term_debt": ("us-gaap:LongTermDebtNoncurrent",),
+    # #3808 (owner's word on #3797, 2026-12-03): the two debt balances. The mixed
+    # `LongTermDebt` (current maturities included) is never stored; total debt is
+    # their sum at read time (`store.total_debt`). #4122: a filer without
+    # `LongTermDebtNoncurrent` reports its noncurrent debt in the parent total
+    # `LongTermDebtAndCapitalLeaseObligations` (noncurrent debt plus finance-lease
+    # obligations, current part excluded), the fallback; never a component, a
+    # lease line alone or a total that includes current maturities.
+    "long_term_debt": (
+        "us-gaap:LongTermDebtNoncurrent",
+        "us-gaap:LongTermDebtAndCapitalLeaseObligations",
+    ),
     "long_term_debt_current": ("us-gaap:LongTermDebtCurrent",),
 }
 

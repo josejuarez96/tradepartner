@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import duckdb
 import polars as pl
@@ -130,3 +130,15 @@ def test_a_duration_row_is_not_a_balance() -> None:
         }
     )
     assert total_debt(frame).height == 0
+
+
+def test_a_fallback_noncurrent_balance_totals_only_from_its_acceptance(
+    conn: duckdb.DuckDBPyConnection,
+) -> None:
+    """#4122: a `long_term_debt` row stored from the parent total
+    (`LongTermDebtAndCapitalLeaseObligations`) sums with the same filing's current
+    balance, and the total is invisible one microsecond before its acceptance."""
+    _fact(conn, "long_term_debt", 800.0, tag="us-gaap:LongTermDebtAndCapitalLeaseObligations")
+    _fact(conn, "long_term_debt_current", 50.0, tag="us-gaap:LongTermDebtCurrent")
+    assert _t(conn, KNOWN.replace(microsecond=0) - timedelta(microseconds=1)) == []
+    assert _t(conn, KNOWN) == [850.0]
