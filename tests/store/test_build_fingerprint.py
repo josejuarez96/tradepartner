@@ -551,3 +551,9 @@ def test_per_name_and_transport_keys_leave_stage_digests(key: str) -> None:
     assert module.stage_rules_digests(_changed(settings, key)) == module.stage_rules_digests(
         settings
     )
+
+
+def test_every_stage_names_a_known_rules_constant() -> None:
+    for rules in module.STAGE_RULES.values():
+        assert rules.rules_version in module._RULES_VERSIONS
+        assert module._RULES_VERSIONS[rules.rules_version]() == getattr(module, rules.rules_version)

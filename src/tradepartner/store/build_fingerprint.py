@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date
 from typing import Any
@@ -391,6 +391,17 @@ STAGE_RULES: dict[str, StageRules] = {
     ),
 }
 
+#: Each rules constant by name, read at call time (so a patched constant is seen).
+_RULES_VERSIONS: dict[str, Callable[[], int]] = {
+    "INDEX_RULES_VERSION": lambda: INDEX_RULES_VERSION,
+    "MASTER_RULES_VERSION": lambda: MASTER_RULES_VERSION,
+    "FACTS_RULES_VERSION": lambda: FACTS_RULES_VERSION,
+    "STATEMENTS_RULES_VERSION": lambda: STATEMENTS_RULES_VERSION,
+    "EVENTS_RULES_VERSION": lambda: EVENTS_RULES_VERSION,
+    "SEC_FORMS_RULES_VERSION": lambda: SEC_FORMS_RULES_VERSION,
+    "CROSS_RULES_VERSION": lambda: CROSS_RULES_VERSION,
+}
+
 #: The unit stages, in dependency order (every `upstream` stage precedes its users).
 STAGES = tuple(STAGE_RULES)
 
@@ -420,7 +431,7 @@ def stage_rules_digests(settings: Settings) -> dict[str, str]:
     for stage, rules in STAGE_RULES.items():
         payload: dict[str, Any] = {
             "stage": stage,
-            "rules_version": globals()[rules.rules_version],
+            "rules_version": _RULES_VERSIONS[rules.rules_version](),
             "cache_versions": {n: getattr(edgar_source, n) for n in rules.cache_versions},
             "settings": _stage_settings(settings, rules.settings),
             "upstream": {name: digests[name] for name in rules.upstream},
