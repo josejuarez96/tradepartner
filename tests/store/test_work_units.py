@@ -312,6 +312,96 @@ def test_the_scan_reads_only_named_ciks(tmp_path: Path) -> None:
     assert set(result.signals) == {"0000000002", "0000000009"}
 
 
+#: A wide store for #4083: CIKs 1..WIDE_CIKS, WIDE_ROWS index rows each (200k rows).
+WIDE_CIKS, WIDE_ROWS = 20_000, 10
+
+
+def wide_store(path: Path, **overrides: Any) -> Settings:
+    """A `filing_index` with 200k rows over 20k CIKs, written in one statement."""
+    settings = Settings(
+        _env_file=None, store={"path": str(path), "lock_retry_seconds": 1}, **overrides
+    )
+    with open_for_write(settings) as conn:
+        schema.init_schema(conn)
+        conn.execute(
+            "INSERT INTO filing_index SELECT lpad(CAST(c AS VARCHAR), 10, '0'), "
+            "lpad(CAST(c AS VARCHAR), 10, '0') || '-26-' || lpad(CAST(k AS VARCHAR), 6, '0'), "
+            "'10-Q', 'Co', DATE '2026-01-10', TIMESTAMPTZ '2026-01-10 21:00:00+00', "
+            "DATE '2026-01-10', 1, TIMESTAMPTZ '2026-01-11 03:00:00+00', "
+            "TIMESTAMPTZ '2026-01-11 03:00:00+00', 'edgar', 'filing' "
+            "FROM range(1, ?) t(c), range(?) s(k)",
+            [WIDE_CIKS + 1, WIDE_ROWS],
+        )
+    return settings
+
+
+def test_a_batch_spanning_distant_ciks_reads_only_its_own_rows_under_the_cap(
+    tmp_path: Path,
+) -> None:
+    """#4083: a priority-ordered batch spans the whole CIK space. Its scan reads its
+    own CIKs' rows, never a CIK range covering nearly all of `filing_index`, so its
+    per-CIK aggregate fits a memory cap the whole table's aggregate does not."""
+    settings = wide_store(tmp_path / "wide.duckdb")
+    batch = {f"{1:010d}", f"{WIDE_CIKS // 2:010d}", f"{WIDE_CIKS:010d}"}
+
+    @contextmanager
+    def capped() -> Iterator[duckdb.DuckDBPyConnection]:
+        with open_read_only(settings) as conn:
+            work_units.configure_budget(conn, memory_limit="16MB", threads=1, temp_limit="1GB")
+            yield conn
+
+    with capped() as conn, pytest.raises(duckdb.OutOfMemoryException):
+        # The control: the per-CIK aggregate over the whole table does not fit the cap.
+        conn.execute(
+            work_units._INDEX_SLICE_SQL,
+            [date.min, NOW, NOW, f"{1:010d}", f"{WIDE_CIKS:010d}"],
+        ).fetchall()
+    clock = ScanClock(NOW, date(2026, 3, 31))
+    result = work_units.scan_index(capped, clock, ciks=batch)
+    assert set(result.signals) == batch
+    whole = work_units.scan_index(_reader(settings), clock, ciks=batch)
+    assert result.signals == whole.signals
+    assert result.signals[f"{1:010d}"].known_rows == WIDE_ROWS
+
+
+def test_a_named_cik_scan_slices_the_list_and_skips_absent_ciks(tmp_path: Path) -> None:
+    """With `ciks`, each slice of the sorted list is one connection, and a CIK with no
+    index row has no signal (as the full scan has none for it). Name changes and
+    sightings are read by the same list."""
+    settings = _store(tmp_path, 10)
+    at = datetime(2026, 2, 1, tzinfo=UTC)
+    with open_for_write(settings) as conn:
+        for n in (2, 3, 9):
+            conn.execute(
+                "INSERT INTO symbol_changes (security_id, old_symbol, new_symbol, old_cusip, "
+                "new_cusip, process_date, known_at, ingested_at, source, provenance) "
+                "VALUES (?, 'A', 'B', 'x', 'y', DATE '2026-01-30', ?, ?, 'alpaca', 'action')",
+                [f"{n:010d}-01", at, at],
+            )
+            conn.execute(
+                "INSERT INTO snapshot_sightings VALUES (?, 'T', 'NYSE', ?, ?)",
+                [f"{n:010d}", at, at],
+            )
+    opened: list[int] = []
+
+    @contextmanager
+    def counted() -> Iterator[duckdb.DuckDBPyConnection]:
+        opened.append(1)
+        with open_read_only(settings) as conn:
+            yield conn
+
+    named = {f"{n:010d}" for n in (1, 3, 5, 7, 9)} | {"0000000099"}
+    clock = ScanClock(NOW, date(2026, 3, 31))
+    result = work_units.scan_index(counted, clock, ciks=named, slice_ciks=2)
+    full = work_units.scan_index(_reader(settings), clock).signals
+    assert result.signals == {cik: full[cik] for cik in named if cik in full}
+    assert result.signals["0000000003"].symbol_changes_known == 1
+    assert result.signals["0000000003"].sightings[0] == 1
+    assert result.signals["0000000005"].sightings == (0, None)
+    assert len(opened) == 3  # ceil(6 / 2) slices, no whole-table CIK list
+    assert len(result.read_holds) == len(opened)
+
+
 def _predicted_tables(ciks: int) -> duckdb.DuckDBPyConnection:
     """The three tables `predicted_rows` counts, with only the columns it reads: CIK
     n has n `filing_index` rows, n % 3 `statement_facts` rows, and n % 4 `facts` rows
