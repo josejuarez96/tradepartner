@@ -30,7 +30,15 @@ from tradepartner.picks.commands import (
 )
 from tradepartner.picks.record import RecordError
 from tradepartner.picks.rules import LedgerRefused, PickList, PicksConfig, Refused, aged_out
-from tradepartner.picks.score import Market, Rebalance, simulate
+from tradepartner.picks.score import (
+    Forecast,
+    ForecastScores,
+    Market,
+    Rebalance,
+    score_forecasts,
+    simulate,
+)
+from tradepartner.store.asof import adjusted_prices_as_of
 
 
 def sectors_of(
@@ -910,3 +918,145 @@ def report_book(
 ) -> None:
     """Print the ledger's numbers (read only)."""
     _guard(lambda: _report_book(settings=settings, clock=clock, out=out, book=book))
+
+
+# ---- probability scoring --------------------------------------------------------------
+
+
+def _forecast_prices(
+    conn: duckdb.DuckDBPyConnection,
+    p: lg.Prediction,
+    entry: date,
+    exit_: date,
+    at: datetime,
+) -> dict[str, dict[date, tuple[float, float]]]:
+    """Entry open and exit close, with splits and dividends known at the exit close."""
+    spy_ids = resolve_ids(conn, "SPY", p.asof, p.known_at)
+    if not spy_ids:
+        return {}
+    ids = {p.ticker: p.security_id, "SPY": spy_ids[0]}
+    bars = adjusted_prices_as_of(
+        conn, at, list(ids.values()), include_dividends=True, sessions_from=entry
+    )
+    out: dict[str, dict[date, tuple[float, float]]] = {name: {} for name in ids}
+    by_id = {sid: name for name, sid in ids.items()}
+    for row in bars.iter_rows(named=True):
+        name = by_id.get(str(row["security_id"]))
+        day = row["session"]
+        if name is not None and day in (entry, exit_):
+            out[name][day] = (float(row["open"]), float(row["close"]))
+    return out
+
+
+def resolve_forecast(
+    conn: duckdb.DuckDBPyConnection, p: lg.Prediction, now: datetime
+) -> int | None:
+    """Resolve a SPY claim only when its exit close and both price windows exist."""
+    if p.comparison != "SPY" or p.probability is None:
+        return None
+    entry, exit_ = lg.exit_session(p.asof, p.horizon)
+    at = session_close(exit_)
+    if now < at:
+        return None
+    prices = _forecast_prices(conn, p, entry, exit_, at)
+    returns = []
+    for name in (p.ticker, "SPY"):
+        series = prices.get(name, {})
+        start, end = series.get(entry), series.get(exit_)
+        if start is None or end is None or start[0] <= 0:
+            return None
+        returns.append(end[1] / start[0] - 1)
+    sign = -1 if p.direction == "short" else 1
+    return int(sign * (returns[0] - returns[1]) > 0)
+
+
+def _score_line(label: str, scores: ForecastScores, unresolved: int) -> str:
+    def f(value: float | None) -> str:
+        return "n/a" if value is None else f"{value:.4f}"
+
+    return (
+        f"{label}: n={scores.n} unresolved={unresolved} "
+        f"brier={f(scores.brier)} log_loss={f(scores.log_loss)} "
+        f"half_brier={f(scores.half_brier)} half_log_loss={f(scores.half_log_loss)} "
+        f"base_brier={f(scores.base_brier)} base_log_loss={f(scores.base_log_loss)}"
+    )
+
+
+def score_book(
+    *,
+    settings: Callable[[], Settings],
+    clock: Callable[[], datetime],
+    out: Callable[[str], None],
+    book: str,
+) -> None:
+    """Print point-in-time probability scores from the ledger and read-only store."""
+    if book not in ("fast", "slow", "all"):
+        raise Refused("book must be fast, slow or all")
+    s, now, lcfg = settings(), clock(), lg.LedgerConfig()
+    books = ("fast", "slow") if book == "all" else (book,)
+    predictions: list[lg.Prediction] = []
+    for name in books:
+        directory = picks_dir(s, PicksConfig().select(name))
+        stored = lg.predictions(directory)
+        replaced = {p.corrects for p in stored if p.corrects}
+        predictions.extend(p for p in stored if p.id not in replaced and p.probability is not None)
+    resolved: list[Forecast] = []
+    unresolved: list[lg.Prediction] = []
+    with read_store(s) as conn:
+        for p in predictions:
+            outcome = resolve_forecast(conn, p, now)
+            if outcome is None:
+                unresolved.append(p)
+                continue
+            exit_ = lg.exit_session(p.asof, p.horizon)[1]
+            category = (
+                p.source
+                if p.source in ("analyst_pass", "skeptic_cut")
+                else "candidate"
+                if p.source == "screen"
+                else "pick"
+            )
+            assert p.probability is not None
+            resolved.append(
+                Forecast(p.probability, outcome, p.known_at, session_close(exit_), p.book, category)
+            )
+
+    def status(p: lg.Prediction) -> str:
+        return (
+            p.source
+            if p.source in ("analyst_pass", "skeptic_cut")
+            else "candidate"
+            if p.source == "screen"
+            else "pick"
+        )
+
+    edges = lcfg.probability_bucket_edges
+    out(f"probability scores as of {now.isoformat()} (lower is better)")
+    all_scores = score_forecasts(resolved, edges)
+    out(_score_line("all", all_scores, len(unresolved)))
+    for name in books:
+        subset = [r for r in resolved if r.book == name]
+        out(
+            _score_line(
+                f"book {name}",
+                score_forecasts(subset, edges, history=resolved),
+                sum(p.book == name for p in unresolved),
+            )
+        )
+    for name in ("pick", "analyst_pass", "skeptic_cut", "candidate"):
+        subset = [r for r in resolved if r.status == name]
+        out(
+            _score_line(
+                f"status {name}",
+                score_forecasts(subset, edges, history=resolved),
+                sum(status(p) == name for p in unresolved),
+            )
+        )
+    out("reliability: bucket n mean_probability observed")
+    for bucket in all_scores.reliability:
+        mean = "n/a" if bucket.mean_probability is None else f"{bucket.mean_probability:.4f}"
+        observed = "n/a" if bucket.observed is None else f"{bucket.observed:.4f}"
+        out(
+            f"  [{bucket.low:.2f}, {bucket.high:.2f}{']' if bucket.high == 1 else ')'} "
+            f"{bucket.n} {mean} {observed}"
+        )
