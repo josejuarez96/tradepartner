@@ -5184,6 +5184,12 @@ def _ingest_13d_chunk(
             provenance=provenance,
             window=window,
         )
+        # A quarter index the Form 4 walk could not parse fails the chunk, as in
+        # `ingest_sec_forms`: never an `ok` row over a skipped quarter.
+        validation = getattr(raw, "validation_failures", None)
+        if validation is not None:
+            counted = {label: getattr(raw, name, 0) for name, label in _EMPTY_COUNTS}
+            validation.raise_if_any(settings, counted)
         return added, (
             f"{len(subjects)} subjects; window={window.label()}"
             f"{_provenance_clause(provenance)}{message}"
