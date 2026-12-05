@@ -26,6 +26,8 @@ CHARS_PER_TOKEN = 4  # the desk's rough estimate of English text and tables
 # (#3977's candidate screen, #3981's press text) bumps this number in review, with the new size.
 # #3977 (screen, source staleness): slow 6,394 chars (~1,598 tokens), fast 5,299 (~1,325);
 # the budget stays about 1.5x the larger.
+# #4136 (Columns section; the per-column meanings moved to `pack-<day>.columns.md`): slow 6,617
+# chars (~1,654 tokens), fast 5,522 (~1,380); the section itself is ~354 tokens here.
 PACK_MD_TOKEN_BUDGET = 2_400
 # The CSV has one row per universe name; the .md may show tables (the held book, movers) but
 # never anything near the universe. Anything near the universe size means the CSV was inlined.

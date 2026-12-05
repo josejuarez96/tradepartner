@@ -22,14 +22,14 @@ from tradepartner.picks import journal, reconcile, record
 from tradepartner.picks.commands import eligible_rows, picks_dir, resolve_ids
 from tradepartner.picks.pack import (
     FACT_BASES,
-    FACT_SUFFIXES,
     FACTS,
-    WINDOWS,
     Form4Row,
     Holding,
     PackConfig,
     ScreenRow,
     candidate_screen,
+    columns,
+    columns_files,
     distance_from_high,
     events_section,
     exhausted,
@@ -59,11 +59,13 @@ from tradepartner.store.asof import (
     live_actions_as_of,
     rates_as_of,
     sec_filing_events_as_of,
+    sec_form4_newest_known_at,
     sec_form4_transactions_as_of,
     statement_facts_as_of,
 )
 from tradepartner.store.classify import classifications_as_of
 from tradepartner.store.delistings import delistings_as_of
+from tradepartner.store.filing_index import accepted_by_forms
 from tradepartner.store.master import securities_as_of
 from tradepartner.store.statement_derivation import (
     ReportedFact,
@@ -235,18 +237,8 @@ def _write_pack(
         for r in classifications_as_of(conn, t, ids).iter_rows(named=True)
     }
     filings_latest, filings_stale = staleness(filings_newest, day, pc.filings_stale_days)
-    fields = [
-        "ticker", "name", "close", "dollar_volume", "ret_1d", "gap", "volume_ratio", *WINDOWS,
-        "from_52w_high", "exhaustion", "sic", "sic_division", "screen_rank", "market_cap",
-        "shares_as_of", "revenue_qoq", "operating_cash_flow_qoq_change",
-        *(f"{n}_{b}{x}" for n in FACTS for b in FACT_BASES[n] for x in FACT_SUFFIXES),
-        "last_filing_form", "last_filing_date", "last_filing_known_at", "recent_actions",
-        "insider_net_shares_30d", "insider_net_usd_30d", "insider_net_shares_90d",
-        "insider_net_usd_90d", "insiders_90d", "insider_buy_usd_5d", "insider_sell_usd_5d",
-        "insider_buy_usd_30d", "insider_sell_usd_30d", "form4_latest_known_at", "form4_stale",
-        "n_8k_today", "n_8k_30d", "items_8k_30d", "filings_latest_known_at", "filings_stale",
-        "n_13d_90d", "delisting", "shortable", "easy_to_borrow", "candidates",
-    ]  # fmt: skip
+    registry = columns(pc)
+    fields = [c.name for c in registry]
     screen_rows = _screen_rows(s, day)
     listed = screens.candidates_by_security(screen_rows)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -321,6 +313,9 @@ def _write_pack(
     by_ticker = {str(r["ticker"]): r for r in out_rows}
     for rank, (name, _) in enumerate(screen, 1):
         by_ticker[name]["screen_rank"] = rank
+    unregistered = sorted({k for r in out_rows for k in r} - set(fields))
+    if unregistered:  # every column is described in the registry before it is written
+        raise _fail(f"pack columns not in the registry (picks/pack.py columns): {unregistered}")
     with path.open("w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=fields)
         w.writeheader()
@@ -347,6 +342,11 @@ def _write_pack(
     )
     events = screen_section(screen, by_ticker, len(rows), pc.screen_per_list) + events
     memory_md = _memory_text(s, cfg, t)
+    columns_path = path.with_suffix(".columns.md")
+    short_cols, full_cols = columns_files(
+        registry, out_rows, _source_states(conn, s, day, t, pc, filings_newest),
+        columns_path.name, day,
+    )  # fmt: skip
     md = summary(
         as_of=day, n_universe=len(rows), price_session=price_row[0] if price_row else None,
         edgar_known_at=edgar[0] if edgar else None, facts_known_at=stmt[0] if stmt else None,
@@ -354,8 +354,9 @@ def _write_pack(
         holds_unknown=holds_unknown,
         sources=sources,
         tbill=tbill, book=cfg.book, events=events, screens=_screens_text(screen_rows, day),
-        memory=memory_md,
+        memory=memory_md, columns=short_cols,
     )  # fmt: skip
+    columns_path.write_text(full_cols, encoding="utf-8")
     path.with_suffix(".md").write_text(md, encoding="utf-8")
     memory_file = path.with_suffix(".memory.md")
     if memory_md:  # the exact section text, for the desk manifest's memory_sha256
@@ -589,10 +590,8 @@ def _other_sources(
                         r["transaction_date"],
                     )
                 )  # fmt: skip
-        newest = conn.execute(
-            "SELECT max(known_at) FROM sec_form4_transactions WHERE known_at <= ?", [t]
-        ).fetchone()
-        latest, stale = staleness(newest[0] if newest else None, day, pc.form4_stale_days)
+        newest = sec_form4_newest_known_at(conn, t)
+        latest, stale = staleness(newest, day, pc.form4_stale_days)
         for cik, rows in f4.items():
             for sid in by_cik[cik]:
                 out[sid].update(insider_net(rows, day))
@@ -635,11 +634,7 @@ def _index_8ks(conn: duckdb.DuckDBPyConnection, t: datetime) -> dict[str, list[d
     """cik -> acceptance instants of the 8-Ks (and 8-K/As) the filing index knew by `t`. The
     index holds no item codes; it is the fallback while `filing_events` is empty."""
     try:
-        got = conn.execute(
-            "SELECT DISTINCT cik, accession, accepted_at FROM filing_index "
-            "WHERE known_at <= ? AND accepted_at <= ? AND form = ANY(?)",
-            [t, t, ["8-K", "8-K/A"]],
-        ).fetchall()
+        got = accepted_by_forms(conn, ["8-K", "8-K/A"], t)
     except duckdb.CatalogException:
         return {}
     out: dict[str, list[datetime]] = {}
@@ -672,6 +667,48 @@ def _eight_ks(
         source = "filing_index, counts only (filing_events holds no rows, so no item codes)"
     newest = max((k for v in out.values() for k, _ in v), default=None)
     return out, (source if out else "none: no 8-K rows in filing_events or filing_index"), newest
+
+
+def _source_states(
+    conn: duckdb.DuckDBPyConnection,
+    s: Settings,
+    day: date,
+    t: datetime,
+    pc: PackConfig,
+    filings_newest: datetime | None,
+) -> dict[str, str]:
+    """The note each gated or aged source puts on its columns in the columns file: SOURCE
+    OFF when the owner's read gate is off or the table is missing, STALE when its newest row
+    known at `t` is older than the configured age (or there is none)."""
+
+    def stale(latest: datetime | None, days: int) -> str | None:
+        known, old = staleness(latest, day, days)
+        if latest is None:
+            return "STALE: no row stored"
+        if not old:
+            return None
+        return f"STALE: newest known_at {known}, more than {days} days before {day}"
+
+    out: dict[str, str] = {}
+    if (note := stale(filings_newest, pc.filings_stale_days)) is not None:
+        out["8k"] = note
+    if not s.events.sec_forms_read_enabled:
+        off = "SOURCE OFF: events.sec_forms_read_enabled is false"
+        return out | {"form4": off, "13d": off}
+    for key, sql, args, days in (
+        ("form4", "SELECT max(known_at) FROM sec_form4_transactions WHERE known_at <= ?", [t],
+         pc.form4_stale_days),
+        ("13d", "SELECT max(known_at) FROM sec_filing_events WHERE known_at <= ? "
+         "AND form = ANY(?)", [t, _13D], pc.filings_stale_days),
+    ):  # fmt: skip
+        try:
+            row = conn.execute(sql, args).fetchone()
+        except duckdb.CatalogException:
+            out[key] = "SOURCE OFF: no such table in this store"
+            continue
+        if (note := stale(row[0] if row else None, days)) is not None:
+            out[key] = note
+    return out
 
 
 def _source_ages(
