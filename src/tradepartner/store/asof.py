@@ -272,6 +272,7 @@ multiplies `open`/`high`/`low`/`close` by that factor directly in SQL.
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -286,9 +287,10 @@ import polars as pl
 from tradepartner.calendar import all_sessions
 from tradepartner.config import Settings, get_settings, parse_accepted_jump
 from tradepartner.store.dividend_reviews import (
+    SUM_REL_TOL,
     EqualAmountGroup,
     ReviewedGroup,
-    equal_amount_groups,
+    dividend_groups,
     reviewed_groups,
 )
 from tradepartner.store.schema import RETRACTABLE_TABLES, has_retracted
@@ -2388,16 +2390,17 @@ def _dividend_gate(
     reviewed: Sequence[ReviewedGroup],
 ) -> pl.DataFrame:
     """The gated dividend rows of `security_ids` at `t` (#3015), one per row:
-    `equal_amount_groups` over the `dividend` rows `live_actions_as_of(conn,
+    `dividend_groups` over the `dividend` rows `live_actions_as_of(conn,
     t, security_ids)` returns and `reviewed`, exactly as health's
-    `duplicate_dividends` classes them. A `pending` group's retract id is
-    `skip` (the payment applies once, as the paper reconciliation counts
-    it); every identity of a `violation` group is `unexplained_duplicate`.
+    `duplicate_dividends` classes them (`_gate_rows`). A `pending` group's
+    retract id is `skip` (the payment applies once, as the paper
+    reconciliation counts it); every identity of a `violation` group is
+    `unexplained_duplicate`, except that a combined row's legs (#4098) apply.
     `accepted`, `unresolved` and `repaired` keys apply as stored and are not
     returned. Only rows known at `t` are read, so a second identity known
     later cannot gate the first before then. `t` must already be validated;
     call it before `_chains_registered` (it registers the chains itself)."""
-    groups = equal_amount_groups(live_actions_as_of(conn, t, security_ids), reviewed)
+    groups = dividend_groups(live_actions_as_of(conn, t, security_ids), reviewed)
     return pl.DataFrame(_gate_rows(groups), schema=_DIVIDEND_GATE_SCHEMA, orient="row")
 
 
@@ -2405,24 +2408,42 @@ def _gate_rows(
     groups: Iterable[EqualAmountGroup],
 ) -> list[tuple[str, str, date, float, str]]:
     """`_dividend_gate`'s rows for classed `groups`: a `pending` group's retract id
-    is `skip`, every identity of a `violation` group `unexplained_duplicate`."""
-    rows: list[tuple[str, str, date, float, str]] = []
+    is `skip`, every identity of a `violation` group `unexplained_duplicate`.
+
+    #4098: a combined group's legs are never gated by it, and a leg of a
+    `pending` or `violation` combined group (whose combined row is skipped or
+    left unapplied) is not gated by an equal-amount `violation` either: the legs
+    are the payment, applied once (FCX 2026-10-15: equal base and variable legs
+    of 0.075 beside the combined 0.15). Only when the legs are one set summing to
+    the combined amount: a duplicate leg (0.075 stored twice beside FCX's legs)
+    leaves the equal-amount gate in place, never applying more than the payment.
+    A record in two groups (GIC 2026-11-16: an equal pair of 1.28 that is also
+    two combined rows) is one row, its
+    `unexplained_duplicate` over a `skip`, so the gate's join never doubles it."""
+    groups = tuple(groups)
+    legs = {
+        (group.security_id, group.ex_date, leg.source_action_id)
+        for group in groups
+        if group.legs
+        and group.group_class in ("pending", "violation")
+        and math.isclose(
+            math.fsum(leg.amount for leg in group.legs), group.amount, rel_tol=SUM_REL_TOL
+        )
+        for leg in group.legs
+    }
+    gate: dict[tuple[str, str, date, float], str] = {}
     for group in groups:
         if group.group_class == "pending" and group.reviewed is not None:
             retract = group.reviewed.retract_source_action_id
-            rows.append((group.security_id, retract, group.ex_date, group.amount, _GATE_SKIP))
+            gate.setdefault((group.security_id, retract, group.ex_date, group.amount), _GATE_SKIP)
         elif group.group_class == "violation":
-            rows.extend(
-                (
-                    group.security_id,
-                    identity.source_action_id,
-                    group.ex_date,
-                    group.amount,
-                    UNEXPLAINED_DUPLICATE,
-                )
-                for identity in group.identities
-            )
-    return rows
+            for identity in group.identities:
+                said = identity.source_action_id
+                if group.legs or (group.security_id, group.ex_date, said) not in legs:
+                    gate[(group.security_id, said, group.ex_date, group.amount)] = (
+                        UNEXPLAINED_DUPLICATE
+                    )
+    return [(*key, verdict) for key, verdict in gate.items()]
 
 
 @contextmanager
@@ -2526,9 +2547,10 @@ def _gate_history(frame: pl.DataFrame, reviewed: Sequence[ReviewedGroup]) -> pl.
     The gate's inputs change only when a dividend revision of the security becomes
     known, so at each such `known_at` it re-classes the dividends live then (per
     identity the latest revision, the security's own before an inherited one, not
-    cancelled) with `equal_amount_groups`, exactly as `_dividend_gate` does at one
-    `t`. Only a security with two identities on one `(ex_date, amount)` in any
-    revision, or one on the reviewed list, can be gated; the others pass unchanged.
+    cancelled) with `dividend_groups`, exactly as `_dividend_gate` does at one
+    `t`. Only a security with two identities on one `(ex_date, amount)` or three
+    on one `ex_date` (a combined row and its legs, #4098) in any revision, or one
+    on the reviewed list, can be gated; the others pass unchanged.
     Each own/inherited revision run of a gated security's dividend is rewritten as
     a revision per instant its gate state changes, with a null factor while gated,
     so a reader that applies the latest revision known at an event applies the
@@ -2541,8 +2563,17 @@ def _gate_history(frame: pl.DataFrame, reviewed: Sequence[ReviewedGroup]) -> pl.
         .agg(pl.col("source_action_id").n_unique().alias("n"))
         .filter(pl.col("n") > 1)["security_id"]
     )
+    combined = (
+        dividends.group_by("security_id", "ex_date")
+        .agg(pl.col("source_action_id").n_unique().alias("n"))
+        .filter(pl.col("n") > 2)["security_id"]
+    )
     listed = {group.security_id for group in reviewed}
-    candidates = set(paired.to_list()) | (listed & set(dividends["security_id"].to_list()))
+    candidates = (
+        set(paired.to_list())
+        | set(combined.to_list())
+        | (listed & set(dividends["security_id"].to_list()))
+    )
     if not candidates:
         return frame
     affected = dividends.filter(pl.col("security_id").is_in(sorted(candidates)))
@@ -2587,7 +2618,7 @@ def _security_gate_history(part: pl.DataFrame, reviewed: Sequence[ReviewedGroup]
         gated_at.append(
             {
                 (said, ex, amount)
-                for _sid, said, ex, amount, _g in _gate_rows(equal_amount_groups(live, reviewed))
+                for _sid, said, ex, amount, _g in _gate_rows(dividend_groups(live, reviewed))
             }
         )
     out: list[dict[str, Any]] = []
