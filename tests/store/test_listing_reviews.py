@@ -105,6 +105,9 @@ def test_packaged_file_cites_each_row_to_its_filing() -> None:
         "MSGK",
         "MSGR",
         "B",
+        "HLT",
+        "CFR",
+        "GM",
     }
     assert {row.ticker: row.exchange for row in rows} == {
         "DDS": "TXSE",
@@ -116,11 +119,19 @@ def test_packaged_file_cites_each_row_to_its_filing() -> None:
         "MSGK": "NYSE",
         "MSGR": "NYSE",
         "B": "NYSE",
+        "HLT": "NASDAQ",
+        "CFR": "TXSE",
+        "GM": "NASDAQ",
     }
     for row in rows:
-        assert row.issue == {"MSGK": "#3391", "MSGR": "#3392", "B": "#3432"}.get(
-            row.ticker, "#3293"
-        )
+        assert row.issue == {
+            "MSGK": "#3391",
+            "MSGR": "#3392",
+            "B": "#3432",
+            "HLT": "#4114",
+            "CFR": "#4114",
+            "GM": "#4114",
+        }.get(row.ticker, "#3293")
         assert normalize_exchange(row.exchange) == row.exchange
         # A listing never starts before the session of the filing that states it
         # (#3432: Barrick's 6-K of 05-06 states a symbol change effective 05-09).
@@ -261,7 +272,10 @@ def test_default_build_reads_the_packaged_file_and_skips_what_it_lacks() -> None
     built = build_master(_tcbi(), SETTINGS, ingested_at=NOW)
     assert [r["exchange"] for r in built.listings].count("TXSE") == 1
     assert {entry for entry, why in built.reviewed_skipped if why == "no_security"} == {
-        row.entry for row in reviewed_listings() if row.security_id != CIK
+        row.entry for row in reviewed_listings() if row.security_id != CIK and row.known_at <= NOW
+    }
+    assert {entry for entry, why in built.reviewed_skipped if why == "not_yet_known"} == {
+        row.entry for row in reviewed_listings() if row.known_at > NOW
     }
 
 
@@ -297,14 +311,19 @@ def _bars(conn: duckdb.DuckDBPyConnection, sid: str, first: date, last: date) ->
 
 
 def _orphans(
-    source: FixtureFilingSource, reviewed: list[ReviewedListing], first: date, last: date, sid: str
+    source: FixtureFilingSource,
+    reviewed: list[ReviewedListing],
+    first: date,
+    last: date,
+    sid: str,
+    now: datetime = NOW,
 ) -> tuple[list[tuple[str, date]], duckdb.DuckDBPyConnection]:
     conn = _store()
-    built = build_master(source, SETTINGS, ingested_at=NOW, reviewed=reviewed)
+    built = build_master(source, SETTINGS, ingested_at=now, reviewed=reviewed)
     write_master(conn, built)
-    write_delistings(conn, build_delistings(source.delistings(), built, ingested_at=NOW))
+    write_delistings(conn, build_delistings(source.delistings(), built, ingested_at=now))
     _bars(conn, sid, first, last)
-    resolver = store_resolver(conn, NOW, SETTINGS)
+    resolver = store_resolver(conn, now, SETTINGS)
     keys = [(sid, day) for day in all_sessions(first, last)]
     found = misattributed(resolver, [(s, d, 1) for s, d in keys], ()).bars
     return sorted(found), conn
@@ -459,3 +478,60 @@ def test_barrick_b_row_resolves_b_to_barrick_from_the_effective_day() -> None:
     assert row.valid_from == date(2025, 5, 9)
     assert row.known_at == _utc(2025, 5, 6, 21, 20, 5)
     assert row.accession == "0001193125-25-113917"
+
+
+# --- exchange transfers whose 8-A12B no cover page repeats yet (#4114) ---------
+
+AFTER_4114 = datetime(2026, 12, 5, 12, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("ticker", "cik", "form25", "first", "last"),
+    [
+        # GM: NYSE Form 25 2026-11-16 (effective 11-26); Nasdaq from 11-17.
+        (
+            "GM",
+            "0001467858",
+            ("0001193125-26-463484", _utc(2026, 11, 16, 21, 7, 5), date(2026, 11, 26)),
+            date(2026, 11, 2),
+            date(2026, 12, 4),
+        ),
+        # HLT: NYSE Form 25 2026-11-04 (effective Saturday 11-14); Nasdaq from 11-05.
+        (
+            "HLT",
+            "0001585689",
+            ("0001585689-26-000067", _utc(2026, 11, 4, 21, 2, 53), date(2026, 11, 14)),
+            date(2026, 10, 26),
+            date(2026, 12, 4),
+        ),
+        # CFR: NYSE Form 25 2026-11-09 (effective 11-19); Texas Stock Exchange from 11-12.
+        (
+            "CFR",
+            "0000039263",
+            ("0000039263-26-000061", _utc(2026, 11, 9, 14, 7, 13), date(2026, 11, 19)),
+            date(2026, 11, 2),
+            date(2026, 12, 4),
+        ),
+    ],
+)
+def test_4114_transfer_row_keeps_the_line_live_on_the_new_venue(
+    ticker: str,
+    cik: str,
+    form25: tuple[str, datetime, date],
+    first: date,
+    last: date,
+) -> None:
+    (review,) = [r for r in reviewed_listings() if r.ticker == ticker]
+    assert review.security_id == cik and review.issue == "#4114"
+    source = _issuer(cik, ticker, "NYSE", _utc(2019, 7, 24, 15), form25)
+    without, _ = _orphans(source, [], first, last, cik, AFTER_4114)
+    assert without and without[-1] == (cik, last)  # the Form 25 alone ends the line
+    found, conn = _orphans(source, [review], first, last, cik, AFTER_4114)
+    assert found == []
+    ends = listing_ends_as_of(conn, AFTER_4114, SETTINGS).sort("valid_from")
+    live = ends.filter(ends["status"] == LISTED)
+    assert live["exchange"].to_list()[-1] == review.exchange
+    assert live["valid_from"].to_list()[-1] == review.valid_from
+    # No look-ahead: a second before the 8-A12B's acceptance the row does not exist.
+    early = listings_as_of(conn, review.known_at - timedelta(seconds=1))
+    assert review.exchange not in early.filter(early["ticker"] == ticker)["exchange"].to_list()

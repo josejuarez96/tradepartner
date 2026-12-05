@@ -27,13 +27,17 @@ here is this module's and is stated once:
   the SEC forms lock; #4058) is listed in `HealthReport.skipped` and named in
   `health_verdict`: it is not a failure, and never counts as an `ok` run.
 - **Coverage** (`coverage`): the population of ingest's staleness check
-  (spec req 10): securities whose current listing (latest `valid_from` on or
+  (spec req 10), read through the same function (`ingest.staleness_population`,
+  #4106): securities whose current listing (latest `valid_from` on or
   before `session`) is live at `session`, i.e. listed, or transferred with its
-  end on or after `session`, and that are classified `common` or are a
-  benchmark; how many of them have a bar for `session` known at `t`, the ones
-  that do not, and the share (0.0 when no name is live). Also the first and
-  last bar session in the store and how many securities have any bar, all
-  known at `t`.
+  end on or after `session`, and that are a benchmark or a `common` name on
+  `universe.exchanges`; how many of them have a bar for `session` known at
+  `t`, the ones that do not, and the share (0.0 when no name is live). Of the
+  missing, those whose ticker has no Alpaca symbol and those that are stale
+  listings (`gap.stale_listing_sessions`) are named apart; the live common
+  names left out (OTC, NONE, another exchange) are counted per bucket. Also
+  the first and last bar session in the store and how many securities have
+  any bar, all known at `t`.
 - **Gaps** (`bar_gaps`): interior holes in each security's bar history known at
   `t` up to `session`: XNYS sessions between its first and last bar with no bar.
   One row per security with at least one hole: first and last bar, bar count,
@@ -414,7 +418,11 @@ derived at `t`, as the data is read.
   two reviewed (a third record; a lost leg; a duplicate whose ids changed;
   a reviewed retract id re-sent under another key, a noisy amount or
   another ex-date, beside another live payment, #2980), fails, one row per
-  identity with its `known_at`. `known_at` and the id
+  identity with its `known_at`. A combined row beside its legs (#4098:
+  one live amount equal to the sum of two or more others of the security
+  that day, `combined_groups`) is a group on the combined row's key, held to
+  the same list: unlisted, it fails with one row per combined record and per
+  leg, each with its own amount. `known_at` and the id
   are never part of the key, and the rule has no date bound. The
   `duplicate_dividends` block lists the accepted (`distinct`) and
   unresolved keys, never hidden, and the pending ones (a listed `duplicate`
@@ -535,7 +543,18 @@ from tradepartner.config import (
 )
 from tradepartner.config_backtest import DELISTING_POLICIES
 from tradepartner.gap import SurvivorshipGap, survivorship_gap
-from tradepartner.ingest import ASSETS_IMPORT_MODE, DERIVED_FACTS, MODE, OK, SKIPPED, SOURCES
+from tradepartner.ingest import (
+    ASSETS_IMPORT_MODE,
+    DERIVED_FACTS,
+    MODE,
+    OK,
+    SKIPPED,
+    SOURCES,
+    current_listings,
+    stale_listed,
+    staleness_population,
+)
+from tradepartner.ingest import is_live as listing_is_live
 from tradepartner.store.asof import (
     _FACT_KEY,
     _PRICE_KEY,
@@ -575,7 +594,7 @@ from tradepartner.store.delistings import (
 from tradepartner.store.dividend_reviews import (
     EqualAmountGroup,
     ReviewedGroup,
-    equal_amount_groups,
+    dividend_groups,
     reviewed_groups,
 )
 from tradepartner.store.figi_identity import (
@@ -921,6 +940,16 @@ class Coverage:
     first_bar: date | None
     last_bar: date | None
     names_with_bars: int
+    #: Live common listings outside the ingest's denominator, never
+    #: fetched (#4106): by bucket (`OTC`, `NONE`, `other exchange`), each
+    #: sorted; a bucket with no name is left out.
+    excluded: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    #: The `missing` names whose current ticker has no Alpaca symbol (a
+    #: note such as `AXP/20`, or a placeholder): the fetch cannot ask for them.
+    no_symbol: tuple[str, ...] = ()
+    #: The `missing` names that are stale listings by the gap's rule
+    #: (`gap.stale_listing_sessions`), which the ingest leaves out of its share.
+    stale: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, eq=False)
@@ -2243,9 +2272,10 @@ _DUPLICATE_DIVIDENDS_SCHEMA: dict[str, Any] = {
 
 @dataclass(frozen=True)
 class DuplicateDividends:
-    """Every equal-amount cash dividend key live at `t` and its class under
-    the reviewed list (`store.dividend_reviews.equal_amount_groups`; module
-    docstring, `duplicate_dividends`). Repaired keys are not kept."""
+    """Every equal-amount cash dividend key, and every combined row's key
+    (#4098), live at `t` and its class under the reviewed list
+    (`store.dividend_reviews.dividend_groups`; module docstring,
+    `duplicate_dividends`). Repaired keys are not kept."""
 
     groups: tuple[EqualAmountGroup, ...]
 
@@ -2270,19 +2300,23 @@ class DuplicateDividends:
 
     @property
     def violations(self) -> pl.DataFrame:
-        """One row per identity of every `violation` key: the key, the id,
+        """One row per identity of every `violation` key, then per leg of a
+        combined key (#4098): the key with the record's own amount, the id,
         its `known_at` and the listed verdict (null for an unlisted key)."""
         rows = [
             {
                 "security_id": g.security_id,
                 "ex_date": g.ex_date,
-                "amount": g.amount,
+                "amount": amount,
                 "source_action_id": i.source_action_id,
                 "known_at": ensure_tz_aware_utc(i.known_at, field_name="known_at"),
                 "verdict": None if g.reviewed is None else g.reviewed.verdict,
             }
             for g in self._of("violation")
-            for i in g.identities
+            for i, amount in (
+                *((i, g.amount) for i in g.identities),
+                *((leg, leg.amount) for leg in g.legs),
+            )
         ]
         return pl.DataFrame(rows, schema=_DUPLICATE_DIVIDENDS_SCHEMA)
 
@@ -2290,11 +2324,12 @@ class DuplicateDividends:
 def duplicate_dividends(
     conn: duckdb.DuckDBPyConnection, t: datetime, reviewed: Sequence[ReviewedGroup]
 ) -> DuplicateDividends:
-    """The `duplicate_dividends` block at `t`: `equal_amount_groups` over the
-    `dividend` rows `live_actions_as_of(conn, t)` returns and `reviewed`
-    (the packaged list is read at the edge, `health_report`)."""
+    """The `duplicate_dividends` block at `t`: `dividend_groups` (equal-amount
+    and combined keys, #4098) over the `dividend` rows `live_actions_as_of(conn,
+    t)` returns and `reviewed` (the packaged list is read at the edge,
+    `health_report`)."""
     t = _validate_t(t)
-    groups = equal_amount_groups(live_actions_as_of(conn, t), reviewed)
+    groups = dividend_groups(live_actions_as_of(conn, t), reviewed)
     return DuplicateDividends(tuple(g for g in groups if g.group_class != "repaired"))
 
 
@@ -2828,7 +2863,7 @@ def health_report(
         session=session,
         ingests=ingests,
         freshness=_freshness(conn, t, session, settings, ingests, rates),
-        coverage=_coverage(conn, t, session, current, securities, classes),
+        coverage=_coverage(conn, t, session, listings, securities, classes, settings),
         gaps=bar_gaps(conn, t),
         survivorship=survivorship_gap(conn, t, settings),
         unclassifiable=_unclassifiable(securities, classes),
@@ -3739,43 +3774,57 @@ def _current_from(listings: pl.DataFrame, session: date) -> dict[str, dict[str, 
     return current
 
 
-def _is_live(listing: dict[str, Any], session: date) -> bool:
-    status, end = listing["status"], listing["end_session"]
-    if status == LISTED:
-        return True
-    return status == TRANSFERRED and (end is None or end >= session)
-
-
 def coverage(conn: duckdb.DuckDBPyConnection, t: datetime, settings: Settings) -> Coverage:
-    """Bars at the last completed session for the live common and benchmark
-    names then, from rows known at `t` (module docstring)."""
+    """Bars at the last completed session for the names the daily ingest's
+    staleness check counts then, from rows known at `t` (module docstring)."""
     t = _validate_t(t)
     session = last_completed_session(t)
-    current = _current_from(listing_ends_as_of(conn, t, settings), session)
     return _coverage(
-        conn, t, session, current, securities_as_of(conn, t), classifications_as_of(conn, t)
+        conn,
+        t,
+        session,
+        listing_ends_as_of(conn, t, settings),
+        securities_as_of(conn, t),
+        classifications_as_of(conn, t),
+        settings,
     )
+
+
+def _excluded_bucket(exchange: str | None) -> str:
+    """The `Coverage.excluded` bucket of a live listing off the ingest's list."""
+    if exchange in OFF_EXCHANGE:
+        return str(exchange)
+    return "NONE" if not exchange else _OTHER_EXCHANGE
+
+
+_OTHER_EXCHANGE = "other exchange"
+
+
+def _no_symbol(ticker: str | None) -> bool:
+    """Whether a listing's ticker has no Alpaca symbol to fetch it by."""
+    return not ticker or is_placeholder_ticker(ticker) or alpaca_symbol(ticker) is None
 
 
 def _coverage(
     conn: duckdb.DuckDBPyConnection,
     t: datetime,
     session: date,
-    current: dict[str, dict[str, Any]],
+    listings: pl.DataFrame,
     securities: pl.DataFrame,
     classes: pl.DataFrame,
+    settings: Settings,
 ) -> Coverage:
     benchmarks = {r["security_id"] for r in securities.iter_rows(named=True) if r["benchmark"]}
-    common = {
-        r["security_id"] for r in classes.iter_rows(named=True) if r["security_type"] == _COMMON
-    }
-    live = tuple(
-        sorted(
-            sid
-            for sid, row in current.items()
-            if _is_live(row, session) and (sid in benchmarks or sid in common)
-        )
-    )
+    kinds = {r["security_id"]: r["security_type"] for r in classes.iter_rows(named=True)}
+    # One definition with the ingest (#4106): `ingest.staleness_population`.
+    current = current_listings(listings.iter_rows(named=True), session, settings)
+    counted = staleness_population(current, session, benchmarks, kinds, settings)
+    live = tuple(sorted(counted))
+    buckets: dict[str, list[str]] = defaultdict(list)
+    for sid in sorted(current):
+        listing = current[sid]
+        if sid not in counted and kinds.get(sid) == _COMMON and listing_is_live(listing, session):
+            buckets[_excluded_bucket(listing["exchange"])].append(sid)
     with_bar = {
         sid
         for (sid,) in conn.execute(
@@ -3784,6 +3833,20 @@ def _coverage(
         ).fetchall()
     }
     missing = tuple(sid for sid in live if sid not in with_bar)
+    # The ingest's own rule (#4106): anchored on the reference symbol's last
+    # traded bar, so a store whose ingests lapsed as a whole has no stale names.
+    reference = next(
+        (
+            sid
+            for sid, listing in current.items()
+            if listing_is_live(listing, session)
+            and listing["ticker"] == settings.ingest.reference_symbol
+        ),
+        None,
+    )
+    stale = (
+        set() if reference is None else stale_listed(conn, t, session, missing, reference, settings)
+    )
     row = conn.execute(
         """
         SELECT min(session), max(session), count(DISTINCT security_id)
@@ -3800,6 +3863,9 @@ def _coverage(
         first_bar=first_bar,
         last_bar=last_bar,
         names_with_bars=int(names),
+        excluded={bucket: tuple(ids) for bucket, ids in buckets.items()},
+        no_symbol=tuple(sid for sid in missing if _no_symbol(current[sid]["ticker"])),
+        stale=tuple(sid for sid in missing if sid in stale),
     )
 
 

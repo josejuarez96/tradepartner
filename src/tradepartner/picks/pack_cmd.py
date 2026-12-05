@@ -22,20 +22,31 @@ from tradepartner.picks import journal, reconcile, record
 from tradepartner.picks.commands import eligible_rows, picks_dir, resolve_ids
 from tradepartner.picks.pack import (
     FACT_BASES,
-    FACT_SUFFIXES,
     FACTS,
-    WINDOWS,
     Form4Row,
     Holding,
+    PackConfig,
+    ScreenRow,
+    candidate_screen,
+    columns,
+    columns_files,
     distance_from_high,
     events_section,
+    exhausted,
+    filings_since,
+    gap,
     holdings,
+    insider_flow,
     insider_net,
     movers,
+    quarter_trend,
     recent_actions,
     recent_filings,
+    screen_section,
     session_return,
+    sic_division,
     split_adjusted_volumes,
+    staleness,
     summary,
     trailing_returns,
     volume_ratio,
@@ -45,13 +56,18 @@ from tradepartner.store.asof import (
     adjusted_prices_as_of,
     borrow_status_as_of,
     filing_events_as_of,
+    form4_original_expr,
     live_actions_as_of,
     rates_as_of,
     sec_filing_events_as_of,
+    sec_filing_events_newest_known_at,
+    sec_form4_newest_known_at,
     sec_form4_transactions_as_of,
     statement_facts_as_of,
 )
+from tradepartner.store.classify import classifications_as_of
 from tradepartner.store.delistings import delistings_as_of
+from tradepartner.store.filing_index import accepted_by_forms
 from tradepartner.store.master import securities_as_of
 from tradepartner.store.statement_derivation import (
     ReportedFact,
@@ -169,14 +185,16 @@ def _write_pack(
     ids = sorted({r[0] for r in rows})
     since = date.fromordinal(day.toordinal() - HISTORY_DAYS)
     adj: dict[str, dict[date, float]] = {}
+    opn: dict[str, dict[date, float]] = {}
     vol: dict[str, dict[date, float]] = {}
     frame = adjusted_prices_as_of(
         conn, t, ids, include_dividends=True, settings=s, sessions_from=since
     )
-    for sid, session, close, volume in frame.select(
-        "security_id", "session", "close", "volume"
+    for sid, session, close, volume, open_ in frame.select(
+        "security_id", "session", "close", "volume", "open"
     ).iter_rows():
         adj.setdefault(sid, {})[session] = close
+        opn.setdefault(sid, {})[session] = open_
         vol.setdefault(sid, {})[session] = volume
     acts: dict[str, list[tuple[str, date, float]]] = {}
     splits: dict[str, list[tuple[date, float]]] = {}
@@ -210,59 +228,100 @@ def _write_pack(
         ).fetchall()
     }
     ciks = {sid: names.get(sid, ("", ""))[1] for sid in ids}
-    other = _other_sources(conn, s, ids, ciks, {r[0]: r[1] for r in rows}, day, t)
-    fields = [
-        "ticker", "name", "close", "dollar_volume", *WINDOWS, "from_52w_high", "market_cap",
-        "shares_as_of",
-        *(f"{n}_{b}{x}" for n in FACTS for b in FACT_BASES[n] for x in FACT_SUFFIXES),
-        "last_filing_form", "last_filing_date", "last_filing_known_at", "recent_actions",
-        "insider_net_shares_30d", "insider_net_usd_30d", "insider_net_shares_90d",
-        "insider_net_usd_90d", "insiders_90d", "n_8k_30d", "items_8k_30d", "n_13d_90d",
-        "delisting", "shortable", "easy_to_borrow", "candidates",
-    ]  # fmt: skip
+    pc = PackConfig()
+    prev_close = session_close(previous_session(day))
+    eight_ks, eight_k_source, filings_newest = _eight_ks(conn, t)
+    other = _other_sources(
+        conn, s, ids, ciks, {r[0]: r[1] for r in rows}, day, t, pc, eight_ks, prev_close
+    )
+    sic = {
+        r["security_id"]: r["sic"]
+        for r in classifications_as_of(conn, t, ids).iter_rows(named=True)
+    }
+    filings_latest, filings_stale = staleness(filings_newest, day, pc.filings_stale_days)
+    registry = columns(pc)
+    fields = [c.name for c in registry]
     screen_rows = _screen_rows(s, day)
     listed = screens.candidates_by_security(screen_rows)
     path.parent.mkdir(parents=True, exist_ok=True)
     coverage = dict.fromkeys(("returns_12m", "market_cap", "any_fundamentals", "filing"), 0)
     seen_facts: set[str] = set()
+    out_rows: list[dict[str, object]] = []
+    for sid, tick, close, dv in rows:
+        name, cik = names.get(sid, ("", ""))
+        rets = trailing_returns(adj.get(sid, {}), day)
+        row: dict[str, object] = {
+            "ticker": tick, "name": name, "close": close, "dollar_volume": round(dv),
+            "ret_1d": session_return(adj.get(sid, {}), day, 1),
+            "gap": gap(opn.get(sid, {}), adj.get(sid, {}), day),
+            "volume_ratio": volume_ratio(vol.get(sid, {}), day, cfg.liquidity_window),
+            **{k: v for k, v in rets.items()},
+            "from_52w_high": distance_from_high(adj.get(sid, {}), day),
+        }  # fmt: skip
+        row["exhaustion"] = exhausted(
+            row["from_52w_high"], rets["ret_3m"],  # type: ignore[arg-type]
+            pc.exhaustion_near_high, pc.exhaustion_ret_3m,
+        )  # fmt: skip
+        code = sic.get(sid)
+        row["sic"], row["sic_division"] = code, sic_division(code)
+        sh = shares.get(sid)
+        if sh:
+            moved = 1.0
+            for kind, ex, ratio in acts.get(sid, []):
+                if kind == "split" and sh[0] < ex <= day:
+                    moved *= ratio
+            row["market_cap"], row["shares_as_of"] = sh[1] * moved * close, sh[0]
+        every = derive_statement_facts(_facts(by_sec.get(sid, [])), t)
+        derived = latest_by_basis(every)
+        if (q := quarter_trend(every, "revenue")) and q[1] > 0:
+            row["revenue_qoq"] = q[0] / q[1] - 1
+        if q := quarter_trend(every, "operating_cash_flow"):
+            row["operating_cash_flow_qoq_change"] = q[0] - q[1]
+        for (n, basis), f in derived.items():
+            if basis in FACT_BASES.get(n, ()):
+                p = f"{n}_{basis}"
+                row[p], row[f"{p}_period_end"] = f.value, f.period_end
+                row[f"{p}_period_days"], row[f"{p}_known_at"] = f.period_days, f.known_at.date()
+                row[f"{p}_reason"] = f.reason
+        seen_facts |= {n for n, _ in derived}
+        fl = filings.get(cik)
+        if fl:
+            row["last_filing_form"], row["last_filing_date"] = fl[0], fl[1]
+            row["last_filing_known_at"] = fl[2].date()
+        row["recent_actions"] = recent_actions(acts.get(sid, []), day)
+        row.update(other.get(sid, {}))
+        row["filings_latest_known_at"], row["filings_stale"] = (
+            filings_latest,
+            "stale" if filings_stale else "",
+        )
+        row["candidates"] = ";".join(listed.get(sid, []))
+        coverage["returns_12m"] += rets["ret_12m"] is not None
+        coverage["market_cap"] += sh is not None
+        coverage["any_fundamentals"] += bool(derived)
+        coverage["filing"] += fl is not None
+        out_rows.append(row)
+    screen = candidate_screen(
+        [
+            ScreenRow(
+                str(r["ticker"]),
+                r["ret_1d"],  # type: ignore[arg-type]
+                r["volume_ratio"],  # type: ignore[arg-type]
+                int(r.get("n_8k_today") or 0),  # type: ignore[call-overload]
+            )
+            for r in out_rows
+        ],
+        pc.screen_per_list,
+    )
+    by_ticker = {str(r["ticker"]): r for r in out_rows}
+    for rank, (name, _) in enumerate(screen, 1):
+        by_ticker[name]["screen_rank"] = rank
+    unregistered = sorted({k for r in out_rows for k in r} - set(fields))
+    if unregistered:  # every column is described in the registry before it is written
+        raise _fail(f"pack columns not in the registry (picks/pack.py columns): {unregistered}")
     with path.open("w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=fields)
         w.writeheader()
-        for sid, tick, close, dv in rows:
-            name, cik = names.get(sid, ("", ""))
-            rets = trailing_returns(adj.get(sid, {}), day)
-            row: dict[str, object] = {
-                "ticker": tick, "name": name, "close": close, "dollar_volume": round(dv),
-                **{k: v for k, v in rets.items()},
-                "from_52w_high": distance_from_high(adj.get(sid, {}), day),
-            }  # fmt: skip
-            sh = shares.get(sid)
-            if sh:
-                moved = 1.0
-                for kind, ex, ratio in acts.get(sid, []):
-                    if kind == "split" and sh[0] < ex <= day:
-                        moved *= ratio
-                row["market_cap"], row["shares_as_of"] = sh[1] * moved * close, sh[0]
-            derived = latest_by_basis(derive_statement_facts(_facts(by_sec.get(sid, [])), t))
-            for (n, basis), f in derived.items():
-                if basis in FACT_BASES.get(n, ()):
-                    p = f"{n}_{basis}"
-                    row[p], row[f"{p}_period_end"] = f.value, f.period_end
-                    row[f"{p}_period_days"], row[f"{p}_known_at"] = f.period_days, f.known_at.date()
-                    row[f"{p}_reason"] = f.reason
-            seen_facts |= {n for n, _ in derived}
-            fl = filings.get(cik)
-            if fl:
-                row["last_filing_form"], row["last_filing_date"] = fl[0], fl[1]
-                row["last_filing_known_at"] = fl[2].date()
-            row["recent_actions"] = recent_actions(acts.get(sid, []), day)
-            row.update(other.get(sid, {}))
-            row["candidates"] = ";".join(listed.get(sid, []))
-            coverage["returns_12m"] += rets["ret_12m"] is not None
-            coverage["market_cap"] += sh is not None
-            coverage["any_fundamentals"] += bool(derived)
-            coverage["filing"] += fl is not None
-            w.writerow(row)
+        w.writerows(out_rows)
     price_row = conn.execute(
         "SELECT max(session) FROM prices_daily WHERE known_at <= ?", [t]
     ).fetchone()
@@ -273,9 +332,23 @@ def _write_pack(
         "SELECT max(known_at) FROM statement_facts WHERE known_at <= ?", [t]
     ).fetchone()
     held, holds_unknown = _holdings(conn, s, cfg, day, t)
-    sources, tbill = _source_ages(conn, s, t)
-    events = _events(conn, cfg, rows, adj, vol, names, day, t) if cfg.profile.event_section else ""
+    stale_note = f", STALE (more than {pc.filings_stale_days} days before {day})"
+    sources, tbill = _source_ages(
+        conn, s, day, t, pc,
+        f"{eight_k_source}; newest {filings_latest}{stale_note if filings_stale else ''}",
+    )  # fmt: skip
+    events = (
+        _events(conn, cfg, rows, adj, vol, names, day, t, eight_ks)
+        if cfg.profile.event_section
+        else ""
+    )
+    events = screen_section(screen, by_ticker, len(rows), pc.screen_per_list) + events
     memory_md = _memory_text(s, cfg, t)
+    columns_path = path.with_suffix(".columns.md")
+    short_cols, full_cols = columns_files(
+        registry, out_rows, _source_states(conn, s, day, t, pc, filings_newest),
+        columns_path.name, day,
+    )  # fmt: skip
     md = summary(
         as_of=day, n_universe=len(rows), price_session=price_row[0] if price_row else None,
         edgar_known_at=edgar[0] if edgar else None, facts_known_at=stmt[0] if stmt else None,
@@ -283,8 +356,9 @@ def _write_pack(
         holds_unknown=holds_unknown,
         sources=sources,
         tbill=tbill, book=cfg.book, events=events, screens=_screens_text(screen_rows, day),
-        memory=memory_md,
+        memory=memory_md, columns=short_cols,
     )  # fmt: skip
+    columns_path.write_text(full_cols, encoding="utf-8")
     path.with_suffix(".md").write_text(md, encoding="utf-8")
     memory_file = path.with_suffix(".memory.md")
     if memory_md:  # the exact section text, for the desk manifest's memory_sha256
@@ -398,6 +472,7 @@ def _events(
     names: dict[str, tuple[str, str]],
     day: date,
     t: datetime,
+    eight_ks: dict[str, list[tuple[datetime, str]]],
 ) -> str:
     """The event section: movers and volume spikes from the eligible universe's bars, 8-Ks
     accepted since the previous session's close, and earnings-related filings in the last
@@ -454,6 +529,12 @@ def _events(
         ).fetchall()
     except duckdb.CatalogException:
         idx = []
+    if filings is None and eight_ks:  # no `filing_events` rows: the index knows 8-Ks, not items
+        filings = {}
+        for cik, evs in eight_ks.items():
+            if any(k > since for k, _ in evs):
+                for tk in set(of(cik)):
+                    filings[tk] = "8-K (items not stored)"
     if idx and earnings is None:
         earnings = {}
     for cik, form in idx:
@@ -475,9 +556,22 @@ def _events(
 
 
 _GATED = (
-    "Form 4 and 13D readers are off (`events.sec_forms_read_enabled` is false, the owner's gate)"
+    "Form 4 and parsed 13D readers are off (`events.sec_forms_read_enabled` is false, the "
+    "owner's gate)"
 )
-_13D = ["SC 13D", "SC 13D/A", "SCHEDULE 13D", "SCHEDULE 13D/A"]
+#: How `n_13d_90d` is counted (#4108), printed with the sources in the pack .md.
+_13D_SOURCE = (
+    "13D counts (n_13d_90d) come from: parsed sec_filing_events rows where an accession is "
+    "parsed (its subjects only), else filing_index (one per accession, under each listed "
+    "company except the CIK the accession number is issued to, the submitter; the index does "
+    "not mark subject and filer, so a filer in the universe that filed through an agent is "
+    "counted too)"
+)
+
+
+def _13d_forms(s: Settings) -> list[str]:
+    """The configured 13D form names (`events.sec_forms` entries naming 13D)."""
+    return [f for f in s.events.sec_forms if "13D" in f.upper()]
 
 
 def _other_sources(
@@ -488,6 +582,9 @@ def _other_sources(
     tick: dict[str, str],
     day: date,
     t: datetime,
+    pc: PackConfig,
+    eight_ks: dict[str, list[tuple[datetime, str]]],
+    prev_close: datetime,
 ) -> dict[str, dict[str, object]]:
     """Per-security columns from Form 4, 8-K events, 13D, delistings and borrow status,
     each through its as-of reader; a source that is off or empty adds nothing."""
@@ -496,9 +593,13 @@ def _other_sources(
         by_cik.setdefault(cik, []).append(sid)
     out: dict[str, dict[str, object]] = {sid: {} for sid in ids}
     wanted = set(by_cik)
+    parsed_13d: dict[str, dict[str, datetime]] = {}
+    parsed_subjects: dict[str, set[str]] = {}
     try:
         f4: dict[str, list[Form4Row]] = {}
-        for r in sec_form4_transactions_as_of(conn, t, settings=s).iter_rows(named=True):
+        f4_rows = sec_form4_transactions_as_of(conn, t, settings=s).filter(form4_original_expr())
+        for r in f4_rows.iter_rows(named=True):
+            # originals only: a 4/A restates its original's lines, not a second trade
             if r["issuer_cik"] in wanted:
                 f4.setdefault(r["issuer_cik"], []).append(
                     Form4Row(
@@ -507,27 +608,37 @@ def _other_sources(
                         r["transaction_date"],
                     )
                 )  # fmt: skip
+        newest = sec_form4_newest_known_at(conn, t)
+        latest, stale = staleness(newest, day, pc.form4_stale_days)
         for cik, rows in f4.items():
             for sid in by_cik[cik]:
                 out[sid].update(insider_net(rows, day))
-        d13: dict[str, int] = {}
-        for r in sec_filing_events_as_of(conn, t, _13D, settings=s).iter_rows(named=True):
-            if (
-                r["subject_cik"] in wanted
-                and (day - r["known_at"].astimezone(UTC).date()).days < 90
-            ):
-                d13[r["subject_cik"]] = d13.get(r["subject_cik"], 0) + 1
-        for cik, n in d13.items():
-            for sid in by_cik[cik]:
-                out[sid]["n_13d_90d"] = n
+                for days in (pc.insider_short_days, pc.insider_long_days):
+                    out[sid].update(insider_flow(rows, day, days))
+                out[sid]["form4_latest_known_at"] = latest
+                out[sid]["form4_stale"] = "stale" if stale else ""
+        for r in sec_filing_events_as_of(conn, t, _13d_forms(s), settings=s).iter_rows(named=True):
+            parsed_subjects.setdefault(r["accession"], set()).add(r["subject_cik"])
+            if r["subject_cik"] in wanted:
+                parsed_13d.setdefault(r["subject_cik"], {})[r["accession"]] = r["known_at"]
     except PermissionError:
         pass
-    ev: dict[str, list[tuple[datetime, str]]] = {}
-    for r in filing_events_as_of(conn, t).iter_rows(named=True):
-        ev.setdefault(r["cik"], []).append((r["known_at"], r["items"]))
-    for cik, evs in ev.items():
+    # per accession (#4108): a parsed accession counts for its parsed subjects only; any
+    # other accession counts from the filing index's rows
+    d13 = _index_13ds(conn, t, _13d_forms(s), wanted)
+    for cik in d13:
+        d13[cik] = {a: k for a, k in d13[cik].items() if cik in parsed_subjects.get(a, {cik})}
+    for cik, accs in parsed_13d.items():
+        d13.setdefault(cik, {}).update(accs)
+    for cik, accs in d13.items():
+        n = sum((day - k.astimezone(UTC).date()).days < 90 for k in accs.values())
+        if n:
+            for sid in by_cik[cik]:
+                out[sid]["n_13d_90d"] = n
+    for cik, evs in eight_ks.items():
         for sid in by_cik.get(cik, []):
             out[sid]["n_8k_30d"], out[sid]["items_8k_30d"] = recent_filings(evs, day, 30)
+            out[sid]["n_8k_today"] = filings_since([k for k, _ in evs], prev_close, t)
     for r in delistings_as_of(conn, t, ids).iter_rows(named=True):
         out[r["security_id"]]["delisting"] = f"{r['form']} effective {r['effective_on']}"
     bs = {
@@ -543,10 +654,122 @@ def _other_sources(
     return out
 
 
+def _index_8ks(conn: duckdb.DuckDBPyConnection, t: datetime) -> dict[str, list[datetime]]:
+    """cik -> acceptance instants of the 8-Ks (and 8-K/As) the filing index knew by `t`. The
+    index holds no item codes; it is the fallback while `filing_events` is empty."""
+    try:
+        got = accepted_by_forms(conn, ["8-K", "8-K/A"], t)
+    except duckdb.CatalogException:
+        return {}
+    out: dict[str, list[datetime]] = {}
+    for cik, _, accepted in got:
+        out.setdefault(cik, []).append(accepted)
+    return out
+
+
+def _index_13ds(
+    conn: duckdb.DuckDBPyConnection, t: datetime, forms: list[str], wanted: set[str]
+) -> dict[str, dict[str, datetime]]:
+    """cik -> {accession: acceptance instant} of the 13Ds the filing index knew by `t`,
+    under each company in `wanted` it lists the accession for, except the CIK the accession
+    number is issued to (its 10-digit prefix: the submitter, never the subject)."""
+    try:
+        got = accepted_by_forms(conn, forms, t, wanted)
+    except duckdb.CatalogException:
+        return {}
+    out: dict[str, dict[str, datetime]] = {}
+    for cik, accession, accepted in got:
+        if accession.split("-")[0] != cik.strip().zfill(10):
+            out.setdefault(cik, {})[accession] = accepted
+    return out
+
+
+def _eight_ks(
+    conn: duckdb.DuckDBPyConnection, t: datetime
+) -> tuple[dict[str, list[tuple[datetime, str]]], str, datetime | None]:
+    """cik -> (known_at, items) of each 8-K known by `t` (one row per accession), the table
+    it came from, and the newest `known_at`. `filing_events` carries the item codes and is
+    read first; `sec_filing_events` holds ownership filings (13D, Form 3/4/5) with no item
+    codes and is never a source of 8-Ks."""
+    try:
+        ev = filing_events_as_of(conn, t)
+    except duckdb.CatalogException:
+        ev = None
+    out: dict[str, list[tuple[datetime, str]]] = {}
+    if ev is not None and ev.height:
+        seen: set[tuple[str, str]] = set()
+        for r in ev.iter_rows(named=True):
+            if (r["cik"], r["accession"]) not in seen:
+                seen.add((r["cik"], r["accession"]))
+                out.setdefault(r["cik"], []).append((r["known_at"], r["items"]))
+        source = "filing_events"
+    else:
+        out = {c: [(k, "") for k in ks] for c, ks in _index_8ks(conn, t).items()}
+        source = "filing_index, counts only (filing_events holds no rows, so no item codes)"
+    newest = max((k for v in out.values() for k, _ in v), default=None)
+    return out, (source if out else "none: no 8-K rows in filing_events or filing_index"), newest
+
+
+def _source_states(
+    conn: duckdb.DuckDBPyConnection,
+    s: Settings,
+    day: date,
+    t: datetime,
+    pc: PackConfig,
+    filings_newest: datetime | None,
+) -> dict[str, str]:
+    """The note each gated or aged source puts on its columns in the columns file: SOURCE
+    OFF when the owner's read gate is off or the table is missing, STALE when its newest row
+    known at `t` is older than the configured age (or there is none)."""
+
+    def stale(latest: datetime | None, days: int) -> str | None:
+        known, old = staleness(latest, day, days)
+        if latest is None:
+            return "STALE: no row stored"
+        if not old:
+            return None
+        return f"STALE: newest known_at {known}, more than {days} days before {day}"
+
+    out: dict[str, str] = {}
+    if (note := stale(filings_newest, pc.filings_stale_days)) is not None:
+        out["8k"] = note
+    if not s.events.sec_forms_read_enabled:
+        off = "SOURCE OFF: events.sec_forms_read_enabled is false"
+        return out | {"form4": off, "13d": off}
+    readers: tuple[tuple[str, Callable[[], datetime | None], int], ...] = (
+        ("form4", lambda: sec_form4_newest_known_at(conn, t), pc.form4_stale_days),
+        (
+            "13d",
+            lambda: sec_filing_events_newest_known_at(conn, t, _13d_forms(s)),
+            pc.filings_stale_days,
+        ),
+    )
+    for key, read, days in readers:
+        try:
+            newest = read()
+        except duckdb.CatalogException:
+            out[key] = "SOURCE OFF: no such table in this store"
+            continue
+        if (note := stale(newest, days)) is not None:
+            out[key] = note
+    return out
+
+
 def _source_ages(
-    conn: duckdb.DuckDBPyConnection, s: Settings, t: datetime
+    conn: duckdb.DuckDBPyConnection,
+    s: Settings,
+    day: date,
+    t: datetime,
+    pc: PackConfig,
+    eight_k_source: str,
 ) -> tuple[list[str], str]:
-    """One line per source table: populated or not, and the latest `known_at`."""
+    """One line per source table: populated or not, the latest `known_at`, and STALE when
+    that is more than the configured age before the as-of day."""
+    ages = {
+        "sec_form4_transactions": pc.form4_stale_days,
+        "sec_filing_events": pc.filings_stale_days,
+        "filing_events": pc.filings_stale_days,
+    }
     lines = []
     for table in (
         "filing_events", "sec_form4_transactions", "sec_filing_events", "delistings",
@@ -561,9 +784,15 @@ def _source_ages(
             continue
         n, latest = row if row else (0, None)
         stamp = f"latest known_at {latest.astimezone(UTC).date()}" if latest else "empty"
+        if latest and table in ages and staleness(latest, day, ages[table])[1]:
+            stamp += (
+                f", STALE (more than {ages[table]} days before {day}; the columns still show it)"
+            )
         lines.append(f"{table}: {n} rows, {stamp}")
+    lines.append(f"8-K counts (n_8k_today, n_8k_30d) come from: {eight_k_source}")
+    lines.append(_13D_SOURCE)
     if not s.events.sec_forms_read_enabled:
-        lines.append(_GATED + "; their columns are left empty")
+        lines.append(_GATED + "; the Form 4 columns are left empty, n_13d_90d reads the index")
     lines.append("not stored, so not shown: short interest, options, analyst data, news")
     try:
         rates = rates_as_of(conn, t, "DTB3")

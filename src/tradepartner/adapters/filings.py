@@ -432,8 +432,14 @@ class FilingSource(abc.ABC):
     deterministic order.
     """
 
-    def sec_forms_13d(self, subjects: frozenset[str] | None = None) -> list[SecFormFiling]:
-        """Ownership 13D accessions. Sources without this extension return none."""
+    def sec_forms_13d(
+        self,
+        subjects: frozenset[str] | None = None,
+        window: tuple[date, date | None] | None = None,
+    ) -> list[SecFormFiling]:
+        """Ownership 13D accessions, those filed inside `window` (`(since, until)`,
+        `until` inclusive or open, #4096) when given. Sources without this
+        extension return none."""
         return []
 
     @abc.abstractmethod

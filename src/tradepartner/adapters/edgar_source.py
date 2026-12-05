@@ -709,6 +709,8 @@ class EdgarFilingSource(FilingSource):
         # Plan T348: the ingest driver's Form 4 XML keeper, called with each fetched
         # body before it is parsed; `None` (the archive off) fetches as before.
         self.form4_xml_keeper: Callable[[str, edgar_raw.FetchedXml], object] | None = None
+        #: #4074: told `(done, total)` at each 13D accession, for the stage's heartbeat.
+        self.sec_forms_tick: Callable[[int, int], object] | None = None
         # Plan T347: the driver's daily index keeper, called with each cached daily
         # file's body before it is parsed; `None` (the archive off) reads as before.
         self.daily_index_keeper: Callable[[DailyIndexFile, Path, bytes], object] | None = None
@@ -2994,32 +2996,46 @@ class EdgarFilingSource(FilingSource):
             parsed.transactions,
         )
 
-    def sec_forms_13d(self, subjects: frozenset[str] | None = None) -> list[SecFormFiling]:
+    def sec_forms_13d(
+        self,
+        subjects: frozenset[str] | None = None,
+        window: tuple[date, date | None] | None = None,
+    ) -> list[SecFormFiling]:
         """Discover all 13D spellings, including filings under filer-only CIKs.
 
         The caller's subject set skips cached non-subjects before any request.
-        Index CIKs never qualify a subject or create a security.
+        Index CIKs never qualify a subject or create a security. `window`
+        (`(since, until)`, filing dates, `until` inclusive or open) bounds the
+        scan to the current filings (#4096); never earlier than
+        `events.sec_forms_backfill_start`. Without it the scan is the full
+        history from that start.
         """
         if not self._settings.events.sec_forms_enabled:
             return []
         self._sec_forms_request_active = True
         try:
             with edgar_raw.observe_retries(self._sec_retry):
-                return self._sec_forms_13d_impl(subjects)
+                return self._sec_forms_13d_impl(subjects, window)
         finally:
             self._sec_forms_request_active = False
 
     def _sec_retry(self) -> None:
         self.sec_forms_requests["retries_backoffs"] += 1
 
-    def _sec_forms_13d_impl(self, subjects: frozenset[str] | None) -> list[SecFormFiling]:
+    def _sec_forms_13d_impl(
+        self, subjects: frozenset[str] | None, window: tuple[date, date | None] | None
+    ) -> list[SecFormFiling]:
         self._maybe_use_stored_index()
+        floor = self._settings.events.sec_forms_backfill_start
+        until: date | None = None
+        if window is not None:
+            floor, until = max(floor, window[0]), window[1]
         start = (
             max(
                 self._settings.edgar.index_first_year,
-                self._settings.events.sec_forms_backfill_start.year,
+                floor.year,
             ),
-            1,
+            1 if window is None else (floor.month - 1) // 3 + 1,
         )
         last = quarter_of(self._now())
         quarters = [
@@ -3041,8 +3057,16 @@ class EdgarFilingSource(FilingSource):
                     and row.filed_on >= self._settings.events.sec_forms_backfill_start
                 ):
                     accessions.setdefault(row.accession, row)
+        if window is not None:
+            accessions = {
+                accession: row
+                for accession, row in accessions.items()
+                if row.filed_on >= floor and (until is None or row.filed_on <= until)
+            }
         result: list[SecFormFiling] = []
-        for accession, row in accessions.items():
+        for position, (accession, row) in enumerate(accessions.items()):
+            if self.sec_forms_tick is not None:
+                self.sec_forms_tick(position, len(accessions))
             if self._sec_identity_missing(accession):
                 self._sec_count("identity_missing", accession)
                 continue

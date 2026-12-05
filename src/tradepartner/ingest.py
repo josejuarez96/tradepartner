@@ -1007,6 +1007,7 @@ def ingest_session(
                 dry_run=dry_run,
                 edgar_ok=result.runs[0].status == OK,
                 fenced=frozenset(index_fenced),
+                window=current_window(settings, now),
             )
             return IngestResult((*result.runs, forms))
         return result
@@ -1143,6 +1144,7 @@ def ingest_session(
                 dry_run=dry_run,
                 edgar_ok=edgar_ok,
                 fenced=recorded.fenced,
+                window=current_window(settings, now),
             )
         )
     return IngestResult(tuple(runs))
@@ -1760,9 +1762,15 @@ class _Recorded(FilingSource):
             return records
         return self._source.filing_events(cik)
 
-    def sec_forms_13d(self, subjects: frozenset[str] | None = None) -> list[SecFormFiling]:
+    def sec_forms_13d(
+        self,
+        subjects: frozenset[str] | None = None,
+        window: tuple[date, date | None] | None = None,
+    ) -> list[SecFormFiling]:
         """Record the 13D discovery before the store write lock is acquired."""
-        return list(self._ask("sec_forms_13d", subjects))
+        if window is None:
+            return list(self._ask("sec_forms_13d", subjects))
+        return list(self._ask("sec_forms_13d", subjects, window))
 
 
 def _unwrap(filings: FilingSource) -> FilingSource:
@@ -3901,6 +3909,33 @@ _EMPTY_COUNTS: tuple[tuple[str, str], ...] = (
 
 
 @dataclass(frozen=True)
+class FilingWindow:
+    """The SEC forms current step's filing dates (#4096): `since` to `until`
+    inclusive, `until` open (`None`) for the nightly. Filing dates only select
+    which filings are read; every stored row still takes its acceptance stamp as
+    `known_at`."""
+
+    since: date
+    until: date | None = None
+
+    def label(self) -> str:
+        """`since..until` (`since..` when open), for cursors and run messages."""
+        return f"{self.since.isoformat()}..{'' if self.until is None else self.until.isoformat()}"
+
+    def bounds(self) -> tuple[date, date | None]:
+        """The `(since, until)` pair the adapter's 13D scan takes."""
+        return self.since, self.until
+
+
+def current_window(settings: Settings, now: datetime) -> FilingWindow:
+    """The nightly's window: `events.sec_forms_current_days` New York days back
+    from `now`, open-ended (#4096). Filings already stored are skipped, so the
+    overlap only retries what an earlier night missed."""
+    day = _ny_date(now)
+    return FilingWindow(day - timedelta(days=settings.events.sec_forms_current_days))
+
+
+@dataclass(frozen=True)
 class SecFormWrite:
     """Per-accession ownership write counts for the ingestion run message."""
 
@@ -4341,6 +4376,7 @@ def _write_form4_bulk(
     now: datetime,
     *,
     provenance: _Form4Provenance | None = None,
+    window: FilingWindow | None = None,
 ) -> tuple[int, str]:
     """Select the subject issuers' Form 4 index rows and run the bulk route.
 
@@ -4373,7 +4409,7 @@ def _write_form4_bulk(
     previous = getattr(source, "form4_xml_keeper", None)
     source.form4_xml_keeper = None if provenance is None else provenance.keep_xml
     try:
-        return _form4_bulk(conn, settings, source, subjects, now, provenance)
+        return _form4_bulk(conn, settings, source, subjects, now, provenance, window)
     finally:
         source.form4_xml_keeper = previous
 
@@ -4385,8 +4421,12 @@ def _form4_bulk(
     subjects: frozenset[str],
     now: datetime,
     provenance: _Form4Provenance | None,
+    window: FilingWindow | None = None,
 ) -> tuple[int, str]:
-    """`_write_form4_bulk`'s work, with the XML keeper set."""
+    """`_write_form4_bulk`'s work, with the XML keeper set. `window` (#4096) keeps
+    only the Form 4 filings filed inside it and writes no `sec_insider_bulk`
+    quarter row: a window is part of a quarter, never its completion record; its
+    per-quarter figures go in the returned message instead."""
     from tradepartner.adapters import edgar_raw
 
     rule5 = Rule5(declaration_from(settings.events))
@@ -4398,6 +4438,9 @@ def _form4_bulk(
         if m["status"] == "unresolved"
     )
     start = settings.events.sec_forms_backfill_start
+    until: date | None = None
+    if window is not None:
+        start, until = max(start, window.since), window.until
     latest = quarter_of(now.date())
     quarters = [
         (year, number)
@@ -4414,6 +4457,7 @@ def _form4_bulk(
             and row.form in settings.events.sec_forms
             and row.cik in subjects
             and row.filed_on >= start
+            and (until is None or row.filed_on <= until)
         ):
             entry = (row.accession, row.cik, row.form, row.filed_on)
             if entry not in candidates[row.accession]:
@@ -4894,8 +4938,15 @@ def _form4_bulk(
     provenance_digest = None if provenance is None else provenance.finish()
     if provenance is not None and provenance.dry_run:
         provenance_digest = None
+    window_quarters: list[str] = []
     for quarter in sorted(filing_quarters):
         label = f"{quarter.year}q{quarter.number}"
+        if window is not None:
+            window_quarters.append(
+                f"{label} selected={len(queued_by_quarter.get(quarter, ()))} "
+                f"rows_added={quarter_added[quarter]} remaining={quarter_remaining[quarter]}"
+            )
+            continue
         selected_count = len(queued_by_quarter.get(quarter, ()))
         digest = digests.get(quarter, "none")
         # `remaining` is this quarter's own count and sets its status; `run_remaining`
@@ -4942,8 +4993,9 @@ def _form4_bulk(
         }
     )
     compare = f"{rule5.tally.message(rule5.declaration.threshold)}; form4_compare_markers={markers}"
+    scope = "" if window is None else f"window {window.label()} ({', '.join(window_quarters)}): "
     return added, (
-        f"Form 4 bulk: {len(selected)} selected, {added} rows added, "
+        f"Form 4 bulk: {scope}{len(selected)} selected, {added} rows added, "
         f"{source.requests} requests, {remaining} remaining; {plan.message()}; {compare}; "
         f"{figures}{would_write}"
     )
@@ -4960,9 +5012,11 @@ def _write_sec_forms(
     form4: bool,
     form4_subjects: frozenset[str] | None = None,
     provenance: _Form4Provenance | None = None,
+    window: FilingWindow | None = None,
 ) -> tuple[int, str]:
     """The SEC ownership forms step: the Form 4 bulk backfill when `form4` is set
-    (an EDGAR backfill) and the 13D filings `filings_13d` returns, each written for
+    (an EDGAR backfill, or the current window's Form 4 filings when `window` is
+    given, #4096) and the 13D filings `filings_13d` returns, each written for
     its subject CIKs in `subjects`. Form 4 uses `form4_subjects` when supplied.
     Returns the rows added and the run-message clause.
     The EDGAR chunk and `ingest_sec_forms` (#2624) both write through it.
@@ -4991,6 +5045,7 @@ def _write_sec_forms(
                     form4_subjects if form4_subjects is not None else subjects,
                     now,
                     provenance=provenance,
+                    window=window,
                 )
         except RequestBudgetStopped:
             form4_added = 0
@@ -5040,9 +5095,13 @@ def _with_sec_forms_lock(
     clock: Callable[[], datetime] = utc_now,
     mode: str = MODE,
     dry_run: bool = False,
+    lock: str = "sec_forms",
 ) -> SourceRun:
-    """Hold the process-wide SEC forms lock through fetch, write and failure recording."""
-    path = Path(f"{settings.store.path}.sec_forms.lock")
+    """Hold a process-wide SEC forms lock through fetch, write and failure recording.
+    `lock` names it: `sec_forms` for the history (`--sec-forms-only`, a backfill's
+    13D scan), `sec_forms_current` for the current step (#4096), so the current
+    filings never wait for, or are skipped behind, a historical run."""
+    path = Path(f"{settings.store.path}.{lock}.lock")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
@@ -5085,13 +5144,23 @@ def _ingest_13d_chunk(
     dry_run: bool,
     edgar_ok: bool = True,
     fenced: frozenset[str],
+    window: FilingWindow | None = None,
 ) -> SourceRun:
-    """Fetch and write 13D rows after the other chunks have finished. CIKs the
-    EDGAR chunk fenced (#3550) get no 13D rows, as before the move."""
+    """Fetch and write SEC forms rows after the other chunks have finished. CIKs
+    the EDGAR chunk fenced (#3550) get no rows, as before the move.
+
+    With `window` (the nightly and the catch-up, #4096) this is the current step:
+    the 13D filings and the Form 4 filings filed inside the window, under the
+    `sec_forms_current` lock, so it never waits for the history. Without it (a
+    backfill) it is the 13D history from `events.sec_forms_backfill_start`, as
+    before; the backfill's EDGAR chunk writes that run's Form 4 rows itself.
+    Each call refreshes the `sec_forms` heartbeat (#4074)."""
     held: list[SecFormFiling] = []
     raw = _unwrap(filings)
     begin = getattr(raw, "begin_sec_forms_chunk", None)
     sec_check = edgar_ok or callable(begin)
+    label = "history" if window is None else f"window {window.label()}"
+    progress = Progress(SEC_FORMS_SOURCE, settings)
 
     def prepare() -> None:
         if callable(begin):
@@ -5099,7 +5168,12 @@ def _ingest_13d_chunk(
         with open_read_only(settings, retry=True) as conn:
             subjects = priced_ciks(conn) - fenced
         if _SEC_13D_FORMS & frozenset(settings.events.sec_forms):
-            held.extend(raw.sec_forms_13d(subjects))
+            progress.phase(f"13d {label}")
+            held.extend(
+                raw.sec_forms_13d(subjects)
+                if window is None
+                else raw.sec_forms_13d(subjects, window.bounds())
+            )
         validation = getattr(raw, "validation_failures", None)
         if validation is not None:  # the input-validation gate (#578), as `ingest_sec_forms`
             counted = {label: getattr(raw, name, 0) for name, label in _EMPTY_COUNTS}
@@ -5107,31 +5181,75 @@ def _ingest_13d_chunk(
         if sec_check:
             _check_source_failures(raw, dry_run=dry_run, fence=False)
 
-    def write(conn: duckdb.DuckDBPyConnection, _run_id: str) -> tuple[int, str]:
+    def write(conn: duckdb.DuckDBPyConnection, run_id: str) -> tuple[int, str]:
         subjects = priced_ciks(conn) - fenced
         written_at = ensure_tz_aware_utc(clock(), field_name="clock()")
-        added, message = _write_sec_forms(
-            conn, settings, raw, lambda: held, subjects, written_at, form4=False
+        if window is None:
+            added, message = _write_sec_forms(
+                conn, settings, raw, lambda: held, subjects, written_at, form4=False
+            )
+            return added, f"{len(subjects)} subjects{message}"
+        progress.phase(f"write {label}")
+        # Form 4 keeps every stored security CIK, as `ingest_sec_forms` (#2624).
+        form4_subjects = security_ciks(conn) - fenced
+        provenance = _Form4Provenance.start(
+            settings, run_id=run_id, writer=SEC_FORMS_SOURCE, mode=MODE
         )
-        return added, f"{len(subjects)} subjects{message}"
+        added, message = _write_sec_forms(
+            conn,
+            settings,
+            raw,
+            lambda: held,
+            subjects,
+            written_at,
+            form4=True,
+            form4_subjects=form4_subjects,
+            provenance=provenance,
+            window=window,
+        )
+        # A quarter index the Form 4 walk could not parse fails the chunk, as in
+        # `ingest_sec_forms`: never an `ok` row over a skipped quarter.
+        validation = getattr(raw, "validation_failures", None)
+        if validation is not None:
+            counted = {label: getattr(raw, name, 0) for name, label in _EMPTY_COUNTS}
+            validation.raise_if_any(settings, counted)
+        return added, (
+            f"{len(subjects)} subjects; window={window.label()}"
+            f"{_provenance_clause(provenance)}{message}"
+        )
+
+    def run() -> SourceRun:
+        previous = getattr(raw, "sec_forms_tick", None)
+        with progress:
+            if hasattr(raw, "sec_forms_tick"):
+                raw.sec_forms_tick = progress.tick
+            try:
+                result = _run_source(
+                    SEC_FORMS_SOURCE,
+                    write,
+                    settings,
+                    now,
+                    clock,
+                    cursor,
+                    dry_run,
+                    prepare=prepare,
+                    after_commit=getattr(raw, "record_failures", None) if sec_check else None,
+                )
+            finally:
+                if hasattr(raw, "sec_forms_tick"):
+                    raw.sec_forms_tick = previous
+            if result.status != OK:
+                progress.fail()
+            return result
 
     return _with_sec_forms_lock(
         settings,
         cursor,
-        lambda: _run_source(
-            SEC_FORMS_SOURCE,
-            write,
-            settings,
-            now,
-            clock,
-            cursor,
-            dry_run,
-            prepare=prepare,
-            after_commit=getattr(raw, "record_failures", None) if sec_check else None,
-        ),
+        run,
         now=now,
         clock=clock,
         dry_run=dry_run,
+        lock="sec_forms" if window is None else "sec_forms_current",
     )
 
 
@@ -5212,6 +5330,96 @@ def ingest_sec_forms(
         mode="backfill",
     )
     return IngestResult((run,))
+
+
+#: The returned (never stored) status of a catch-up that stopped to yield the
+#: store (#4096); it is not `ok`, so the command exits 1 and is rerun to resume.
+PAUSED = "paused"
+
+
+def ingest_sec_forms_current(
+    settings: Settings,
+    filings: FilingSource,
+    *,
+    since: date,
+    until: date | None = None,
+    clock: Callable[[], datetime] = utc_now,
+    waiters: Callable[[Settings], Collection[int]] | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> IngestResult:
+    """The bounded catch-up of the current SEC forms (#4096, `ingest --source edgar
+    --sec-forms-since`): the nightly's current step (`_ingest_13d_chunk` with a
+    window) for one New York filing day at a time, from `since` to `until`
+    (default: today), each day its own committed chunk and `sec_forms` run row
+    (cursor `window=<day>`). It never reads the history: `since` may be at most
+    `events.sec_forms_catchup_max_days` days back, and never before
+    `events.sec_forms_backfill_start`.
+
+    Before each day it yields the store (`ingest_maintain.yield_reason`): with a
+    live waiter, or a quiet interval (the nightly's) open now or within the
+    longest day so far (at least `events.sec_forms_catchup_horizon_seconds`), it
+    stops with a `paused` result. Filings already stored are skipped, so a rerun
+    resumes where it stopped. A failed day does not stop the later days; a day
+    skipped (the current lock held) or locked stops the run."""
+    from tradepartner.ingest_maintain import yield_reason
+    from tradepartner.store.db import live_waiters
+
+    if not settings.events.sec_forms_enabled:
+        raise ValueError("ingest_sec_forms_current needs events.sec_forms_enabled")
+    now = ensure_tz_aware_utc(clock(), field_name="clock()")
+    today = _ny_date(now)
+    last = today if until is None else min(until, today)
+    if since > last:
+        raise ValueError(f"--sec-forms-since {since.isoformat()} is after {last.isoformat()}")
+    if since < settings.events.sec_forms_backfill_start:
+        raise ValueError(
+            f"--sec-forms-since {since.isoformat()} is before events.sec_forms_backfill_start; "
+            "the history is --sec-forms-only's"
+        )
+    span = (today - since).days
+    if span > settings.events.sec_forms_catchup_max_days:
+        raise ValueError(
+            f"--sec-forms-since {since.isoformat()} is {span} days back, over "
+            f"events.sec_forms_catchup_max_days ({settings.events.sec_forms_catchup_max_days}); "
+            "the history is --sec-forms-only's"
+        )
+    read_waiters = live_waiters if waiters is None else waiters
+    horizon = settings.events.sec_forms_catchup_horizon_seconds
+    runs: list[SourceRun] = []
+    day = since
+    while day <= last:
+        cursor = f"window={day.isoformat()}"
+        at = ensure_tz_aware_utc(clock(), field_name="clock()")
+        reason = yield_reason(at, settings, read_waiters(settings), horizon)
+        if reason is not None:
+            runs.append(
+                SourceRun(
+                    SEC_FORMS_SOURCE,
+                    PAUSED,
+                    0,
+                    cursor,
+                    f"sec_forms catch-up paused before {day.isoformat()} ({reason}); "
+                    "rerun to resume",
+                )
+            )
+            break
+        started = monotonic()
+        run = _ingest_13d_chunk(
+            settings,
+            filings,
+            at,
+            clock,
+            cursor,
+            dry_run=False,
+            fenced=frozenset(),
+            window=FilingWindow(day, day),
+        )
+        horizon = max(horizon, monotonic() - started)
+        runs.append(run)
+        if run.status in (LOCKED, SKIPPED):
+            break
+        day += timedelta(days=1)
+    return IngestResult(tuple(runs))
 
 
 def _ingest_filings(
@@ -7413,7 +7621,7 @@ def _fetch_prices(
     try:
         with _price_read(settings) as conn:
             plan = _replay_plan(conn, actions, action_window)
-            stale_ids = _stale_listed(conn, read_at, session, listed - have, reference, settings)
+            stale_ids = stale_listed(conn, read_at, session, listed - have, reference, settings)
         actions, covered = _replay_actions(prices, actions, action_window, plan)
     except Exception as exc:
         if not gap_names:
@@ -7428,7 +7636,7 @@ def _fetch_prices(
         actions = prices.corporate_actions(every, *action_window)
         with _price_read(settings) as conn:
             plan = _replay_plan(conn, actions, action_window)
-            stale_ids = _stale_listed(conn, read_at, session, listed - have, reference, settings)
+            stale_ids = stale_listed(conn, read_at, session, listed - have, reference, settings)
         actions, covered = _replay_actions(prices, actions, action_window, plan)
     ingested_at = ensure_tz_aware_utc(clock(), field_name="clock()")  # revisions: when fetched
     bars.extend(replace(bar, known_at=ingested_at) for bar in gap_bars)
@@ -7816,6 +8024,50 @@ def _counted(
     )
 
 
+def current_listings(rows: Iterable[Row], session: date, settings: Settings) -> dict[str, Row]:
+    """Each security's current listing at `session` from listing-end `rows`
+    (`listing_ends_as_of`): the one `prefer_current_listing` picks among
+    rows starting on or before `session`, carrying `on_listed_exchange`
+    (`on_list_ids`), so a newer secondary-quote row (`NYSE_CHICAGO`,
+    `NYSETX`) does not take a security off the list while a row on it is
+    live (universe rule 2; #2937)."""
+    rows = list(rows)
+    on_list = on_list_ids(rows, settings.universe.exchanges, session)
+    current: dict[str, Row] = {}
+    for listed_row in rows:
+        sid = listed_row["security_id"]
+        row = {**listed_row, "on_listed_exchange": sid in on_list}
+        if row["valid_from"] <= session and prefer_current_listing(row, current.get(sid), session):
+            current[sid] = row
+    return current
+
+
+def is_live(row: Mapping[str, Any], session: date) -> bool:
+    """Whether a current listing `row` is live at `session`: listed, or
+    transferred with no end or an end on or after `session`."""
+    status, end = row["status"], row["end_session"]
+    return bool(status == LISTED or (status == TRANSFERRED and (end is None or end >= session)))
+
+
+def staleness_population(
+    current: Mapping[str, Row],
+    session: date,
+    benchmarks: set[str],
+    kinds: dict[str, str],
+    settings: Settings,
+) -> set[str]:
+    """The daily ingest's staleness denominator at `session` (spec req 10;
+    #784): the securities whose `current_listings` row is live and passes
+    `_counted` (a benchmark, or a common name on `universe.exchanges`).
+    `health.coverage` reads the same set (#4106), so the two never
+    disagree on what "live" means."""
+    return {
+        sid
+        for sid, row in current.items()
+        if is_live(row, session) and _counted(sid, row, benchmarks, kinds, settings)
+    }
+
+
 def _types_known(conn: duckdb.DuckDBPyConnection, t: datetime) -> dict[str, set[str]]:
     """Every `security_type` of each security in a `classifications` row
     known at `t`: every revision, not only the latest, so a window before a
@@ -7848,11 +8100,14 @@ def _fetched(
     benchmark, or a listing on one of `universe.exchanges` whose security
     has no classification yet or a `types` entry outside `NOT_EQUITY` (or
     in `universe.security_types`). Common, unclassifiable, spac, foreign,
-    fund and depositary names are fetched; no OTC listing. Wider than
-    `_counted`, so every counted name is fetched."""
+    fund and depositary names are fetched; no OTC listing. A listing on one
+    of `ingest.fetch_exchanges` (#4105; default none) is fetched the same
+    way, without joining the universe or the staleness denominator. Wider
+    than `_counted`, so every counted name is fetched."""
     if sid in benchmarks:
         return True
-    if not on_universe_exchange(row, settings.universe.exchanges):
+    on_list = on_universe_exchange(row, settings.universe.exchanges)
+    if not on_list and row["exchange"] not in settings.ingest.fetch_exchanges:
         return False
     known = types.get(sid)
     skipped = NOT_EQUITY - set(settings.universe.security_types)
@@ -7911,7 +8166,7 @@ def _staleness(
 ) -> tuple[list[str], list[str], dict[str, list[str]]]:
     """`(counted, missing, reported)`. A listed name with no bar is reported
     by cause, and left out of both sides of the share, if it is in `stale`
-    (`_stale_listed`; #1234), or else if it is in
+    (`stale_listed`; #1234), or else if it is in
     `static_only` (listed only by `snapshot_static` spans, never a
     benchmark: its back-dated ticker may not be the one it traded under
     then; #784, owner option a), or else if `may_count` is not `None` and
@@ -7933,7 +8188,7 @@ def _staleness(
     return counted, missing, {STALE_LISTINGS: old, SNAPSHOT_ONLY: static, DARK: dark}
 
 
-def _stale_listed(
+def stale_listed(
     conn: duckdb.DuckDBPyConnection,
     t: datetime,
     session: date,
@@ -7998,19 +8253,11 @@ def _price_names(
     `snapshot_static` (benchmarks never), `_may_count` over the previous
     session, and the reference symbol's `security_id`, from each
     security's current listing."""
-    current: dict[str, Row] = {}
     earliest: dict[str, date] = {}
     rows = list(listing_ends_as_of(conn, now, settings).iter_rows(named=True))
-    # A newer secondary-quote row (`NYSE_CHICAGO`, `NYSETX`) does not take a
-    # security off the list while a row on it is live (universe rule 2; #2937).
-    on_list = on_list_ids(rows, settings.universe.exchanges, session)
-    for listed_row in rows:
-        row = {**listed_row, "on_listed_exchange": listed_row["security_id"] in on_list}
-        sid = row["security_id"]
+    for row in rows:
         _first_listed(earliest, row, settings)
-        held = current.get(sid)
-        if row["valid_from"] <= session and prefer_current_listing(row, held, session):
-            current[sid] = row
+    current = current_listings(rows, session, settings)
     kinds = {
         row["security_id"]: row["security_type"]
         for row in classifications_as_of(conn, now).iter_rows(named=True)
@@ -8022,16 +8269,14 @@ def _price_names(
     }
     types = _types_known(conn, now)
     fetch: set[str] = set()
-    listed: set[str] = set()
-    static_only: set[str] = set()
+    listed = staleness_population(current, session, benchmarks, kinds, settings)
+    static_only = {
+        sid for sid in listed if current[sid]["provenance"] == STATIC and sid not in benchmarks
+    }
     reference = None
     for sid, row in current.items():
-        status, end = row["status"], row["end_session"]
-        live = status == LISTED or (status == TRANSFERRED and (end is None or end >= session))
-        if live and _counted(sid, row, benchmarks, kinds, settings):
-            listed.add(sid)
-            if row["provenance"] == STATIC and sid not in benchmarks:
-                static_only.add(sid)
+        status = row["status"]
+        live = is_live(row, session)
         if live and row["ticker"] == settings.ingest.reference_symbol:
             reference = sid
         effective = row["effective_on"]
