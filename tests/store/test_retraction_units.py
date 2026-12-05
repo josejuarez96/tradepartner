@@ -412,7 +412,8 @@ def test_stored_chain_candidates_equal_the_in_memory_ones() -> None:
     } | _common(evidence - timedelta(days=12))
     entries = [
         FilingIndexEntry(cik, "Co", "8-K12B", f"{cik}-21-000001", evidence)
-        for cik in (succ, late, other)
+        # The predecessor filed one too: its own Form 25 must still be read.
+        for cik in (pred, succ, late, other)
     ]
     conn = duckdb.connect(":memory:")
     schema.init_schema(conn)

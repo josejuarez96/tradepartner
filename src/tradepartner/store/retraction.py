@@ -103,6 +103,7 @@ import polars as pl
 
 from tradepartner.store.asof import _validate_t, listings_as_of
 from tradepartner.store.db import insert_row
+from tradepartner.store.master import _SQL_SECURITY_CIK as _SQL_CIK
 from tradepartner.store.master import MasterBuild, securities_as_of, security_cik
 from tradepartner.timeutil import ensure_tz_aware_utc
 
@@ -249,10 +250,6 @@ def split_kept(
     proposed = tuple(u for u in found if u.row["security_id"] not in held)
     kept = tuple(u for u in found if u.row["security_id"] in held)
     return proposed, kept
-
-
-#: The CIK of a `security_id` in SQL, as `cik_of` reads it.
-_SQL_CIK = "regexp_extract(security_id, '^[^:@]*')"
 
 
 def security_ids_of(
@@ -486,7 +483,7 @@ def underived_as_of(
                    m.known_at, m.run_id
             FROM master_underived m
             JOIN checks c ON c.run_id = m.run_id
-             AND c.cik = regexp_extract(m.security_id, '^[^:@]*')
+             AND c.cik = {_SQL_CIK.replace("security_id", "m.security_id")}
             WHERE TRUE {m_filter}
         """
     else:

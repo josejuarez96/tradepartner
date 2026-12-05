@@ -2044,7 +2044,11 @@ def stored_chain_candidates(
     #4050; the `cross` unit of data processing v2): the successor-form filers
     from `filing_index`, their live `securities` and `listings` rows as of
     ``at``, the live listings of every other security that holds one of
-    their (ticker, exchange) pairs, and those securities' Form 25 rows. Each
+    their (ticker, exchange) pairs, and the Form 25 rows of all of them. The
+    filers are every CIK with a successor-form row known at ``at``; the
+    adapter's store-backed read also limits them to issuers and to
+    `index_first_year`, which changes nothing here (a filer with no
+    `securities` row is never a candidate) unless that year is raised. Each
     read is keyed to what the rule looks at, never the whole table. Over a
     store holding a build's rows it names what `chain_candidates` names for
     that build. A bare date raises `TypeError`, a naive datetime `ValueError`."""
@@ -2082,7 +2086,9 @@ def stored_chain_candidates(
         if sid not in mine
     ]
     others = _latest_as_of(conn, "listings", _LISTING_KEY, at, other_ids).to_dicts()
-    delistings = _latest_as_of(conn, "delistings", _DELISTING_KEY, at, other_ids).to_dicts()
+    # Own ids too: a filer can itself be another filer's predecessor.
+    delisted = sorted({*own_ids, *other_ids})
+    delistings = _latest_as_of(conn, "delistings", _DELISTING_KEY, at, delisted).to_dicts()
     return _chain_candidates(filers, settings, securities, [*own, *others], delistings=delistings)
 
 
