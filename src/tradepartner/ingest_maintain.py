@@ -1169,5 +1169,7 @@ def census_lines(
         out.append(f"edgar_units {stage}: {pending} pending (no ledger row)")
     if any(stage in PER_CIK_STAGES for stage in stages):
         capped = len(failed_past_cap_ciks(conn))
-        out.append(f"edgar_units: {capped} failed past cap (legacy row counts them complete)")
+        out.append(
+            f"edgar_units: {capped} failed past cap (counted complete; the nightly re-asks them)"
+        )
     return out
