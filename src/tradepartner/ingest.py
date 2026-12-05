@@ -7865,11 +7865,14 @@ def _fetched(
     benchmark, or a listing on one of `universe.exchanges` whose security
     has no classification yet or a `types` entry outside `NOT_EQUITY` (or
     in `universe.security_types`). Common, unclassifiable, spac, foreign,
-    fund and depositary names are fetched; no OTC listing. Wider than
-    `_counted`, so every counted name is fetched."""
+    fund and depositary names are fetched; no OTC listing. A listing on one
+    of `ingest.fetch_exchanges` (#4105; default none) is fetched the same
+    way, without joining the universe or the staleness denominator. Wider
+    than `_counted`, so every counted name is fetched."""
     if sid in benchmarks:
         return True
-    if not on_universe_exchange(row, settings.universe.exchanges):
+    on_list = on_universe_exchange(row, settings.universe.exchanges)
+    if not on_list and row["exchange"] not in settings.ingest.fetch_exchanges:
         return False
     known = types.get(sid)
     skipped = NOT_EQUITY - set(settings.universe.security_types)

@@ -217,6 +217,24 @@ class IngestConfig(_ClosedConfig):
     network_wait_hosts: list[str] = Field(
         default_factory=lambda: ["www.sec.gov", "data.alpaca.markets", "api.stlouisfed.org"]
     )
+    # #4105: listings on these exchanges are fetched for bars like those on
+    # `universe.exchanges` (`ingest._fetched`, daily ingest and backfill alike),
+    # without joining the execution universe (rule 2) or the staleness denominator.
+    # Their bars DO widen every reader of all priced names: the picks eligible set
+    # (`picks.commands.eligible_rows`: pack, ledger, control draws) and the explore and
+    # discovery screens. Default none, the behaviour before #4105: a venue
+    # off ADR 0006's rule 2 list is fetched only once the owner turns it on, e.g.
+    # `["CBOE_BZX", "NYSE_ARCA"]` (Cboe Global Markets itself lists on Cboe BZX).
+    fetch_exchanges: list[str] = Field(default_factory=list)
+
+    @field_validator("fetch_exchanges")
+    @classmethod
+    def _valid_fetch_exchanges(cls, value: list[str]) -> list[str]:
+        if any(not name.strip() or name in ("OTC", "NONE") for name in value):
+            raise ValueError(
+                "ingest.fetch_exchanges takes exchange codes, never blank, OTC or NONE"
+            )
+        return value
 
 
 class RatesConfig(_ClosedConfig):
