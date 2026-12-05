@@ -1838,20 +1838,15 @@ def sec_form4_transactions_as_of(
         count_row = conn.execute(f"SELECT count(*) {base} AND NOT ({predicate})", params).fetchone()
         excluded = int(count_row[0]) if count_row is not None else 0
     plausible_filter = "" if include_implausible else f" AND ({predicate})"
+    # The form is a fact of the accession (every event row of one filing carries the
+    # same form), so the join is by accession alone; the event is gated at `t` too.
     rows = conn.execute(
-        f"SELECT * {base}{plausible_filter} ORDER BY known_at, accession, filer_cik, line_no",
-        params,
+        f"SELECT tx.*, ev.form FROM (SELECT * {base}{plausible_filter}) tx LEFT JOIN ("
+        "SELECT accession, max(form) AS form FROM sec_filing_events WHERE known_at <= ? "
+        "GROUP BY accession) ev ON ev.accession = tx.accession "
+        "ORDER BY tx.known_at, tx.accession, tx.filer_cik, tx.line_no",
+        [*params, t],
     ).pl()
-    forms = conn.execute(
-        "SELECT accession, subject_cik, filer_cik, max(form) AS form FROM sec_filing_events"
-        " WHERE known_at <= ? GROUP BY accession, subject_cik, filer_cik",
-        [t],
-    ).pl()
-    rows = rows.join(
-        forms.rename({"subject_cik": "issuer_cik"}),
-        on=["accession", "issuer_cik", "filer_cik"],
-        how="left",
-    )
     rows = _apply_clock_overrides(
         rows, overrides, "issuer_cik", t, ("known_at", "accession", "filer_cik", "line_no")
     )
@@ -1871,11 +1866,15 @@ def form4_is_amendment(form: str) -> bool:
 
 def form4_original_expr(form_column: str = "form") -> pl.Expr:
     """A polars predicate keeping original Form 4 filings only, by `form_column`'s form
-    type: the `form4_is_amendment` test as an expression (#4107). A row with no filing
-    event (a NULL form) counts as an original: only a `4/A` form is excluded."""
+    type: the `form4_is_amendment` test as an expression (#4107). The form decides; only
+    a row with no stored filing event (a NULL form) falls back to
+    `date_of_original_submission`, which only an amendment carries, so such a row
+    counts as an original unless that date is present."""
+    form = pl.col(form_column).str.strip_chars().str.to_uppercase()
     return (
-        pl.col(form_column).str.strip_chars().str.to_uppercase().fill_null("")
-        != FORM4_AMENDMENT_FORM
+        pl.when(form.is_null())
+        .then(pl.col("date_of_original_submission").is_null())
+        .otherwise(form != FORM4_AMENDMENT_FORM)
     )
 
 

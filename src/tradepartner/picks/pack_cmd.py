@@ -559,7 +559,6 @@ _GATED = (
     "Form 4 and parsed 13D readers are off (`events.sec_forms_read_enabled` is false, the "
     "owner's gate)"
 )
-_13D = ["SC 13D", "SC 13D/A", "SCHEDULE 13D", "SCHEDULE 13D/A"]
 #: How `n_13d_90d` is counted (#4108), printed with the sources in the pack .md.
 _13D_SOURCE = (
     "13D counts (n_13d_90d) come from: parsed sec_filing_events rows where an accession is "

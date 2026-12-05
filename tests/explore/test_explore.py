@@ -752,6 +752,15 @@ def test_a_4a_with_no_original_date_is_not_counted_as_insider_shares() -> None:
     assert not any(CONDITIONS["insider_net"].build(_ctx(f4=f4), args).to_list())
 
 
+def test_with_no_filing_event_the_original_date_still_marks_an_amendment() -> None:
+    """A NULL form (no stored event) falls back to `dateOfOriginalSubmission` (#4107)."""
+    f4 = _f4([_f4row("OWNER_1", 100.0)]).with_columns(pl.lit(None, pl.String).alias("form"))
+    args = {"n": 5, "side": "buy", "min_shares": 0.0}
+    assert any(CONDITIONS["insider_net"].build(_ctx(f4=f4), args).to_list())
+    amended = f4.with_columns(pl.lit(date(2026, 1, 2)).alias("date_of_original_submission"))
+    assert not any(CONDITIONS["insider_net"].build(_ctx(f4=amended), args).to_list())
+
+
 def test_a_loss_report_replaces_the_earlier_growth_signal() -> None:
     def fact(end: date, value: float, known: datetime) -> dict[str, object]:
         return {
