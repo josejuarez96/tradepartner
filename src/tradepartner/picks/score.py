@@ -17,10 +17,11 @@ the rebate on short proceeds are not modelled (the cost haircut is the only fric
 
 from __future__ import annotations
 
+import math
 import random
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from itertools import pairwise
 
 #: Fixed passes sizing a rebalance against its own two-sided cost; each shrinks the error by
@@ -248,3 +249,113 @@ def draw_paths(
 def percentile(value: float, sample: Sequence[float]) -> float:
     """Share of `sample` strictly below `value` (0 to 1); 0.5 for an empty sample."""
     return sum(1 for x in sample if x < value) / len(sample) if sample else 0.5
+
+
+# Probability forecasts are scored separately from the portfolio simulation above.
+@dataclass(frozen=True)
+class Forecast:
+    """One resolved binary claim and the two instants needed for a causal baseline."""
+
+    probability: float
+    outcome: int
+    forecast_at: datetime
+    resolved_at: datetime
+    book: str
+    status: str
+
+
+@dataclass(frozen=True)
+class Reliability:
+    """Calibration within a configured half-open bucket (last bucket includes its end)."""
+
+    low: float
+    high: float
+    n: int
+    mean_probability: float | None
+    observed: float | None
+
+
+@dataclass(frozen=True)
+class ForecastScores:
+    """Mean proper scores; lower is better. Empty groups have no mean."""
+
+    n: int
+    brier: float | None
+    log_loss: float | None
+    half_brier: float | None
+    half_log_loss: float | None
+    base_brier: float | None
+    base_log_loss: float | None
+    reliability: tuple[Reliability, ...]
+
+
+def _forecast_loss(probability: float, outcome: int) -> tuple[float, float]:
+    p = min(max(probability, 1e-6), 1 - 1e-6)
+    return (probability - outcome) ** 2, -(outcome * math.log(p) + (1 - outcome) * math.log1p(-p))
+
+
+def score_forecasts(
+    rows: Sequence[Forecast],
+    bucket_edges: Sequence[float],
+    *,
+    history: Sequence[Forecast] | None = None,
+) -> ForecastScores:
+    """Score resolved claims, using only outcomes resolved before each forecast was made.
+
+    ``history`` is the full desk ledger when scoring a status or book subset. It keeps
+    the prior base rate identical across aggregate and split tables.
+    """
+    edges = tuple(bucket_edges)
+    if (
+        len(edges) < 2
+        or edges[0] != 0
+        or edges[-1] != 1
+        or any(not 0 <= a < b <= 1 for a, b in pairwise(edges))
+    ):
+        raise ValueError("bucket edges must increase from 0 to 1")
+    past = rows if history is None else history
+    for r in (*past, *rows):
+        if not 0 <= r.probability <= 1 or not math.isfinite(r.probability):
+            raise ValueError("forecast probability must be finite and in [0, 1]")
+        if r.outcome not in (0, 1):
+            raise ValueError("forecast outcome must be binary")
+    sums = [0.0] * 6
+    for r in rows:
+        earlier = [
+            q.outcome
+            for q in past
+            if q.forecast_at < r.forecast_at and q.resolved_at < r.forecast_at
+        ]
+        base = sum(earlier) / len(earlier) if earlier else 0.5
+        for i, p in enumerate((r.probability, 0.5, base)):
+            brier, log_loss = _forecast_loss(p, r.outcome)
+            sums[2 * i] += brier
+            sums[2 * i + 1] += log_loss
+    reliability = []
+    for i, (low, high) in enumerate(pairwise(edges)):
+        subset = (
+            [r for r in rows if low <= r.probability <= high]
+            if i == len(edges) - 2
+            else [r for r in rows if low <= r.probability < high]
+        )
+        n = len(subset)
+        reliability.append(
+            Reliability(
+                low,
+                high,
+                n,
+                sum(r.probability for r in subset) / n if n else None,
+                sum(r.outcome for r in subset) / n if n else None,
+            )
+        )
+    values = [s / len(rows) if rows else None for s in sums]
+    return ForecastScores(
+        len(rows),
+        values[0],
+        values[1],
+        values[2],
+        values[3],
+        values[4],
+        values[5],
+        tuple(reliability),
+    )
