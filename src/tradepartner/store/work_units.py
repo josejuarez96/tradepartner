@@ -32,6 +32,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import duckdb
+import polars as pl
 
 from tradepartner.store.build_fingerprint import (
     STAGE_DIGEST_HEX,
@@ -664,3 +665,117 @@ def stamped_rows(
             ).fetchall():
                 out[(stage, cik)] = out.get((stage, cik), 0) + int(count)
     return out
+
+
+# --- maintain's ledger reads and adoption (DP6, `maintain`) ---------------------------
+
+
+def quarter_digest(conn: duckdb.DuckDBPyConnection, year: int, number: int) -> str | None:
+    """An `index` unit's input digest: the quarter's stored index files (path,
+    last_modified, size, sha256) under `<year>/QTR<number>/`, or None with none."""
+    rows = conn.execute(
+        "SELECT path, epoch_us(last_modified), size, sha256 FROM edgar_index_files "
+        "WHERE path LIKE ? ORDER BY path",
+        [f"%/{int(year)}/QTR{int(number)}/%"],
+    ).fetchall()
+    return _digest([list(row) for row in rows]) if rows else None
+
+
+@dataclass(frozen=True)
+class SeedRows:
+    """What the `edgar_index` run rows prove (spec "Migration" 1, 3): the last `ok`
+    row's message and cursor, the `partial` `rebuild_index` rows after it (message,
+    cursor), and the count of `statement_backfill` rows after it."""
+
+    last_ok: tuple[str, str] | None
+    partials: tuple[tuple[str, str], ...]
+    backfill_rows: int
+
+
+def seed_rows(conn: duckdb.DuckDBPyConnection) -> SeedRows:
+    """The `edgar_index` run rows adoption reads, in commit order."""
+    last = conn.execute(
+        "SELECT rowid, message, chunk_cursor FROM ingestion_runs "
+        "WHERE source = 'edgar_index' AND status = 'ok' ORDER BY rowid DESC LIMIT 1"
+    ).fetchone()
+    floor = last[0] if last is not None else -1
+    partials = conn.execute(
+        "SELECT message, chunk_cursor FROM ingestion_runs WHERE source = 'edgar_index' "
+        "AND mode = 'rebuild_index' AND status = 'partial' AND rowid > ? ORDER BY rowid",
+        [floor],
+    ).fetchall()
+    backfill = conn.execute(
+        "SELECT count(*) FROM ingestion_runs WHERE source = 'edgar_index' "
+        "AND mode = 'statement_backfill' AND rowid > ?",
+        [floor],
+    ).fetchone()
+    return SeedRows(
+        None if last is None else (str(last[1] or ""), str(last[2] or "")),
+        tuple((str(m or ""), str(c or "")) for m, c in partials),
+        int(backfill[0]) if backfill is not None else 0,
+    )
+
+
+def index_ciks(conn: duckdb.DuckDBPyConnection) -> list[str]:
+    """Every CIK of `filing_index`, in order: the per-CIK unit keys (req 1)."""
+    found = conn.execute("SELECT DISTINCT cik FROM filing_index ORDER BY 1").fetchall()
+    return [cik for (cik,) in found]
+
+
+def stored_ciks(conn: duckdb.DuckDBPyConnection) -> frozenset[str]:
+    """CIKs with stored derived rows: securities, statement facts or filing events."""
+    found = conn.execute(
+        "SELECT cik FROM securities UNION SELECT cik FROM statement_facts "
+        "UNION SELECT cik FROM filing_events"
+    ).fetchall()
+    return frozenset(cik for (cik,) in found if cik is not None)
+
+
+def ciks_without_row(conn: duckdb.DuckDBPyConnection, stage: str) -> int:
+    """`filing_index` CIKs with no ledger row in `stage` (its pending units)."""
+    found = conn.execute(
+        "SELECT count(DISTINCT cik) FROM filing_index WHERE cik NOT IN "
+        "(SELECT unit_key FROM work_units WHERE stage = ?)",
+        [stage],
+    ).fetchone()
+    return int(found[0]) if found is not None else 0
+
+
+def insert_absent(conn: duckdb.DuckDBPyConnection, rows: Sequence[UnitRow]) -> int:
+    """Insert the `rows` whose (stage, key) has no ledger row yet, in one statement
+    inside the caller's transaction (adoption never replaces a row); returns how many."""
+    if not rows:
+        return 0
+    frame = pl.DataFrame(
+        {
+            "stage": [r.stage for r in rows],
+            "unit_key": [r.unit_key for r in rows],
+            "input_digest": [r.input_digest for r in rows],
+            "rules_digest": [r.rules_digest for r in rows],
+            "status": [r.status for r in rows],
+            "rows_written": [r.rows_written for r in rows],
+            "run_id": [r.run_id for r in rows],
+            "committed_at": [
+                ensure_tz_aware_utc(r.committed_at, field_name="committed_at") for r in rows
+            ],
+            "attempts": [r.attempts for r in rows],
+        }
+    )
+
+    def count() -> int:
+        found = conn.execute("SELECT count(*) FROM work_units").fetchone()
+        return int(found[0]) if found is not None else 0
+
+    conn.register("_absent_units", frame)
+    try:
+        before = count()
+        conn.execute(
+            f"INSERT INTO work_units ({_COLUMNS}) "
+            "SELECT a.stage, a.unit_key, a.input_digest, a.rules_digest, a.status, "
+            "a.rows_written, a.run_id, a.committed_at, a.attempts, NULL FROM _absent_units a "
+            "WHERE NOT EXISTS (SELECT 1 FROM work_units w "
+            "WHERE w.stage = a.stage AND w.unit_key = a.unit_key)"
+        )
+        return count() - before
+    finally:
+        conn.unregister("_absent_units")

@@ -529,10 +529,159 @@ def _write_probe_row(settings: Any, fields: str) -> str:
     return str(row[0])
 
 
+#: CIKs per `maintain` batch in the benchmark: smaller than the 1x store, so 1x and 4x
+#: both run many batches of one size and the P3 ratio measures the batch, not the store.
+BENCH_BATCH_CIKS = 20
+#: A Saturday noon: outside every quiet interval, so a run never pauses on the wall clock.
+FREE_WALL = datetime(2026, 11, 28, 17, 0, tzinfo=UTC)
+
+
+def maintain_settings(root: Path, spec: Spec) -> Any:
+    """`settings_for` with the benchmark's batch size."""
+    settings = settings_for(root, spec)
+    import os
+
+    update: dict[str, Any] = {"batch_ciks": BENCH_BATCH_CIKS}
+    if os.environ.get("TP_BENCH_DUCKDB_MEMORY"):
+        update["duckdb_memory_limit"] = os.environ["TP_BENCH_DUCKDB_MEMORY"]
+    budget = settings.maintenance.model_copy(update=update)
+    return settings.model_copy(update={"maintenance": budget})
+
+
+def _edges() -> Any:
+    from tradepartner import ingest_maintain as maintain
+
+    return maintain.Edges(now=lambda: FREE_WALL, waiters=lambda settings: ())
+
+
+def run_index(root: Path, spec: Spec) -> dict[str, Any]:
+    """`maintain --stage index` over the synthetic SEC: the quarters only."""
+    from tradepartner import ingest_maintain as maintain
+
+    settings = maintain_settings(root, spec)
+    source = make_source(settings, root, lambda: SEED_NIGHT)
+    try:
+        result = maintain.run_maintain(
+            settings,
+            source,
+            clock=_Clock(),
+            stages=("index",),
+            edges=_edges(),
+            echo=lambda line: None,
+        )
+    finally:
+        source.close()
+    if result.status != "ok":
+        raise SystemExit(f"index failed: {result.status}: {result.message}")
+    return {"quarters": result.quarters}
+
+
+class _Clock:
+    """The data clock: the seed night, then one millisecond later per read."""
+
+    def __init__(self) -> None:
+        self.now = SEED_NIGHT
+
+    def __call__(self) -> datetime:
+        self.now += timedelta(milliseconds=1)
+        return self.now
+
+
+def _kill_hooks() -> None:
+    """P2 kill points from the environment: `TP_KILL_MID=n` SIGKILLs this process inside
+    the n-th batch's write transaction, `TP_KILL_AFTER=n` right after the n-th batch
+    commits. Each committed batch prints one JSON line first, so the parent sees it."""
+    import os
+    import signal
+
+    from tradepartner import ingest_units as units
+    from tradepartner.store import work_units
+
+    mid, after = int(os.environ.get("TP_KILL_MID", 0)), int(os.environ.get("TP_KILL_AFTER", 0))
+    record, calls = work_units.record_units, [0]
+
+    def record_or_die(conn: Any, rows: Any) -> int:
+        calls[0] += 1
+        if calls[0] == mid:
+            os.kill(os.getpid(), signal.SIGKILL)
+        return record(conn, rows)
+
+    run, done = units.run_batch, [0]
+
+    def run_or_die(*args: Any, **kwargs: Any) -> Any:
+        outcome = run(*args, **kwargs)
+        print(json.dumps({"batch": outcome.status, "ciks": sorted(outcome.ciks)}), flush=True)
+        done[0] += 1
+        if done[0] == after:
+            os.kill(os.getpid(), signal.SIGKILL)
+        return outcome
+
+    work_units.record_units = record_or_die  # type: ignore[assignment]
+    units.run_batch = run_or_die  # type: ignore[assignment]
+
+
+def run_maintain(root: Path, spec: Spec) -> dict[str, Any]:
+    """`maintain` over every CIK's per-CIK stages, in this process (the index is
+    committed already); returns peak RSS against the import baseline, the batches'
+    holds, wall time and the closing row's fields."""
+    import time as clock_module
+
+    from tradepartner import ingest
+    from tradepartner import ingest_maintain as maintain
+    from tradepartner.progress import parse_fields, peak_rss_bytes
+    from tradepartner.store.db import open_read_only
+    from tradepartner.store.work_units import PER_CIK_STAGES
+
+    settings = maintain_settings(root, spec)
+    # The synthetic adapter keeps no per-CIK facts cache; its payloads are complete.
+    ingest._cache_completeness = lambda source, ciks: ({}, {})  # type: ignore[assignment]
+    _kill_hooks()
+    source = make_source(settings, root, lambda: SEED_NIGHT)
+    with open_read_only(settings) as conn:  # DuckDB loaded: a fixed cost, not the batch's
+        conn.execute("SELECT count(*) FROM filing_index").fetchone()
+    baseline = peak_rss_bytes()  # imports, settings, the adapter and DuckDB: no batch yet
+    lines: list[str] = []
+    started = clock_module.monotonic()
+    try:
+        result = maintain.run_maintain(
+            settings,
+            source,
+            clock=lambda: datetime.now(UTC),  # later than the index phase's stamps
+            stages=PER_CIK_STAGES,
+            edges=_edges(),
+            echo=lines.append,
+        )
+    finally:
+        source.close()
+    seconds = clock_module.monotonic() - started
+    if result.status != "ok":
+        raise SystemExit(f"maintain failed: {result.status}: {result.message}")
+    peak = peak_rss_bytes()
+    with open_read_only(settings) as conn:
+        row = conn.execute(
+            "SELECT message FROM ingestion_runs WHERE source = 'edgar_units' "
+            "AND mode = 'maintain' AND run_id NOT IN (SELECT run_id FROM work_units) "
+            "ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+    return {
+        "ciks": spec.ciks,
+        "seconds": round(seconds, 2),
+        "baseline_rss_bytes": baseline,
+        "peak_rss_bytes": peak,
+        "rss_growth_bytes": max(peak - baseline, 0),
+        "batches": len(result.batches),
+        "batch_peak_rss_bytes": [o.peak_rss_bytes for o in result.batches],
+        "lock_seconds_max": max((o.lock_seconds for o in result.batches), default=0.0),
+        "read_hold_max": max((max(o.read_holds, default=0.0) for o in result.batches), default=0.0),
+        "closing_fields": parse_fields(str(row[0])) if row else {},
+        "lines": lines[-3:],
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """`generate` or `run` over a root, printing one JSON line."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("generate", "run"))
+    parser.add_argument("command", choices=("generate", "run", "index", "maintain"))
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--ciks", type=int, required=True)
     parser.add_argument("--seed", type=int, default=7)
@@ -540,6 +689,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     spec = Spec(ciks=args.ciks, seed=args.seed)
     if args.command == "generate":
         out: dict[str, Any] = dict(generate(spec, args.root), digest=digest(args.root))
+    elif args.command == "index":
+        out = run_index(args.root, spec)
+    elif args.command == "maintain":
+        out = run_maintain(args.root, spec)
     else:
         out = run_seed(args.root, spec)
     print(json.dumps(out))
