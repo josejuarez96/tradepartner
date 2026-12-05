@@ -25,14 +25,19 @@ def _frame(values: list[float], sid: str = "A", name: str = "net_income") -> pl.
 
 
 def test_1000x_outlier_between_normal_quarters_is_flagged_and_recovery_kept() -> None:
-    f = _frame([13_000_000.0, 13_454.0, 14_000_000.0, 15_000_000.0])
-    assert scale_flagged(f).to_list() == [False, True, False, False]
-    assert drop_scale_flagged(f)["value"].to_list() == [13_000_000.0, 14_000_000.0, 15_000_000.0]
+    f = _frame([13_000_000.0, 13_500_000.0, 13_454.0, 14_000_000.0])
+    assert scale_flagged(f).to_list() == [False, False, True, False]
+    assert drop_scale_flagged(f)["value"].to_list() == [13_000_000.0, 13_500_000.0, 14_000_000.0]
 
 
 def test_large_outlier_is_flagged() -> None:
     f = _frame([13_000.0, 13_500.0, 13_454_000.0, 14_000.0])
     assert scale_flagged(f).to_list() == [False, False, True, False]
+
+
+def test_first_figure_wrong_does_not_drop_the_correct_one() -> None:
+    f = _frame([13_454.0, 13_000_000.0, 13_500_000.0])
+    assert scale_flagged(f).to_list() == [False, False, False]
 
 
 def test_genuine_10x_jump_is_kept() -> None:
@@ -47,15 +52,15 @@ def test_other_security_and_field_do_not_compare() -> None:
 
 
 def test_no_look_ahead_flag_ignores_later_filings() -> None:
-    base = _frame([13_000_000.0, 13_454.0])
-    later = _frame([13_000_000.0, 13_454.0, 13_100_000.0, 13_200_000.0])
-    assert scale_flagged(base).to_list() == [False, True]
-    assert scale_flagged(later).to_list()[:2] == [False, True]
+    base = _frame([13_000_000.0, 13_500_000.0, 13_454.0])
+    later = _frame([13_000_000.0, 13_500_000.0, 13_454.0, 13_100_000.0])
+    assert scale_flagged(base).to_list() == [False, False, True]
+    assert scale_flagged(later).to_list()[:3] == [False, False, True]
     # a prior figure known only after the row does not judge it
     late_prior = base.with_columns(
-        pl.when(pl.col("period_end") == _ENDS[0])
+        pl.when(pl.col("period_end") == _ENDS[1])
         .then(datetime(2021, 1, 1, tzinfo=UTC))
         .otherwise(pl.col("known_at"))
         .alias("known_at")
     )
-    assert scale_flagged(late_prior).to_list() == [False, False]
+    assert scale_flagged(late_prior).to_list() == [False, False, False]

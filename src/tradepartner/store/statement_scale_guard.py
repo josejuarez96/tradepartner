@@ -8,9 +8,9 @@ per field.
 
 Point in time: a row is judged against the two latest earlier-period figures of the
 same security, field and period-length class that were already known at the row's own
-`known_at`. A filing known later never changes the verdict on an earlier one. Neighbours
-are the raw stored values, so a normal figure after a bad one is judged against the
-figure before the bad one (`recover_factor`) and kept.
+`known_at`, and only when those two agree within `recover_factor` (a stable baseline).
+Without two agreeing priors nothing is flagged, so a correct figure after a bad one is
+kept. The verdict for a row never depends on a filing known after it.
 """
 
 from __future__ import annotations
@@ -68,8 +68,8 @@ def scale_flagged(facts: pl.DataFrame, cfg: EdgarConfig | None = None) -> pl.Ser
     tol, fac = cfg.statement_scale_tolerance, cfg.statement_scale_factor
     off = (v > 0) & (p1 > 0) & _near_scale(v / p1, fac, tol)
     rec = cfg.statement_scale_recover_factor
-    recovered = (p2 > 0) & (v > 0) & (v / p2 <= rec) & (p2 / v <= rec)
-    df = df.with_columns((off & ~recovered.fill_null(False)).fill_null(False).alias("_f"))
+    stable = (p1 > 0) & (p2 > 0) & (p1 / p2 <= rec) & (p2 / p1 <= rec)  # two agreeing priors
+    df = df.with_columns((off & stable.fill_null(False)).fill_null(False).alias("_f"))
     return df.sort(idx)["_f"].alias("flagged")
 
 
