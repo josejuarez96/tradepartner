@@ -44,6 +44,7 @@ from typer.testing import CliRunner
 from tradepartner import cli, diskfloor
 from tradepartner import ingest as ingest_module
 from tradepartner import ingest_maintain as maintain
+from tradepartner.adapters.edgar_source import EdgarFilingSource
 from tradepartner.config import Settings
 from tradepartner.ingest import ingest_session
 from tradepartner.store import work_units
@@ -365,6 +366,96 @@ def test_the_fsn_periods_are_refreshed_before_any_skip_check(
     finally:
         source.close()
     assert order and order[0] == "fsn"
+
+
+class _RealFsnSource(_UnitsSource):
+    """The scenario's source with the adapter's own `_ensure_fsn` (#4079): the FSN
+    page lists the published periods, each `HEAD` is answered, and nothing walks or
+    reads the full filing index first; `listings` counts the FSN page requests."""
+
+    _ensure_fsn = EdgarFilingSource._ensure_fsn
+
+    def __init__(self, settings: Settings, sec: Any, listings: list[str]) -> None:
+        handle = sec.handle
+
+        def routed(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if request.method == "HEAD" and url.endswith("_notes.zip"):
+                return httpx.Response(200, headers={"ETag": '"fsn"'})
+            if url.endswith("financial-statement-notes-data-sets"):
+                listings.append(url)
+            return handle(request)  # type: ignore[no-any-return]
+
+        sec.handle = routed
+        super().__init__(settings, sec)
+
+    def filing_index(self, since: datetime | None = None) -> list[Any]:
+        raise AssertionError("maintain reads the stored index per CIK, never the full walk")
+
+
+def test_maintain_refreshes_fsn_on_the_real_adapter_without_a_full_index_read(
+    base: _Base, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4079: a non-dry run reaches its batches through the adapter's own `_ensure_fsn`,
+    on the first adapter and on every renewed one, with one FSN listing per adapter."""
+    settings = _copy(base, tmp_path / "s")
+    _empty_derived(settings)
+    monkeypatch.setattr(maintain, "RENEW_SOURCE_BATCHES", 1)
+    listings: list[str] = []
+    made: list[_RealFsnSource] = []
+
+    def renew() -> _RealFsnSource:
+        made.append(_RealFsnSource(settings, _sec(base.night), listings))
+        return made[-1]
+
+    source = _RealFsnSource(settings, _sec(base.night), listings)
+    try:
+        result = maintain.run_maintain(
+            settings,
+            source,
+            clock=_Clock(base.night),
+            stages=PER_CIK_STAGES,
+            edges=_Edges().edges(),
+            echo=lambda line: None,
+            renew=renew,
+        )
+    finally:
+        source.close()
+    assert result.status == "ok", result.message
+    assert len(result.batches) >= 2 and len(made) == len(result.batches)
+    assert len(listings) == 1 + len(made)  # one FSN listing per adapter, as the nightly
+    assert _rows(settings, "SELECT count(*) FROM work_units WHERE status = 'done'") != [(0,)]
+
+
+def test_the_stored_index_stands_in_only_when_bound_and_seeded(tmp_path: Path) -> None:
+    """#4079: `index_from_store` keeps `_ensure_fsn`'s guard: no binding, or a store
+    with no committed index quarter, still refuses."""
+    settings = _settings(tmp_path, "empty", 2026)
+    with open_for_write(settings) as conn:
+        from tradepartner.store.schema import init_schema
+
+        init_schema(conn)
+    source = EdgarFilingSource(
+        settings,
+        client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda request: pytest.fail(f"no request expected: {request.url}")
+            )
+        ),
+    )
+    try:
+        with pytest.raises(RuntimeError, match="use_index"):
+            source.index_from_store()
+        with pytest.raises(RuntimeError, match="filing_index"):
+            source._ensure_fsn()
+        with open_read_only(settings) as conn:
+            source.use_index(conn, touched_ciks=frozenset())
+            with pytest.raises(RuntimeError, match="no committed quarter"):
+                source.index_from_store()
+            with pytest.raises(RuntimeError, match="filing_index"):
+                source._ensure_fsn()
+    finally:
+        source.close()
 
 
 def test_every_connection_carries_the_maintenance_caps(base: _Base, tmp_path: Path) -> None:
