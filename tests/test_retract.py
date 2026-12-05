@@ -171,24 +171,30 @@ def test_a_dry_run_lists_every_underived_row_and_changes_nothing(store: Settings
         assert conn.execute("SELECT count(*) FROM ingestion_runs").fetchone() == (1,)
 
 
-def test_the_apply_retracts_at_its_clock_and_reads_before_it_are_unchanged(
+def test_the_apply_voids_the_row_for_every_t_and_keeps_it_in_retracted_rows(
     store: Settings,
 ) -> None:
-    """No look-ahead: an as-of read before the correction still sees the row."""
+    """#3526 option A (#4024): a row our derivation got wrong was never true, so no
+    read at any T returns it; nothing is deleted outright."""
     _apply(store, RETRACT_AT)
-    for t in (FALSE_KNOWN, CHECK):
-        assert FALSE_ID in _listed(store, t)
-        assert FALSE_ID in _known(store, t)
-    assert FALSE_ID not in _listed(store, RETRACT_AT)
-    assert FALSE_ID not in _known(store, AFTER)
+    for t in (FALSE_KNOWN, CHECK, RETRACT_AT, AFTER):
+        assert FALSE_ID not in _listed(store, t)
+        assert FALSE_ID not in _known(store, t)
     assert _listed(store, AFTER) == {ACME, "BENCH:SPY"}
     with _read(store) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM listings WHERE security_id = ?", [FALSE_ID]
+        ).fetchone() == (0,)
         rows = conn.execute(
-            "SELECT known_at, ingested_at, retracted FROM listings "
-            "WHERE security_id = ? ORDER BY known_at",
-            [FALSE_ID],
+            "SELECT table_name, release, rule, retracted_at, restored_at, "
+            "row_values['known_at'] FROM retracted_rows ORDER BY table_name"
         ).fetchall()
-    assert rows == [(FALSE_KNOWN, FALSE_KNOWN, False), (RETRACT_AT, RETRACT_AT, True)]
+    assert [r[:3] for r in rows] == [
+        ("listings", REL, "master_rule:underived"),
+        ("securities", REL, "master_rule:underived"),
+    ]
+    assert all(r[3] == RETRACT_AT and r[4] is None for r in rows)
+    assert all(datetime.fromisoformat(r[5]) == FALSE_KNOWN for r in rows)  # original known_at
 
 
 def test_the_apply_is_recorded_and_never_reads_as_a_fresh_ingest(store: Settings) -> None:
@@ -223,6 +229,11 @@ def test_the_apply_refuses_another_set_and_writes_nothing(store: Settings) -> No
                 release=REL,
             )
     assert FALSE_ID in _listed(store, AFTER)
+    with _read(store) as conn:  # a refused digest voids nothing (#4024)
+        assert conn.execute("SELECT count(*) FROM retracted_rows").fetchone() == (0,)
+        assert conn.execute(
+            "SELECT count(*) FROM securities WHERE security_id = ?", [FALSE_ID]
+        ).fetchone() == (1,)
     with pytest.raises(ValueError, match="dry run"):
         master_retract(store, filings=_filings(), clock=lambda: RETRACT_AT, dry_run=False)
 
@@ -361,7 +372,9 @@ def test_the_retraction_is_stamped_after_the_lock(store: Settings) -> None:
         release=REL,
     )
     assert result.at == RETRACT_AT
-    assert FALSE_ID in _listed(store, RETRACT_AT.replace(minute=59, hour=1))
+    with _read(store) as conn:
+        [(stamp,)] = conn.execute("SELECT DISTINCT retracted_at FROM retracted_rows").fetchall()
+    assert stamp == RETRACT_AT
     assert FALSE_ID not in _listed(store, RETRACT_AT)
 
 
@@ -405,7 +418,7 @@ def test_an_edgar_ingest_records_the_underived_rows_for_health(store: Settings) 
     assert _rule(store, INGEST) == []  # a check is visible only once finished
     _apply(store, RETRACT_AT)
     assert _rule(store, AFTER) == []
-    assert len(_rule(store, CHECK.replace(hour=3))) == 2  # health at T before the apply
+    assert _rule(store, CHECK.replace(hour=3)) == []  # voided for every T (#4024)
 
 
 def test_a_later_ingest_keeps_a_retracted_row_retracted(store: Settings) -> None:
@@ -654,7 +667,13 @@ def test_a_chain_no_entry_names_is_proposed_and_retracted(store: Settings) -> No
             "WHERE successor_id = ? ORDER BY known_at",
             [CHAIN_SUCC],
         ).fetchall()
-    assert rows == [(CHAIN_KNOWN, False, None), (RETRACT_AT, True, CHAIN_KNOWN)]
+        voided = conn.execute(
+            "SELECT row_values['known_at'], row_values['retracted'] FROM retracted_rows "
+            "WHERE table_name = 'successor_chains' AND row_key = [?]",
+            [CHAIN_SUCC],
+        ).fetchall()
+    assert rows == []
+    assert [(datetime.fromisoformat(k), r) for k, r in voided] == [(CHAIN_KNOWN, "false")]
     assert master_retract(store, filings=_filings(), clock=lambda: AFTER).found == ()
 
 
