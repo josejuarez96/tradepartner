@@ -5602,6 +5602,8 @@ def _build_filings(
     dropped here and read again per CIK under the lock. It asks
     `filing_events` for every issuer CIK while that switch is on (#1358),
     the same way."""
+    if progress is not None:  # build_master reads per CIK without ticks: a truthful label
+        progress.phase("build master")
     master = build_master(
         filings,
         settings,
@@ -5609,9 +5611,15 @@ def _build_filings(
         earlier_fetches=earlier_fetches,
         renames=renames,
     )
+    if progress is not None:
+        progress.phase("build delistings")
     delistings = build_delistings(filings.delistings(), master, ingested_at=ingested_at)
+    if progress is not None:
+        progress.phase("build classifications")
     classes = build_classifications(filings, master, settings, ingested_at=ingested_at)
     if settings.master.chains:  # #821: the chained rows, on the classification
+        if progress is not None:
+            progress.phase("build chains")
         types = {row["security_id"]: row["security_type"] for row in classes.classifications}
         chain_build = build_chains(filings, settings, master, types, ingested_at=ingested_at)
         master = replace(master, chains=chain_build.chains, chain_refusals=chain_build.refusals)
@@ -5619,21 +5627,36 @@ def _build_filings(
     preload = getattr(_unwrap(filings), "preload_first_known", None)
     if preload is not None:  # one scan of the stored index, not one per CIK
         preload(ciks)
+    per_tick = settings.progress.fetch_companies_per_tick
     records: list[FactRecord] = []
     if progress is not None:
         progress.phase("fetch companies")
     for number, cik in enumerate(ciks, 1):
         records.extend(filings.facts(cik, list(FACT_NAMES)))
-        if progress is not None and number % settings.progress.fetch_companies_per_tick == 0:
+        if progress is not None and number % per_tick == 0:
             progress.tick(number, len(ciks))
     if progress is not None:
         progress.tick(len(ciks), len(ciks))
     if fetch and settings.edgar.statement_facts_enabled:
-        for cik in ciks:
+        if progress is not None:
+            progress.phase("fetch statement facts")
+        for number, cik in enumerate(ciks, 1):
             filings.statement_facts(cik)
+            if progress is not None and number % per_tick == 0:
+                progress.tick(number, len(ciks))
+        if progress is not None:
+            progress.tick(len(ciks), len(ciks))
     if fetch and settings.edgar.filing_events_enabled:  # #1358: full history, every run
-        for cik in ciks:
+        if progress is not None:
+            progress.phase("fetch filing events")
+        for number, cik in enumerate(ciks, 1):
             filings.filing_events(cik)
+            if progress is not None and number % per_tick == 0:
+                progress.tick(number, len(ciks))
+        if progress is not None:
+            progress.tick(len(ciks), len(ciks))
+    if progress is not None:
+        progress.phase("build facts")
     link = settings.edgar.class_member_link
     facts, unmatched = fact_rows(
         records,

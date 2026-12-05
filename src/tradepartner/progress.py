@@ -97,10 +97,13 @@ class Progress:
         self._status = "failed"
 
     def phase(self, name: str) -> None:
-        """Name the current coarse work phase."""
-        first_phase = self._phase == "starting"
+        """Name the current coarse work phase, and write it now: the last
+        throttled tick of the phase before is otherwise lost (#4016). The
+        counts restart, so a new phase never shows the old one's totals."""
         self._phase = name
-        self._write(force=first_phase)
+        self._done = 0
+        self._total = None
+        self._write(force=True)
 
     def tick(self, done: int, total: int | None = None) -> None:
         """Update work counts, writing at most once per configured interval."""

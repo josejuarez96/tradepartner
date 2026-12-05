@@ -168,3 +168,19 @@ def test_a_command_without_progress_leaves_no_stack_file(tmp_path: Path) -> None
 def test_a_progress_job_removes_its_empty_stack_file_on_clean_exit(tmp_path: Path) -> None:
     assert _run_child(tmp_path, "progress") == 0
     assert not list((tmp_path / "data").glob("logs/stack-*.txt"))
+
+
+def test_phase_writes_at_once_and_restarts_the_counts(tmp_path: Path) -> None:
+    """A phase change is never throttled away, so the last tick of the phase
+    before it is not lost and a new phase starts from zero (#4016)."""
+    settings = Settings(
+        _env_file=None,
+        store={"path": str(tmp_path / "data" / "store.duckdb")},
+        progress={"interval_seconds": 3600},
+    )
+    with Progress("job", settings) as progress:
+        progress.phase("one")
+        progress.tick(5, 5)
+        progress.phase("two")
+        row = json.loads(progress.path.read_text(encoding="utf-8"))
+    assert (row["phase"], row["done"], row["total"]) == ("two", 0, None)
