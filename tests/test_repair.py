@@ -2752,3 +2752,21 @@ def test_a_combined_row_with_two_revisions_is_stale(dividends: Settings) -> None
     assert any("revisions" in line for line in result.stale)
     with pytest.raises(RepairRefused, match="stale"):
         _retract(dividends, expect=1, release=REL)
+
+
+def test_a_combined_row_held_under_a_predecessor_id_is_listed_not_retracted(
+    dividends: Settings,
+) -> None:
+    """The live view re-keys a chained security's actions to its successor, so
+    the stored identity is not found under that id: skipped and named."""
+    _add_combined(dividends, {"a": 0.18, "b": 3.0, "c": 3.18})
+    with duckdb.connect(dividends.store.path, read_only=True) as conn:
+        conn.execute("SET TimeZone='UTC'")
+        live = live_actions_as_of(conn, RUN, [COMB]).with_columns(
+            pl.lit("0000000099").alias("security_id")
+        )
+        kept, skipped, stale = repair._combined_dividends(
+            conn, live, dividends, to=None, retracting=set()
+        )
+    assert (kept, stale) == ([], [])
+    assert len(skipped) == 1 and "predecessor id" in skipped[0]
