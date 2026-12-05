@@ -18,6 +18,12 @@ where the last one stopped (P2).
 - **The scan.** `work_units.scan_index` over every CIK of `filing_index`, then
   `ingest_units.unit_digests` (one `stat` per cache file); the queue is every CIK
   whose unit is stale or pending in a selected stage (req 3, P1).
+- **Settling (#4090).** A queued CIK that is a component of its own and files no
+  form any per-CIK builder reads, with nothing stored and none of a batch's retry
+  rules (`ingest_units.settle_candidates`), gets what a batch would write for it, its
+  four units `done` at the scan's digests and one `underived_checks` row, in one
+  write with no prepare (`ingest_units.settle_units`). Its digest covers every index
+  row, so a later filing makes it stale again.
 - **Priority (req 11).** Coupling components (`store.coupling`) of the queue, the
   components of `touched` CIKs first, then those holding a priced CIK
   (`store.sec_forms.priced_ciks`), then the rest, each group by least CIK.
