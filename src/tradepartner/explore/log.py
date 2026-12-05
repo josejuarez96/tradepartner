@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import IO
 
-from tradepartner.config import ExploreConfig, JumpGuardConfig
+from tradepartner.config import ExploreConfig
 from tradepartner.explore.engine import Result, Row
 from tradepartner.explore.passrule import LookRule, Reading
 from tradepartner.explore.spec import PRICE_VINTAGE_RULE, Question, QuestionError
@@ -104,7 +104,7 @@ def append_plan(
     cost_bp: float | None,
     rule: LookRule,
     cfg: ExploreConfig,
-    jump_guard: JumpGuardConfig | None = None,
+    jump_guard: dict[str, object] | None = None,
 ) -> Plan:
     """Refuse a duplicate look, else append its plan row (before any read).
 
@@ -113,7 +113,7 @@ def append_plan(
     Raises `QuestionError` on a duplicate; nothing is written then.
     """
     q.require_registration()
-    guard = None if jump_guard is None else jump_guard.model_dump(mode="json")
+    guard = jump_guard
     fingerprint = q.fingerprint(cost_bp, cfg.delisting_failure_return, guard)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+", encoding="utf-8") as fh:  # append: earlier lines are never rewritten

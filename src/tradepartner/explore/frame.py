@@ -65,7 +65,7 @@ from tradepartner.explore.engine import (
     valued_outcome,
 )
 from tradepartner.explore.spec import Question, QuestionError
-from tradepartner.store import registry
+from tradepartner.store import jump_guard, registry
 from tradepartner.store.asof import form4_original_expr
 
 FRAME_VERSION = "frame_v1"
@@ -105,7 +105,7 @@ def spec_sha256(q: Question, settings: Settings) -> str:
     return bare.fingerprint(
         None,
         settings.explore.delisting_failure_return,
-        settings.jump_guard.model_dump(mode="json"),
+        jump_guard.identity(settings.jump_guard),
     )
 
 
@@ -116,7 +116,8 @@ def _code_sha256() -> str:
 
     from tradepartner.explore import conditions, engine
     from tradepartner.explore import stats as stats_mod
-    from tradepartner.store import asof, classify, jump_guard, statement_derivation
+    from tradepartner.store import asof, classify, statement_derivation
+    from tradepartner.store import jump_guard as jump_guard_mod
 
     mods = (
         sys.modules[__name__],
@@ -126,7 +127,7 @@ def _code_sha256() -> str:
         asof,
         classify,
         statement_derivation,  # the fact features' quarters (#3914)
-        jump_guard,  # the research jump guard (#4169)
+        jump_guard_mod,  # the research exclusion list (#4169)
     )
     return hashlib.sha256("".join(inspect.getsource(m) for m in mods).encode()).hexdigest()
 
@@ -147,7 +148,7 @@ def _fingerprint(
             settings.events.form4_after_acceptance_days,
         ],
         "adjust": json.loads(settings.adjust.model_dump_json()),
-        "jump_guard": json.loads(settings.jump_guard.model_dump_json()),
+        "jump_guard": jump_guard.identity(settings.jump_guard),
         "frame_version": FRAME_VERSION,
         "spec": spec,
         "read_cut": cut.isoformat(),
@@ -592,9 +593,7 @@ def build_frame(
             f"block_h{h}",
         ]
     out = out.sort("event_date", "security_id").select(lead + feature_cols + label_cols)
-    notes = _notes(
-        edge, cut, values, unclassified, cfg.delisting_failure_return, ld.jump_months, ld.jump_bare
-    )
+    notes = _notes(edge, cut, values, unclassified, cfg.delisting_failure_return, ld.jump_months)
     manifest = _manifest(q, out, fp, spec, cut, edge, vintage, notes, horizons, settings)
     return Frame(q.name, out, fp, manifest)
 
@@ -606,10 +605,9 @@ def _notes(
     unclassified: int,
     policy: str,
     jump_months: int,
-    jump_bare: int,
 ) -> list[str]:
     notes = [f"{edge[1]} {edge[0]} sets the limit; reads stop at the close of {cut}"]
-    notes.append(jump_note(jump_months, jump_bare))
+    notes.append(jump_note(jump_months))
     if unclassified:
         notes.append(
             f"{unclassified} events had no classification known at their close and are not "

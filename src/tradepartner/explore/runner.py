@@ -27,6 +27,7 @@ from tradepartner.explore.log import (
 from tradepartner.explore.passrule import LookRule, read_look
 from tradepartner.explore.spec import parse_question
 from tradepartner.store.db import open_read_only
+from tradepartner.store.jump_guard import identity as jump_guard_identity
 
 
 def run_file(path: Path, settings: Settings, now: datetime, cost_bp: float | None) -> str:
@@ -56,7 +57,7 @@ def run_file(path: Path, settings: Settings, now: datetime, cost_bp: float | Non
         cost_bp=cost_bp,
         rule=rule,
         cfg=cfg,
-        jump_guard=settings.jump_guard,
+        jump_guard=jump_guard_identity(settings.jump_guard),
     )
     with open_read_only(settings) as conn:
         result = run_question(conn, settings, q, now, cost_bp, release=conn.close)

@@ -166,7 +166,7 @@ from tradepartner.store.db import StoreLockedError
 from tradepartner.store.delisting_reasons import delisting_reasons_as_of
 from tradepartner.store.delistings import DELISTED, listing_ends_as_of
 from tradepartner.store.dividend_reviews import reviewed_groups
-from tradepartner.store.jump_guard import flagged_days_as_of, jump_name_months
+from tradepartner.store.jump_guard import listed_months
 from tradepartner.universe import Universe, _split_factors, shares_as_of, universe_as_of
 
 Connect = Callable[[], AbstractContextManager[duckdb.DuckDBPyConnection]]
@@ -372,7 +372,6 @@ class StoreProvider:
         self._conn: duckdb.DuckDBPyConnection | None = None
         self._universe: Universe | None = None
         self._jump_seen: set[tuple[str, date]] = set()
-        self._jump_bare: set[tuple[str, date]] = set()
 
     # --- connections ---------------------------------------------------------
 
@@ -409,27 +408,19 @@ class StoreProvider:
     def jump_months(
         self, t: datetime, ids: Sequence[str], sessions_from: date | None = None
     ) -> pl.DataFrame:
-        """The flagged name-months (#4169) of `ids` from raw bars and splits known at `t`:
-        `security_id`, `month`. Empty when `jump_guard.enabled` is off. Each distinct
-        name-month seen is counted for the run (`jump_months_seen`, logged at close)."""
+        """The audited exclusion list's name-months (#4169) for `ids` up to `t`'s month:
+        `security_id`, `month`, `session` (the month's end, so a shared read can bound it
+        like a price frame). Empty for a provider built without `jump_guard` (paper
+        planning and live reads, never guarded) and when `jump_guard.enabled` is off. Each
+        distinct name-month met is counted for the run (`jump_months_seen`, logged at
+        close). `sessions_from` bounds nothing here: the caller drops by its own window."""
         t, wanted = check_t(t), _ids(ids)
-        if not self._jump_guard:  # paper planning and live reads: never guarded (#4169)
+        if not self._jump_guard:
             return pl.DataFrame(
                 schema={"security_id": pl.Utf8, "month": pl.Date, "session": pl.Date}
             )
-        raw = prices_as_of(
-            self._at(t), t, wanted, traded_only=True, sessions_from=sessions_from
-        ).select("security_id", "session", "close")
-        days = flagged_days_as_of(self._at(t), t, raw, self.settings.jump_guard, wanted)
-        self._jump_bare.update(
-            (sid, day)
-            for sid, day in days.filter(pl.col("basis") == "no_shares")
-            .select("security_id", "session")
-            .iter_rows()
-        )
-        months = jump_name_months(days)
+        months = listed_months(self.settings.jump_guard, list(wanted), t.date())
         self._jump_seen.update(months.iter_rows())
-        # `session` (the month's end) lets a shared read bound it like a price frame
         return months.with_columns(pl.col("month").dt.month_end().alias("session"))
 
     @property
@@ -440,12 +431,7 @@ class StoreProvider:
     def close(self) -> None:
         """Release the store: the same as `end_step`."""
         if self._jump_seen:
-            _log.info(
-                "jump guard: %d name-months met by the signal reads; %d flagged days rest on "
-                "the bare integer-ratio rule (no share count on both sides)",
-                len(self._jump_seen),
-                len(self._jump_bare),
-            )
+            _log.info("jump guard: %d name-months met by the signal reads", len(self._jump_seen))
         self.end_step()
 
     def __enter__(self) -> Self:

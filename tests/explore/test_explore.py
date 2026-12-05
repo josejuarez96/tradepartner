@@ -1805,13 +1805,14 @@ def test_rel_volume_is_read_on_the_split_basis_through_a_run(
 
 
 def test_the_jump_guard_makes_a_guarded_look_a_different_look() -> None:
-    """#4169: the look fingerprint records the guard; an off guard is the old fingerprint."""
+    """#4169: the look fingerprint records the guard and the list; an off guard is the old one."""
     from tradepartner.config import JumpGuardConfig
+    from tradepartner.store.jump_guard import identity
 
     q = parse_question(_q(BELOW))
-    on = JumpGuardConfig().model_dump(mode="json")
-    off = JumpGuardConfig(enabled=False).model_dump(mode="json")
+    on = identity(JumpGuardConfig())
+    off = identity(JumpGuardConfig(enabled=False))
     assert q.fingerprint(None, "none", on) != q.fingerprint(None, "none")
     assert q.fingerprint(None, "none", off) == q.fingerprint(None, "none")
-    other = JumpGuardConfig(round_tolerance=0.05).model_dump(mode="json")
+    other = identity(JumpGuardConfig(trailing_sessions=100))
     assert q.fingerprint(None, "none", on) != q.fingerprint(None, "none", other)

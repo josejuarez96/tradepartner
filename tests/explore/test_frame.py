@@ -590,23 +590,30 @@ def test_frame_code_hash_covers_the_statement_derivation(monkeypatch: pytest.Mon
     assert fm._code_sha256() != before
 
 
-def test_a_fake_jump_drops_the_name_month_and_logs_the_count(
-    store: duckdb.DuckDBPyConnection,
+def test_a_listed_name_month_is_dropped_and_logged(
+    store: duckdb.DuckDBPyConnection, tmp_path: Path
 ) -> None:
-    """#4169: SEC_C doubles on S[64] with no split stored (a missing split), so its events
-    in that month leave the frame, the count is a note and the fingerprint moves."""
-    store.execute(
-        "UPDATE prices_daily SET close = close * 2 WHERE security_id='SEC_C' AND session >= ?",
-        [S[64]],
+    """#4169: SEC_C is listed for its April month, so its events there leave the frame, the
+    count is a note and the fingerprint moves; unlisted SEC_A keeps its events."""
+    listing = tmp_path / "list.csv"
+    listing.write_text(
+        "security_id,month,bucket,reason\n"
+        f"SEC_C,{S[64].replace(day=1).isoformat()},a_missing_split,x\n",
+        encoding="utf-8",
     )
-    off = Settings(
-        _env_file=None,
-        events={"sec_forms_read_enabled": True},
-        store={"path": "data/x.duckdb"},
-        jump_guard={"enabled": False},
+
+    def settings(**guard: object) -> Settings:
+        return Settings(
+            _env_file=None,
+            events={"sec_forms_read_enabled": True},
+            store={"path": "data/x.duckdb"},
+            jump_guard=guard,
+        )
+
+    base = fm.build_frame(store, settings(enabled=False), parse_question(SPEC), NOW)
+    guarded = fm.build_frame(
+        store, settings(exclusions_path=str(listing)), parse_question(SPEC), NOW
     )
-    base = fm.build_frame(store, off, parse_question(SPEC), NOW)
-    guarded = _build(store)
     assert base.frame.filter(pl.col("security_id") == "SEC_C").height == 4
     c = guarded.frame.filter(pl.col("security_id") == "SEC_C")
     assert c.filter(pl.col("event_date") >= S[64].replace(day=1)).is_empty()  # own month gone

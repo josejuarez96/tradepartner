@@ -59,7 +59,7 @@ class Question:
         self,
         cost_bp: float | None,
         delisting_policy: str | None = None,
-        jump_guard: dict[str, Any] | None = None,
+        jump_guard: dict[str, object] | None = None,
     ) -> str:
         """sha256 of the canonical spec: what is measured, not how the file is spelt.
 

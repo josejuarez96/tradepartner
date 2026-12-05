@@ -1449,35 +1449,22 @@ class ExploreConfig(_ClosedConfig):
 
 
 class JumpGuardConfig(_ClosedConfig):
-    """The research jump guard (#4169, from the #4119 adjusted-returns investigation).
+    """The research exclusion list (#4169, from the #4119 adjusted-returns investigation).
 
-    About 145 missing and 75 wrong stored splits make fake +100% / -60% days; they touch
-    0.034% of name-months but land in the extreme deciles, which a winsorize fixes for means
-    and not for ranks. Research (the explore frame and runs, and the backtest signal reads)
-    drops a name-month, and every trailing window containing it, when a day's split-adjusted
-    close ratio is above `1 + up_jump` or below `1 + down_jump` AND either no split is stored
-    that day while the raw close ratio sits within `round_tolerance` of a round integer k (or
-    1/k, k from 2 to `max_round_k`), or a split is stored and the move it leaves is still
-    `split_disagree_factor` times off (the raw move and the split disagree by 2x or more).
-    `trailing_sessions` is how far after the name-month an event's trailing features reach
-    (the longest feature window of an event frame). A missing-split flag also needs the
-    stored shares-outstanding count to have moved by the price ratio's inverse (within
-    `share_confirm_tolerance`) between the last count dated before the jump and the first dated
-    on or after it (a real price move leaves the count alone); with no count on both sides the
-    bare integer-ratio rule stands, and the run reports how many flags rest on it
-    (`confirm_with_shares` off: the bare rule everywhere). Not frozen into any hypothesis; `enabled`
-    off restores the unguarded reads.
+    About 145 missing and 75 wrong stored splits make fake +100% / -60% days; research
+    excludes exactly the name-months the audit marked suspect (`a_*` and `b_*` buckets),
+    read from `exclusions_path` (a CSV of `security_id`, `month`, `bucket`, `reason`; empty
+    means the packaged `store/research_exclusions.csv`). A listed name-month and the
+    `trailing_sessions` sessions after it (the trailing features that read it) leave the
+    explore frame and runs; the backtest signal reads drop a name with a listed month in its
+    formation window. The list is a data-quality exclusion, not a signal. Paper planning
+    never reads it. `enabled` off restores the unguarded reads. Not frozen into any
+    hypothesis.
     """
 
     enabled: bool = True
-    up_jump: float = Field(default=1.0, gt=0)
-    down_jump: float = Field(default=-0.6, lt=0, gt=-1)
-    round_tolerance: float = Field(default=0.06, gt=0, lt=0.5)
-    max_round_k: int = Field(default=100, ge=2)
-    split_disagree_factor: float = Field(default=2.0, gt=1)
+    exclusions_path: str = ""
     trailing_sessions: int = Field(default=252, ge=1)
-    confirm_with_shares: bool = True
-    share_confirm_tolerance: float = Field(default=0.15, gt=0, lt=1)
 
 
 class RawArchiveConfig(_ClosedConfig):

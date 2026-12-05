@@ -1918,45 +1918,24 @@ def test_the_other_reads_ignore_reason_and_merger_rows(tmp_path: Path) -> None:
             assert before == after
 
 
-def _flagged(*_args: Any, **_kw: Any) -> pl.DataFrame:
-    return pl.DataFrame(
-        {
-            "security_id": ["SEC_DIV_REVISED"],
-            "session": [date(2019, 2, 12)],
-            "ratio": [4.0],
-            "split_ratio": [None],
-            "kind": ["missing_split"],
-            "month": [date(2019, 2, 1)],
-            "basis": ["no_shares"],
-        },
-        schema_overrides={"split_ratio": pl.Float64},
-    )
-
-
-def test_the_jump_guard_is_off_for_paper_planning_reads(
-    store: Store, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_the_jump_guard_is_off_for_paper_planning_reads(store: Store) -> None:
     """#4169: a provider built the way paper planning builds it (no `jump_guard`) reads
-    nothing from the guard even with the guard configured on, so a running book's signal
+    nothing from the list even with the guard configured on, so a running book's signal
     reads are unchanged; the research entry points opt in."""
     from tradepartner.backtest import store_provider as sp
+    from tradepartner.store.jump_guard import listed_months
 
-    calls: list[int] = []
-
-    def spy(*a: Any, **k: Any) -> pl.DataFrame:
-        calls.append(1)
-        return _flagged()
-
-    monkeypatch.setattr(sp, "flagged_days_as_of", spy)
-    assert store.settings.jump_guard.enabled
-    ids = ["SEC_DIV_REVISED"]
+    ids = sorted(listed_months(store.settings.jump_guard)["security_id"].unique().to_list())[:3]
+    assert store.settings.jump_guard.enabled and ids
     with StoreProvider(store.connect, store.handle, store.settings) as paper:
         assert paper.jump_months(T_MAR, ids).is_empty()
-        assert calls == [] and paper.jump_months_seen == 0
+        assert paper.jump_months_seen == 0
     with StoreProvider(store.connect, store.handle, store.settings, jump_guard=True) as research:
-        assert research.jump_months(T_MAR, ids)["security_id"].to_list() == ids
-        assert calls == [1]
-    # the planning entry builds its provider without the research flag
-    planning = Path(sp.__file__).parents[1] / "execution" / "planning.py"
-    text = planning.read_text()
-    assert "jump_guard" not in text
+        got = research.jump_months(datetime(2030, 1, 31, 21, tzinfo=UTC), ids)
+        assert set(got["security_id"].to_list()) == set(ids)
+        assert research.jump_months_seen == got.height
+    # the planning entry builds its provider without the research flag; research entries pass it
+    root = Path(sp.__file__).parents[1]
+    assert "jump_guard" not in (root / "execution" / "planning.py").read_text()
+    assert (root / "backtest" / "run.py").read_text().count("jump_guard=True") == 2
+    assert "jump_guard=True" in (root / "backtest" / "lab.py").read_text()

@@ -61,11 +61,7 @@ from tradepartner.store.asof import (
 )
 from tradepartner.store.classify import classification_revisions_as_of, classifications_as_of
 from tradepartner.store.delistings import listing_ends_as_of
-from tradepartner.store.jump_guard import (
-    flagged_days_as_of,
-    jump_name_months,
-    mark_panel,
-)
+from tradepartner.store.jump_guard import listed_months, mark_panel, present_months
 from tradepartner.store.master import securities_as_of
 
 _log = logging.getLogger(__name__)
@@ -769,7 +765,6 @@ class Loaded:
     late_bars: set[tuple[str, date]] = field(default_factory=set)
     # #4169: flagged name-months the jump guard dropped from this read (`p` carries `jbad`, `jms`)
     jump_months: int = 0
-    jump_bare: int = 0  # flagged days with no share count on both sides (bare rule)
 
 
 def load(
@@ -803,16 +798,9 @@ def load(
         )
     p, cal, raw = _panel(conn, settings, q, t, cut)
     guard = settings.jump_guard
-    jump_days = flagged_days_as_of(conn, t, raw.select("security_id", "session", "close"), guard)
-    jump_months = jump_name_months(jump_days)
+    jump_months = present_months(p, listed_months(guard, through=cut))
     p = mark_panel(p, jump_months, guard)
-    n_bare = jump_days.filter(pl.col("basis") == "no_shares").height
-    _log.info(
-        "jump guard: %d name-months dropped (as of %s); %d flagged days rest on the bare rule",
-        jump_months.height,
-        t.date(),
-        n_bare,
-    )
+    _log.info("jump guard: %d name-months dropped (read as of %s)", jump_months.height, t.date())
     price_conditions = [
         c
         for c in (*q.event, *q.comparison)
@@ -874,7 +862,6 @@ def load(
         stop_reads,
         late_bars,
         jump_months.height,
-        n_bare,
     )
 
 
@@ -1070,7 +1057,7 @@ def run_question(
         )
     notes = []
     notes.append(f"{edge[1]} {edge[0]} sets the limit; reads stop at the close of {cut}")
-    notes.append(jump_note(ld.jump_months, ld.jump_bare))
+    notes.append(jump_note(ld.jump_months))
     notes.append(
         "Event flags and price features use raw bars with splits and dividends effective "
         "and known by each event close; outcomes use prices known by the read limit. "
@@ -1157,12 +1144,11 @@ def _other_delisting_policy(policy: DelistingFailureReturn) -> DelistingFailureR
     return None
 
 
-def jump_note(n: int, bare: int = 0) -> str:
-    """The jump guard's per-run line (#4169): the name-months it dropped."""
+def jump_note(n: int) -> str:
+    """The jump guard's per-run line (#4169): the listed name-months it dropped."""
     return (
-        f"jump guard: {n} name-months with a fake price jump dropped ({bare} flagged days rest "
-        "on the bare integer-ratio rule, no share count on both sides; events in them or in a "
-        "trailing window are left out; an outcome window holding one is NOT, see #4169)"
+        f"jump guard: {n} name-months on the audited exclusion list dropped (events in them "
+        "or in a trailing window are left out; a data-quality exclusion, not a signal)"
     )
 
 
