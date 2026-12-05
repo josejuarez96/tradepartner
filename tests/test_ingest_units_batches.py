@@ -26,7 +26,7 @@ import subprocess
 import sys
 import textwrap
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -56,6 +56,7 @@ from tradepartner.store.asof import (
     listings_as_of,
     statement_facts_as_of,
 )
+from tradepartner.store.build_fingerprint import stage_rules_digests
 from tradepartner.store.db import open_for_write, open_read_only
 from tradepartner.store.master import securities_as_of
 from tradepartner.store.retraction import underived_as_of
@@ -433,6 +434,135 @@ def test_a_rerun_with_no_input_change_redoes_only_retry_and_unconfirmed_units(
     assert all(o.status == "ok" for run in runs for o in run)
     assert [o.ciks for o in runs[1]] == [frozenset(retry)]
     assert len(runs[0]) < len(stores.outcomes)
+    # #4093: no rules change, so every redone unit keeps the additive path.
+    assert all("statement_rebuilt_ciks: 0" in o.message for run in runs for o in run)
+    assert _table(settings, "statement_facts", stores.night) == _table(
+        stores.batched, "statement_facts", stores.night
+    )
+
+
+# --- a statements rules change rebuilds the CIK's statement facts (#4093) ------------
+
+#: The tag a rules change adds; the source reads it from cache for old accessions.
+NEW_FACT = "buybacks_total"
+
+
+class _TaggedSource(_UnitsSource):
+    """`_UnitsSource` whose cache also answers `NEW_FACT` for every old 10-K/10-Q, as
+    the adapter does once the tag is in `edgar.statement_tags` (#3797)."""
+
+    def statement_facts(self, cik: str) -> list[StatementFactRecord]:
+        out = super().statement_facts(cik)
+        extra = [
+            replace(
+                record,
+                fact_name=NEW_FACT,
+                xbrl_tag="PaymentsForRepurchaseOfCommonStock",
+                value=7.0,
+            )
+            for record in out
+            if record.fact_name == "revenue"
+        ]
+        return out + extra
+
+
+def _tagged(settings: Settings) -> Settings:
+    """`settings` with a tag added to `edgar.statement_tags`: the statements rules
+    digest moves, as a config change of #3797's kind does."""
+    tags = {**settings.edgar.statement_tags, NEW_FACT: ["us-gaap:NewFactForTest"]}
+    edgar = settings.edgar.model_copy(update={"statement_tags": tags})
+    return settings.model_copy(update={"edgar": edgar})
+
+
+def _stale_run(stores: _Stores, tmp_path: Path) -> tuple[Settings, list[units.BatchOutcome]]:
+    assert stores.end is not None
+    scenario = _load(json.loads(SCENARIO.read_text()))
+    scenario.sec.now = stores.night
+    settings = _tagged(
+        _copy(stores.batched, Path(stores.batched.store.path).parent, tmp_path / "tagged")
+    )
+    assert (
+        stage_rules_digests(settings)["statements"]
+        != stage_rules_digests(stores.batched)["statements"]
+    )
+    source = _TaggedSource(settings, scenario.sec)
+    try:
+        outcomes = units.run_batches(settings, source, stores.components, _Clock(stores.end))
+    finally:
+        source.close()
+    return settings, outcomes
+
+
+def _new_fact_rows(settings: Settings) -> list[tuple[Any, ...]]:
+    return _rows(
+        settings,
+        "SELECT cik, filing_accession, known_at, ingested_at FROM statement_facts "
+        "WHERE fact_name = ? ORDER BY 1, 2, 3",
+        [NEW_FACT],
+    )
+
+
+def test_a_rules_change_adds_the_new_tags_rows_for_old_accessions_point_in_time(
+    stores: _Stores, tmp_path: Path
+) -> None:
+    """#4093: the new tag's rows land for accessions already stored, each `known_at`
+    its filing's acceptance (no look-ahead: before the run, never at its clock)."""
+    assert _new_fact_rows(stores.batched) == []
+    settings, outcomes = _stale_run(stores, tmp_path)
+    assert outcomes and all(o.status == "ok" for o in outcomes)
+    assert any("statement_rebuilt_ciks: 0" not in o.message for o in outcomes)
+    rows = _new_fact_rows(settings)
+    assert rows
+    accepted = dict(
+        _rows(
+            settings,
+            "SELECT DISTINCT filing_accession, known_at FROM statement_facts "
+            "WHERE fact_name = 'revenue'",
+        )
+    )
+    for _cik, accession, known_at, ingested_at in rows:
+        assert known_at == accepted[accession]  # the filing's own acceptance
+        assert known_at < stores.night <= ingested_at
+    with open_read_only(settings) as conn:
+        first = min(known for _c, _a, known, _i in rows)
+        before = statement_facts_as_of(conn, first - timedelta(microseconds=1))
+        assert NEW_FACT not in set(before["fact_name"].to_list())
+    # every unit is done at the new rules digest, so the next run rebuilds nothing
+    digest = stage_rules_digests(settings)["statements"]
+    stale = _rows(
+        settings,
+        "SELECT count(*) FROM work_units WHERE stage = 'statements' AND rules_digest <> ?",
+        [digest],
+    )
+    assert stale == [(0,)]
+
+
+def test_a_rules_change_batch_equals_the_rebuild_statement_facts_path(
+    stores: _Stores, tmp_path: Path
+) -> None:
+    """#4093: the batch's statement facts equal `--rebuild-statement-facts`' on the
+    same store and cache, row for row (the run's own clock columns aside)."""
+    assert stores.end is not None
+    batched, _outcomes = _stale_run(stores, tmp_path)
+    scenario = _load(json.loads(SCENARIO.read_text()))
+    scenario.sec.now = stores.night
+    full = _tagged(_copy(stores.full, Path(stores.full.store.path).parent, tmp_path / "rebuilt"))
+    source = _TaggedSource(full, scenario.sec)
+    try:
+        result = ingest_session(
+            full,
+            prices=_NoPrices(),
+            filings=source,
+            source="edgar",
+            clock=_Clock(stores.end),
+            rebuild_statement_facts=True,
+        )
+    finally:
+        source.close()
+    assert result.ok, [(r.source, r.status, r.message) for r in result.runs]
+    rebuilt = _table(full, "statement_facts", stores.night)
+    assert any(NEW_FACT in row for row in rebuilt)
+    assert _table(batched, "statement_facts", stores.night) == rebuilt
 
 
 # --- the write's guards ---------------------------------------------------------------

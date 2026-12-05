@@ -441,12 +441,14 @@ def test_the_global_hash_is_byte_identical_beside_the_stage_digests() -> None:
 
 # Pinned at their introduction (DP4a, #4048). A builder rule change bumps its stage's
 # `*_RULES_VERSION` (and, while `edgar.units_enabled` is off, BUILD_RULES_VERSION too)
-# and re-pins here.
+# and re-pins here. #4093 bumped STATEMENTS_RULES_VERSION to 14 alone (at 13 the
+# statements digest is 640341c6108d5795): the change is the batch writer's, which the
+# legacy nightly never runs, so BUILD_RULES_VERSION stays.
 MAIN_DEFAULT_STAGE_DIGESTS = {
     "index": "4de1464f61feccf4",
     "master": "902b9e34e74dd9d2",
     "facts": "444a47b10df73627",
-    "statements": "640341c6108d5795",
+    "statements": "c0a4ac8245c8449d",
     "events": "84f5810d37f8b8ae",
     "sec_forms_13d": "be2d0c048c31d065",
     "form4": "2f633a6f31f56fbb",
@@ -501,7 +503,7 @@ def test_a_stage_rules_version_moves_only_its_stages_and_downstream(
     settings = Settings(_env_file=None)
     before = module.stage_rules_digests(settings)
     global_before = module.build_fingerprint(settings).hash
-    assert getattr(module, constant) == 13
+    assert getattr(module, constant) == (14 if constant == "STATEMENTS_RULES_VERSION" else 13)
     monkeypatch.setattr(module, constant, getattr(module, constant) + 1)
     owners = {s for s, rules in module.STAGE_RULES.items() if rules.rules_version == constant}
     assert _moved(before, module.stage_rules_digests(settings)) == _downstream(owners)

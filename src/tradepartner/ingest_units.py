@@ -25,7 +25,9 @@ build sees the coupled inputs a full build sees.
   is stamped as `ingested_at` on every built row and chain, then the writes run in
   `ingest._ingest_filings`' order through its own row writers: snapshot sightings,
   `_add_rows` per table, chains, statement facts and filing events (their writers
-  fed the parsed records, so the diff against stored rows runs keyed per CIK), the
+  fed the parsed records, so the diff against stored rows runs keyed per CIK; a CIK
+  with no `statements` ledger row or one under another rules digest has its statement
+  facts rebuilt, #4093, `_statement_rebuild_ciks`), the
   CIKs' `master_underived` rows and one `underived_checks` row per CIK the batch
   judged (DP4d's note: never a failed, fenced or unjudged CIK), the ledger rows
   and one `edgar_units` run row. One transaction: a batch commits whole or not at all.
@@ -575,6 +577,24 @@ def _unit_rows(
     return out
 
 
+def _statement_rebuild_ciks(prepared: PreparedBatch, rules_digest: str) -> frozenset[str]:
+    """The batch's issuers whose statement facts are rewritten from cache (#4093):
+    a CIK with no `statements` ledger row, or one recorded under another rules
+    digest (a new tag, form or unit applies to accessions already stored, which the
+    additive path never reads again). Rebuild semantics, as
+    `--rebuild-statement-facts`: delete-then-insert per CIK in the batch's
+    transaction, a CIK whose read is empty keeping its rows. An issuer outside the
+    batch's own CIKs (no ledger row of this batch) and a CIK stale only for new
+    input keep the additive path."""
+    before = prepared.previous.get("statements", {})
+    return frozenset(
+        cik
+        for cik in prepared.issuers
+        if cik in prepared.ciks
+        and ((row := before.get(cik)) is None or row.rules_digest != rules_digest)
+    )
+
+
 @dataclass(frozen=True)
 class _Written:
     rows: int
@@ -636,10 +656,22 @@ def _write(
         tally = write_chains(conn, master, now, unjudged=prepared.unjudged, skipped=skipped)
         added += tally.inserted
     parsed = cast(FilingSource, prepared.parsed)
+    rules = stage_rules_digests(settings)
     if settings.edgar.statement_facts_enabled:
-        counts = _ingest._write_statement_facts(conn, parsed, prepared.issuers, now, rebuild=False)
-        added += counts.added
-        clauses.append(f"statement_added: {counts.added}")
+        redo = _statement_rebuild_ciks(prepared, rules["statements"])
+        counts = _ingest._write_statement_facts(
+            conn, parsed, [c for c in prepared.issuers if c not in redo], now, rebuild=False
+        )
+        rebuilt = _ingest._write_statement_facts(
+            conn, parsed, [c for c in prepared.issuers if c in redo], now, rebuild=True
+        )
+        added += counts.added + rebuilt.added
+        clauses += [
+            f"statement_added: {counts.added + rebuilt.added}",
+            f"statement_rebuilt_ciks: {len(redo)}",
+            f"statement_deleted: {rebuilt.deleted or 0}",
+            _ingest._kept_figure("statement_", rebuilt.kept_empty_read or []),
+        ]
     if settings.edgar.filing_events_enabled:
         events = _ingest._write_filing_events(
             conn,
@@ -654,7 +686,7 @@ def _write(
     record_underived(conn, run_id, now, prepared.underived)
     record_underived_checks(conn, run_id, now, prepared.judged)
     written = work_units.stamped_rows(conn, now, prepared.ciks)
-    units = _unit_rows(prepared, stage_rules_digests(settings), run_id, now, written)
+    units = _unit_rows(prepared, rules, run_id, now, written)
     work_units.record_units(conn, units)
     clauses += [
         f"failed: {len(prepared.failed)}",
