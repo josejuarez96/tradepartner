@@ -1158,7 +1158,7 @@ def _print_duplicate_dividends(report: HealthReport) -> None:
         typer.echo(f"{label}: {len(groups)}")
         for g in groups:
             ticker = g.reviewed.ticker if g.reviewed is not None and g.reviewed.ticker else "-"
-            ids = ", ".join(i.source_action_id for i in g.identities)
+            ids = ", ".join(i.source_action_id for i in (*g.identities, *g.legs))
             typer.echo(f"  {g.security_id}@{g.ex_date} {ticker} {g.amount!r} ({ids})")
 
 

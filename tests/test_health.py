@@ -3507,6 +3507,35 @@ def test_a_re_sent_retract_id_with_a_noisy_amount_fails(
     assert DUPLICATE_DIVIDENDS not in early.failures
 
 
+def test_a_combined_row_beside_its_legs_fails_until_reviewed(
+    fixture_store: duckdb.DuckDBPyConnection,
+) -> None:
+    """#4098 (RLI 2026-11-30's shape): a combined 3.18 stored beside its legs 3.00 and
+    0.18 fails, each row with its own amount, and only from the combined row's
+    `known_at`; a reviewed `duplicate` naming the combined id is pending, not a failure."""
+    later = DIV_KNOWN + timedelta(days=3)
+    _cash(fixture_store, "leg-a", amount=3.0)
+    _cash(fixture_store, "leg-b", amount=0.18)
+    _cash(fixture_store, "sum-c", amount=3.18, known=later)
+    failed, violations, _ = _dividend_check(fixture_store, [])
+    assert failed == {DUPLICATE_DIVIDENDS}
+    assert violations.select("amount", "source_action_id", "known_at", "verdict").rows() == [
+        (3.18, "sum-c", later, None),
+        (3.0, "leg-a", DIV_KNOWN, None),
+        (0.18, "leg-b", DIV_KNOWN, None),
+    ]
+    early = health_report(fixture_store, DIV_KNOWN, _settings(), reviewed=[])
+    assert DUPLICATE_DIVIDENDS not in early.failures
+    review = dataclasses.replace(
+        _review("duplicate", amount=3.18), retract_source_action_id="sum-c"
+    )
+    failed, violations, report = _dividend_check(fixture_store, [review])
+    assert failed == set()
+    assert [(g.amount, g.group_class) for g in report.duplicate_dividends.pending] == [
+        (3.18, "pending")
+    ]
+
+
 def test_the_fixture_store_passes_under_the_packaged_list(
     fixture_store: duckdb.DuckDBPyConnection,
 ) -> None:
