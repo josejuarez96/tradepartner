@@ -240,6 +240,25 @@ def test_a_dark_name_does_not_make_complete_sessions_missed(settings: Settings) 
     assert [c for c in prices.calls if c[0] == "bars"] == [("bars", tuple(sorted(IDS)), D, D)]
 
 
+def test_a_window_holding_only_the_reference_bar_is_caught_up(
+    settings: Settings, read: Callable[[str], list[tuple[Any, ...]]]
+) -> None:
+    # #3377 (quant-auditor, #3373): every session of the catch-up window holds
+    # only the reference bar, so the trading set must still come from the
+    # session before the window; else the run reports "catch-up: none".
+    _store(settings, [D7, D6])
+    window = _sessions(next_session(D6), D1)
+    assert len(window) == 5
+    _seed_prices(settings, window, [SPY], NOW)
+    prices = _Prices()
+    run = _alpaca(settings, prices).runs[-1]
+    assert run.status == OK, run.message
+    assert f"catch-up: {len(window)} sessions" in run.message
+    assert any(call[0] == "bars" and call[2] <= window[0] for call in prices.calls)
+    held = read(f"SELECT DISTINCT session FROM prices_daily WHERE security_id = '{ACME}'")
+    assert set(window) <= {row[0] for row in held}
+
+
 def test_a_session_whole_enough_stays_stored(settings: Settings) -> None:
     _store(settings, [D3, D2, D1])
     prices = _Prices()
