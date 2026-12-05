@@ -579,9 +579,11 @@ def _unit_rows(
 
 def _statement_rebuild_ciks(prepared: PreparedBatch, rules_digest: str) -> frozenset[str]:
     """The batch's issuers whose statement facts are rewritten from cache (#4093):
-    a CIK with no `statements` ledger row, or one recorded under another rules
-    digest (a new tag, form or unit applies to accessions already stored, which the
-    additive path never reads again). Rebuild semantics, as
+    every one but a CIK whose `statements` ledger row is `done` at `rules_digest`.
+    So a CIK with no row, one recorded under another rules digest (a changed tag,
+    form or unit applies to accessions already stored), and one left `failed` or
+    `fenced` (its row carries the new digest though its statements may not have
+    been written under it) are rebuilt. Rebuild semantics, as
     `--rebuild-statement-facts`: delete-then-insert per CIK in the batch's
     transaction, a CIK whose read is empty keeping its rows. An issuer outside the
     batch's own CIKs (no ledger row of this batch) and a CIK stale only for new
@@ -591,7 +593,11 @@ def _statement_rebuild_ciks(prepared: PreparedBatch, rules_digest: str) -> froze
         cik
         for cik in prepared.issuers
         if cik in prepared.ciks
-        and ((row := before.get(cik)) is None or row.rules_digest != rules_digest)
+        and not (
+            (row := before.get(cik)) is not None
+            and row.status == "done"
+            and row.rules_digest == rules_digest
+        )
     )
 
 

@@ -29,7 +29,8 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import duckdb
 import pytest
@@ -535,6 +536,34 @@ def test_a_rules_change_adds_the_new_tags_rows_for_old_accessions_point_in_time(
         [digest],
     )
     assert stale == [(0,)]
+
+
+def test_only_a_done_unit_at_the_current_rules_digest_keeps_the_additive_path() -> None:
+    """#4093: no row, another rules digest, or a `failed`/`fenced` row (its digest is
+    the new one though its statements may not have been written under it) rebuilds;
+    an issuer outside the batch's CIKs never does."""
+    at = datetime(2026, 12, 5, tzinfo=UTC)
+
+    def row(cik: str, digest: str, status: str) -> work_units.UnitRow:
+        return work_units.UnitRow("statements", cik, "in", digest, status, 0, "r", at)
+
+    previous = {
+        "0000000001": row("0000000001", "new", "done"),
+        "0000000002": row("0000000002", "old", "done"),
+        "0000000004": row("0000000004", "new", "failed"),
+        "0000000005": row("0000000005", "new", "fenced"),
+    }
+    prepared = SimpleNamespace(
+        ciks=frozenset(f"000000000{n}" for n in range(1, 6)),
+        issuers=tuple(f"000000000{n}" for n in range(1, 7)),  # 6: outside the batch
+        previous={"statements": previous},
+    )
+    assert units._statement_rebuild_ciks(cast(units.PreparedBatch, prepared), "new") == {
+        "0000000002",
+        "0000000003",
+        "0000000004",
+        "0000000005",
+    }
 
 
 def test_a_rules_change_batch_equals_the_rebuild_statement_facts_path(
