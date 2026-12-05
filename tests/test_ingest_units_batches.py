@@ -42,6 +42,7 @@ from lookahead.test_incremental_edgar import (
     _with,
     _with_chain,
 )
+from store.test_work_units import WIDE_CIKS, wide_store
 
 from tradepartner import diskfloor
 from tradepartner import ingest_units as units
@@ -623,6 +624,22 @@ def test_the_budget_caps_refuse_bad_input() -> None:
             work_units.configure_budget(conn, memory_limit=bad, threads=2, temp_limit="1GB")
     with pytest.raises(ValueError):
         work_units.configure_budget(conn, memory_limit="2GB", threads=0, temp_limit="1GB")
+
+
+def test_the_skip_check_of_a_batch_spanning_distant_ciks_fits_the_maintenance_cap(
+    tmp_path: Path,
+) -> None:
+    """#4083: maintain's first batch spans the whole CIK space (priority order). Its
+    skip check (`_current`) reads that batch's own index rows on the budgeted
+    connection, so it answers under a cap the whole table's aggregate overflows."""
+    settings = wide_store(
+        tmp_path / "wide.duckdb",
+        maintenance={"duckdb_memory_limit": "16MB", "duckdb_threads": 1},
+    )
+    batch = frozenset({f"{1:010d}", f"{WIDE_CIKS // 2:010d}", f"{WIDE_CIKS:010d}"})
+    at = datetime(2026, 12, 4, 23, 30, tzinfo=UTC)
+    # No ledger row yet: every unit is pending, so the batch is not skipped.
+    assert units._current(settings, object(), batch, lambda: at, [], None) is False  # type: ignore[arg-type]
 
 
 # --- SIGKILL mid-batch and at a boundary, then a rerun (synthetic store, real adapter) --

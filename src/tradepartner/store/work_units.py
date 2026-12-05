@@ -212,7 +212,9 @@ class ScanResult:
     read_holds: list[float] = field(default_factory=list)
 
 
-_INDEX_SLICE_SQL = """
+#: The scan's three per-CIK reads; `{where}` is `_RANGE` (the full scan's contiguous
+#: CIK slice) or `_LISTED` (a named list of CIKs, #4083), with `{cik}` the column.
+_INDEX_SQL = """
 SELECT
     cik,
     md5(string_agg(
@@ -226,23 +228,47 @@ SELECT
     count(*) FILTER (WHERE accepted_at >= ?),
     max(accepted_at)
 FROM filing_index
-WHERE cik >= ? AND cik <= ?
+WHERE {where}
 GROUP BY cik
 """
 
-_SYMBOL_SLICE_SQL = """
+_SYMBOL_SQL = """
 SELECT regexp_extract(security_id, '^[0-9]+') AS cik, count(*)
 FROM symbol_changes
-WHERE known_at <= ? AND regexp_extract(security_id, '^[0-9]+') BETWEEN ? AND ?
+WHERE known_at <= ? AND {where}
 GROUP BY 1
 """
 
-_SIGHTINGS_SLICE_SQL = """
+_SIGHTINGS_SQL = """
 SELECT cik, count(*), max(epoch_us(known_at))
 FROM snapshot_sightings
-WHERE known_at <= ? AND cik >= ? AND cik <= ?
+WHERE known_at <= ? AND {where}
 GROUP BY cik
 """
+
+#: A contiguous slice of the sorted CIK list: two parameters, low and high.
+_RANGE = "{cik} >= ? AND {cik} <= ?"
+#: A named list: one `VARCHAR[]` parameter, a semi-join on the listed CIKs, so only
+#: their rows reach the aggregate. A batch in priority order spans the whole CIK
+#: space; its range would cover nearly every row of `filing_index`, and the per-CIK
+#: `string_agg` over all of them overran the maintenance memory cap (#4083).
+_LISTED = "{cik} IN (SELECT unnest(?::VARCHAR[]))"
+
+_SYMBOL_CIK = "regexp_extract(security_id, '^[0-9]+')"
+
+
+def _reads(where: str) -> tuple[str, str, str]:
+    """The index, symbol and sightings reads with `where` (`_RANGE` or `_LISTED`)."""
+    return (
+        _INDEX_SQL.format(where=where.format(cik="cik")),
+        _SYMBOL_SQL.format(where=where.format(cik=_SYMBOL_CIK)),
+        _SIGHTINGS_SQL.format(where=where.format(cik="cik")),
+    )
+
+
+#: The full scan's range reads and a named list's reads.
+_INDEX_SLICE_SQL, _SYMBOL_SLICE_SQL, _SIGHTINGS_SLICE_SQL = _reads(_RANGE)
+_INDEX_LIST_SQL, _SYMBOL_LIST_SQL, _SIGHTINGS_LIST_SQL = _reads(_LISTED)
 
 Connect = Callable[[], AbstractContextManager[duckdb.DuckDBPyConnection]]
 
@@ -268,41 +294,58 @@ def scan_index(
     """Read every issuer CIK's `filing_index` signal, one CIK slice per connection.
 
     `connect` opens a short read-only connection (the `_IndexReadProxy` pattern);
-    each slice opens its own, so no hold spans the scan (req 7). With `ciks`, only
-    those are read. Each hold is recorded in `read_holds`.
+    each slice opens its own, so no hold spans the scan (req 7). Each hold is
+    recorded in `read_holds`.
+
+    Without `ciks`, the CIKs of `filing_index` are listed, then read in contiguous
+    CIK ranges. With `ciks`, only those are read, by list: each slice of the sorted
+    list is a semi-join on its CIKs, never a CIK range (#4083), so a batch whose CIKs
+    span the CIK space aggregates its own rows alone. A named CIK with no index row
+    has no signal, as in the full scan.
     """
     now = ensure_tz_aware_utc(clock.now, field_name="clock.now")
     result = ScanResult(signals={})
-    started = time.monotonic()
-    with connect() as conn:
-        listed = [
-            cik
-            for (cik,) in conn.execute(
-                "SELECT DISTINCT cik FROM filing_index ORDER BY cik"
-            ).fetchall()
-        ]
-    result.read_holds.append(time.monotonic() - started)
-    wanted = set(ciks) if ciks is not None else None
-    if wanted is not None:
-        listed = [cik for cik in listed if cik in wanted]
     settled = clock.settled_through or date.min
     lag = clock.lag_start
     lag_at = _utc_midnight(lag) if lag is not None else now
-    for low, high in _slices(listed, slice_ciks):
+    parts: list[list[Any]]
+    if ciks is None:
         started = time.monotonic()
         with connect() as conn:
-            rows = conn.execute(_INDEX_SLICE_SQL, [settled, now, lag_at, low, high]).fetchall()
-            symbols = dict(conn.execute(_SYMBOL_SLICE_SQL, [now, low, high]).fetchall())
+            listed = [
+                cik
+                for (cik,) in conn.execute(
+                    "SELECT DISTINCT cik FROM filing_index ORDER BY cik"
+                ).fetchall()
+            ]
+        result.read_holds.append(time.monotonic() - started)
+        parts = [[low, high] for low, high in _slices(listed, slice_ciks)]
+        index_sql, symbol_sql, sightings_sql = (
+            _INDEX_SLICE_SQL,
+            _SYMBOL_SLICE_SQL,
+            _SIGHTINGS_SLICE_SQL,
+        )
+    else:
+        if slice_ciks < 1:
+            raise ValueError(f"slice size must be positive, got {slice_ciks}")
+        named = sorted(set(ciks))
+        parts = [[named[i : i + slice_ciks]] for i in range(0, len(named), slice_ciks)]
+        index_sql, symbol_sql, sightings_sql = (
+            _INDEX_LIST_SQL,
+            _SYMBOL_LIST_SQL,
+            _SIGHTINGS_LIST_SQL,
+        )
+    for part in parts:
+        started = time.monotonic()
+        with connect() as conn:
+            rows = conn.execute(index_sql, [settled, now, lag_at, *part]).fetchall()
+            symbols = dict(conn.execute(symbol_sql, [now, *part]).fetchall())
             sightings = {
                 cik: (int(count), latest)
-                for cik, count, latest in conn.execute(
-                    _SIGHTINGS_SLICE_SQL, [now, low, high]
-                ).fetchall()
+                for cik, count, latest in conn.execute(sightings_sql, [now, *part]).fetchall()
             }
         result.read_holds.append(time.monotonic() - started)
         for cik, md5, settled_rows, known_rows, lag_rows, last in rows:
-            if wanted is not None and cik not in wanted:
-                continue
             result.signals[cik] = IndexSignal(
                 md5,
                 settled_rows,
