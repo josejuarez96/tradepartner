@@ -69,6 +69,18 @@ revision instead.
   or `retracted`) and keeps the rows still live at T: health's
   `underived_master_rows`. `master_underived` is not a fact table and no
   as-of read of the master reads it.
+- **Per CIK (DP4d, #4050; data processing v2 req 6).** A batch of data
+  processing v2 judges only its own CIKs. It records its underived rows with
+  `record_underived` under its run id and one `underived_checks` row per CIK
+  it covered (`record_underived_checks`), so a CIK with nothing underived is
+  still known to be checked. `underived_as_of(t)` then takes, for each CIK,
+  the rows of its latest check finished by `t`: the latest `edgar` `ok` or
+  `retracted` run (which covers every CIK) or the CIK's latest
+  `underived_checks` row, whichever is later (a check row at the same instant
+  as the run wins: it is the narrower, later-written judgement). Nothing is
+  copied per batch. The liveness test reads only the keys it tests, so the
+  read is flat in store size. `stored_underived(..., ciks=)` is the keyed
+  read a batch judges with: the full read filtered to `ciks`.
 - **Carried forward (#2629).** A touched-only EDGAR run judges only the
   touched CIKs, so `carry_forward_underived` adds each untouched CIK's rows
   from the previous check (`underived_as_of`'s frame) to the run's own
@@ -91,6 +103,7 @@ import polars as pl
 
 from tradepartner.store.asof import _validate_t, listings_as_of
 from tradepartner.store.db import insert_row
+from tradepartner.store.master import _SQL_SECURITY_CIK as _SQL_CIK
 from tradepartner.store.master import MasterBuild, securities_as_of, security_cik
 from tradepartner.timeutil import ensure_tz_aware_utc
 
@@ -239,17 +252,46 @@ def split_kept(
     return proposed, kept
 
 
+def security_ids_of(
+    conn: duckdb.DuckDBPyConnection, ciks: Iterable[str], at: datetime
+) -> list[str]:
+    """Every `security_id` of a `securities` or `listings` row known at `at`
+    whose CIK (`cik_of`) is in `ciks`, sorted: the keys a per-CIK read of
+    the master restricts to (DP4d, #4050)."""
+    at = _validate_t(at)
+    wanted = sorted(set(ciks))
+    if not wanted:
+        return []
+    rows = conn.execute(
+        f"""
+        SELECT security_id FROM securities
+        WHERE known_at <= $at AND list_contains($ciks::VARCHAR[], {_SQL_CIK})
+        UNION
+        SELECT security_id FROM listings
+        WHERE known_at <= $at AND list_contains($ciks::VARCHAR[], {_SQL_CIK})
+        ORDER BY 1
+        """,
+        {"at": at, "ciks": wanted},
+    ).fetchall()
+    return [row[0] for row in rows]
+
+
 def stored_underived(
     conn: duckdb.DuckDBPyConnection,
     build: MasterBuild,
     at: datetime,
     skip_ciks: frozenset[str] = frozenset(),
+    *,
+    ciks: Iterable[str] | None = None,
 ) -> tuple[Underived, ...]:
-    """`underived` over the master rows live at `at`."""
+    """`underived` over the master rows live at `at`. ``ciks``, when given,
+    reads only those CIKs' rows (`security_ids_of`), so a batch judges its
+    own CIKs against its own build: the full answer filtered to ``ciks``."""
+    ids = None if ciks is None else security_ids_of(conn, ciks, at)
     return underived(
         build,
-        securities_as_of(conn, at).iter_rows(named=True),
-        listings_as_of(conn, at).iter_rows(named=True),
+        securities_as_of(conn, at, ids).iter_rows(named=True),
+        listings_as_of(conn, at, ids).iter_rows(named=True),
         skip_ciks,
     )
 
@@ -366,42 +408,102 @@ def record_underived(
         )
 
 
-def underived_as_of(conn: duckdb.DuckDBPyConnection, t: datetime) -> pl.DataFrame:
-    """The latest master check finished by `t` (module docstring): its
-    `master_underived` rows whose key is still live at `t`, sorted by table
-    and key. Empty when no check has run, or on a store without the table
-    (a read-only connection to a version-10 store)."""
-    t = _validate_t(t)
+def record_underived_checks(
+    conn: duckdb.DuckDBPyConnection,
+    run_id: str,
+    checked_at: datetime,
+    ciks: Iterable[str],
+) -> int:
+    """Write one `underived_checks` row per CIK a batch judged (module
+    docstring, "Per CIK"), under the batch's run id and clock (tz-aware);
+    return how many. Append-only: a CIK checked twice in one run is one row."""
+    checked_at = ensure_tz_aware_utc(checked_at, field_name="checked_at")
+    wanted = sorted(set(ciks))
+    for cik in wanted:
+        conn.execute(
+            "INSERT INTO underived_checks VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+            [run_id, cik, checked_at],
+        )
+    return len(wanted)
+
+
+def _has_table(conn: duckdb.DuckDBPyConnection, table: str) -> bool:
     present = conn.execute(
-        "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'master_underived'"
+        "SELECT count(*) FROM duckdb_tables() WHERE table_name = ?", [table]
     ).fetchone()
-    if present is None or not present[0]:
+    return present is not None and bool(present[0])
+
+
+def underived_as_of(
+    conn: duckdb.DuckDBPyConnection, t: datetime, ciks: Iterable[str] | None = None
+) -> pl.DataFrame:
+    """Each CIK's latest master check finished by `t` (module docstring,
+    "Recorded" and "Per CIK"): its `master_underived` rows whose key is still
+    live at `t`, sorted by table and key. ``ciks``, when given, keeps only
+    those CIKs' rows, read keyed. Empty when no check has run, or on a store
+    without the table (a read-only connection to a version-10 store); a
+    store without `underived_checks` (before version 51) reads the latest
+    run alone, as before."""
+    t = _validate_t(t)
+    if not _has_table(conn, "master_underived"):
         return pl.DataFrame(schema=UNDERIVED_SCHEMA)
     marks = ", ".join("?" for _ in CHECK_STATUSES)
     latest = conn.execute(
         f"""
-        SELECT run_id FROM ingestion_runs
+        SELECT run_id, finished_at FROM ingestion_runs
         WHERE source = ? AND status IN ({marks}) AND finished_at <= ?
         ORDER BY finished_at DESC, started_at DESC LIMIT 1
         """,
         [EDGAR, *CHECK_STATUSES, t],
     ).fetchone()
-    if latest is None:
-        return pl.DataFrame(schema=UNDERIVED_SCHEMA)
-    rows = conn.execute(
+    run_id, finished = (None, None) if latest is None else latest
+    params: dict[str, object] = {"run": run_id, "finished": finished, "t": t}
+    cik_filter = m_filter = ""
+    if ciks is not None:
+        params["ciks"] = sorted(set(ciks))
+        cik_filter = f"AND list_contains($ciks::VARCHAR[], {_SQL_CIK})"
+        m_filter = "AND list_contains($ciks::VARCHAR[], c.cik)"
+    if _has_table(conn, "underived_checks"):
+        # Per CIK, its latest check row by `t` (ties on the clock broken by
+        # run id, so the choice is deterministic), when it is not older than
+        # the latest full run.
+        sql = f"""
+            WITH checks AS (
+                SELECT cik, arg_max(run_id, (checked_at, run_id)) AS run_id
+                FROM underived_checks WHERE checked_at <= $t
+                GROUP BY cik
+                HAVING $finished IS NULL OR max(checked_at) >= $finished
+            )
+            SELECT table_name, security_id, ticker, exchange, valid_from, known_at, run_id
+            FROM master_underived
+            WHERE run_id = $run {cik_filter}
+              AND {_SQL_CIK} NOT IN (SELECT cik FROM checks)
+            UNION ALL
+            SELECT m.table_name, m.security_id, m.ticker, m.exchange, m.valid_from,
+                   m.known_at, m.run_id
+            FROM master_underived m
+            JOIN checks c ON c.run_id = m.run_id
+             AND c.cik = {_SQL_CIK.replace("security_id", "m.security_id")}
+            WHERE TRUE {m_filter}
         """
-        SELECT table_name, security_id, ticker, exchange, valid_from, known_at, run_id
-        FROM master_underived WHERE run_id = ?
-        """,
-        [latest[0]],
-    ).fetchall()
+    else:
+        if run_id is None:
+            return pl.DataFrame(schema=UNDERIVED_SCHEMA)
+        sql = f"""
+            SELECT table_name, security_id, ticker, exchange, valid_from, known_at, run_id
+            FROM master_underived WHERE run_id = $run {cik_filter}
+        """
+        del params["finished"], params["t"]
+    rows = conn.execute(sql, params).fetchall()
+    # Liveness is read for the recorded keys only, never every master row.
+    ids = sorted({row[1] for row in rows})
     live = {
         "securities": {
-            (r["security_id"],) for r in securities_as_of(conn, t).iter_rows(named=True)
+            (r["security_id"],) for r in securities_as_of(conn, t, ids).iter_rows(named=True)
         },
         "listings": {
             tuple(r[c] for c in KEYS["listings"])
-            for r in listings_as_of(conn, t).iter_rows(named=True)
+            for r in listings_as_of(conn, t, ids).iter_rows(named=True)
         },
     }
     kept = [

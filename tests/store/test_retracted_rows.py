@@ -65,7 +65,7 @@ def _as_version_48(conn: duckdb.DuckDBPyConnection) -> None:
 
 
 def test_the_table_is_a_state_table_outside_the_fact_tables() -> None:
-    assert schema.CURRENT_SCHEMA_VERSION == schema._PRE_RETRACTED_MASTER_VERSION + 1 == 50
+    assert schema.CURRENT_SCHEMA_VERSION == schema._PRE_UNDERIVED_CHECKS_VERSION + 1 == 51
     assert "retracted_rows" not in schema.TABLE_NAMES
     assert schema.RETRACTED_ROWS_TABLE_NAMES == ("retracted_rows",)
     conn = duckdb.connect(":memory:")
@@ -98,10 +98,11 @@ def test_version_49_adds_the_table_to_a_version_48_store_and_changes_no_row() ->
         schema.init_schema(conn)
         assert {t: _rows(conn, t) for t in schema.TABLE_NAMES if t != "schema_version"} == before
         assert _rows(conn, "retracted_rows") == []
-        assert conn.execute("SELECT max(version) FROM schema_version").fetchone() == (50,)
+        top = conn.execute("SELECT max(version) FROM schema_version").fetchone()
+        assert top == (schema.CURRENT_SCHEMA_VERSION,)
         schema.init_schema(conn)
         assert conn.execute(
-            "SELECT count(*) FROM schema_version WHERE version = 50"
+            f"SELECT count(*) FROM schema_version WHERE version = {schema.CURRENT_SCHEMA_VERSION}"
         ).fetchone() == (1,)
     finally:
         conn.close()
@@ -159,7 +160,8 @@ def test_version_50_widens_the_check_of_a_version_49_store_and_keeps_every_row()
         conn.execute(_NEW_ROW, [101, "successor_chains"])
         with pytest.raises(duckdb.ConstraintException):
             conn.execute(_NEW_ROW, [102, "orders"])
-        assert conn.execute("SELECT max(version) FROM schema_version").fetchone() == (50,)
+        top = conn.execute("SELECT max(version) FROM schema_version").fetchone()
+        assert top == (schema.CURRENT_SCHEMA_VERSION,)
     finally:
         conn.close()
 
