@@ -986,8 +986,6 @@ def run_question(
             if cost_bp and q.outcome != "vol_change":
                 y = y.with_columns(pl.col("y") - cost_bp / 1e4)  # round trip, every row alike
             dh = d.join(y, on="rid").drop_nulls("y")
-            # #4169: an outcome window that contains a flagged name-month has a fake return
-            dh = dh.filter(pl.col("jms").is_null() | (pl.col("jms") - pl.col("si") > h))
             if q.comparison_kind == "same_date_fail":
                 # comparison dates are those of the events that kept an outcome at this horizon
                 event_days = dh.filter(pl.col("ev"))["si"].unique().to_list()
@@ -1148,7 +1146,7 @@ def jump_note(n: int) -> str:
     """The jump guard's per-run line (#4169): the name-months it dropped."""
     return (
         f"jump guard: {n} name-months with a fake price jump dropped (events in them or in a "
-        "trailing window, and outcome windows containing them, are left out)"
+        "trailing window are left out; an outcome window holding one is NOT, see #4169)"
     )
 
 

@@ -111,7 +111,7 @@ def _code_sha256() -> str:
 
     from tradepartner.explore import conditions, engine
     from tradepartner.explore import stats as stats_mod
-    from tradepartner.store import asof, classify, statement_derivation
+    from tradepartner.store import asof, classify, jump_guard, statement_derivation
 
     mods = (
         sys.modules[__name__],
@@ -121,6 +121,7 @@ def _code_sha256() -> str:
         asof,
         classify,
         statement_derivation,  # the fact features' quarters (#3914)
+        jump_guard,  # the research jump guard (#4169)
     )
     return hashlib.sha256("".join(inspect.getsource(m) for m in mods).encode()).hexdigest()
 
@@ -141,6 +142,7 @@ def _fingerprint(
             settings.events.form4_after_acceptance_days,
         ],
         "adjust": json.loads(settings.adjust.model_dump_json()),
+        "jump_guard": json.loads(settings.jump_guard.model_dump_json()),
         "frame_version": FRAME_VERSION,
         "spec": spec,
         "read_cut": cut.isoformat(),
@@ -467,20 +469,10 @@ def build_frame(
     session_of = dict(zip(cal["si"].to_list(), cal["session"].to_list(), strict=True))
     out = base
     for h in sorted(set(q.horizons)):
-        # #4169: an outcome window containing a flagged name-month has no outcome at all
-        clean = d.filter(pl.col("jms").is_null() | (pl.col("jms") - pl.col("si") > h))[
-            "rid"
-        ].to_list()
-
-        def kept(frame: pl.DataFrame, clean: list[int] = clean) -> pl.DataFrame:
-            return frame.filter(pl.col("rid").is_in(clean))
-
-        ret = kept(
-            valued_outcome(d, p, max_si, h, "forward_return", spy_id, stops, values, settings)
-        )
-        ex = kept(valued_outcome(d, p, max_si, h, "excess_spy", spy_id, stops, values, settings))
-        vol = kept(valued_outcome(d, p, max_si, h, "vol_change", spy_id, stops, values, settings))
-        dr = kept(_drop_flags(d, p, h, max_si, cfg.frame_drop_fraction))
+        ret = valued_outcome(d, p, max_si, h, "forward_return", spy_id, stops, values, settings)
+        ex = valued_outcome(d, p, max_si, h, "excess_spy", spy_id, stops, values, settings)
+        vol = valued_outcome(d, p, max_si, h, "vol_change", spy_id, stops, values, settings)
+        dr = _drop_flags(d, p, h, max_si, cfg.frame_drop_fraction)
         got = (
             ret.rename({"y": f"ret_h{h}"})
             .join(ex.select("rid", pl.col("y").alias(f"excess_spy_h{h}")), on="rid", how="left")

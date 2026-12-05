@@ -418,7 +418,8 @@ class StoreProvider:
         )
         months = flagged_name_months(raw, splits, self.settings.jump_guard)
         self._jump_seen.update(months.iter_rows())
-        return months
+        # `session` (the month's end) lets a shared read bound it like a price frame
+        return months.with_columns(pl.col("month").dt.month_end().alias("session"))
 
     @property
     def jump_months_seen(self) -> int:
