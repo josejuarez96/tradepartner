@@ -10,6 +10,7 @@ import re
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
+import duckdb
 import pytest
 import typer.main
 from typer.testing import CliRunner
@@ -17,6 +18,7 @@ from typer.testing import CliRunner
 from tradepartner.config import Settings
 from tradepartner.discovery import attribution as at
 from tradepartner.discovery import note, note_cmd, records
+from tradepartner.picks import journal
 from tradepartner.picks import ledger as lg
 
 from .test_attribution import ASOF, LATER, NOW, TICKERS, _app, _book, _pred, _resolve, _store
@@ -207,6 +209,48 @@ def _finding(
             "data_gaps": gaps or [],
         },
     )  # fmt: skip
+
+
+def test_the_invested_read_is_utc_under_a_new_york_shell(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4159: `read_invested` opens the store itself; a New York-time shell must not move a
+    TIMESTAMPTZ read off UTC. The connection is pinned when the read gets it, not only when
+    the test opens the store."""
+    import time
+
+    _store(settings, {})
+    known = datetime(2026, 11, 30, 22, 0, tzinfo=UTC)  # the store's newest known_at
+    with duckdb.connect(settings.store.path) as conn:
+        conn.execute(
+            "INSERT INTO prices_daily (security_id, session, open, high, low, close, volume, "
+            "known_at, ingested_at, source, provenance) VALUES "
+            "('SPY', '2026-11-30', 50, 50, 50, 50, 1000000, ?, ?, 'x', 'bar')",
+            [known, known],
+        )
+    snaps = [
+        {"row": journal.SNAPSHOT, "session": "2026-11-30", "equity": 1000.0,
+         "positions": [{"shares": 10, "mark": 50.0}]},
+        {"row": journal.SNAPSHOT, "session": "2026-12-01", "equity": 1100.0,
+         "positions": [{"shares": 20, "mark": 50.0}]},
+    ]  # fmt: skip
+    seen: list[datetime] = []
+    real = note_cmd.load_series
+
+    def spy(conn: duckdb.DuckDBPyConnection, *args: object, **kwargs: object) -> object:
+        seen.append(conn.execute("SELECT max(known_at) FROM prices_daily").fetchone()[0])  # type: ignore[index]
+        return real(conn, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(note_cmd, "load_series", spy)
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    try:
+        got = note_cmd.read_invested(snaps, settings.store.path, datetime(2026, 12, 2, tzinfo=UTC))
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    assert seen and seen[0].utcoffset() == timedelta(0), seen
+    assert got is not None
 
 
 @pytest.mark.usefixtures("floor1")
