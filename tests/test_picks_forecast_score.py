@@ -74,13 +74,13 @@ def test_unresolved_horizon_and_late_close_excluded(monkeypatch: pytest.MonkeyPa
         }
     )
     monkeypatch.setattr(ledger_cmd, "_forecast_prices", read)
-    assert ledger_cmd.resolve_forecast(Mock(), p, at.replace(hour=19)) is None
+    assert ledger_cmd.resolve_forecast(Mock(), p, at.replace(hour=19), Settings()) is None
     assert not read.called
-    assert ledger_cmd.resolve_forecast(Mock(), p, at) == 1
-    assert ledger_cmd.resolve_forecast(Mock(), p, at + timedelta(days=3)) == 1
+    assert ledger_cmd.resolve_forecast(Mock(), p, at, Settings()) == 1
+    assert ledger_cmd.resolve_forecast(Mock(), p, at + timedelta(days=3), Settings()) == 1
     assert read.call_args.args[-1] == at
     read.return_value = {"AAA": {}, "SPY": {date(2026, 12, 7): (10.0, 10.0)}}
-    assert ledger_cmd.resolve_forecast(Mock(), p, at) is None
+    assert ledger_cmd.resolve_forecast(Mock(), p, at, Settings()) is None
 
 
 def test_base_rate_excludes_future_and_same_time_resolutions() -> None:
@@ -116,8 +116,8 @@ def test_price_known_after_exit_close_is_not_used() -> None:
                 "VALUES (?, ?, 10, 12, 10, ?, 1000, ?, ?, 'x', 'bar')",
                 [name, entry, close, known, known],
             )
-        assert ledger_cmd.resolve_forecast(conn, p, at) is None
-        assert ledger_cmd.resolve_forecast(conn, p, at + timedelta(days=1)) is None
+        assert ledger_cmd.resolve_forecast(conn, p, at, Settings()) is None
+        assert ledger_cmd.resolve_forecast(conn, p, at + timedelta(days=1), Settings()) is None
 
 
 def test_score_command_splits_books_and_statuses(
@@ -234,12 +234,10 @@ def test_delisting_inside_horizon_is_valued(
 
     p = _prediction(horizon=3)
     at = session_close(date(2026, 12, 9))
-    settings = Settings(backtest={"delisting_failure_return": "failure_v1"})
-    monkeypatch.setattr(ledger_cmd, "get_settings", lambda: settings, raising=False)
     with duckdb.connect(":memory:") as conn:
         _delisted_store(conn, reason=reason)
-        assert ledger_cmd.resolve_forecast(conn, p, at) == expected
-        assert ledger_cmd.resolve_forecast(conn, p, at - timedelta(seconds=1)) is None
+        assert ledger_cmd.resolve_forecast(conn, p, at, Settings()) == expected
+        assert ledger_cmd.resolve_forecast(conn, p, at - timedelta(seconds=1), Settings()) is None
 
 
 def test_delisting_known_after_exit_is_not_used(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -247,13 +245,13 @@ def test_delisting_known_after_exit_is_not_used(monkeypatch: pytest.MonkeyPatch)
 
     p = _prediction(horizon=3)
     at = session_close(date(2026, 12, 9))
-    settings = Settings(backtest={"delisting_failure_return": "failure_v1"})
-    monkeypatch.setattr(ledger_cmd, "get_settings", lambda: settings, raising=False)
     with duckdb.connect(":memory:") as conn:
         _delisted_store(conn, reason="performance_failure", known_late=True)
-        assert ledger_cmd.resolve_forecast(conn, p, at) is None
+        assert ledger_cmd.resolve_forecast(conn, p, at, Settings()) is None
+        later = at + timedelta(days=1)
+        assert ledger_cmd.resolve_forecast(conn, p, later, Settings()) is None
         conn.execute("UPDATE delistings SET known_at = filed_at WHERE security_id = 'AAA'")
-        assert ledger_cmd.resolve_forecast(conn, p, at) == 0
+        assert ledger_cmd.resolve_forecast(conn, p, at, Settings()) == 0
 
 
 def test_unvalued_delisting_has_separate_reason_and_count(
@@ -268,11 +266,10 @@ def test_unvalued_delisting_has_separate_reason_and_count(
 
     p = _prediction(horizon=3)
     at = session_close(date(2026, 12, 9))
-    defaults = Settings(backtest={"delisting_failure_return": "failure_v1"})
-    monkeypatch.setattr(ledger_cmd, "get_settings", lambda: defaults, raising=False)
+    defaults = Settings()
     with duckdb.connect(":memory:") as conn:
         _delisted_store(conn, reason="performance_failure", exchange="OTC")
-        assert ledger_cmd.resolve_forecast(conn, p, at) is None
+        assert ledger_cmd.resolve_forecast(conn, p, at, Settings()) is None
         assert ledger_cmd.unresolved_reason(p, at, conn, defaults) == "delisted_unvalued"
         monkeypatch.setattr(lg, "predictions", lambda directory: [p])
 
@@ -303,8 +300,7 @@ def test_delisting_without_adjusted_last_bar_is_unvalued(
 
     p = _prediction(horizon=3)
     at = session_close(date(2026, 12, 9))
-    settings = Settings(backtest={"delisting_failure_return": "failure_v1"})
-    monkeypatch.setattr(ledger_cmd, "get_settings", lambda: settings, raising=False)
+    settings = Settings()
     with duckdb.connect(":memory:") as conn:
         _delisted_store(conn, reason="performance_failure")
         monkeypatch.setattr(
@@ -315,7 +311,7 @@ def test_delisting_without_adjusted_last_bar_is_unvalued(
                 "SPY": {entry: (10.0, 10.0), exit_: (10.0, 11.0)},
             },
         )
-        assert ledger_cmd.resolve_forecast(conn, p, at) is None
+        assert ledger_cmd.resolve_forecast(conn, p, at, Settings()) is None
         assert ledger_cmd.unresolved_reason(p, at, conn, settings) == "delisted_unvalued"
 
 
@@ -327,8 +323,6 @@ def test_delisting_factor_applies_to_adjusted_last_close(
     p = _prediction(horizon=3)
     at = session_close(date(2026, 12, 9))
     end = date(2026, 12, 8)
-    settings = Settings(backtest={"delisting_failure_return": "failure_v1"})
-    monkeypatch.setattr(ledger_cmd, "get_settings", lambda: settings, raising=False)
     with duckdb.connect(":memory:") as conn:
         _delisted_store(conn, reason="performance_failure")
         monkeypatch.setattr(
@@ -340,4 +334,16 @@ def test_delisting_factor_applies_to_adjusted_last_close(
             },
         )
         # Raw last close is 10; the NYSE shock factor 0.7 applies to adjusted 20.
-        assert ledger_cmd.resolve_forecast(conn, p, at) == 1
+        assert ledger_cmd.resolve_forecast(conn, p, at, Settings()) == 1
+
+
+def test_default_settings_value_failure_and_merger_alike() -> None:
+    import duckdb
+
+    p = _prediction(horizon=3)
+    at = session_close(date(2026, 12, 9))
+    for reason, expected in (("performance_failure", 0), ("merger_acquisition", 1)):
+        with duckdb.connect(":memory:") as conn:
+            _delisted_store(conn, reason=reason)
+            assert ledger_cmd.resolve_forecast(conn, p, at, Settings()) == expected
+            assert ledger_cmd.unresolved_reason(p, at, conn, Settings()) != "delisted_unvalued"

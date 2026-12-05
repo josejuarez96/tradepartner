@@ -22,7 +22,7 @@ from tradepartner.backtest.delisting_value import (
     merger_exit_frame,
 )
 from tradepartner.calendar import is_session, next_session, session_close, session_open
-from tradepartner.config import Settings, get_settings
+from tradepartner.config import Settings
 from tradepartner.config_backtest import DELISTING_POLICIES
 from tradepartner.execution.lock import LockHeld, run_lock
 from tradepartner.picks import journal, journal_exec, journal_risk
@@ -987,6 +987,12 @@ def _delisted_close(
     mergers = merger_exit_frame(
         conn, at, [p.security_id], lambda t, ids: refuse_forked_chains(conn, t, ids)
     ).to_dicts()
+    # Outcome measurement uses the explore policy (`failure_v1` by default), as the explore
+    # engine does; `backtest.delisting_failure_return` defaults to `none`, which would leave
+    # failures unvalued while mergers resolve (a worse survivorship bias).
+    policy = settings.explore.delisting_failure_return
+    if policy == "none":
+        return True, adjusted[1]
     try:
         valuation = delisting_exit_valuation(
             p.security_id,
@@ -994,8 +1000,8 @@ def _delisted_close(
             reasons,
             mergers,
             end,
-            DELISTING_POLICIES[settings.backtest.delisting_failure_return],
-            settings.backtest.delisting_failure_return,
+            DELISTING_POLICIES[policy],
+            policy,
             defaultdict(int),
         )
     except ValueError:
@@ -1008,7 +1014,7 @@ def resolve_forecast(
     conn: duckdb.DuckDBPyConnection,
     p: lg.Prediction,
     now: datetime,
-    settings: Settings | None = None,
+    settings: Settings,
 ) -> int | None:
     """Resolve a SPY claim only when its exit close and both price windows exist."""
     if p.comparison != "SPY" or p.ticker == "SPY" or p.probability is None:
@@ -1026,9 +1032,7 @@ def resolve_forecast(
         return None
     name_close = name.get(exit_)
     if name_close is None:
-        delisted, value = _delisted_close(
-            conn, p, entry, exit_, at, prices, settings or get_settings()
-        )
+        delisted, value = _delisted_close(conn, p, entry, exit_, at, prices, settings)
         if not delisted or value is None:
             return None
         name_return = value / name[entry][0] - 1
@@ -1066,7 +1070,7 @@ def unresolved_reason(
         return "unsupported"
     if now < session_close(lg.exit_session(p.asof, p.horizon)[1]):
         return "pending"
-    if conn is not None and p.probability is not None:
+    if conn is not None and settings is not None and p.probability is not None:
         entry, exit_ = lg.exit_session(p.asof, p.horizon)
         at = session_close(exit_)
         prices = _forecast_prices(conn, p, entry, exit_, at)
@@ -1079,9 +1083,7 @@ def unresolved_reason(
             and spy.get(exit_) is not None
             and name.get(exit_) is None
         ):
-            delisted, value = _delisted_close(
-                conn, p, entry, exit_, at, prices, settings or get_settings()
-            )
+            delisted, value = _delisted_close(conn, p, entry, exit_, at, prices, settings)
             if delisted and value is None:
                 return "delisted_unvalued"
     return "no_data"
