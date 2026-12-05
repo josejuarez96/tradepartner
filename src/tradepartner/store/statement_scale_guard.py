@@ -9,8 +9,11 @@ per field.
 Point in time: a row is judged against the two latest earlier-period figures of the
 same security, field and period-length class that were already known at the row's own
 `known_at`, and only when those two agree within `recover_factor` (a stable baseline).
-Without two agreeing priors nothing is flagged, so a correct figure after a bad one is
-kept. The verdict for a row never depends on a filing known after it.
+The next figure (among the rows given) must also be back at the prior scale, so a genuine
+rescale that persists is kept. Without that evidence nothing is flagged: a correct figure
+after a bad one is kept, and so is the latest figure until a next one is known.
+A flag uses only rows the caller passes (`statement_facts_as_of` cuts them at its `t`), so
+a verdict at `t` rests on filings known by `t`; it can change only as later filings arrive.
 """
 
 from __future__ import annotations
@@ -62,6 +65,9 @@ def scale_flagged(facts: pl.DataFrame, cfg: EdgarConfig | None = None) -> pl.Ser
             .otherwise(None)
             .alias(f"_p{n}")
         )
+    # the next figure of the same field, from the rows given (the caller cut them at its
+    # `t`, so only filings known by `t`); a row with none yet is not flagged
+    shifted.append(pl.col("value").shift(-1).over(_GROUP).abs().alias("_n1"))
     df = df.with_columns(shifted)
     v = pl.col("value").abs()
     p1, p2 = pl.col("_p1"), pl.col("_p2")
@@ -69,7 +75,13 @@ def scale_flagged(facts: pl.DataFrame, cfg: EdgarConfig | None = None) -> pl.Ser
     off = (v > 0) & (p1 > 0) & _near_scale(v / p1, fac, tol)
     rec = cfg.statement_scale_recover_factor
     stable = (p1 > 0) & (p2 > 0) & (p1 / p2 <= rec) & (p2 / p1 <= rec)  # two agreeing priors
-    df = df.with_columns((off & stable.fill_null(False)).fill_null(False).alias("_f"))
+    n1 = pl.col("_n1")
+    returns = (
+        (n1 > 0) & (p1 > 0) & (n1 / p1 <= rec) & (p1 / n1 <= rec)
+    )  # next is back at the prior scale
+    df = df.with_columns(
+        (off & stable.fill_null(False) & returns.fill_null(False)).fill_null(False).alias("_f")
+    )
     return df.sort(idx)["_f"].alias("flagged")
 
 

@@ -51,16 +51,23 @@ def test_other_security_and_field_do_not_compare() -> None:
     assert scale_flagged(pl.concat([a, b])).to_list() == [False, False]
 
 
-def test_no_look_ahead_flag_ignores_later_filings() -> None:
-    base = _frame([13_000_000.0, 13_500_000.0, 13_454.0])
-    later = _frame([13_000_000.0, 13_500_000.0, 13_454.0, 13_100_000.0])
-    assert scale_flagged(base).to_list() == [False, False, True]
-    assert scale_flagged(later).to_list()[:3] == [False, False, True]
+def test_no_look_ahead_verdict_uses_only_rows_given_and_prior_known() -> None:
+    full = _frame([13_000_000.0, 13_500_000.0, 13_454.0, 14_000_000.0])
+    cut = full.filter(pl.col("known_at") <= datetime(2020, 11, 20, tzinfo=UTC))
+    assert cut.height == 3
+    # as of the cut the outlier has no later figure yet, so it is not flagged
+    assert scale_flagged(cut).to_list() == [False, False, False]
+    assert scale_flagged(full).to_list() == [False, False, True, False]
     # a prior figure known only after the row does not judge it
-    late_prior = base.with_columns(
+    late_prior = full.with_columns(
         pl.when(pl.col("period_end") == _ENDS[1])
         .then(datetime(2021, 1, 1, tzinfo=UTC))
         .otherwise(pl.col("known_at"))
         .alias("known_at")
     )
-    assert scale_flagged(late_prior).to_list() == [False, False, False]
+    assert scale_flagged(late_prior).to_list() == [False, False, False, False]
+
+
+def test_persistent_rescale_is_kept() -> None:
+    f = _frame([13_000_000.0, 13_500_000.0, 13_454.0, 13_900.0])
+    assert scale_flagged(f).to_list() == [False, False, False, False]
