@@ -672,11 +672,7 @@ def _index_13ds(
     under each company in `wanted` it lists the accession for, except the CIK the accession
     number is issued to (its 10-digit prefix: the submitter, never the subject)."""
     try:
-        got = conn.execute(
-            "SELECT DISTINCT cik, accession, accepted_at FROM filing_index "
-            "WHERE known_at <= ? AND accepted_at <= ? AND form = ANY(?) AND cik = ANY(?)",
-            [t, t, forms, sorted(wanted)],
-        ).fetchall()
+        got = accepted_by_forms(conn, forms, t, wanted)
     except duckdb.CatalogException:
         return {}
     out: dict[str, dict[str, datetime]] = {}
