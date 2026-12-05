@@ -651,6 +651,49 @@ def test_late_splits_move_no_factor_when_a_chain_is_first_known_in_the_window(
     assert late.is_empty()
 
 
+def test_late_splits_refuses_forked_predecessors_and_asked_successors(tmp_path: Path) -> None:
+    from tradepartner.store.asof import ForkedChainError
+
+    path = tmp_path / "forked_splits.duckdb"
+    settings = _settings(path)
+    fork_at = datetime(2020, 6, 1, 20, 30, tzinfo=UTC)
+    conn = duckdb.connect(str(path))
+    try:
+        configure_connection(conn)
+        schema.init_schema(conn)
+        load_universe_fixtures(conn, UNIVERSE_DIR)
+        load_chain_overlay(conn)
+        insert_row(
+            conn,
+            "successor_chains",
+            {
+                "predecessor_id": "0001000010",
+                "successor_id": "0001000099",
+                "evidence_accession": "0001000099-24-000001",
+                "evidence_form": "8-K12B",
+                "retracted": False,
+                "withdrawn_known_at": None,
+                "known_at": fork_at,
+                "ingested_at": fork_at,
+                "source": "edgar",
+                "provenance": "filing",
+            },
+        )
+    finally:
+        conn.close()
+    handle = _open_trial(settings, tmp_path)
+    opening = session_close(date(2020, 1, 31))
+    with StoreProvider(
+        _connect_to(settings), handle, settings, refuse_forked_chains=True
+    ) as provider:
+        assert provider.late_splits(
+            opening, session_close(date(2020, 2, 28)), ["0001000011"]
+        ).is_empty()
+        for ids in (["0001000010"], ["0001000011"]):
+            with pytest.raises(ForkedChainError, match="0001000010"):
+                provider.late_splits(opening, fork_at, ids)
+
+
 def test_late_splits_refuse_a_window_that_does_not_move_forward(store: Store) -> None:
     with store.provider() as provider, pytest.raises(ValueError, match="not before"):
         provider.late_splits(T_MAR, T_FEB, ["SEC_SPLIT_REDATED"])

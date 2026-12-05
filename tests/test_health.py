@@ -105,6 +105,7 @@ from tradepartner.health import (
     static_reliance,
     unclassifiable,
 )
+from tradepartner.store.asof import prices_as_of
 from tradepartner.store.db import configure_connection, insert_row
 from tradepartner.store.delistings import listing_ends_as_of
 from tradepartner.store.dividend_reviews import ReviewedGroup, reviewed_groups
@@ -5576,6 +5577,78 @@ def test_missing_merger_consideration_is_listed(
         "SEC_TRUNC_DELIST",
         "0 merger rows in the window",
     )
+
+
+def test_stock_merger_reports_a_forked_acquirer_without_reading_either_close(
+    fixture_store: duckdb.DuckDBPyConnection, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    filed = datetime(2018, 6, 14, 20, 30, tzinfo=UTC)
+    known = filed + timedelta(days=1)
+    end = next(
+        row["end_session"]
+        for row in listing_ends_as_of(fixture_store, T_END, settings).iter_rows(named=True)
+        if row["security_id"] == "SEC_TRUNC_DELIST" and row["delisting_form"] is not None
+    )
+    insert_row(
+        fixture_store,
+        "delisting_reasons",
+        _reason_row("SEC_TRUNC_DELIST", filed, "merger_acquisition", known),
+    )
+    insert_row(
+        fixture_store,
+        "mergers",
+        {
+            "security_id": "SEC_TRUNC_DELIST",
+            "kind": "stock",
+            "acquirer_security_id": "SEC_SPLIT_PLAIN",
+            "acquiree_symbol": "TRNC",
+            "acquiree_cusip": "SYNTH-TRNC",
+            "acquirer_symbol": "SPLT",
+            "acquirer_cusip": "SYNTH-SPLT",
+            "share_ratio": 0.75,
+            "cash_per_share": None,
+            "effective_date": end,
+            "process_date": end,
+            "payable_date": None,
+            "source_action_id": "forked-acquirer",
+            "known_at": known,
+            "ingested_at": known,
+            "source": "alpaca",
+            "provenance": "action",
+        },
+    )
+    insert_row(
+        fixture_store,
+        "successor_chains",
+        _live_chain("SEC_SPLIT_PLAIN", "SEC_DUAL_A", known_at=known),
+    )
+    fork_known = T_END + timedelta(days=1)
+    insert_row(
+        fixture_store,
+        "successor_chains",
+        _live_chain("SEC_SPLIT_PLAIN", "SEC_DUAL_B", known_at=fork_known),
+    )
+    calls: list[list[str]] = []
+    real = prices_as_of
+
+    def spy(
+        conn: duckdb.DuckDBPyConnection, at: datetime, ids: list[str], **kwargs: Any
+    ) -> pl.DataFrame:
+        calls.append(ids)
+        return real(conn, at, ids, **kwargs)
+
+    monkeypatch.setattr(health, "prices_as_of", spy)
+    listings = listing_ends_as_of(fixture_store, T_END, settings)
+    before = health.delisting_reasons_report(fixture_store, T_END, listings)
+    assert calls == [["SEC_DUAL_A"]]
+    assert before.missing_consideration.is_empty()
+
+    calls.clear()
+    after = health.delisting_reasons_report(fixture_store, fork_known, listings)
+    assert after.missing_consideration["detail"].to_list() == [
+        "acquirer chain forked: SEC_DUAL_A, SEC_DUAL_B"
+    ]
+    assert calls == []
 
 
 def test_missing_eightk_reason_evidence_is_reported_only(
