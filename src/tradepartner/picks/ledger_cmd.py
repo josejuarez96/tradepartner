@@ -1036,12 +1036,14 @@ def _forecast_result(
     settings: Settings,
 ) -> tuple[int | None, str | None]:
     """Resolve once, retaining the reason when the required data is unavailable."""
-    if p.comparison != "SPY" or p.ticker == "SPY" or p.probability is None:
-        return None, "unsupported" if p.comparison != "SPY" or p.ticker == "SPY" else "no_data"
+    if p.comparison != "SPY" or p.ticker == "SPY":
+        return None, "unsupported"
     entry, exit_ = lg.exit_session(p.asof, p.horizon)
     at = session_close(exit_)
     if now < at:
         return None, "pending"
+    if p.probability is None:
+        return None, "no_data"
     prices = _forecast_prices(conn, p, entry, exit_, at)
     name = prices.get(p.ticker, {})
     spy = prices.get("SPY", {})
@@ -1135,8 +1137,7 @@ def score_book(
             outcome, reason = _forecast_result(conn, p, now, s)
             if outcome is None:
                 unresolved.append(p)
-                assert reason is not None
-                why[id(p)] = reason
+                why[id(p)] = reason or "no_data"
                 continue
             exit_ = lg.exit_session(p.asof, p.horizon)[1]
             category = _status(p)

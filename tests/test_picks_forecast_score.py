@@ -170,6 +170,14 @@ def test_unresolved_reasons_are_split() -> None:
     from dataclasses import replace
 
     assert ledger_cmd.unresolved_reason(replace(p, comparison="QQQ"), at) == "unsupported"
+    blank = replace(p, probability=None)
+    early = at.replace(hour=15)
+    assert ledger_cmd.unresolved_reason(blank, early) == "pending"
+    assert ledger_cmd.unresolved_reason(blank, early, cast(Mock, Mock()), Settings()) == "pending"
+    assert ledger_cmd._forecast_result(cast(Mock, Mock()), blank, early, Settings()) == (
+        None,
+        "pending",
+    )
 
 
 def _delisted_store(
