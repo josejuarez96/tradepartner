@@ -8510,7 +8510,53 @@ def _add_rows(
     params: Sequence[Any] = (),
 ) -> int:
     """Insert each row of `rows` that changes an as-of read (module
-    docstring); return how many were inserted."""
+    docstring); return how many were inserted.
+
+    Every table's key starts with `security_id` and `_refiled` groups by it
+    too, so the rule is decided per security and the stored history is loaded
+    for `_ADD_ROWS_BATCH` securities at a time: peak memory follows one
+    batch, not the whole table (#4028; the seed's final pass over every
+    company grew to 22 GB). The rows written are those of one pass over all
+    securities; only their insert order differs (a batch's refiled rows
+    precede the next batch's per-key rows).
+    """
+    by_security: dict[Any, list[Mapping[str, Any]]] = defaultdict(list)
+    for row in rows:
+        by_security[row["security_id"]].append(row)
+    ids = sorted(by_security)
+    added = 0
+    for start in range(0, len(ids), _ADD_ROWS_BATCH):
+        batch = ids[start : start + _ADD_ROWS_BATCH]
+        batch_rows = [row for security_id in batch for row in by_security.pop(security_id)]
+        added += _add_batch(
+            conn,
+            table,
+            batch_rows,
+            batch,
+            ingested_at=ingested_at,
+            current=current,
+            where=where,
+            params=params,
+        )
+    return added
+
+
+#: Securities whose stored history `_add_rows` holds in memory at once (#4028).
+_ADD_ROWS_BATCH = 100
+
+
+def _add_batch(
+    conn: duckdb.DuckDBPyConnection,
+    table: str,
+    rows: Sequence[Mapping[str, Any]],
+    ids: list[Any],
+    *,
+    ingested_at: datetime,
+    current: bool,
+    where: str,
+    params: Sequence[Any],
+) -> int:
+    """`_add_rows` for the securities `ids`: their `rows` against their stored rows."""
     key_cols, value_cols = _TABLES[table]
 
     def key(row: Mapping[str, Any]) -> tuple[Any, ...]:
@@ -8524,7 +8570,6 @@ def _add_rows(
     def same(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
         return all(value(a, c) == value(b, c) for c in value_cols)
 
-    ids = sorted({row["security_id"] for row in rows})
     cursor = conn.execute(
         f"SELECT * FROM {table} WHERE security_id IN (SELECT unnest(?)) {where}", [ids, *params]
     )
