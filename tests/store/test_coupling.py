@@ -17,6 +17,7 @@ from tradepartner.store.coupling import (
     coupling_edges,
     largest_component,
     pack,
+    pair_holders,
 )
 from tradepartner.store.db import insert_row
 
@@ -304,3 +305,74 @@ def test_a_component_is_never_split_across_batches() -> None:
     found = [frozenset({"1", "2"}), frozenset({"3", "4"}), frozenset({"5"})]
     batches = pack(found, 3)
     assert batches == [(found[0],), (found[1], found[2])]
+
+
+# --- pass-1 review (#4053): exchange copies, renames, built pairs --------------------
+
+
+def test_exchange_copy_of_a_25_nse_couples_nothing(conn: duckdb.DuckDBPyConnection) -> None:
+    # The exchange X files a 25-NSE for A and one for B; each is listed under
+    # the issuer and under X (the accession prefix): two copies, no pair.
+    x = "0000876661"
+    _filing(conn, (A, x), f"{x}-20-000001", form="25-NSE")
+    _filing(conn, (B, x), f"{x}-20-000002", form="25-NSE")
+    assert components(conn, [A, B], _settings(), at=AT) == [frozenset({A}), frozenset({B})]
+    # A real co-registrant pair on a 25-NSE still couples, without the copy.
+    _filing(conn, (C, D, x), f"{x}-20-000003", form="25-NSE")
+    assert _of(components(conn, [C], _settings(), at=AT), C) == {C, D}
+
+
+def test_rename_holder_joins_at_any_gap(conn: duckdb.DuckDBPyConnection) -> None:
+    # B listed NEW in 2005 and never ended it; A renames to NEW in 2024.
+    _listing(conn, B, "NEW", date(2005, 1, 3), exchange="NASDAQ")
+    _listing(conn, A, "OLD", date(2010, 1, 4))
+    known = datetime(2024, 3, 1, 22, tzinfo=UTC)
+    insert_row(
+        conn,
+        "symbol_changes",
+        {
+            "security_id": A,
+            "old_symbol": "OLD",
+            "new_symbol": "NEW",
+            "old_cusip": "000000000",
+            "new_cusip": "000000001",
+            "process_date": date(2024, 3, 1),
+            "source_action_id": "",
+            "known_at": known,
+            "ingested_at": known,
+            "source": "alpaca",
+            "provenance": "action",
+        },
+    )
+    assert _of(components(conn, [A], _settings(), at=AT), A) == {A, B}
+    assert components(conn, [A], _settings(), at=known - timedelta(seconds=1)) == [frozenset({A})]
+
+
+def test_split_off_end_sentinel_couples_nothing(conn: duckdb.DuckDBPyConnection) -> None:
+    _listing(conn, A, "N/A", date(2023, 1, 3))
+    _listing(conn, B, "N/A", date(2023, 1, 4))
+    assert components(conn, [A, B], _settings(), at=AT) == [frozenset({A}), frozenset({B})]
+
+
+def test_benchmark_id_without_a_securities_row_names_no_cik(
+    conn: duckdb.DuckDBPyConnection,
+) -> None:
+    _listing(conn, "BENCH:SPY", "SPY", date(2000, 1, 3))
+    _sighting(conn, F, "SPY", datetime(2024, 1, 2, 22, tzinfo=UTC))
+    settings = Settings(_env_file=None, benchmarks=["SPY"])
+    edges = coupling_edges(conn, settings, at=AT)
+    assert all(cik.isdigit() for group in edges for cik in group)
+
+
+def test_pair_holders_finds_the_old_issuer_of_a_built_pair(
+    conn: duckdb.DuckDBPyConnection,
+) -> None:
+    # A new issuer B has no stored rows yet; its first built row reuses A's
+    # filing pair, which the stored-row edge cannot see.
+    _listing(conn, A, "LLYVA", date(2023, 8, 4), exchange="NASDAQ")
+    _listing(conn, C, "LLYVA", date(2023, 8, 4), exchange="NYSE", provenance="snapshot")
+    assert components(conn, [B], _settings(), at=AT) == [frozenset({B})]
+    assert pair_holders(conn, [("LLYVA", "NASDAQ")], at=AT) == {A}
+    assert pair_holders(conn, [("LLYVA", "NYSE")], at=AT) == frozenset()
+    assert pair_holders(conn, [], at=AT) == frozenset()
+    assert pair_holders(conn, [("LLYVA", "NASDAQ")], at=KNOWN - timedelta(days=1)) == frozenset()

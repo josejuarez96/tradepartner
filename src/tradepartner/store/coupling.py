@@ -20,10 +20,18 @@ transitively, when any of these holds (spec `data-processing-v2.md` req 4):
   time. `store.master._split_offs` compares exactly these rows across CIKs with
   no window (Liberty Media's LLYVA and LLYVK, listed by a new CIK two years
   after the old issuer's last row), so the relisting window alone would let a
-  batch cut a pair the full build joins.
+  batch cut a pair the full build joins. These edges come from stored rows
+  only: a pair a pending build creates is found by `pair_holders`, which DP5
+  calls on the built rows. The split-off end sentinel ticker couples nothing.
+- **Rename holder** (also beyond the spec's list): a `symbol_changes` row's
+  CIK and every other CIK whose listings show its new symbol, at any time
+  distance, the `held_by` set `master.stored_rename_changes` reads.
 - **Co-registrant accession.** One accession with an issuer-form row
   (`master.issuer_forms`) is listed under two or more CIKs in `filing_index`,
-  read by `filing_index.ciks_by_accession`. FSN co-registrants are these.
+  read by `filing_index.ciks_by_accession`. FSN co-registrants are these. A
+  Form 25-NSE's exchange copy (listed under the exchange that filed it, which
+  the adapter drops before the master sees it) is not a co-registrant, or
+  every name one exchange delisted would share one component.
 - **Benchmark.** Every CIK a benchmark ticker (`benchmarks`) resolves to, from
   a stored `benchmark` securities row or a stored listing or sighting of the
   ticker, is in one component, since the master's benchmark rows are chosen
@@ -48,6 +56,7 @@ import duckdb
 from tradepartner.config import Settings, parse_chains
 from tradepartner.store.asof import _validate_t
 from tradepartner.store.filing_index import ciks_by_accession
+from tradepartner.store.master import SPLIT_OFF_END_TICKER
 
 #: The CIK of a master `security_id`: the id before its `:` class separator or
 #: its `@` successor separator, as `store.master.security_cik`.
@@ -66,7 +75,7 @@ _TICKER_DAYS = f"""
     WITH ids AS ({_SECURITY_CIKS}),
     rows AS (
         SELECT l.security_id, l.ticker, l.exchange, l.valid_from, l.known_at, l.provenance
-        FROM listings l WHERE l.known_at <= $at
+        FROM listings l WHERE l.known_at <= $at AND l.ticker <> $sentinel
     ),
     owned AS (
         SELECT coalesce(ids.cik, {_SQL_SECURITY_CIK.format(col="rows.security_id")}) AS cik,
@@ -108,7 +117,7 @@ _SPLIT_OFF_PAIRS = f"""
             coalesce(ids.cik, {_SQL_SECURITY_CIK.format(col="l.security_id")}) AS cik,
             l.ticker, l.exchange
         FROM listings l LEFT JOIN ids USING (security_id)
-        WHERE l.known_at <= $at AND l.provenance = 'filing'
+        WHERE l.known_at <= $at AND l.provenance = 'filing' AND l.ticker <> $sentinel
     )
     SELECT DISTINCT a.cik, b.cik
     FROM filed a JOIN filed b
@@ -123,11 +132,54 @@ _CHAIN_PAIRS = f"""
     FROM successor_chains WHERE known_at <= $at
 """
 
-#: Accessions with an issuer-form row listed under two or more CIKs at `$at`.
-_SHARED_ACCESSIONS = """
-    SELECT accession FROM filing_index WHERE known_at <= $at
+#: A Form 25-NSE row listed under the exchange that filed it (the accession
+#: prefix): the "exchange copy" `edgar_source._exchange_copy` drops before
+#: the master sees it (#4009), so it couples nothing.
+_EXCHANGE_COPY = (
+    "(form IN ('25-NSE', '25-NSE/A') "
+    "AND TRY_CAST(left(accession, 10) AS BIGINT) = TRY_CAST(cik AS BIGINT))"
+)
+
+#: Accessions with an issuer-form row listed under two or more CIKs at `$at`,
+#: exchange copies not counted, with the exchange-copy CIKs to drop.
+_SHARED_ACCESSIONS = f"""
+    SELECT accession, coalesce(list(DISTINCT cik) FILTER (WHERE {_EXCHANGE_COPY}), [])
+    FROM filing_index WHERE known_at <= $at
     GROUP BY accession
-    HAVING count(DISTINCT cik) >= 2 AND bool_or(list_contains($forms::VARCHAR[], form))
+    HAVING count(DISTINCT cik) FILTER (WHERE NOT {_EXCHANGE_COPY}) >= 2
+       AND bool_or(list_contains($forms::VARCHAR[], form))
+"""
+
+#: (renamed CIK, holder CIK) pairs known at `$at`: a `symbol_changes` row's
+#: CIK and every other CIK whose listings show its new symbol, the `held_by`
+#: set `master.stored_rename_changes` judges at any time distance.
+_RENAME_PAIRS = f"""
+    WITH ids AS ({_SECURITY_CIKS}),
+    changes AS (
+        SELECT DISTINCT
+            coalesce(ids.cik, {_SQL_SECURITY_CIK.format(col="c.security_id")}) AS cik,
+            c.new_symbol
+        FROM symbol_changes c LEFT JOIN ids USING (security_id)
+        WHERE c.known_at <= $at
+    ),
+    holders AS (
+        SELECT DISTINCT
+            coalesce(ids.cik, {_SQL_SECURITY_CIK.format(col="l.security_id")}) AS cik,
+            l.ticker
+        FROM listings l LEFT JOIN ids USING (security_id)
+        WHERE l.known_at <= $at
+    )
+    SELECT DISTINCT c.cik, h.cik
+    FROM changes c JOIN holders h ON h.ticker = c.new_symbol AND h.cik <> c.cik
+"""
+
+#: CIKs holding stored `filing` listing rows on given (ticker, exchange) pairs.
+_PAIR_HOLDERS = f"""
+    WITH ids AS ({_SECURITY_CIKS})
+    SELECT DISTINCT coalesce(ids.cik, {_SQL_SECURITY_CIK.format(col="l.security_id")})
+    FROM listings l LEFT JOIN ids USING (security_id)
+    WHERE l.known_at <= $at AND l.provenance = 'filing'
+      AND list_contains($pairs::VARCHAR[], l.ticker || chr(31) || l.exchange)
 """
 
 #: CIKs a benchmark ticker resolves to at `$at`.
@@ -173,14 +225,15 @@ def coupling_edges(
 ) -> list[tuple[str, ...]]:
     """Every coupling group known at ``at``, each a tuple of two or more CIKs
     that must share a component (req 4): chain pairs, reused-ticker pairs,
-    split-off pairs, each co-registrant accession's CIKs, and the benchmark
+    split-off pairs, rename-holder pairs, each co-registrant accession's CIKs, and the benchmark
     CIKs. Sorted, so the result is deterministic. A bare date raises
     `TypeError`, a naive datetime `ValueError`."""
     at = _validate_t(at)
     groups: set[tuple[str, ...]] = set()
 
     def add(ciks: Iterable[str]) -> None:
-        group = tuple(sorted(set(ciks)))
+        # A `BENCH:<ticker>` id with no `securities` row resolves to no CIK.
+        group = tuple(sorted({cik for cik in ciks if cik.isdigit()}))
         if len(group) >= 2:
             groups.add(group)
 
@@ -189,18 +242,24 @@ def coupling_edges(
     for pair in conn.execute(_CHAIN_PAIRS, {"at": at}).fetchall():
         add(pair)
     lag = settings.master.snapshot_relisting_lag_days
-    for pair in conn.execute(_TICKER_PAIRS, {"at": at, "lag": lag}).fetchall():
+    sentinel = {"at": at, "sentinel": SPLIT_OFF_END_TICKER}
+    for pair in conn.execute(_TICKER_PAIRS, sentinel | {"lag": lag}).fetchall():
         add(pair)
-    for pair in conn.execute(_SPLIT_OFF_PAIRS, {"at": at}).fetchall():
+    for pair in conn.execute(_SPLIT_OFF_PAIRS, sentinel).fetchall():
         add(pair)
+    if "symbol_changes" in {row[0] for row in conn.execute("SHOW TABLES").fetchall()}:
+        for pair in conn.execute(_RENAME_PAIRS, {"at": at}).fetchall():
+            add(pair)
     forms = sorted(settings.master.issuer_forms)
-    shared = [
-        accession
-        for (accession,) in conn.execute(_SHARED_ACCESSIONS, {"at": at, "forms": forms}).fetchall()
-    ]
-    if shared:
-        for ciks in ciks_by_accession(conn, at, forms=(), accessions=shared).values():
-            add(ciks)
+    copies = {
+        accession: frozenset(found)
+        for accession, found in conn.execute(
+            _SHARED_ACCESSIONS, {"at": at, "forms": forms}
+        ).fetchall()
+    }
+    if copies:
+        for accession, ciks in ciks_by_accession(conn, at, forms=(), accessions=copies).items():
+            add(ciks - copies.get(accession, frozenset()))
     tickers = sorted(settings.benchmarks)
     if tickers:
         add(
@@ -208,6 +267,27 @@ def coupling_edges(
             for (cik,) in conn.execute(_BENCHMARK_CIKS, {"at": at, "tickers": tickers}).fetchall()
         )
     return sorted(groups)
+
+
+def pair_holders(
+    conn: duckdb.DuckDBPyConnection,
+    pairs: Collection[tuple[str, str]],
+    *,
+    at: datetime,
+) -> frozenset[str]:
+    """The CIKs with a stored `filing` listing row known at ``at`` on any of
+    ``pairs`` (ticker, exchange). The stored-row split-off edge cannot see a
+    pair a pending build creates (a new issuer's first cover page reusing an
+    old issuer's ticker, LLYVA's shape): DP5 passes a batch's *built*
+    `filing` pairs here, adds the components of any CIK returned outside the
+    batch, and prepares again until nothing new is added, so `_split_offs`
+    sees the old issuer as a full build does."""
+    at = _validate_t(at)
+    keys = sorted({f"{ticker}\x1f{exchange}" for ticker, exchange in pairs})
+    if not keys:
+        return frozenset()
+    found = conn.execute(_PAIR_HOLDERS, {"at": at, "pairs": keys}).fetchall()
+    return frozenset(cik for (cik,) in found if cik.isdigit())
 
 
 def _cik(security_id: str) -> str:
