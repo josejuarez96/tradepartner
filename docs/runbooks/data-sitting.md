@@ -1,5 +1,11 @@
 # Run sheet: the one data sitting
 
+## Looking into a running job
+
+`uv run tradepartner jobs` shows each job's last phase, progress, rate, ETA and whether its heartbeat is stale. It reads `data/progress/` without opening the store.
+
+`uv run tradepartner jobs --stack <pid>` asks a running job with a matching progress file for a Python stack dump and prints it. The same dump is appended to `data/logs/stack-<pid>.txt`.
+
 Owner and orchestrator only, on the owner's job checkout and real store. Target: the owner's next sitting date, superseding Monday 2026-11-09 (#3245). Check the current windows with `paper status --all` before any closure. The orchestrator runs each step on the owner's go; the owner decides after each dry run and any stop rule. Follow [named data releases](data-releases.md) for the release record and restore procedure, and [scheduling](scheduling.md) to stop and restart jobs. This sheet records the 2026-10-18 one-sitting order and its 2026-10-20 timing amendment in [the data-foundation plan](../plans/data-foundation.md), and the 2026-11-06 Audit F additions (#3114, #3115, #3116, #3117). A rehearsal on a store copy (2026-11-08 evening, steps 1 to 8, #3235) gave the measured times, counts and refusals quoted below as "the rehearsal". A second rehearsal (2026-11-09, steps 9 to 17 and the after-the-sitting dry parts, code `5a619888`) gave those quoted as "the re-rehearsal". It changed the order (step 9 now runs before steps 6 and 7) and several stop rules (#3245). The "final rehearsal" is the 2026-11-14 to 16 run recorded on #3456, ending at code `75c20216` (#3476). It ran every step through 17 and the close; each step passed or stopped where this sheet says to stop. The real sitting is Tuesday 2026-11-17.
 
 **This sheet is the complete list.** Every store repair a merged PR defines for "the sitting" is a step below, in the order to run them. A repair not listed here is not part of this sitting. Run the steps in the order of the table below, which is not the number order: **step 9 runs right after step 5, before steps 6, 7 and 8** (#3245). Step numbers stay as they are because issues cite them. Never reorder beyond that or merge two releases.

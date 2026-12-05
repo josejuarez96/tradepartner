@@ -51,7 +51,7 @@ def map_tickers(
     if key:
         headers["X-OPENFIGI-APIKEY"] = key
     owned = client is None
-    client = client or httpx.Client(timeout=30)
+    client = client or httpx.Client(timeout=30, trust_env=False)
     recent: deque[float] = deque()
     batches: list[tuple[list[Any], datetime, datetime]] = []
     try:

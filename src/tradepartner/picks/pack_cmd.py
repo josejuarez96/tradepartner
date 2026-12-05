@@ -334,7 +334,7 @@ def _write_pack(
     stmt = conn.execute(
         "SELECT max(known_at) FROM statement_facts WHERE known_at <= ?", [t]
     ).fetchone()
-    held = _holdings(conn, s, cfg, day, t)
+    held, holds_unknown = _holdings(conn, s, cfg, day, t)
     stale_note = f", STALE (more than {pc.filings_stale_days} days before {day})"
     sources, tbill = _source_ages(
         conn, s, day, t, pc,
@@ -351,6 +351,7 @@ def _write_pack(
         as_of=day, n_universe=len(rows), price_session=price_row[0] if price_row else None,
         edgar_known_at=edgar[0] if edgar else None, facts_known_at=stmt[0] if stmt else None,
         coverage=coverage, missing_facts=[n for n in FACTS if n not in seen_facts], held=held,
+        holds_unknown=holds_unknown,
         sources=sources,
         tbill=tbill, book=cfg.book, events=events, screens=_screens_text(screen_rows, day),
         memory=memory_md,
@@ -400,10 +401,10 @@ def _screens_text(rows: list[dict[str, object]], day: date) -> str:
 
 def _holdings(
     conn: duckdb.DuckDBPyConnection, s: Settings, cfg: PicksConfig, day: date, t: datetime
-) -> list[Holding]:
+) -> tuple[list[Holding], bool]:
     lists = [x for x in record.stored_lists(picks_dir(s, cfg)) if x.list_date < day]
     if not lists:
-        return []
+        return [], False
     names = sorted({p.ticker for x in lists for p in x.picks})
     sid_of = {n: resolve_ids(conn, n, lists[0].list_date, t) for n in names}
     ids = sorted({i for v in sid_of.values() for i in v})
@@ -420,29 +421,41 @@ def _holdings(
         closes.setdefault(ticker_of[sid], {})[session] = c
     costs, qty = _fill_costs(picks_dir(s, cfg), cfg.book, t)
     # the book's recorded fills decide what is held; a listed name without one is not held
-    return holdings(
-        lists,
-        {x.list_date: next_session(x.list_date) for x in lists},
-        opens,
-        closes,
-        day,
-        cfg.profile.max_hold_sessions,
-        costs,
-        qty,
+    return (
+        holdings(
+            lists,
+            {x.list_date: next_session(x.list_date) for x in lists},
+            opens,
+            closes,
+            day,
+            cfg.profile.max_hold_sessions,
+            costs,
+            qty,
+        ),
+        qty is None,
     )
 
 
 def _fill_costs(
     directory: Path, book: str, t: datetime
-) -> tuple[dict[str, float], dict[str, float]]:
+) -> tuple[dict[str, float], dict[str, float] | None]:
     """The book's recorded average fill price per open name, known by `t` (the fallback
-    entry price when the entry session's bars are not stored yet). A damaged or missing
-    record gives none: the pack then says the price is not yet available."""
+    entry price when the entry session's bars are not stored yet). A missing record gives
+    no fills: the pack then says the price is not yet available. A record that exists but
+    cannot be read gives `None` for the second value (holdings unknown), so the pack never
+    reads every name as listed and not yet filled when the truth is it cannot tell (#3956).
+    A record the reader would skip lines of (not UTF-8, torn, or a row missing a field) is
+    unreadable too: `fills_file_problem` is the reader's own check, so the two agree."""
+    path = directory / reconcile.FILLS
+    if not path.exists():
+        return {}, {}
+    if reconcile.fills_file_problem(directory, book):
+        return {}, None
     try:
         sent = {x.client_order_id: x.symbol for x in reconcile.sent_orders(directory, book)}
         fills = journal.fill_rows(reconcile.recorded_fills(directory, book, t), sent)
     except (OSError, ValueError, KeyError, AttributeError, TypeError, record.RecordError):
-        return {}, {}
+        return {}, None
     held = journal.holdings(fills, None, t.date())
     return {s: h.avg_cost for s, h in held.items()}, {s: h.shares for s, h in held.items()}
 

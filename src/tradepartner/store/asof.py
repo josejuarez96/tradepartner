@@ -271,6 +271,8 @@ multiplies `open`/`high`/`low`/`close` by that factor directly in SQL.
 
 from __future__ import annotations
 
+import logging
+import threading
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -341,6 +343,8 @@ _ACTION_IDENTITY_PARTITION = """
 #: is exchange-local, not UTC") for why `ex_date <= t` is compared in this
 #: timezone's calendar date, not `t`'s UTC calendar date.
 _EXCHANGE_TZ = ZoneInfo("America/New_York")
+
+_LOG = logging.getLogger(__name__)
 
 #: Name of the temporary view `_sessions_registered` exposes the XNYS
 #: sessions under, for a dividend's prior-close gap (#72).
@@ -482,6 +486,14 @@ def live_chains(conn: duckdb.DuckDBPyConnection, t: datetime) -> tuple[tuple[str
     return tuple((str(predecessor), str(successor)) for predecessor, successor in rows)
 
 
+def _successor_sets(pairs: Iterable[tuple[str, str]]) -> dict[str, set[str]]:
+    """Each predecessor of `pairs` with the set of its successors."""
+    successors: dict[str, set[str]] = {}
+    for predecessor, successor in pairs:
+        successors.setdefault(predecessor, set()).add(successor)
+    return successors
+
+
 def chained_read_ids(
     conn: duckdb.DuckDBPyConnection, t: datetime, security_ids: Iterable[str]
 ) -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
@@ -618,6 +630,30 @@ def _chain_own(alias: str = "t") -> str:
     return f"CASE WHEN {_CHAINS_VIEW}.successor_id IS NULL THEN 0 ELSE 1 END"
 
 
+def _chained_security_filter(
+    security_ids: Sequence[str] | None,
+    params: list[Any],
+    chains: LiveChains,
+    alias: str = "t",
+) -> str:
+    """`_security_filter` on the mapped id, plus (#3343) a pre-filter on the
+    stored `<alias>.security_id` that can push into the table scan. The mapped
+    filter sits on `COALESCE(chain.successor_id, <alias>.security_id)` after a
+    LEFT JOIN, so alone it scans the whole table. A row passes it only when
+    its own id is in `security_ids` or it is a chained predecessor whose
+    successor is, so the stored id is in `security_ids` plus the predecessors
+    of those; the mapped filter stays and decides, the pre-filter only
+    narrows the scan. Same `None` / empty-sequence rules as `_security_filter`,
+    and `params` gets the mapped ids first, then the stored ones, in SQL
+    order."""
+    mapped = _security_filter(security_ids, params, column=_chain_id(alias))
+    if not security_ids:
+        return mapped
+    wanted = set(security_ids)
+    stored = sorted(wanted | {pred for pred, succ in chains.pairs.items() if succ in wanted})
+    return f"{mapped} {_security_filter(stored, params, column=f'{alias}.security_id')}"
+
+
 def _chain_mapped_key(key_columns: Sequence[str], alias: str = "t") -> str:
     """`key_columns` with `security_id` replaced by the mapped id (#821)."""
     return ", ".join(
@@ -708,15 +744,54 @@ def _pre_listing_at(
     return {successor: boundaries.get(successor, date.max) for successor in successors}
 
 
+#: Forks already warned about in this process, keyed `(t, sorted fork ids)`
+#: (#4026). A nightly or paper run reads the store many times at one `t`.
+_WARNED_FORKS: set[tuple[datetime, tuple[str, ...]]] = set()
+_WARNED_FORKS_LOCK = threading.Lock()
+_WARNED_FORKS_MAX = 4096
+
+
+def _warn_forks_once(t: datetime, forked: set[str]) -> None:
+    """Log the forked-predecessor warning once per `(t, fork set)` per
+    process (#4026). Thread-safe; the memo is bounded so a long backtest
+    over many `t` cannot grow it without limit."""
+    key = (t, tuple(sorted(forked)))
+    with _WARNED_FORKS_LOCK:
+        if key in _WARNED_FORKS:
+            return
+        if len(_WARNED_FORKS) >= _WARNED_FORKS_MAX:
+            _WARNED_FORKS.clear()
+        _WARNED_FORKS.add(key)
+    _LOG.warning(
+        "%d forked predecessor(s) read under their own ids at %s (no live successor chosen): %s",
+        len(forked),
+        t.isoformat(),
+        ", ".join(key[1]),
+    )
+
+
 def _live_chains_at(conn: duckdb.DuckDBPyConnection, t: datetime) -> LiveChains:
     """`live_chains(t)` with each successor's hand-over day, read from the
     listings known at `t`: the predecessor's last listing row's ticker and
     exchange matched by the successor's earliest such row (as
     `store.master.build_chains`)."""
     pairs = live_chains(conn, t)
+    forked = {pred for pred, found in _successor_sets(pairs).items() if len(found) > 1}
+    if forked:
+        # A forked predecessor is read under its own id, never re-keyed to an
+        # arbitrary successor (#3368). A scoped caller that names it has refused
+        # first (`refuse_forked_chains`); a store-wide read cannot name it, so
+        # it counts the skip instead of halting every reader.
+        _warn_forks_once(t, forked)
+        pairs = tuple(pair for pair in pairs if pair[0] not in forked)
     if not pairs:
         return _NO_CHAINS
-    listings = listings_as_of(conn, t).select("security_id", "ticker", "exchange", "valid_from")
+    # Only the chained ids' listings feed a hand-over day (#3343): the
+    # unscoped read re-derived every security's listing at each chain-aware read.
+    chained_ids = sorted({sid for pair in pairs for sid in pair})
+    listings = listings_as_of(conn, t, chained_ids).select(
+        "security_id", "ticker", "exchange", "valid_from"
+    )
     by_security: dict[str, list[tuple[str, str, date]]] = {}
     for security_id, ticker, exchange, valid_from in listings.iter_rows():
         by_security.setdefault(security_id, []).append((ticker, exchange, valid_from))
@@ -799,9 +874,11 @@ def _latest_as_of(
             raise ValueError(f"sessions_from needs `session` in the key of {table}")
         if isinstance(sessions_from, datetime):
             raise TypeError(f"sessions_from must be a session date, not {sessions_from!r}")
-    security_filter = _security_filter(
-        security_ids, params, column=_chain_id() if chained else "security_id"
-    )
+    if chained:
+        assert chains is not None  # bool(chains) is True
+        security_filter = _chained_security_filter(security_ids, params, chains)
+    else:
+        security_filter = _security_filter(security_ids, params)
     if sessions_from is not None:
         params.append(sessions_from)
         session_filter = "AND session >= ?"
@@ -885,7 +962,7 @@ def live_actions_as_of(
     with _chains_registered(conn, t) as chains:
         params: list[Any] = [t]
         if chains:
-            security_filter = _security_filter(security_ids, params, column=_chain_id())
+            security_filter = _chained_security_filter(security_ids, params, chains)
             sql = f"""
                 SELECT * EXCLUDE (_rn, _own) FROM (
                     SELECT *, ROW_NUMBER() OVER (
@@ -1093,7 +1170,7 @@ def price_jumps_as_of(
         params: list[Any] = [t]
         hide = chains.hide_sql("b")
         if chains:
-            security_filter = _security_filter(security_ids, params, column=_chain_id("b"))
+            security_filter = _chained_security_filter(security_ids, params, chains, "b")
             latest = f"""
                 SELECT security_id, session, close, volume, ROW_NUMBER() OVER (
                     PARTITION BY security_id, session ORDER BY _own, known_at DESC
@@ -1328,7 +1405,7 @@ def facts_as_of(
         if chains:
             assert chains is not None
             params: list[Any] = [t]
-            security_filter = _security_filter(security_ids, params, column=_chain_id("f"))
+            security_filter = _chained_security_filter(security_ids, params, chains, "f")
             params.append(t)
             sql = f"""
                 WITH mapped AS (
@@ -2205,16 +2282,18 @@ def _adjusted_params(
 
     chained = bool(chains)
     hide = chains.hide_sql("b") if chains is not None else ""
-    bar_column = _chain_id("b") if chained else "security_id"
-    action_column = _chain_id("a") if chained else "security_id"
     params: list[Any] = [t]
-    bars_filter = _security_filter(security_ids, params, column=bar_column)
+    if chains:
+        bars_filter = _chained_security_filter(security_ids, params, chains, "b")
+    else:
+        bars_filter = _security_filter(security_ids, params)
     params.append(t)
-    actions_filter = (
-        _spin_off_actions_filter(security_ids, params, mapped=chained)
-        if include_spin_offs
-        else _security_filter(security_ids, params, column=action_column)
-    )
+    if include_spin_offs:
+        actions_filter = _spin_off_actions_filter(security_ids, params, mapped=chained)
+    elif chains:
+        actions_filter = _chained_security_filter(security_ids, params, chains, "a")
+    else:
+        actions_filter = _security_filter(security_ids, params)
     params.append(t_session)
     if include_spin_offs:
         params.append(t)
@@ -2341,6 +2420,42 @@ def _dividend_gate_registered(
         yield True
     finally:
         conn.unregister(_DIVIDEND_GATE_VIEW)
+
+
+def _refuse_forked_spin_off_children(
+    conn: duckdb.DuckDBPyConnection, t: datetime, security_ids: Sequence[str] | None
+) -> None:
+    """Raise `ForkedChainError` when a scoped spin-off read names a parent whose
+    spin-off child (effective by `t`) is a forked predecessor (#3368): the
+    child's close, which values the distribution, cannot be filed under one
+    successor. A store-wide read (`None`) cannot name the child, so it values
+    the spin-off under the child's own id and `_live_chains_at` counts the fork.
+    Call it before `_chains_registered` (it reads through its own)."""
+    if security_ids is None:
+        return
+    forked = forked_chains(conn, t)
+    if not forked:
+        return
+    parents = set(security_ids)
+    effective = t.astimezone(_EXCHANGE_TZ).date()
+    spin_offs = live_actions_as_of(conn, t).filter(
+        (pl.col("action_type") == "spinoff") & (pl.col("ex_date") <= effective)
+    )
+    hit = sorted(
+        {
+            child
+            for child, parent in spin_offs.select("security_id", "source_action_id").iter_rows()
+            if child in forked and parent in parents
+        }
+    )
+    if hit:
+        raise ForkedChainError(
+            "; ".join(
+                f"{child}: spin-off child with more than one live successor chain known at "
+                f"{t.isoformat()} ({', '.join(forked[child])}), so its close cannot be filed"
+                for child in hit
+            )
+        )
 
 
 def _adjustment_events_as_of(
@@ -2557,6 +2672,8 @@ def adjusted_prices_as_of(
         )
     if isinstance(sessions_from, datetime):
         raise TypeError(f"sessions_from must be a session date, not a datetime: {sessions_from!r}")
+    if include_spin_offs:
+        _refuse_forked_spin_off_children(conn, t, security_ids)
     gate = (
         _dividend_gate(conn, t, security_ids, dividend_reviews)
         if include_dividends and dividend_reviews is not None
@@ -2756,6 +2873,7 @@ def unvalued_spin_offs_as_of(
     does (a non-positive or non-finite ratio or child close).
     """
     t = _validate_t(t)
+    _refuse_forked_spin_off_children(conn, t, security_ids)
     with _chains_registered(conn, t) as chains:
         common_ctes, params = _adjusted_params(
             t,

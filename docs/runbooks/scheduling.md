@@ -31,6 +31,14 @@ After EDGAR recovers, ingest tries missing bars for eligible new names on recent
 1. **The main checkout is on `main` and clean.** The job runs whatever code is checked out there, and `uv run` syncs the environment to `uv.lock` on each run. After `git pull`, the next scheduled run uses the new code.
 2. **The repo is not in a TCC-protected folder** (see TCC below). `~/Projects/tradepartner` is fine; `~/Documents`, `~/Desktop`, `~/Downloads`, iCloud Drive and external volumes are not.
 3. **`.env` holds the data keys** (`ALPACA_API_KEY`, `ALPACA_API_SECRET`, `SEC_EDGAR_USER_AGENT`) and is readable only by you (`chmod 600 .env`). The settings loader reads `.env` from the project root, not from the working directory, so launchd needs nothing extra for it. Never put a secret in the plist: plists are plain text and get copied into backups.
+   **Once, for a store made before #3652:** the `tradepartner` command now creates every new file and directory readable only by you (umask `077`), but it never changes the mode of one that already exists. Tighten the old ones by hand, from the project root (the paths are the defaults of `store.path`, `research.data_dir`, `edgar.cache_dir`; use your own values if you changed them, and do the same for the `TRADEPARTNER_RAW_ARCHIVE` folder if you set one):
+   ```bash
+   cd ~/Projects/tradepartner
+   chmod 700 data                                   # the directory holding the store (store.path's parent)
+   chmod 600 data/tradepartner.duckdb*              # the store, its .wal, and its backups (<store>.bak-* and their manifests, written beside it)
+   chmod -R go-rwx data/research data/edgar_cache   # the research records (research.data_dir) and the EDGAR cache: directories 700, files 600
+   ```
+   Copies already made by iCloud or Time Machine keep the permissions they were made with; these commands do not reach them.
 4. **A manual run works from a fresh shell:**
    ```bash
    cd ~/Projects/tradepartner
@@ -427,7 +435,7 @@ This shows: the store's "as of" and the run's "last updated" (with a stale chip 
 | Exit code | Meaning | What you do |
 |---|---|---|
 | 0 | The run ended `ok`, `no_session` or `skipped_kill_switch`. | Nothing; this is routine. |
-| 1 (`CRASH_EXIT_CODE`) | An uncaught exception (`run_failed`/`failed`), a halt (`halted`/`stale_data`), or a run that ended `locked`/`no_window`. | Read `paper.err.log` and the alerts list (`paper status`), per "What each alert kind means" below. A power-loss or killed-process crash may show a different, signal-related code (or none at all, if launchd never saw it exit) rather than exactly 1 — in that case there is no `paper_run_results` row for S−1 and no alert either; `paper status` shows the switch engaged, and the next run closes it `crashed`. |
+| 1 (`CRASH_EXIT_CODE`) | An uncaught exception (`run_failed`/`failed`), a halt (`halted`/`stale_data`), or a run that ended `locked`/`no_window`. | Read `paper.err.log` and the alerts list (`paper status`), per "What each alert kind means" below. For an uncaught exception, `paper.err.log` holds the failure line followed by the scrubbed traceback (the frames and any chained cause; configured secrets replaced), so the raising line can be read from the log (#3621). A power-loss or killed-process crash may show a different, signal-related code (or none at all, if launchd never saw it exit) rather than exactly 1 — in that case there is no `paper_run_results` row for S−1 and no alert either; `paper status` shows the switch engaged, and the next run closes it `crashed`. |
 | 2 | The CLI's usage error (`cli.USAGE_ERROR`): a bad flag or argument, refused before any run started. Unrelated to the paper run itself. | Fix the plist/command line; re-test with a manual `uv run tradepartner paper run` outside the window. |
 | 3 (`WRITE_FAILED_EXIT_CODE`) | The halt path could not write the `kill_switch` `engaged` row itself — the store may be unreliable. Deliberately distinct from both 1 and 2 (#366 Q22 (ii)) so this one case is visible from `launchctl print` alone, before you even open a log. | Stop and check the store/disk before anything else; see the `kill_switch_write_failed` row below. Do not resume until you've confirmed the store is healthy. |
 | 4 (`PAPER_REFUSAL_EXIT["refused"]`) | A paper command refused a schema migration, including a failed pre-migration copy or disk-space check. No paper run or journal row was started. | Read the refusal in `paper.err.log`; leave scheduled jobs unloaded if updating, then run `tradepartner ingest` after resolving the copy or disk-space issue. |

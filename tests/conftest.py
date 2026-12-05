@@ -22,9 +22,8 @@
 - `lab_store` is `fixture_store` with `lab_schema.apply_lab_schema` applied
   (strategy-lab plan T101); `mark_pre_lab` is the one writer of
   `pre_lab_hypotheses` outside the lab migration.
-- `fixture_store` builds a fresh in-memory DuckDB store, initializes the
-  schema, and loads `tests/fixtures/universe/` this way — a no-op until T5
-  populates that directory.
+- `fixture_store` opens a private copy of a per-worker template store with
+  the schema and `tests/fixtures/universe/` loaded.
 - `_reset_edgar_rate_limit_block` (autouse) clears `edgar_raw`'s
   process-wide rate-limit block (#761), so a test that ends inside a
   persistent `403` cannot make a later test's first `403` fail fast.
@@ -47,15 +46,18 @@ from __future__ import annotations
 import csv
 import errno
 import faulthandler
+import fnmatch
+import functools
 import hashlib
 import os
 import re
+import shutil
 import socket
 import subprocess
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import duckdb
 import pytest
@@ -103,7 +105,7 @@ def _env_files_named(env_file: object) -> list[str | os.PathLike[str]]:
         return []
     if isinstance(env_file, (str, os.PathLike)):
         return [env_file]
-    return list(env_file)  # type: ignore[call-overload]
+    return cast(list[str | os.PathLike[str]], list(env_file))  # type: ignore[call-overload]
 
 
 def _guarded_read_env_files(self: DotEnvSettingsSource) -> Any:
@@ -159,6 +161,7 @@ subprocess.Popen.__init__ = _guarded_popen_init  # type: ignore[method-assign]
 
 _FIXTURES_UNIVERSE_DIR = Path(__file__).parent / "fixtures" / "universe"
 _FIXTURES_CHAINS_DIR = _FIXTURES_UNIVERSE_DIR / "chains"
+_ORIGINAL_SCHEMA_ATTRIBUTES = vars(schema).copy()
 
 
 @pytest.fixture(autouse=True)
@@ -410,6 +413,73 @@ def shard_assignment(units: Iterable[str], shard_count: int) -> dict[str, int]:
     return assignment
 
 
+def _shard_settings() -> tuple[int, int] | None:
+    count_raw = os.environ.get(_SHARD_COUNT_ENV)
+    index_raw = os.environ.get(_SHARD_INDEX_ENV)
+    if not count_raw or not index_raw:
+        return None
+    count, index = int(count_raw), int(index_raw)
+    if count < 1 or not 0 <= index < count:
+        raise ValueError(f"invalid shard {index} of {count}")
+    return count, index
+
+
+def _candidate_test_files(config: pytest.Config) -> set[str]:
+    """Expand pytest's input paths without importing their test modules."""
+    patterns = config.getini("python_files")
+    excluded = config.getini("norecursedirs")
+
+    def traversable(root: str, directory: str) -> bool:
+        relative = (Path(root) / directory).relative_to(config.rootpath).as_posix()
+        return not directory.startswith(".") and not any(
+            fnmatch.fnmatch(directory, pattern) or fnmatch.fnmatch(relative, pattern)
+            for pattern in excluded
+        )
+
+    result: set[str] = set()
+    for arg in config.args:
+        path = Path(str(arg).split("::", 1)[0])
+        if not path.is_absolute():
+            path = config.invocation_params.dir / path
+        if path.is_file():
+            if path.suffix == ".py":
+                result.add(path.resolve().relative_to(config.rootpath).as_posix())
+            continue
+        if not path.is_dir():
+            continue
+        for root, dirs, files in os.walk(path):
+            dirs[:] = sorted(directory for directory in dirs if traversable(root, directory))
+            for name in sorted(files):
+                if any(fnmatch.fnmatch(name, pattern) for pattern in patterns):
+                    candidate = (Path(root) / name).resolve()
+                    result.add(candidate.relative_to(config.rootpath).as_posix())
+    return result
+
+
+@functools.cache
+def _whole_file_assignment(config: pytest.Config, count: int) -> dict[str, int]:
+    files = _candidate_test_files(config) - _SPLIT_BY_TEST
+    return shard_assignment(files, count)
+
+
+def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
+    """Avoid importing whole test files assigned to another shard."""
+    settings = _shard_settings()
+    if settings is None or not collection_path.is_file():
+        return None
+    count, index = settings
+    try:
+        relative = collection_path.resolve().relative_to(config.rootpath).as_posix()
+    except ValueError:
+        return None
+    if relative in _SPLIT_BY_TEST:
+        return None
+    assignment = _whole_file_assignment(config, count)
+    if relative in assignment and assignment[relative] != index:
+        return True
+    return None
+
+
 def _shard_unit(item: pytest.Item, rootdir: Path) -> str:
     """This item's bucketing key: its file, or its own nodeid for `_SPLIT_BY_TEST`."""
     rel = item.path.relative_to(rootdir).as_posix()
@@ -467,6 +537,7 @@ def pytest_runtest_protocol(item: pytest.Item) -> Iterator[None]:
     fd = item.config.stash.get(fault_handler_stderr_fd_key, None)
     armed = timeout > 0 and fd is not None
     if armed:
+        assert fd is not None
         faulthandler.dump_traceback_later(max(timeout - 5.0, timeout * 0.8), file=fd)
     try:
         yield
@@ -484,19 +555,31 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     expensive fixtures across their own tests; every other file's fixtures still build
     at most once per shard.
     """
-    count_raw = os.environ.get(_SHARD_COUNT_ENV)
-    index_raw = os.environ.get(_SHARD_INDEX_ENV)
-    if not count_raw or not index_raw:
+    settings = _shard_settings()
+    if settings is None:
         return
-    shard_count = int(count_raw)
-    shard_index = int(index_raw)
-    if not 0 <= shard_index < shard_count:
-        raise ValueError(
-            f"{_SHARD_INDEX_ENV}={shard_index} out of range for {_SHARD_COUNT_ENV}={shard_count}"
-        )
+    shard_count, shard_index = settings
     rootdir = config.rootpath
-    units = {_shard_unit(item, rootdir) for item in items}
-    assignment = shard_assignment(units, shard_count)
+    assignment = (
+        _whole_file_assignment(config, shard_count).copy()
+        if hasattr(config, "args")
+        else shard_assignment({_shard_unit(item, rootdir) for item in items}, shard_count)
+    )
+    loads = [0.0] * shard_count
+    for unit, shard in assignment.items():
+        loads[shard] += _HEAVY_TEST_FILE_WEIGHTS.get(unit, _DEFAULT_TEST_FILE_WEIGHT)
+    split_units = sorted(
+        {
+            _shard_unit(item, rootdir)
+            for item in items
+            if _shard_unit(item, rootdir) not in assignment
+        },
+        key=lambda unit: (-_HEAVY_TEST_FILE_WEIGHTS.get(unit, _DEFAULT_TEST_FILE_WEIGHT), unit),
+    )
+    for unit in split_units:
+        shard = min(range(shard_count), key=lambda i: (loads[i], i))
+        assignment[unit] = shard
+        loads[shard] += _HEAVY_TEST_FILE_WEIGHTS.get(unit, _DEFAULT_TEST_FILE_WEIGHT)
     kept: list[pytest.Item] = []
     deselected: list[pytest.Item] = []
     for item in items:
@@ -812,19 +895,71 @@ def failing_chunks(probes: Sequence[datetime], check: Callable[[datetime], None]
     return failed
 
 
-@pytest.fixture
-def fixture_store() -> Iterator[duckdb.DuckDBPyConnection]:
-    """A fresh in-memory DuckDB connection with the schema applied and, if
-    `tests/fixtures/universe/` exists, every `<table>.csv` in it loaded
-    into the table of the same name.
+_ORIGINAL_LOAD_UNIVERSE_FIXTURES = load_universe_fixtures
+_ORIGINAL_LOAD_CHAIN_OVERLAY = load_chain_overlay
 
-    Yields the open connection; closes it on teardown. Silently a no-op on
-    the CSV-loading step until T5 adds fixtures.
+
+def _store_builder_is_patched() -> bool:
+    """Use a fresh build when a test changed schema or fixture loading first."""
+    if (
+        load_universe_fixtures is not _ORIGINAL_LOAD_UNIVERSE_FIXTURES
+        or load_chain_overlay is not _ORIGINAL_LOAD_CHAIN_OVERLAY
+    ):
+        return True
+    return (
+        any(
+            value is not _ORIGINAL_SCHEMA_ATTRIBUTES.get(name)
+            for name, value in vars(schema).items()
+            if name != "_ALLOW_MIGRATION"
+        )
+        or schema._ALLOW_MIGRATION is not True
+    )
+
+
+@pytest.fixture(scope="session")
+def _template_store_path(tmp_path_factory: pytest.TempPathFactory) -> Callable[[str], Path]:
+    """Build each kind once, lazily, inside this worker's session directory."""
+    directory = tmp_path_factory.mktemp("store-templates")
+    paths: dict[str, Path] = {}
+
+    def get(kind: str) -> Path:
+        if kind not in ("plain", "chain"):
+            raise ValueError(f"unknown template kind: {kind}")
+        if kind not in paths:
+            path = directory / f"{kind}.duckdb"
+            conn = duckdb.connect(str(path))
+            try:
+                configure_connection(conn)
+                schema.init_schema(conn)
+                load_universe_fixtures(conn, _FIXTURES_UNIVERSE_DIR)
+                if kind == "chain":
+                    load_chain_overlay(conn)
+            finally:
+                conn.close()
+            paths[kind] = path
+        return paths[kind]
+
+    return get
+
+
+@pytest.fixture
+def fixture_store(
+    tmp_path: Path, _template_store_path: Callable[[str], Path]
+) -> Iterator[duckdb.DuckDBPyConnection]:
+    """A private copy of the worker template; close its connection on teardown.
+
+    A test that patches schema or fixture loading first gets a fresh build.
     """
-    conn = duckdb.connect(":memory:")
-    configure_connection(conn)
-    schema.init_schema(conn)
-    load_universe_fixtures(conn, _FIXTURES_UNIVERSE_DIR)
+    if _store_builder_is_patched():
+        conn = duckdb.connect(":memory:")
+        configure_connection(conn)
+        schema.init_schema(conn)
+        load_universe_fixtures(conn, _FIXTURES_UNIVERSE_DIR)
+    else:
+        path = tmp_path / "fixture_store.duckdb"
+        shutil.copyfile(_template_store_path("plain"), path)
+        conn = duckdb.connect(str(path))
+        configure_connection(conn)
     try:
         yield conn
     finally:
@@ -832,14 +967,22 @@ def fixture_store() -> Iterator[duckdb.DuckDBPyConnection]:
 
 
 @pytest.fixture
-def chain_fixture_store() -> Iterator[duckdb.DuckDBPyConnection]:
+def chain_fixture_store(
+    tmp_path: Path, _template_store_path: Callable[[str], Path]
+) -> Iterator[duckdb.DuckDBPyConnection]:
     """`fixture_store` plus the successor-chain overlay (`load_chain_overlay`;
     #821, T187): only the chain tests read the four pairs."""
-    conn = duckdb.connect(":memory:")
-    configure_connection(conn)
-    schema.init_schema(conn)
-    load_universe_fixtures(conn, _FIXTURES_UNIVERSE_DIR)
-    load_chain_overlay(conn)
+    if _store_builder_is_patched():
+        conn = duckdb.connect(":memory:")
+        configure_connection(conn)
+        schema.init_schema(conn)
+        load_universe_fixtures(conn, _FIXTURES_UNIVERSE_DIR)
+        load_chain_overlay(conn)
+    else:
+        path = tmp_path / "chain_fixture_store.duckdb"
+        shutil.copyfile(_template_store_path("chain"), path)
+        conn = duckdb.connect(str(path))
+        configure_connection(conn)
     try:
         yield conn
     finally:
@@ -872,20 +1015,23 @@ def mark_pre_lab(conn: duckdb.DuckDBPyConnection, hypothesis_id: int) -> None:
 
 
 @pytest.fixture
-def fixture_store_path(tmp_path: Path) -> Path:
+def fixture_store_path(tmp_path: Path, _template_store_path: Callable[[str], Path]) -> Path:
     """A temp-file store with the schema applied and the fixture universe
     loaded, closed before it is returned, so a test can open its own write
     and read-only connections to it (backtest plan T39b; shared by
     `tests/backtest/` and `tests/oracle/`). The file is never
     `settings.store.path`, so trials on it may be synthetic."""
     path = tmp_path / "fixture_store.duckdb"
-    conn = duckdb.connect(str(path))
-    try:
-        configure_connection(conn)
-        schema.init_schema(conn)
-        load_universe_fixtures(conn, _FIXTURES_UNIVERSE_DIR)
-    finally:
-        conn.close()
+    if _store_builder_is_patched():
+        conn = duckdb.connect(str(path))
+        try:
+            configure_connection(conn)
+            schema.init_schema(conn)
+            load_universe_fixtures(conn, _FIXTURES_UNIVERSE_DIR)
+        finally:
+            conn.close()
+    else:
+        shutil.copyfile(_template_store_path("plain"), path)
     return path
 
 

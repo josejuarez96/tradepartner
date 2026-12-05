@@ -331,10 +331,13 @@ class FakeProvider:
         # The bound applies after the as-of selection, as in the store (T99).
         return frame if sessions_from is None else frame.filter(pl.col("session") >= sessions_from)
 
-    def raw_prices(self, t: datetime, ids: Sequence[str]) -> pl.DataFrame:
-        t = self._record("raw_prices", t, ids=ids)
+    def raw_prices(
+        self, t: datetime, ids: Sequence[str], sessions_from: date | None = None
+    ) -> pl.DataFrame:
+        t = self._record("raw_prices", t, ids=ids, sessions_from=sessions_from)
         source = self.raw if self.raw is not None else self.prices
-        return _latest(_for_ids(_known(source, t), ids), ["security_id", "session"])
+        frame = _latest(_for_ids(_known(source, t), ids), ["security_id", "session"])
+        return frame if sessions_from is None else frame.filter(pl.col("session") >= sessions_from)
 
     def listing_ends(self, t: datetime, ids: Sequence[str]) -> pl.DataFrame:
         t = self._record("listing_ends", t, ids=ids)

@@ -155,17 +155,6 @@ def _promotions(conn: duckdb.DuckDBPyConnection) -> list[tuple[int | None, int |
     return [(row[0], row[1], row[2]) for row in rows]
 
 
-def _retired(conn: duckdb.DuckDBPyConnection, slug: str) -> bool:
-    """Whether any registration of `slug` has a `sweep_retired` decision."""
-    row = conn.execute(
-        "SELECT 1 FROM owner_decisions d JOIN sweeps s ON s.sweep_id = "
-        "TRY_CAST(json_extract_string(d.values_json, '$.sweep_id') AS BIGINT) "
-        "WHERE d.kind = 'sweep_retired' AND s.slug = ? LIMIT 1",
-        [slug],
-    ).fetchone()
-    return row is not None
-
-
 def _dirty_counted(conn: duckdb.DuckDBPyConnection, report: SweepReport) -> list[str]:
     """Slugs of counted variants whose counted trial is not `code_dirty = false`."""
     counted = {r.trial_id: r.slug for r in report.rows if r.status == "counted" and r.trial_id}
@@ -258,7 +247,7 @@ def promote(
             f"sweep {slug!r}: counted trials with code_dirty = true ({', '.join(dirty)}); "
             "rerun them from a clean checkout"
         )
-    if _retired(conn, slug):
+    if lab_registry.sweep_is_retired(conn, slug):
         raise PromotionRefused(f"sweep {slug!r} is retired (`sweep retire`); it promotes nothing")
     argmax = verdicts.argmax
     statistic = report.selection_statistic
@@ -387,7 +376,7 @@ def retire(conn: duckdb.DuckDBPyConnection, slug: str, reason: str) -> int:
     sweep = lab_registry.sweep_by_slug(conn, slug)
     if sweep is None:
         raise ValueError(f"no sweep is registered as {slug!r}")
-    if _retired(conn, slug):
+    if lab_registry.sweep_is_retired(conn, slug):
         raise PromotionRefused(f"sweep {slug!r} is already retired")
     return _record_decision(
         conn,

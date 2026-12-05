@@ -141,6 +141,7 @@ from tradepartner.config import Settings, get_settings
 from tradepartner.store import registry
 from tradepartner.store.asof import (
     _ACTION_IDENTITY_PARTITION,
+    ForkedChainError,
     _chains_registered,
     _latest_as_of,
     adjusted_prices_as_of,
@@ -205,7 +206,11 @@ def _rekeyed_splits(
 
 def _successors(chains: Sequence[tuple[str, str]]) -> dict[str, str]:
     """Each chained predecessor's last live successor, stopping before a cycle."""
-    step = dict(chains)
+    step: dict[str, str] = {}
+    for pred, succ in chains:
+        if pred in step and step[pred] != succ:
+            raise ForkedChainError(f"{pred}: more than one live successor chain")
+        step[pred] = succ
     out: dict[str, str] = {}
     for pred in step:
         seen, current = {pred}, step[pred]
@@ -470,10 +475,12 @@ class StoreProvider:
         previous_t, t = check_t(previous_t), check_t(t)
         return marking_changed_ids_as_of(self._at(t), previous_t, t, _ids(ids))
 
-    def raw_prices(self, t: datetime, ids: Sequence[str]) -> pl.DataFrame:
+    def raw_prices(
+        self, t: datetime, ids: Sequence[str], sessions_from: date | None = None
+    ) -> pl.DataFrame:
         t, wanted = check_t(t), _ids(ids)
         self._refuse_forks_at(t, wanted)
-        return prices_as_of(self._at(t), t, wanted, traded_only=True)
+        return prices_as_of(self._at(t), t, wanted, traded_only=True, sessions_from=sessions_from)
 
     def listing_ends(self, t: datetime, ids: Sequence[str]) -> pl.DataFrame:
         t, wanted = check_t(t), _ids(ids)
@@ -534,8 +541,16 @@ class StoreProvider:
             raise ValueError(f"t_prev {t_prev.isoformat()} is not before t {t.isoformat()}")
         conn = self._at(t)
         prev_session = last_completed_session(t_prev)
-        successor = _successors(live_chains(conn, t))
         asked = set(wanted)
+        chains = live_chains(conn, t)
+        relevant = set(asked)
+        while True:
+            predecessors = {pred for pred, succ in chains if succ in relevant}
+            if predecessors <= relevant:
+                break
+            relevant.update(predecessors)
+        self._refuse_forks_at(t, sorted(relevant))
+        successor = _successors([(pred, succ) for pred, succ in chains if pred in relevant])
         before_ids = sorted(asked | {pred for pred, succ in successor.items() if succ in asked})
         factors: dict[tuple[str, date], float] = {}
         for sid, splits in _split_factors(conn, t, wanted, prev_session).items():

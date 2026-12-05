@@ -7,15 +7,23 @@ import hashlib
 import random
 import re
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 
 import duckdb
+import polars as pl
 
+from tradepartner.backtest.delisting_value import (
+    delisting_exit_factor,
+    delisting_exit_valuation,
+    ended_listings,
+    merger_exit_frame,
+)
 from tradepartner.calendar import is_session, next_session, session_close, session_open
 from tradepartner.config import Settings
+from tradepartner.config_backtest import DELISTING_POLICIES
 from tradepartner.execution.lock import LockHeld, run_lock
 from tradepartner.picks import journal, journal_exec, journal_risk
 from tradepartner.picks import ledger as lg
@@ -30,7 +38,22 @@ from tradepartner.picks.commands import (
 )
 from tradepartner.picks.record import RecordError
 from tradepartner.picks.rules import LedgerRefused, PickList, PicksConfig, Refused, aged_out
-from tradepartner.picks.score import Market, Rebalance, simulate
+from tradepartner.picks.score import (
+    Forecast,
+    ForecastScores,
+    Market,
+    Rebalance,
+    score_forecasts,
+    simulate,
+)
+from tradepartner.store.asof import (
+    ForkedChainError,
+    adjusted_prices_as_of,
+    prices_as_of,
+    refuse_forked_chains,
+)
+from tradepartner.store.delisting_reasons import delisting_reasons_as_of
+from tradepartner.store.delistings import listing_ends_as_of
 
 
 def sectors_of(
@@ -224,8 +247,11 @@ def _append_rows(
     skip_existing: bool,
     write: bool = True,
     require_probability: bool = True,
+    appended: list[lg.Prediction] | None = None,
 ) -> list[str]:
-    """Check and append `rows`; all or none. Returns the refusal lines (nothing written)."""
+    """Check and append `rows`; all or none. Returns the refusal lines (nothing written).
+    The rows actually appended (after a rerun's already-stored ones are skipped) are added
+    to `appended` when given."""
     path = directory / lg.PREDICTIONS
     try:
         stored = {p.id: p for p in lg.predictions(directory)}
@@ -245,6 +271,8 @@ def _append_rows(
             lg.append_chain(path, [r.body() for r in rows])
         except RecordError as err:
             raise Refused(f"refused: {err}") from None
+        if appended is not None:
+            appended.extend(rows)
     return problems
 
 
@@ -319,7 +347,10 @@ def _predict_file(
             except RecordError as err:
                 problems.append(str(err))
         if not problems:
-            problems = _append_rows(directory, rows, lcfg, now, skip_existing=untraded)
+            appended: list[lg.Prediction] = []
+            problems = _append_rows(
+                directory, rows, lcfg, now, skip_existing=untraded, appended=appended
+            )
     if problems:
         raise Refused(*[f"refused: {p}" for p in problems])
     candidate_rows: list[dict[str, object]] = []
@@ -345,10 +376,14 @@ def _predict_file(
             [r for r in candidate_rows if (r["book"], r["asof"], r["ticker"]) not in keys],
         )
     by_source: dict[str, int] = defaultdict(int)
-    for r in rows:
+    for r in appended:
         by_source[r.source] += 1
+    skipped = (
+        "" if len(appended) == len(rows) else f" ({len(rows) - len(appended)} already recorded)"
+    )
     out(
-        f"recorded {len(rows)} predictions for {picks.list_date}: {dict(sorted(by_source.items()))}"
+        f"recorded {len(appended)} predictions for {picks.list_date}: "
+        f"{dict(sorted(by_source.items()))}{skipped}"
     )
 
 
@@ -898,3 +933,255 @@ def report_book(
 ) -> None:
     """Print the ledger's numbers (read only)."""
     _guard(lambda: _report_book(settings=settings, clock=clock, out=out, book=book))
+
+
+# ---- probability scoring --------------------------------------------------------------
+
+
+def _forecast_prices(
+    conn: duckdb.DuckDBPyConnection,
+    p: lg.Prediction,
+    entry: date,
+    exit_: date,
+    at: datetime,
+) -> dict[str, dict[date, tuple[float, float]]]:
+    """Entry open and exit close, with splits and dividends known at the exit close."""
+    spy_ids = resolve_ids(conn, "SPY", p.asof, p.known_at)
+    if not spy_ids:
+        return {}
+    ids = {p.ticker: p.security_id, "SPY": spy_ids[0]}
+    bars = adjusted_prices_as_of(
+        conn, at, list(ids.values()), include_dividends=True, sessions_from=entry
+    )
+    out: dict[str, dict[date, tuple[float, float]]] = {name: {} for name in ids}
+    by_id = {sid: name for name, sid in ids.items()}
+    for row in bars.iter_rows(named=True):
+        name = by_id.get(str(row["security_id"]))
+        day = row["session"]
+        if name is not None and entry <= day <= exit_:
+            out[name][day] = (float(row["open"]), float(row["close"]))
+    return out
+
+
+def _delisted_close(
+    conn: duckdb.DuckDBPyConnection,
+    p: lg.Prediction,
+    entry: date,
+    exit_: date,
+    at: datetime,
+    prices: Mapping[str, Mapping[date, tuple[float, float]]],
+    settings: Settings,
+) -> tuple[bool, float | None]:
+    """Whether the name ended inside the horizon, and its adjusted exit value if known."""
+    ends = ended_listings(listing_ends_as_of(conn, at, settings, [p.security_id]), exit_)
+    listing = ends.get(p.security_id)
+    if listing is None:
+        return False, None
+    end = listing.get("end_session")
+    if not isinstance(end, date) or not entry <= end < exit_:
+        return False, None
+    adjusted = prices.get(p.ticker, {}).get(end)
+    if adjusted is None:
+        return True, None
+    raw = prices_as_of(conn, at, [p.security_id], sessions_from=end).filter(
+        pl.col("session") == end
+    )
+    if raw.is_empty() or float(raw["close"][0]) <= 0:
+        return True, None
+    reasons = delisting_reasons_as_of(conn, at, [p.security_id]).to_dicts()
+    try:
+        mergers = merger_exit_frame(
+            conn, at, [p.security_id], lambda t, ids: refuse_forked_chains(conn, t, ids)
+        ).to_dicts()
+    except ForkedChainError:
+        return True, None
+    # Outcome measurement uses the explore policy (`failure_v1` by default), as the explore
+    # engine does; `backtest.delisting_failure_return` defaults to `none`, which would leave
+    # failures unvalued while mergers resolve (a worse survivorship bias).
+    policy = settings.explore.delisting_failure_return
+    if policy == "none":
+        return True, adjusted[1]
+    try:
+        valuation = delisting_exit_valuation(
+            p.security_id,
+            listing,
+            reasons,
+            mergers,
+            end,
+            DELISTING_POLICIES[policy],
+            policy,
+            defaultdict(int),
+        )
+    except ValueError:
+        return True, None
+    factor = delisting_exit_factor(valuation, float(raw["close"][0]))
+    return True, adjusted[1] * factor
+
+
+def resolve_forecast(
+    conn: duckdb.DuckDBPyConnection,
+    p: lg.Prediction,
+    now: datetime,
+    settings: Settings,
+) -> int | None:
+    """Resolve a SPY claim only when its exit close and both price windows exist."""
+    outcome, _ = _forecast_result(conn, p, now, settings)
+    return outcome
+
+
+def _forecast_result(
+    conn: duckdb.DuckDBPyConnection,
+    p: lg.Prediction,
+    now: datetime,
+    settings: Settings,
+) -> tuple[int | None, str | None]:
+    """Resolve once, retaining the reason when the required data is unavailable."""
+    if p.comparison != "SPY" or p.ticker == "SPY":
+        return None, "unsupported"
+    entry, exit_ = lg.exit_session(p.asof, p.horizon)
+    at = session_close(exit_)
+    if now < at:
+        return None, "pending"
+    if p.probability is None:
+        return None, "no_data"
+    prices = _forecast_prices(conn, p, entry, exit_, at)
+    name = prices.get(p.ticker, {})
+    spy = prices.get("SPY", {})
+    if name.get(entry) is None or spy.get(entry) is None or spy.get(exit_) is None:
+        return None, "no_data"
+    if name[entry][0] <= 0 or spy[entry][0] <= 0:
+        return None, "no_data"
+    name_close = name.get(exit_)
+    if name_close is None:
+        delisted, value = _delisted_close(conn, p, entry, exit_, at, prices, settings)
+        if not delisted or value is None:
+            return None, "delisted_unvalued" if delisted else "no_data"
+        name_return = value / name[entry][0] - 1
+    else:
+        name_return = name_close[1] / name[entry][0] - 1
+    spy_return = spy[exit_][1] / spy[entry][0] - 1
+    sign = -1 if p.direction == "short" else 1
+    return int(sign * (name_return - spy_return) > 0), None
+
+
+def _reason_text(reasons: Mapping[str, int] | None) -> str:
+    if not reasons:
+        return ""
+    return " (" + " ".join(f"{k}={v}" for k, v in sorted(reasons.items())) + ")"
+
+
+def _status(p: lg.Prediction) -> str:
+    return (
+        p.source
+        if p.source in ("analyst_pass", "skeptic_cut")
+        else "candidate"
+        if p.source == "screen"
+        else "pick"
+    )
+
+
+def unresolved_reason(
+    p: lg.Prediction,
+    now: datetime,
+    conn: duckdb.DuckDBPyConnection | None = None,
+    settings: Settings | None = None,
+) -> str:
+    """Why a forecast has no outcome: not due, not scorable, or missing (incl. delisted) data."""
+    if p.comparison != "SPY" or p.ticker == "SPY":
+        return "unsupported"
+    if now < session_close(lg.exit_session(p.asof, p.horizon)[1]):
+        return "pending"
+    if conn is not None and settings is not None and p.probability is not None:
+        _, reason = _forecast_result(conn, p, now, settings)
+        return reason or "no_data"
+    return "no_data"
+
+
+def _score_line(
+    label: str, scores: ForecastScores, unresolved: int, reasons: Mapping[str, int] | None = None
+) -> str:
+    def f(value: float | None) -> str:
+        return "n/a" if value is None else f"{value:.4f}"
+
+    return (
+        f"{label}: n={scores.n} unresolved={unresolved}{_reason_text(reasons)} "
+        f"brier={f(scores.brier)} log_loss={f(scores.log_loss)} "
+        f"half_brier={f(scores.half_brier)} half_log_loss={f(scores.half_log_loss)} "
+        f"base_brier={f(scores.base_brier)} base_log_loss={f(scores.base_log_loss)}"
+    )
+
+
+def score_book(
+    *,
+    settings: Callable[[], Settings],
+    clock: Callable[[], datetime],
+    out: Callable[[str], None],
+    book: str,
+) -> None:
+    """Print point-in-time probability scores from the ledger and read-only store."""
+    if book not in ("fast", "slow", "all"):
+        raise Refused("book must be fast, slow or all")
+    s, now, lcfg = settings(), clock(), lg.LedgerConfig()
+    books = ("fast", "slow") if book == "all" else (book,)
+    predictions: list[lg.Prediction] = []
+    for name in books:
+        directory = picks_dir(s, PicksConfig().select(name))
+        stored = lg.predictions(directory)
+        replaced = {p.corrects for p in stored if p.corrects}
+        predictions.extend(p for p in stored if p.id not in replaced and p.probability is not None)
+    resolved: list[Forecast] = []
+    unresolved: list[lg.Prediction] = []
+    why: dict[int, str] = {}
+    with read_store(s) as conn:
+        for p in predictions:
+            outcome, reason = _forecast_result(conn, p, now, s)
+            if outcome is None:
+                unresolved.append(p)
+                why[id(p)] = reason or "no_data"
+                continue
+            exit_ = lg.exit_session(p.asof, p.horizon)[1]
+            category = _status(p)
+            assert p.probability is not None
+            resolved.append(
+                Forecast(p.probability, outcome, p.known_at, session_close(exit_), p.book, category)
+            )
+
+    edges = lcfg.probability_bucket_edges
+    out(f"probability scores as of {now.isoformat()} (lower is better; gross of costs)")
+
+    def counts(group: list[lg.Prediction]) -> dict[str, int]:
+        found: dict[str, int] = {}
+        for p in group:
+            found[why[id(p)]] = found.get(why[id(p)], 0) + 1
+        return found
+
+    all_scores = score_forecasts(resolved, edges)
+    out(_score_line("all", all_scores, len(unresolved), counts(unresolved)))
+    for name in books:
+        subset = [r for r in resolved if r.book == name]
+        out(
+            _score_line(
+                f"book {name}",
+                score_forecasts(subset, edges, history=resolved),
+                sum(p.book == name for p in unresolved),
+                counts([p for p in unresolved if p.book == name]),
+            )
+        )
+    for name in ("pick", "analyst_pass", "skeptic_cut", "candidate"):
+        subset = [r for r in resolved if r.status == name]
+        out(
+            _score_line(
+                f"status {name}",
+                score_forecasts(subset, edges, history=resolved),
+                sum(_status(p) == name for p in unresolved),
+                counts([p for p in unresolved if _status(p) == name]),
+            )
+        )
+    out("reliability: bucket n mean_probability observed")
+    for bucket in all_scores.reliability:
+        mean = "n/a" if bucket.mean_probability is None else f"{bucket.mean_probability:.4f}"
+        observed = "n/a" if bucket.observed is None else f"{bucket.observed:.4f}"
+        out(
+            f"  [{bucket.low:.2f}, {bucket.high:.2f}{']' if bucket.high == 1 else ')'} "
+            f"{bucket.n} {mean} {observed}"
+        )

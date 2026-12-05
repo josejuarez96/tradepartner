@@ -16,7 +16,8 @@ In order:
    is opened `synthetic=True`; `RegistryTooLarge` when the store file exceeds
    `lab.registry_size_refuse_gb` (a warning above `lab.registry_size_warn_gb`);
    `NoCodeVintage` outside a git checkout, where no trial could ever be current;
-   an unknown slug; `sweep.DefaultWindowOverlapError` when a variant's default
+   an unknown slug; a retired sweep on the real store;
+   `sweep.DefaultWindowOverlapError` when a variant's default
    in-sample window reads another family's holdout months (#1441); `--rerun` on an
    incomplete sweep
    (`lab_queries.SweepNotCompleteError`). The CLI never passes `store_path`.
@@ -351,7 +352,8 @@ def run_sweep(
 
     Raises, before any row is written: `LabNotInitialised`,
     `registry.UnmarkedStoreRefused` (a `store_path` without the fixture marker),
-    `RegistryTooLarge`, `NoCodeVintage`, `LabRegistryError` for an unknown slug,
+    `RegistryTooLarge`, `NoCodeVintage`, `LabRegistryError` for an unknown or
+    retired slug on the real store,
     `sweep.DefaultWindowOverlapError` (#1441),
     `lab_queries.SweepNotCompleteError` for `rerun` on an incomplete sweep, and
     `ValueError` for a non-positive budget.
@@ -383,6 +385,13 @@ def run_sweep(
         registered = lab_registry.sweep_by_slug(conn, slug)
         if registered is None:
             raise LabRegistryError(f"no sweep is registered as {slug!r}")
+        if not synthetic and lab_registry.sweep_is_retired(conn, slug):
+            decision_id = lab_registry.sweep_retirement_decision_id(conn, slug)
+            assert decision_id is not None
+            raise LabRegistryError(
+                f"sweep {slug} is retired (owner_decisions {decision_id}); "
+                "a retired sweep is not run"
+            )
         _refuse_exam_overlap(conn, registered)
     code_vintage = registry.code_tree_sha256()
     if code_vintage is None:

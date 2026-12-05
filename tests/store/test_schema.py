@@ -1339,6 +1339,8 @@ def test_the_version_26_migration_widens_the_two_allowed_sets_and_keeps_every_ro
             "edgar_filers",
             "edgar_index_files",
             "retracted_rows",
+            "underived_checks",
+            "work_units",
         }
         assert {table for table in shape_before if shape_after[table] != shape_before[table]} == {
             "listings",
@@ -2399,8 +2401,9 @@ def test_schema_version_is_bumped_past_action_identity() -> None:
     `filing_name` in the two master tables' allowed sets (T184d) is version
     26; #1627's `cash_in_lieu` kind is version 27; #1506's `symbol_changes`
     (T172b) is version 28; #1813's skip reasons (T202a) are version 29;
-    #821's `successor_chains` (T187) is version 30."""
-    assert schema.CURRENT_SCHEMA_VERSION == schema._PRE_RETRACTED_ROWS_VERSION + 1
+    #821's `successor_chains` (T187) is version 30; #4056's `work_units` (DP4b) is
+    version 52."""
+    assert schema.CURRENT_SCHEMA_VERSION == schema._PRE_WORK_UNITS_VERSION + 1
 
 
 def test_version_42_adds_snapshot_sightings_to_a_version_41_store() -> None:
@@ -2420,9 +2423,9 @@ def test_version_42_adds_snapshot_sightings_to_a_version_41_store() -> None:
         schema.init_schema(conn)
         assert "snapshot_sightings" in _shape(conn)
         assert max(_versions(conn)) == schema.CURRENT_SCHEMA_VERSION
-        assert _versions(conn) == [41, 42, 43, 44, 45, 46, 47, 48, 49]
+        assert _versions(conn) == [41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52]
         schema.init_schema(conn)
-        assert _versions(conn) == [41, 42, 43, 44, 45, 46, 47, 48, 49]
+        assert _versions(conn) == [41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52]
     finally:
         conn.close()
 

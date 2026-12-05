@@ -10,6 +10,7 @@ import pytest
 
 from tradepartner.adapters import edgar_source
 from tradepartner.config import Settings
+from tradepartner.config_data import EventsConfig
 from tradepartner.config_edgar import PRE_2826_STATEMENT_FACTS, EdgarConfig, MasterConfig
 from tradepartner.store import build_fingerprint as module
 from tradepartner.store import schema
@@ -101,14 +102,30 @@ def test_each_cache_version_changes_hash(monkeypatch: pytest.MonkeyPatch, name: 
     assert module.build_fingerprint(settings).hash != original
 
 
-def test_build_rules_and_schema_versions_change_hash(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_build_rules_and_edgar_schema_versions_change_hash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     settings = Settings(_env_file=None)
     original = module.build_fingerprint(settings).hash
     monkeypatch.setattr(module, "BUILD_RULES_VERSION", module.BUILD_RULES_VERSION + 1)
     assert module.build_fingerprint(settings).hash != original
     monkeypatch.undo()
-    monkeypatch.setattr(schema, "CURRENT_SCHEMA_VERSION", schema.CURRENT_SCHEMA_VERSION + 1)
+    monkeypatch.setattr(module, "EDGAR_SCHEMA_VERSION", module.EDGAR_SCHEMA_VERSION + 1)
     assert module.build_fingerprint(settings).hash != original
+
+
+def test_bumping_the_store_schema_version_alone_leaves_the_hash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#4029: a migration to a non-EDGAR table must not force a reseed."""
+    settings = Settings(_env_file=None)
+    original = module.build_fingerprint(settings).hash
+    monkeypatch.setattr(schema, "CURRENT_SCHEMA_VERSION", schema.CURRENT_SCHEMA_VERSION + 1)
+    assert module.build_fingerprint(settings).hash == original
+
+
+def test_edgar_schema_version_is_the_seeded_49() -> None:
+    assert module.EDGAR_SCHEMA_VERSION == 49
 
 
 @pytest.mark.parametrize(
@@ -321,7 +338,7 @@ def test_statement_version_cache_versions_rules_and_schema_are_not_additive(
         patch.setattr(module, "BUILD_RULES_VERSION", module.BUILD_RULES_VERSION + 1)
         assert _refused(change, row)
     with monkeypatch.context() as patch:
-        patch.setattr(schema, "CURRENT_SCHEMA_VERSION", schema.CURRENT_SCHEMA_VERSION + 1)
+        patch.setattr(module, "EDGAR_SCHEMA_VERSION", module.EDGAR_SCHEMA_VERSION + 1)
         assert _refused(change, row)
 
 
@@ -345,3 +362,198 @@ def test_delisting_floor_is_hashed_only_off_its_default() -> None:
     edgar = settings.edgar.model_copy(update={"delisting_documents_since": date(2018, 1, 1)})
     moved = module.build_fingerprint(settings.model_copy(update={"edgar": edgar})).hash
     assert moved != base
+
+
+# --- Per-stage rules digests (data processing v2, #4035 req 3, DP4a) ----------------
+
+
+def _downstream(stages: set[str]) -> set[str]:
+    """`stages` plus every stage whose `upstream` names one of them, transitively."""
+    moved = set(stages)
+    for stage, rules in module.STAGE_RULES.items():
+        if moved & set(rules.upstream):
+            moved.add(stage)
+    return moved
+
+
+def _moved(before: dict[str, str], after: dict[str, str]) -> set[str]:
+    return {stage for stage in before if before[stage] != after[stage]}
+
+
+def _stage_keys() -> list[str]:
+    return sorted({key for rules in module.STAGE_RULES.values() for key in rules.settings})
+
+
+def test_the_stages_are_the_specs_nine() -> None:
+    assert module.STAGES == (
+        "index",
+        "master",
+        "facts",
+        "statements",
+        "events",
+        "sec_forms_13d",
+        "form4",
+        "sec_forms_subject",
+        "cross",
+    )
+
+
+def test_every_hashed_key_belongs_to_a_stage() -> None:
+    staged = set(_stage_keys())
+    assert set(module.HASHED_SETTINGS_KEYS) <= staged
+
+
+def test_every_cache_version_belongs_to_a_stage() -> None:
+    staged = {name for rules in module.STAGE_RULES.values() for name in rules.cache_versions}
+    assert set(module.CACHE_VERSION_NAMES) <= staged
+    assert staged <= set(module.CACHE_VERSION_NAMES)
+
+
+def test_every_stage_key_is_classified_and_unhashed_ones_are_named() -> None:
+    """The keys a stage takes beyond the global hash are named here: the Form 4 writer
+    keys (SEC-forms stages only) and `master.chain_max_price_ratio`, which only health
+    reads but the spec lists among `cross`'s `master.chain_*` keys."""
+    staged = set(_stage_keys())
+    assert staged - set(module.HASHED_SETTINGS_KEYS) == {
+        "master.chain_max_price_ratio",
+        *(k for k in staged if k.startswith("events.form4_")),
+    }
+    sec_stages = {"sec_forms_13d", "form4", "sec_forms_subject"}
+    for stage, rules in module.STAGE_RULES.items():
+        if stage not in sec_stages:
+            assert not any(k.startswith("events.form4_") for k in rules.settings), stage
+
+
+def test_every_events_key_is_in_a_stage_or_excluded_by_name() -> None:
+    staged = set(_stage_keys())
+    excluded = set(module.STAGE_EXCLUDED_EVENTS_KEYS)
+    actual = {f"events.{key}" for key in EventsConfig.model_fields}
+    assert not staged & excluded
+    assert {k for k in staged | excluded if k.startswith("events.")} == actual
+    assert "events.form4_bulk_order_sample" in module.STAGE_RULES["form4"].settings
+
+
+def test_the_global_hash_is_byte_identical_beside_the_stage_digests() -> None:
+    settings = Settings(_env_file=None)
+    module.stage_rules_digests(settings)
+    assert module.build_fingerprint(settings).hash == MAIN_DEFAULT_HASH
+
+
+# Pinned at their introduction (DP4a, #4048). A builder rule change bumps its stage's
+# `*_RULES_VERSION` (and, while `edgar.units_enabled` is off, BUILD_RULES_VERSION too)
+# and re-pins here.
+MAIN_DEFAULT_STAGE_DIGESTS = {
+    "index": "4de1464f61feccf4",
+    "master": "902b9e34e74dd9d2",
+    "facts": "444a47b10df73627",
+    "statements": "640341c6108d5795",
+    "events": "84f5810d37f8b8ae",
+    "sec_forms_13d": "be2d0c048c31d065",
+    "form4": "2f633a6f31f56fbb",
+    "sec_forms_subject": "02b2b8c0e8749204",
+    "cross": "b41d57a5422d5c32",
+}
+
+
+def test_stage_digests_at_defaults_are_pinned() -> None:
+    digests = module.stage_rules_digests(Settings(_env_file=None))
+    assert digests == MAIN_DEFAULT_STAGE_DIGESTS
+    assert all(len(d) == module.STAGE_DIGEST_HEX == 16 for d in digests.values())
+    assert all(int(d, 16) >= 0 for d in digests.values())
+
+
+def test_stage_rules_digest_reads_one_stage_and_refuses_an_unknown_one() -> None:
+    settings = Settings(_env_file=None)
+    digests = module.stage_rules_digests(settings)
+    for stage in module.STAGES:
+        assert module.stage_rules_digest(settings, stage) == digests[stage]
+    with pytest.raises(KeyError):
+        module.stage_rules_digest(settings, "prices")
+
+
+@pytest.mark.parametrize("key", _stage_keys())
+def test_a_stage_key_moves_only_its_stages_and_their_downstream(key: str) -> None:
+    settings = Settings(_env_file=None)
+    owners = {s for s, rules in module.STAGE_RULES.items() if key in rules.settings}
+    moved = _moved(
+        module.stage_rules_digests(settings), module.stage_rules_digests(_changed(settings, key))
+    )
+    assert moved == _downstream(owners)
+
+
+@pytest.mark.parametrize("name", module.CACHE_VERSION_NAMES)
+def test_a_cache_version_moves_only_its_stage_and_downstream(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    settings = Settings(_env_file=None)
+    before = module.stage_rules_digests(settings)
+    monkeypatch.setattr(edgar_source, name, getattr(edgar_source, name) + 1)
+    owners = {s for s, rules in module.STAGE_RULES.items() if name in rules.cache_versions}
+    assert _moved(before, module.stage_rules_digests(settings)) == _downstream(owners)
+
+
+@pytest.mark.parametrize(
+    "constant", sorted({rules.rules_version for rules in module.STAGE_RULES.values()})
+)
+def test_a_stage_rules_version_moves_only_its_stages_and_downstream(
+    monkeypatch: pytest.MonkeyPatch, constant: str
+) -> None:
+    settings = Settings(_env_file=None)
+    before = module.stage_rules_digests(settings)
+    global_before = module.build_fingerprint(settings).hash
+    assert getattr(module, constant) == 13
+    monkeypatch.setattr(module, constant, getattr(module, constant) + 1)
+    owners = {s for s, rules in module.STAGE_RULES.items() if rules.rules_version == constant}
+    assert _moved(before, module.stage_rules_digests(settings)) == _downstream(owners)
+    assert module.build_fingerprint(settings).hash == global_before
+
+
+def test_master_rules_make_facts_statements_events_and_cross_stale_only() -> None:
+    assert _downstream({"master"}) == {"master", "facts", "statements", "events", "cross"}
+    assert _downstream({"facts"}) == {"facts", "cross"}
+
+
+def test_event_forms_moves_only_events() -> None:
+    settings = Settings(_env_file=None)
+    moved = _moved(
+        module.stage_rules_digests(settings),
+        module.stage_rules_digests(_changed(settings, "edgar.event_forms")),
+    )
+    assert moved == {"events"}
+
+
+def test_edgar_schema_version_moves_every_table_writing_stage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(_env_file=None)
+    before = module.stage_rules_digests(settings)
+    monkeypatch.setattr(module, "EDGAR_SCHEMA_VERSION", module.EDGAR_SCHEMA_VERSION + 1)
+    # `cross` writes no table and takes no schema version, but moves with master's.
+    assert not module.STAGE_RULES["cross"].edgar_schema
+    assert _moved(before, module.stage_rules_digests(settings)) == set(module.STAGES)
+
+
+def test_build_rules_version_and_store_schema_leave_stage_digests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(_env_file=None)
+    before = module.stage_rules_digests(settings)
+    monkeypatch.setattr(module, "BUILD_RULES_VERSION", module.BUILD_RULES_VERSION + 1)
+    monkeypatch.setattr(schema, "CURRENT_SCHEMA_VERSION", schema.CURRENT_SCHEMA_VERSION + 1)
+    assert module.stage_rules_digests(settings) == before
+
+
+@pytest.mark.parametrize(
+    "key", ("master.chains", "edgar.class_member_overrides", "edgar.cache_dir")
+)
+def test_per_name_and_transport_keys_leave_stage_digests(key: str) -> None:
+    settings = Settings(_env_file=None)
+    assert module.stage_rules_digests(_changed(settings, key)) == module.stage_rules_digests(
+        settings
+    )
+
+
+def test_every_stage_names_a_known_rules_constant() -> None:
+    for rules in module.STAGE_RULES.values():
+        assert rules.rules_version in module._RULES_VERSIONS
+        assert module._RULES_VERSIONS[rules.rules_version]() == getattr(module, rules.rules_version)

@@ -188,6 +188,7 @@ SAFETY_PREFIXES = (
     "src/tradepartner/cli",
     "src/tradepartner/config",
     "src/tradepartner/ingest",
+    "src/tradepartner/progress.py",
     "src/tradepartner/execution/",
     "src/tradepartner/errors.py",
     "src/tradepartner/llm/",

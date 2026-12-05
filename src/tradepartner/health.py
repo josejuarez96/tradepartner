@@ -23,6 +23,9 @@ here is this module's and is stated once:
   #2728). A source that never ran shows `None`s. A maintenance or repair mode (`retract`,
   `actions`, `holes`, `repair`, `action_retract`, or any mode added later) is
   not an ingest and is left out, so it never hides the latest ingest's status.
+  A latest run whose status is `skipped` (another runner held its lease, e.g.
+  the SEC forms lock; #4058) is listed in `HealthReport.skipped` and named in
+  `health_verdict`: it is not a failure, and never counts as an `ok` run.
 - **Coverage** (`coverage`): the population of ingest's staleness check
   (spec req 10): securities whose current listing (latest `valid_from` on or
   before `session`) is live at `session`, i.e. listed, or transferred with its
@@ -532,7 +535,7 @@ from tradepartner.config import (
 )
 from tradepartner.config_backtest import DELISTING_POLICIES
 from tradepartner.gap import SurvivorshipGap, survivorship_gap
-from tradepartner.ingest import ASSETS_IMPORT_MODE, DERIVED_FACTS, MODE, OK, SOURCES
+from tradepartner.ingest import ASSETS_IMPORT_MODE, DERIVED_FACTS, MODE, OK, SKIPPED, SOURCES
 from tradepartner.store.asof import (
     _FACT_KEY,
     _PRICE_KEY,
@@ -541,12 +544,12 @@ from tradepartner.store.asof import (
     _traded,
     _validate_t,
     borrow_status_as_of,
+    chained_read_ids,
     count_clock_suspect_sec_forms,
     filing_events_as_of,
     form4_date_plausibility_sql,
     listings_as_of,
     live_actions_as_of,
-    live_chains,
     mergers_as_of,
     price_jumps_as_of,
     prices_as_of,
@@ -558,6 +561,7 @@ from tradepartner.store.delisting_reasons import (
     UNKNOWN,
     ReasonWindows,
     delisting_reasons_as_of,
+    reason_rows_known_at,
 )
 from tradepartner.store.delistings import (
     DELISTED,
@@ -1558,6 +1562,8 @@ class DelistingReasonsHealth:
     unmatched_items: dict[str, int]
     missing_consideration: pl.DataFrame
     missing_eightk_evidence: pl.DataFrame
+    episode_count: int = 0
+    reason_row_count: int = 0
 
     def lines(self) -> list[str]:
         """The block as text lines."""
@@ -1570,8 +1576,14 @@ class DelistingReasonsHealth:
             f"{row['security_id']} ({row['reason_evidence_accession']})"
             for row in self.missing_eightk_evidence.iter_rows(named=True)
         )
+        first = (
+            f"delisting reasons: EMPTY ({self.episode_count} episodes, 0 reason rows): "
+            "failure-return policies will refuse"
+            if self.episode_count and self.reason_row_count == 0
+            else f"delisting reasons: {counts or 'none'}"
+        )
         return [
-            f"delisting reasons: {counts or 'none'}",
+            first,
             f"  unknown episodes: {self.unknown.height}; conflicted: {self.conflicted.height}",
             f"  unmatched 8-K items: {items}",
             f"  missing merger consideration: {self.missing_consideration.height}",
@@ -1588,19 +1600,6 @@ def delisting_reasons_report(
     t = _validate_t(t)
     tables = _present_tables(conn)
     unmatched = dict.fromkeys(REASON_8K_ITEMS, 0)
-    if "delisting_reasons" not in tables:
-        return DelistingReasonsHealth(
-            {},
-            pl.DataFrame(schema=_EPISODE_SCHEMA),
-            pl.DataFrame(schema=_CONFLICT_SCHEMA),
-            unmatched,
-            pl.DataFrame(schema=_CONSIDERATION_SCHEMA),
-            pl.DataFrame(schema=_MISSING_EIGHTK_SCHEMA),
-        )
-    reasons = delisting_reasons_as_of(conn, t)
-    by_reason_source = dict(
-        Counter(zip(reasons["reason"].to_list(), reasons["reason_source"].to_list(), strict=True))
-    )
     episodes = (
         delistings_as_of(conn, t)
         .rename(
@@ -1613,6 +1612,21 @@ def delisting_reasons_report(
         )
         .select(list(_EPISODE_SCHEMA))
         .unique()
+    )
+    if "delisting_reasons" not in tables:
+        return DelistingReasonsHealth(
+            {},
+            pl.DataFrame(schema=_EPISODE_SCHEMA),
+            pl.DataFrame(schema=_CONFLICT_SCHEMA),
+            unmatched,
+            pl.DataFrame(schema=_CONSIDERATION_SCHEMA),
+            pl.DataFrame(schema=_MISSING_EIGHTK_SCHEMA),
+            episode_count=episodes.height,
+        )
+    reasons = delisting_reasons_as_of(conn, t)
+    reason_row_count = reason_rows_known_at(conn, t)
+    by_reason_source = dict(
+        Counter(zip(reasons["reason"].to_list(), reasons["reason_source"].to_list(), strict=True))
     )
     known = reasons.filter(pl.col("reason") != UNKNOWN).select(list(_EPISODE_SCHEMA))
     unknown = episodes.join(known, on=list(_EPISODE_SCHEMA), how="anti").sort(
@@ -1632,6 +1646,8 @@ def delisting_reasons_report(
         _unmatched_items(conn, t, episodes, reasons, unmatched),
         _missing_consideration(conn, t, reasons, listings),
         _missing_eightk_evidence(conn, t, reasons),
+        episodes.height,
+        reason_row_count,
     )
 
 
@@ -1715,7 +1731,11 @@ def _missing_consideration(
         if "mergers" in _present_tables(conn)
         else pl.DataFrame()
     )
-    chains = dict(live_chains(conn, t))
+    chains, forked = chained_read_ids(
+        conn,
+        t,
+        rows["acquirer_security_id"].drop_nulls().to_list() if not rows.is_empty() else (),
+    )
     out: list[dict[str, Any]] = []
     pending: list[tuple[int, str, date]] = []
     for reason in mergers_wanted.iter_rows(named=True):
@@ -1745,6 +1765,8 @@ def _missing_consideration(
                 acquirer = found[0]["acquirer_security_id"]
                 if acquirer is None:
                     detail = "no acquirer raw close on the effective date"
+                elif acquirer in forked:
+                    detail = f"acquirer chain forked: {', '.join(forked[acquirer])}"
                 else:
                     pending.append(
                         (len(out), chains.get(acquirer, acquirer), found[0]["effective_date"])
@@ -2662,6 +2684,12 @@ class HealthReport:
         return not self.failures
 
     @property
+    def skipped(self) -> tuple[str, ...]:
+        """Sources whose latest ingest run was `skipped` (#4058), in `ingests`
+        order. Shown, never a failure: no `failures` or `check_failures` entry."""
+        return tuple(i.source for i in self.ingests if i.latest_status == SKIPPED)
+
+    @property
     def check_failures(self) -> tuple[str, ...]:
         """What `health --check` fails on: `failures`, then `store_stale` when
         the store has no price bars or is more than `health.max_stale_sessions`
@@ -2750,6 +2778,8 @@ def health_verdict(report: HealthReport, warnings: int = 0) -> str:
             body = f"{stale} session{plural} behind (last bar {last}); run `tradepartner ingest`"
     if stale_sources:
         body += "; stale: " + ", ".join(stale_sources)
+    if skipped := report.skipped:
+        body += "; skipped: " + ", ".join(skipped) + " (latest run did no work, lock held)"
     return f"Data: {body}. Paper run readiness and halts: `tradepartner paper status`."
 
 
@@ -3612,6 +3642,7 @@ def last_ingests(conn: duckdb.DuckDBPyConnection, t: datetime) -> tuple[IngestSt
         rows = by_source.get(source, [])
         ok_rows = [r for r in rows if r[1] == OK and r[3] is not None]
         last_ok = max(ok_rows, key=lambda r: (r[3], r[4] or ""), default=None)
+        rows = _unmasked(rows)
         latest = rows[-1] if rows else None
         status, message = (None, None) if latest is None else _latest_line(rows)
         out.append(
@@ -3667,6 +3698,16 @@ def _freshness(
             entry("sec_forms", max(stamps, default=None), settings.ingest.edgar_max_age_sessions)
         )
     return tuple(out)
+
+
+def _unmasked(rows: list[tuple[Any, ...]]) -> list[tuple[Any, ...]]:
+    """`rows` (in start order) without each `skipped` row that another run of the
+    source finished after (#4058): a skip written while a longer run held the lease
+    must not hide how that run ended."""
+    finished = [r[3] for r in rows if r[1] != SKIPPED and r[3] is not None]
+    return [
+        r for r in rows if r[1] != SKIPPED or r[3] is None or not any(f > r[3] for f in finished)
+    ]
 
 
 def _latest_line(rows: list[tuple[Any, ...]]) -> tuple[str, str | None]:

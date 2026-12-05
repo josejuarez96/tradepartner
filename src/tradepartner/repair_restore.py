@@ -71,6 +71,8 @@ _SESSION_FIELD = {
     "listings": "valid_from",
     "delistings": "effective_on",
 }
+# `securities` and `successor_chains` rows (#4024) carry no date of their own: they are
+# dated on the New York day they were known.
 
 
 @dataclass(frozen=True)
@@ -155,18 +157,22 @@ def _restored_rows(conn: duckdb.DuckDBPyConnection, ids: Sequence[int]) -> list[
         [list(ids)],
     ).fetchall()
     for table, key, retracted_in, values in rows:
+        known_date = (
+            ensure_tz_aware_utc(
+                datetime.fromisoformat(str(values["known_at"])), field_name="known_at"
+            )
+            .astimezone(_NEW_YORK)
+            .date()
+        )
+        field = _SESSION_FIELD.get(str(table))
         out.append(
             RestoredRow(
                 table=str(table),
                 key=tuple(str(k) for k in key),
                 retracted_in=str(retracted_in),
                 known_at=str(values["known_at"]),
-                session=date.fromisoformat(str(values[_SESSION_FIELD[str(table)]])),
-                known_date=ensure_tz_aware_utc(
-                    datetime.fromisoformat(str(values["known_at"])), field_name="known_at"
-                )
-                .astimezone(_NEW_YORK)
-                .date(),
+                session=known_date if field is None else date.fromisoformat(str(values[field])),
+                known_date=known_date,
             )
         )
     return out

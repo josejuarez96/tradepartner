@@ -752,6 +752,7 @@ class EdgarFilingSource(FilingSource):
         self._prefer_stored_index = prefer_stored_index
         self._index_new_rows: tuple[stored_index.FilingRow | stored_index.Listing, ...] = ()
         self._index_touched_ciks: frozenset[str] | None = None
+        self._index_touched_only = False
         self.fsn_duplicates = 0
         self.fsn_reissued = 0
         self.fsn_reissue_undetected = 0
@@ -785,6 +786,12 @@ class EdgarFilingSource(FilingSource):
         # T11e: the `companyfacts.zip` path and member names once downloaded,
         # False once the per-CIK API was chosen, None until decided.
         self._facts_bulk: tuple[Path, frozenset[str]] | bool | None = None
+        # #4027: the bulk zip's open handle (its central directory read once,
+        # not per CIK), the file's (mtime_ns, size) when opened, and the lock
+        # that serialises reads of the shared handle across threads.
+        self._facts_zip: zipfile.ZipFile | None = None
+        self._facts_zip_stamp: tuple[int, int] | None = None
+        self._facts_zip_lock = threading.Lock()
         self._facts_memo: dict[tuple[str, str], _FactsCache] = {}
         # T77a (#660): plain counts set by the fetch pass (module docstring),
         # and the conflicts withheld, each listed once.
@@ -990,13 +997,21 @@ class EdgarFilingSource(FilingSource):
         new_rows: Sequence[stored_index.FilingRow | stored_index.Listing] = (),
         *,
         touched_ciks: frozenset[str] | None = None,
+        touched_only: bool = False,
     ) -> None:
         """Read stored filings plus this run's uncommitted listings for builds.
 
         The caller owns the connection and keeps it open through the build.
         Rows are read at this source's clock; a later revision cannot enter an
         earlier build. ``new_rows`` is independent of the incremental reader.
+
+        ``touched_only`` (maintain's batch binding, #4085) says the caller keeps
+        only the touched CIKs' rows of every cross-CIK read: `delistings` then
+        stamps only the accessions a touched CIK lists, not every delisting CIK
+        of the store. Every other binding (the nightly's) reads as before.
         """
+        if touched_only and touched_ciks is None:
+            raise ValueError("touched_only needs touched_ciks")
         if self._owned_index_conn is not None:
             self.close()
         self._index_checked = True
@@ -1004,11 +1019,29 @@ class EdgarFilingSource(FilingSource):
         self._index_conn = conn
         self._index_new_rows = tuple(new_rows)
         self._index_touched_ciks = touched_ciks
+        self._index_touched_only = touched_only
         self._filing_index_entries = None
         self._stored = _StoredReads()
 
+    def index_from_store(self) -> None:
+        """The bound stored index is this instance's filing index (#4079).
+
+        For a per-CIK reader of the stored index (`maintain`): each CIK's history
+        comes from `filing_index_for_cik`, so the full-history `filing_index()`
+        (minutes and gigabytes on the production store) never runs, yet
+        `_ensure_fsn` asks that the index be in place first. Raises unless a
+        stored index is bound (`use_index`) and holds a committed quarter.
+        """
+        if self._index_conn is None:
+            raise RuntimeError("index_from_store: use_index() must bind the stored index first")
+        if stored_index.snapshot_id(self._index_conn) is None:
+            raise RuntimeError("index_from_store: the stored index has no committed quarter")
+        self._filing_index_ran = True
+
     def close(self) -> None:
-        """Release a store connection opened for an explicit full repair."""
+        """Release a store connection opened for an explicit full repair, and
+        the open `companyfacts.zip` handle (#4027; a later read reopens it)."""
+        self._close_facts_zip()
         if self._owned_index_conn is not None:
             self._owned_index_conn.close()
             self._owned_index_conn = None
@@ -1025,6 +1058,7 @@ class EdgarFilingSource(FilingSource):
         process fails closed with `StoreLockedError`, never walking the
         quarterly files instead.
         """
+        self._close_facts_zip()
         if self._owned_index_conn is not None:
             self.close()
             self._index_released = True
@@ -1166,6 +1200,20 @@ class EdgarFilingSource(FilingSource):
                 wanted = issuers & touched if touched is not None else issuers
                 self._load_first_known((wanted | {cik}) - reads.loaded)
         return reads.first_rows.get(cik, [])
+
+    def preload_first_known(self, ciks: Iterable[str]) -> None:
+        """Read the first-known rows of every CIK in `ciks` in one scan.
+
+        The fetch pass asks per CIK, and a CIK outside the stored issuer set
+        would otherwise be read alone, one filtered scan of the whole table
+        each. A CIK with no rows is recorded as loaded and empty. Same
+        `known_at <= now` cut as the per-CIK read; a no-op without a bound
+        index.
+        """
+        self._maybe_use_stored_index()
+        if self._index_conn is None:
+            return
+        self._load_first_known(set(ciks) - self._stored.loaded)
 
     def _load_first_known(self, ciks: AbstractSet[str]) -> None:
         """Read `ciks`' first-known rows into this binding's reads, one scan."""
@@ -1461,7 +1509,7 @@ class EdgarFilingSource(FilingSource):
         return [
             FilingIndexEntry(row.cik, row.company_name, row.form, row.accession, row.accepted_at)
             for row in self._index_for_cik(cik, first=True)
-            if not self._exchange_copy(row)
+            if row.form not in _EXCHANGE_FORMS or not self._exchange_copy(row)  # #4009: per row
         ]
 
     def _stored_form_rows(
@@ -3865,6 +3913,8 @@ class EdgarFilingSource(FilingSource):
             preferred_cik = {
                 accession: row.cik for accession, row in first_per_accession(selected).items()
             }
+            if self._index_touched_only and self._index_touched_ciks is not None:
+                selected = self._batch_delisting_rows(selected, self._index_touched_ciks)
             pending_kept: dict[str, dict[str, tuple[UnstampedFiling, Quarter]]] = {}
             for filing in selected:
                 # Settle by the first-known filed_on's quarter, pending or not.
@@ -4148,6 +4198,45 @@ class EdgarFilingSource(FilingSource):
             )
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None
+
+    def _batch_delisting_rows(
+        self, selected: Sequence[UnstampedFiling], touched: frozenset[str]
+    ) -> list[UnstampedFiling]:
+        """The delisting rows a `touched_only` binding stamps (#4085): every row of
+        each accession whose result could name a touched CIK, or whose handling
+        moves the failure check. The caller keeps a result only when its `cik`
+        is touched, and that `cik` is the cached parse's, else the document's
+        issuer. An accession is kept when:
+
+        - a touched CIK lists it (every lister is kept, so the preferred-CIK
+          order and the one-CIK HTML rule see the same candidates);
+        - its delisting cache names a touched CIK;
+        - it is an exchange form listed only by its filer (an exchange-only
+          25-NSE, which `issuer_delistings` keeps): its issuer is known only from
+          the document;
+        - the failure store holds it, so its pre-floor and re-parse bookkeeping
+          (`_check_cross_day_pairs`) is what an unrestricted pass records.
+
+        Any other accession is uncached or cached under an untouched CIK, and is
+        listed by untouched issuers only: its result names no touched CIK."""
+        failing = self._failure_store().keys()
+        listers: dict[str, set[str]] = defaultdict(set)
+        forms: dict[str, set[str]] = defaultdict(set)
+        for filing in selected:
+            listers[filing.accession].add(filing.cik)
+            forms[filing.accession].add(filing.form)
+        keep: set[str] = set()
+        for accession, ciks in listers.items():
+            exchange_only = forms[accession] <= _EXCHANGE_FORMS and all(
+                int(cik) == int(accession[:10]) for cik in ciks
+            )
+            if ciks & touched or accession in failing or exchange_only:
+                keep.add(accession)
+                continue
+            cached = self._load_delisting_cache(accession)
+            if cached is not None and cached.cik in touched:
+                keep.add(accession)
+        return [filing for filing in selected if filing.accession in keep]
 
     def _delisting_cache_path(self, accession: str) -> Path:
         edgar_raw.validate_accession(accession)
@@ -5737,10 +5826,40 @@ class EdgarFilingSource(FilingSource):
             path = edgar_raw.bulk_company_facts(
                 settings=self._settings, client=self._client, reuse_cached=self._reuse_cached
             )
-            with zipfile.ZipFile(path) as bulk:
-                self._facts_bulk = (path, frozenset(bulk.namelist()))
+            self._facts_bulk = (path, frozenset(self._facts_zip_names(path)))
         else:
             self._facts_bulk = False
+
+    def _close_facts_zip(self) -> None:
+        """Close the shared `companyfacts.zip` handle (#4027)."""
+        with self._facts_zip_lock:
+            if self._facts_zip is not None:
+                self._facts_zip.close()
+            self._facts_zip = None
+            self._facts_zip_stamp = None
+
+    def _facts_zip_handle(self, path: Path) -> zipfile.ZipFile:
+        """The open bulk zip (#4027), reopened when the file's mtime or size
+        changed since it was opened (a new bulk download mid-run). The caller
+        holds `_facts_zip_lock`."""
+        stat = path.stat()
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        if self._facts_zip is None or self._facts_zip_stamp != stamp:
+            if self._facts_zip is not None:
+                self._facts_zip.close()
+                self._facts_zip = None
+            self._facts_zip = zipfile.ZipFile(path)
+            self._facts_zip_stamp = stamp
+        return self._facts_zip
+
+    def _facts_zip_names(self, path: Path) -> list[str]:
+        with self._facts_zip_lock:
+            return self._facts_zip_handle(path).namelist()
+
+    def _facts_zip_read(self, path: Path, name: str) -> bytes:
+        """One member of the bulk zip, read through the shared handle."""
+        with self._facts_zip_lock:
+            return self._facts_zip_handle(path).read(name)
 
     def _absent_and_empty(self, cik: str, path: Path, latest: SubmissionRecord) -> bool:
         """#2837: whether the cached zip, built at or after `latest`'s
@@ -5807,8 +5926,7 @@ class EdgarFilingSource(FilingSource):
             def member() -> tuple[Any | None, str, bool]:
                 """The member's payload (`None` when `{}`), its shape
                 ("empty", "keyless" or "keyed") and whether it holds `latest`."""
-                with zipfile.ZipFile(bulk_path) as bulk:
-                    payload = json.loads(bulk.read(f"CIK{cik}.json"))
+                payload = json.loads(self._facts_zip_read(bulk_path, f"CIK{cik}.json"))
                 if not _keyless_member(payload):
                     return payload, "keyed", _holds_accession(payload, cik, latest)
                 if "facts" not in payload:

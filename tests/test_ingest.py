@@ -12,6 +12,7 @@ import fcntl
 import gzip
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import textwrap
@@ -24,7 +25,7 @@ from decimal import Decimal
 from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import duckdb
 import httpx
@@ -86,6 +87,7 @@ from tradepartner.ingest import (
     FAILED,
     LOCKED,
     OK,
+    SKIPPED,
     STALE,
     STALE_LISTINGS,
     ConflictKey,
@@ -109,6 +111,7 @@ from tradepartner.ingest import (
     statement_fact_rows,
     statement_frame,
 )
+from tradepartner.progress import Progress
 from tradepartner.store.asof import (
     ASSETS_SOURCE,
     facts_as_of,
@@ -752,10 +755,11 @@ def test_source_all_runs_fred_when_prices_are_stale(settings: Settings) -> None:
     assert not result.ok and result.exit_code != 0
 
 
-def test_source_all_a_locked_edgar_stops_before_fred(
+def test_source_all_a_locked_store_stops_before_fred(
     settings: Settings, read: Callable[[str], list[tuple[Any, ...]]]
 ) -> None:
-    """A locked store would only wait out the same lock, so FRED stays skipped."""
+    """A locked EDGAR chunk no longer stops prices (#4058); a locked price chunk means
+    the store itself is held, so FRED would only wait out the same lock and stays skipped."""
     old = RateObservation("DTB3", date(2019, 6, 26), 0.1, date(2019, 6, 26))
     new = RateObservation("DTB3", date(2019, 6, 27), 0.2, date(2019, 6, 27))
     ingest_module.ingest_rates(
@@ -770,7 +774,10 @@ def test_source_all_a_locked_edgar_stops_before_fred(
     finally:
         proc.terminate()
         proc.wait(timeout=10)
-    assert [(run.source, run.status) for run in result.runs] == [("edgar", LOCKED)]
+    assert [(run.source, run.status) for run in result.runs] == [
+        ("edgar", LOCKED),
+        ("alpaca", LOCKED),
+    ]
     assert read("SELECT count(*) FROM rates") == [(1,)]
 
 
@@ -3257,7 +3264,8 @@ def test_a_writer_that_never_closes_fails_after_the_retry_window(settings: Setti
         proc.terminate()
         proc.wait(timeout=10)
     assert result.exit_code != 0
-    assert [(r.source, r.status) for r in result.runs] == [("edgar", LOCKED)]
+    # Each source acquires the store itself (#4058): the price chunk tries too.
+    assert [(r.source, r.status) for r in result.runs] == [("edgar", LOCKED), ("alpaca", LOCKED)]
 
 
 # --- facts: XBRL concept to store fact, class member to security ------------
@@ -10090,6 +10098,7 @@ def test_sec_13d_full_ingest_switch_and_run_message(settings: Settings) -> None:
     }
     disabled = _run(settings, filings=source, source="edgar")
     assert disabled.ok
+    assert _run(settings, source="alpaca").ok
     with duckdb.connect(settings.store.path) as conn:
         assert conn.execute("SELECT count(*) FROM sec_filing_events").fetchone() == (0,)
     enabled = settings.model_copy(
@@ -10112,7 +10121,7 @@ def test_sec_13d_full_ingest_switch_and_run_message(settings: Settings) -> None:
 def test_sec_13d_prefetch_keeps_subject_already_in_securities(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert _run(settings, filings=_filings(), source="edgar").ok
+    assert _run(settings, filings=_filings(), source="all").ok
     original_open = ingest_module.open_read_only
     retries: list[bool] = []
 
@@ -10160,6 +10169,8 @@ def test_sec_13d_pending_subject_is_found_after_it_joins_securities(settings: Se
     assert first.ok and "sec_forms_added: 0" in first.runs[-1].message
     source = _filings()
     source._sec_forms_13d = [filing]
+    assert _run(settings, filings=source, source="edgar").ok
+    assert _run(settings, source="alpaca").ok
     second = _run(enabled, filings=source, source="edgar")
     assert second.ok and "sec_forms_added: 1" in second.runs[-1].message
 
@@ -10318,6 +10329,7 @@ def test_13d_chunk_runs_after_seeded_fred(settings: Settings) -> None:
 
 
 def test_rebuild_index_writes_13d_in_final_chunk(settings: Settings) -> None:
+    assert _run(settings, source="all").ok
     configured = settings.model_copy(
         update={
             "edgar": settings.edgar.model_copy(update={"index_first_year": 2018}),
@@ -10391,10 +10403,11 @@ def test_sec_forms_lock_skips_nightly_and_backfill(
     assert [(run.source, run.status) for run in nightly.runs] == [
         ("edgar", OK),
         ("alpaca", OK),
-        ("sec_forms", OK),
+        ("sec_forms", SKIPPED),
     ]
     assert "lock held" in nightly.runs[-1].message
-    assert alone.runs[0].source == "sec_forms" and "lock held" in alone.runs[0].message
+    assert (alone.runs[0].source, alone.runs[0].status) == ("sec_forms", SKIPPED)
+    assert "lock held" in alone.runs[0].message
     assert calls == []
 
 
@@ -10562,6 +10575,7 @@ def test_sec_forms_only_writes_what_the_edgar_backfill_writes_and_nothing_else(
         clock=lambda: NOW,
     )
     assert master.ok, master.runs
+    assert _run(settings, source="alpaca").ok
     store_b = tmp_path / "forms_only.duckdb"
     shutil.copy(settings.store.path, store_b)
 
@@ -11622,7 +11636,7 @@ def test_statement_backfill_refuses_a_non_additive_change_before_any_write(
     read: Callable[[str], list[tuple[Any, ...]]],
     change: str,
 ) -> None:
-    from tradepartner.store import schema
+    from tradepartner.store import build_fingerprint as fingerprint_module
 
     _, added = _seeded_for_backfill(settings)
     if change == "list":
@@ -11631,7 +11645,9 @@ def test_statement_backfill_refuses_a_non_additive_change_before_any_write(
             update={"edgar": added.edgar.model_copy(update={"statement_tags": tags})}
         )
     else:
-        monkeypatch.setattr(schema, "CURRENT_SCHEMA_VERSION", schema.CURRENT_SCHEMA_VERSION + 1)
+        monkeypatch.setattr(
+            fingerprint_module, "EDGAR_SCHEMA_VERSION", fingerprint_module.EDGAR_SCHEMA_VERSION + 1
+        )
     before = (_statement_rows(read), read("SELECT count(*) FROM ingestion_runs"))
     source = _NamedStatements(added)
     result = _backfill(added, source)
@@ -12642,7 +12658,7 @@ def test_13d_chunk_runs_the_input_validation_gate(settings: Settings, tmp_path: 
         return source
 
     run = ingest_module._ingest_13d_chunk(
-        enabled, _filings(cls=make), NOW, lambda: NOW, "c", dry_run=False
+        enabled, _filings(cls=make), NOW, lambda: NOW, "c", dry_run=False, fenced=frozenset()
     )
     assert run.status == FAILED
     with duckdb.connect(enabled.store.path, read_only=True) as conn:
@@ -12664,7 +12680,7 @@ def test_13d_chunk_writes_nothing_for_fenced_ciks(settings: Settings) -> None:
 def test_13d_chunk_gets_the_fence_from_session_and_backfill(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Both entry points hand the chunk the CIKs the EDGAR chunk fenced (#3550)."""
+    """Session, backfill and rebuild pass the CIKs fenced by EDGAR (#3550)."""
     from tradepartner import backfill as backfill_module
 
     enabled = settings.model_copy(
@@ -12679,8 +12695,8 @@ def test_13d_chunk_gets_the_fence_from_session_and_backfill(
 
     real_prefetch = ingest_module._prefetch
 
-    def prefetch(recorded: Any, settings: Settings, *, dry_run: bool) -> None:
-        real_prefetch(recorded, settings, dry_run=dry_run)
+    def prefetch(recorded: Any, settings: Settings, *, dry_run: bool, **kwargs: Any) -> None:
+        real_prefetch(recorded, settings, dry_run=dry_run, **kwargs)
         recorded.fenced = frozenset({ACME})
 
     monkeypatch.setattr(ingest_module, "_ingest_13d_chunk", spy)
@@ -12696,4 +12712,133 @@ def test_13d_chunk_gets_the_fence_from_session_and_backfill(
         source="edgar",
         clock=lambda: NOW,
     )
-    assert seen == [frozenset({ACME}), frozenset({ACME})]
+    real_rebuild = ingest_module._rebuild_index_session
+
+    def rebuild(*args: Any, **kwargs: Any) -> Any:
+        result = real_rebuild(*args, **kwargs)
+        kwargs["fenced_out"].add(ACME)
+        return result
+
+    monkeypatch.setattr(ingest_module, "_rebuild_index_session", rebuild)
+    rebuilt = enabled.model_copy(
+        update={"edgar": enabled.edgar.model_copy(update={"index_first_year": 2018})}
+    )
+    rebuild_result = _run(rebuilt, source="edgar", rebuild_index=True)
+    assert rebuild_result.ok, rebuild_result.runs
+    assert seen == [frozenset({ACME}), frozenset({ACME}), frozenset({ACME})]
+
+
+@pytest.mark.parametrize("backfill", [False, True])
+def test_13d_fetch_and_write_use_only_priced_subjects(settings: Settings, backfill: bool) -> None:
+    assert _run(settings, source="all").ok
+    with open_for_write(settings) as conn:
+        conn.execute("DELETE FROM prices_daily WHERE security_id IN (?, ?)", [DUAL, DUAL_B])
+    enabled = settings.model_copy(
+        update={"events": settings.events.model_copy(update={"sec_forms_enabled": True})}
+    )
+    source = _filings()
+    seen: list[frozenset[str]] = []
+    filing = SecFormFiling(
+        "0000950123-19-000099",
+        "SC 13D",
+        NOW - timedelta(hours=1),
+        SESSION,
+        (ACME, DUAL),
+        ("0000222222",),
+    )
+
+    def fetch(subjects: frozenset[str] | None = None) -> list[SecFormFiling]:
+        assert subjects is not None
+        seen.append(subjects)
+        return [filing]
+
+    source.sec_forms_13d = fetch  # type: ignore[method-assign]
+    if backfill:
+        result = ingest_module.ingest_sec_forms(
+            enabled, cast(EdgarFilingSource, source), clock=lambda: NOW
+        )
+    else:
+        result = _run(enabled, filings=source, source="edgar")
+    assert result.runs[-1].status == OK
+    assert seen == [frozenset({ACME, SPY_TRUST})]
+    assert "2 subjects" in result.runs[-1].message
+    with duckdb.connect(enabled.store.path, read_only=True) as conn:
+        assert conn.execute("SELECT subject_cik FROM sec_filing_events").fetchall() == [(ACME,)]
+
+
+def test_sec_forms_lock_open_error_records_failure_and_work_raise_releases_lock(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    enabled = settings.model_copy(
+        update={"events": settings.events.model_copy(update={"sec_forms_enabled": True})}
+    )
+    real_open = os.open
+
+    def broken_open(path: str | Path, flags: int, mode: int = 0o777, **kwargs: Any) -> int:
+        if str(path).endswith(".sec_forms.lock"):
+            raise OSError("lock file denied")
+        return cast(int, real_open(path, flags, mode, **kwargs))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", broken_open)
+        result = _run(enabled, source="all")
+    assert result.runs[-1].source == "sec_forms"
+    assert result.runs[-1].status == FAILED
+    assert "OSError: lock file denied" in result.runs[-1].message
+    with duckdb.connect(enabled.store.path, read_only=True) as conn:
+        assert conn.execute(
+            "SELECT status FROM ingestion_runs WHERE source = 'sec_forms'"
+        ).fetchall() == [(FAILED,)]
+
+    def raises() -> SourceRun:
+        raise RuntimeError("work failed")
+
+    with pytest.raises(RuntimeError, match="work failed"):
+        ingest_module._with_sec_forms_lock(enabled, "c", raises)
+    run = SourceRun("sec_forms", OK, 0, "c", "acquired")
+    assert ingest_module._with_sec_forms_lock(enabled, "c", lambda: run) == run
+
+
+class _PhaseLog:
+    """A fake `Progress`: the phases and ticks `_build_filings` reports (#4016)."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, int, int | None]] = []
+        self._phase = ""
+
+    def phase(self, name: str, done: int = 0, total: int | None = None) -> None:
+        self._phase = name
+        self.events.append((name, done, total))
+
+    def tick(self, done: int, total: int | None = None) -> None:
+        self.events.append((self._phase, done, total))
+
+
+def test_build_filings_ticks_every_cik_loop_under_its_own_phase(settings: Settings) -> None:
+    """Each per-CIK loop has its own phase and a last tick at the total, so the
+    label is never stale and the final partial batch is reported (#4016)."""
+    on = settings.model_copy(
+        update={
+            "edgar": settings.edgar.model_copy(
+                update={"statement_facts_enabled": True, "filing_events_enabled": True}
+            ),
+            "progress": settings.progress.model_copy(update={"fetch_companies_per_tick": 2}),
+        }
+    )
+    log = _PhaseLog()
+    _build_filings(_filings(), on, NOW, fetch=True, progress=cast(Progress, log))
+    phases = list(dict.fromkeys(name for name, _, _ in log.events))
+    assert phases == [
+        "build master",
+        "build delistings",
+        "build classifications",
+        "fetch companies",
+        "fetch statement facts",
+        "fetch filing events",
+        "build facts",
+    ]
+    for loop in ("fetch companies", "fetch statement facts", "fetch filing events"):
+        ticks = [(d, t) for name, d, t in log.events if name == loop and t is not None]
+        assert ticks[-1][0] == ticks[-1][1] > 0  # the last tick reaches the total
+    plain = _build_filings(_filings(), on, NOW)  # progress=None: unchanged
+    assert plain[0] is not None

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from functools import partial
 from pathlib import Path
@@ -19,7 +20,7 @@ import duckdb
 
 from tradepartner.calendar import all_sessions, last_completed_session, next_session, session_open
 from tradepartner.config import Settings
-from tradepartner.discovery.records import _append, verified_rows
+from tradepartner.discovery.records import append, verified_rows
 from tradepartner.picks import journal, record, shadow
 from tradepartner.picks.commands import load_series, picks_dir, resolve_ids
 from tradepartner.picks.journal_exec_cmd import session_cutoff
@@ -27,7 +28,7 @@ from tradepartner.picks.journal_risk import RISK
 from tradepartner.picks.reconcile import NEW_YORK
 from tradepartner.picks.record import RecordError
 from tradepartner.picks.rules import PickList, PicksConfig, Refused
-from tradepartner.picks.score import Market, Rebalance, simulate
+from tradepartner.picks.score import Market, Rebalance, ResumedState, simulate
 from tradepartner.store.asof import live_actions_as_of
 
 
@@ -76,16 +77,33 @@ def seen_session(known: datetime, sessions: Sequence[date]) -> date:
 
 def load_market(
     conn: duckdb.DuckDBPyConnection, first: Mapping[str, date], since: date, at: datetime
-) -> tuple[Market, dict[str, dict[date, date]]]:
+) -> tuple[
+    Market,
+    dict[str, dict[date, date]],
+    dict[str, dict[date, datetime]],
+]:
     """The shadow books' prices for every name from `since`: opens and closes as known by
     each session's end; dividends, splits and delistings as known at `at` (the accounting
-    the real score uses); and, for decisions, the session each split was first known by."""
+    the real score uses); and, for decisions, the session each split was first known by.
+
+    A split is read as of `at` (so a later revision of its ratio reaches the shares' basis),
+    but for an exit decision it counts only from the session by whose end it was known
+    (`split_seen`). A revised split therefore shapes exit decisions only from the revision's
+    own `known_at`: a price clause across it is left unchecked until then, as in the journal.
+
+    The third result maps ticker -> split or dividend ex-date -> the `known_at` of the row
+    read: a resumed run uses it to catch a split or dividend learned after the last stored
+    session, which a full recompute would have applied on its ex-date. Delistings are left
+    out: the full run reads them as of `at` on every resume, so they cannot leave a stored
+    holding stale.
+    """
     names = sorted(first)
     acct = load_series(conn, names, since, at, resolve_on=dict(first))
     sessions = all_sessions()
     opens: dict[str, dict[date, float]] = {}
     closes: dict[str, dict[date, float]] = {}
     split_seen: dict[str, dict[date, date]] = {}
+    action_known: dict[str, dict[date, datetime]] = {}
     for t in names:
         ids = resolve_ids(conn, t, first[t], at)
         if not ids:
@@ -97,14 +115,17 @@ def load_market(
         ).fetchall()
         opens[t], closes[t] = as_known_by_session(rows, at)
         for r in live_actions_as_of(conn, at, ids[:1]).iter_rows(named=True):
-            if r["action_type"] == "split" and r["ex_date"] >= since:
-                known = r["known_at"]
-                known = known if known.tzinfo is not None else known.replace(tzinfo=UTC)
+            if r["action_type"] not in ("split", "dividend") or r["ex_date"] < since:
+                continue
+            known = r["known_at"]
+            known = known if known.tzinfo is not None else known.replace(tzinfo=UTC)
+            action_known.setdefault(t, {})[r["ex_date"]] = known
+            if r["action_type"] == "split":
                 split_seen.setdefault(t, {})[r["ex_date"]] = max(
                     r["ex_date"], seen_session(known, sessions)
                 )
     market = Market(opens, closes, acct.dividends, acct.splits, acct.delisted)
-    return market, split_seen
+    return market, split_seen, action_known
 
 
 def risk_by_list(
@@ -218,11 +239,89 @@ def write_state(
             "unpriced": sorted(t for t in held if day not in market.closes.get(t, {})),
         }
         try:
-            _append(path, row, partial(check, session=day.isoformat()))
+            append(path, row, partial(check, session=day.isoformat()))
             added += 1
         except _AlreadyWritten:
             pass
     return added
+
+
+def _positions(row: Mapping[str, object]) -> dict[str, float]:
+    """The held shares of a stored shadow row (`positions`), a ticker -> quantity map."""
+    held = row.get("positions")
+    if not isinstance(held, dict):
+        return {}
+    return {str(t): float(q) for t, q in held.items() if isinstance(q, int | float)}
+
+
+def resume_state(
+    directory: Path,
+    variant: str,
+    market: Market,
+    days: Sequence[date],
+    action_known: Mapping[str, Mapping[date, datetime]],
+) -> tuple[date | None, ResumedState | None]:
+    """The holding at the end of the variant's last stored session, to continue from the
+    next session; `(None, None)` when the variant's file is empty (start fresh).
+
+    The held shares and cash are the last stored row's. Each held name's mark is its latest
+    close on or before that session; a name held with no close since it re-entered takes the
+    open at the start of its current unbroken holding run, as the full run's mark would be.
+
+    Returns `(through, None)` when resuming cannot match a full recompute: a held name has a
+    split or dividend ex-dated on or before `through` whose row (`action_known`) was known
+    only after the last stored row's `known_at`. A full run would apply that action on its
+    ex-date; a resumed one loops only over later sessions, so the caller must recompute.
+    Any name counts, held or not: a late dividend on an exited name changes the cash a full
+    run carries into later sessions.
+    """
+    path = state_path(directory, variant)
+    if not path.exists():
+        return None, None
+    prior = verified_rows(path)
+    if not prior:
+        return None, None
+    ordered = sorted(prior, key=lambda r: str(r.get("session")))
+    last = ordered[-1]
+    through = date.fromisoformat(str(last["session"]))
+    held = _positions(last)
+    written_at = datetime.fromisoformat(str(last["known_at"]))
+    for t in action_known:  # held or not: a late action on an exited name shifts its cash
+        for ex, known in action_known[t].items():
+            if ex <= through and known > written_at:
+                return through, None  # a split or dividend learned after the stored row
+    marks: dict[str, float] = {}
+    for t in held:
+        entered: date | None = None
+        for r in reversed(ordered):  # back to the start of its current unbroken holding run
+            if t not in _positions(r):
+                break
+            entered = date.fromisoformat(str(r["session"]))
+        if entered is None:
+            continue
+        marked = [d for d in days if entered <= d <= through and d in market.closes.get(t, {})]
+        if marked:
+            mark_day, mark = marked[-1], market.closes[t][marked[-1]]
+        elif entered in market.opens.get(t, {}):
+            mark_day, mark = entered, market.opens[t][entered]
+        else:
+            continue
+        for ex, ratio in market.splits.get(t, {}).items():
+            if ratio and mark_day < ex <= through:
+                mark /= ratio  # the full run divides the mark on the ex-date, as `simulate` does
+        marks[t] = mark
+    return through, ResumedState(float(last["cash"]), held, marks)  # type: ignore[arg-type]
+
+
+def stored_equity(directory: Path, variant: str) -> dict[date, float]:
+    """The variant's already-stored equity by session, for the report's paired series."""
+    path = state_path(directory, variant)
+    if not path.exists():
+        return {}
+    return {
+        date.fromisoformat(str(r["session"])): float(r["equity"])  # type: ignore[arg-type]
+        for r in verified_rows(path)
+    }
 
 
 def _fmt(x: float | None) -> str:
@@ -262,6 +361,10 @@ def run_book(s: Settings, book: str, at: datetime, *, report: bool = False) -> s
 def _run(
     s: Settings, cfg: PicksConfig, book: str, directory: Path, at: datetime, report: bool
 ) -> str:
+    """Score each variant through `at`. A late split or dividend triggers recomputation
+    from the first session, but earlier stored rows remain frozen. Rows after the join
+    match a full recompute; the complete recorded history can differ from one.
+    """
     lists, late = _known_lists(directory, at)
     note = f" ({late} list(s) stored after their entry open left out)" if late else ""
     if not lists:
@@ -280,7 +383,7 @@ def _run(
     blank = Market({}, {}, {}, {}, {})
     seen_first = first_sessions(shadow.build_plans(lists, risk, blank, days, max_hold))
     with duckdb.connect(s.store.path, read_only=True) as conn:
-        market, split_seen = load_market(conn, seen_first, days[0], at)
+        market, split_seen, action_known = load_market(conn, seen_first, days[0], at)
     plans = shadow.build_plans(lists, risk, market, days, max_hold, split_seen)
     real = real_equity(rows, through, at)
     with_risk = sum(1 for x in lists if x.list_date in risk)
@@ -288,20 +391,29 @@ def _run(
         f"{book}: shadow books over {len(lists)} list(s){note}, {days[0]} to {days[-1]}, "
         f"{cfg.book_cost_bp:g} bp per traded dollar; risk_at_list for {with_risk} list(s)"
     ]
-    scored = {
-        v: simulate(plans[v], market, days, cfg.start_cash, cfg.book_cost_bp)
-        for v in shadow.VARIANTS
-    }
+    # resume each variant from its last stored session: score and append only the new
+    # sessions (a full run on the remaining days gives the same rows as a full recompute,
+    # unless a held name's split or dividend was learned after the stored row: recompute then)
+    full: dict[str, dict[date, float]] = {}
     for variant in shadow.VARIANTS:
-        sc = scored[variant]
+        full[variant] = stored_equity(directory, variant)
+        last_day, seed = resume_state(directory, variant, market, days, action_known)
+        if last_day is None or seed is None:
+            sc = simulate(plans[variant], market, days, cfg.start_cash, cfg.book_cost_bp)
+        else:
+            new_days = [d for d in days if d > last_day]
+            sc = simulate(
+                plans[variant], market, new_days, cfg.start_cash, cfg.book_cost_bp, resume=seed
+            )
+        full[variant].update(sc.equity)
         added = write_state(
             directory, variant, book, at, sc.equity, sc.cash_by_day, sc.shares_by_day, market
         )
         line = f"  {variant}: {added} session(s) added"
         if report:
-            line += "; " + _paired("vs real book", real, sc.equity)
+            line += "; " + _paired("vs real book", real, full[variant])
             if variant != "equal":
-                line += "; " + _paired("vs equal control", scored["equal"].equity, sc.equity)
+                line += "; " + _paired("vs equal control", full["equal"], full[variant])
         lines.append(line)
     if report:
         lines.append(
@@ -312,9 +424,24 @@ def _run(
     return "\n".join(lines)
 
 
+@dataclass(frozen=True)
+class ShadowNightlyResult:
+    detail: str
+    ok: bool
+
+
+def nightly_step_result(
+    s: Settings, clock: Callable[[], datetime], book: str
+) -> ShadowNightlyResult:
+    """Best-effort record step with a structured outcome for the nightly streak."""
+    try:
+        return ShadowNightlyResult(run_book(s, book, clock()), True)
+    except Exception as exc:
+        return ShadowNightlyResult(
+            f"{book}: shadow skipped ({type(exc).__name__}: {str(exc)[:120]})", False
+        )
+
+
 def nightly_step(s: Settings, clock: Callable[[], datetime], book: str) -> str:
     """Best-effort record step: shadow trouble is one line, never a failed nightly."""
-    try:
-        return run_book(s, book, clock())
-    except Exception as exc:
-        return f"{book}: shadow skipped ({type(exc).__name__}: {str(exc)[:120]})"
+    return nightly_step_result(s, clock, book).detail
