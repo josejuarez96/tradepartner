@@ -7,8 +7,10 @@ order, `edgar` then `alpaca` (the price side fetches the names the master
 lists, read from the store as last committed), and every source runs whatever
 an earlier one did (#2180, bar a locked store): a failed EDGAR chunk leaves the master as the last
 good run wrote it, so the price side still ingests, and the run exits non-zero
-if any source was not `ok`. Rates run whatever an earlier source did, bar a
-locked store; the assets snapshot still waits for all `ok`.
+if any source was not `ok`. The scheduled CLI job runs `all` without EDGAR
+(`edgar=False`, `ingest.session_edgar` off, #4153): EDGAR is its own later job.
+Rates run whatever an earlier source did, bar a locked store; the assets
+snapshot still waits for all `ok`.
 
 **One atomic chunk per source.** Each source is fetched before its write
 transaction: EDGAR with no store connection open (a recording pass), the
@@ -394,6 +396,7 @@ from tradepartner.store.master import (
     build_chains,
     build_master,
     chain_candidates,
+    newest_listing_stamp,
     primary_security_id,
     record_snapshot_sightings,
     securities_as_of,
@@ -896,9 +899,13 @@ def ingest_session(
     on_restamp: Callable[[RestampResult], None] | None = None,
     restamp_window_ok: WindowEarlierOk | None = None,
     assets: Callable[[], AssetsFetch] | None = None,
+    edgar: bool = True,
 ) -> IngestResult:
     """Ingest the expected session from `source` (`edgar`, `alpaca`, `fred`,
-    `alpaca_assets` or `all`); see the module docstring. `clock` gives the
+    `alpaca_assets` or `all`); see the module docstring. With `edgar` False
+    (#4153, the scheduled job's `ingest.session_edgar`), `all` runs no EDGAR
+    chunk and no SEC forms chunk: prices, rates and the snapshot only, so the
+    result's status never depends on EDGAR, which runs as its own job. `clock` gives the
     run's instant, used for the expected session, `ingested_at` and the run
     row's times (the snapshot's `ingested_at` is a later reading). A dry
     run rolls every chunk back and writes no run row.
@@ -978,6 +985,11 @@ def ingest_session(
         raise ValueError("rebuild_filing_events needs the edgar source")
     if rebuild_classifications and source == "alpaca":
         raise ValueError("rebuild_classifications needs the edgar source")
+    with_edgar = source == "edgar" or (source == "all" and edgar)
+    if not with_edgar and (
+        rebuild_statement_facts or rebuild_filing_events or rebuild_classifications
+    ):
+        raise ValueError("the rebuild flags need the edgar source")
     if rebuild_index:
         index_fenced: set[str] = set()
         with Progress("edgar_seed", settings) as progress:
@@ -1100,7 +1112,11 @@ def ingest_session(
         )
 
     runs: list[SourceRun] = []
-    for name in ("edgar", "alpaca") if source == "all" else (source,):
+    if source == "all":
+        order: tuple[str, ...] = ("edgar", "alpaca") if with_edgar else ("alpaca",)
+    else:
+        order = (source,)
+    for name in order:
         try:
             run = _run_source(
                 name,
@@ -1132,7 +1148,7 @@ def ingest_session(
         runs.extend(ingest_rates(settings, rates, clock=clock, dry_run=dry_run).runs)
     if snapshot is not None and all(run.status == OK for run in runs):
         runs.append(_ingest_assets(settings, snapshot, now, clock, dry_run))
-    if source in ("all", "edgar") and settings.events.sec_forms_enabled and not daily_locked:
+    if with_edgar and settings.events.sec_forms_enabled and not daily_locked:
         edgar_ok = next((run.status == OK for run in runs if run.source == "edgar"), False)
         runs.append(
             _ingest_13d_chunk(
@@ -7478,6 +7494,7 @@ def _fetch_prices(
     session = expected_session(now, settings)
     symbol = settings.ingest.reference_symbol
     reference: str | None = None
+    master_seen: datetime | None = None
     fetch: set[str] = set()
     listed: set[str] = set()
     static_only: set[str] = set()
@@ -7493,6 +7510,9 @@ def _fetch_prices(
             fetch, listed, static_only, may_count, reference = _price_names(
                 conn, read_at, session, settings
             )
+            # #4153: the newest listing this read saw, so a later gap scan treats as new
+            # exactly the listings this run could not see (`_edgar_gap_names`).
+            master_seen = newest_listing_stamp(conn)
             missed = _missed_sessions(conn, settings, session, reference, fetch)
             if missed:
                 # #1572: a name delisted inside the gap is fetched for the missed
@@ -7627,6 +7647,10 @@ def _fetch_prices(
     )
     if gap_notes:
         message = "; ".join(gap_notes) + "; " + message
+    if master_seen is not None:
+        # First, so the message cap never cuts it (#4153, `_master_seen`).
+        stamp = ensure_tz_aware_utc(master_seen, field_name="master_seen")
+        message = f"{_MASTER_SEEN}{stamp.isoformat()}; {message}"
     if action_summary:
         message += f"; {action_summary}"
     # The name-change call repeats the resolver's line; keep only its own parts.
@@ -7801,6 +7825,26 @@ def _missed_sessions(
     return missed
 
 
+#: The price run message's lead clause: the newest `listings.ingested_at` its master
+#: read saw (#4153).
+_MASTER_SEEN = "master_seen="
+
+
+def _master_seen(message: str | None, finished_at: datetime | None) -> datetime | None:
+    """The newest listing stamp a price run's master read saw, from its message; a row
+    written before #4153 has none and falls back to the run's `finished_at`."""
+    # Anywhere among the clauses: the gap-write recovery puts its notes in front.
+    # The last match: the run's own clause is the latest one written (safety on #4156).
+    found = re.findall(rf"(?:^|; ){_MASTER_SEEN}([^;]+)", message or "")
+    if found:
+        text = found[-1].strip()
+        try:
+            return ensure_tz_aware_utc(datetime.fromisoformat(text), field_name="master_seen")
+        except (ValueError, TypeError):
+            pass
+    return finished_at
+
+
 def _edgar_gap_names(
     conn: duckdb.DuckDBPyConnection,
     settings: Settings,
@@ -7813,6 +7857,16 @@ def _edgar_gap_names(
     A listing is attempted once, after the last OK price fetch, unless that
     fetch reported an exception for its gap day. Empty provider answers are
     not retried. Existing bars and the current master enforce eligibility.
+
+    Every `ok` price evening in the lookback is a candidate, not only one whose
+    run's EDGAR chunk failed (#4153): the scheduled price job runs before the
+    EDGAR job, so a listing that job adds after the price fetch (`ingested_at`
+    past the fetch) missed that evening's bar, as one a failed EDGAR chunk
+    held back did. "New" is past the newest listing stamp that run's master
+    read saw (`_master_seen`), not past its finish: the EDGAR job stamps its
+    rows at its fetch time, before it waits for the store, so a listing can be
+    stamped before a price run finished yet committed after its read. A
+    listing that read saw is never new to it.
     """
     sessions = all_sessions()
     index = bisect_left(sessions, session)
@@ -7823,15 +7877,12 @@ def _edgar_gap_names(
         return {}, []
     earliest = expiring or prior[0]
     evenings = conn.execute(
-        "SELECT TRY_CAST(a.chunk_cursor AS DATE), a.finished_at "
-        "FROM ingestion_runs a JOIN ingestion_runs e ON e.started_at = a.started_at "
-        "AND e.chunk_cursor = a.chunk_cursor "
-        "WHERE a.source = ? AND a.mode = ? AND a.status = ? "
-        "AND e.source = 'edgar' AND e.mode = ? AND e.status = ? "
-        "AND TRY_CAST(a.chunk_cursor AS DATE) >= ? "
-        "AND TRY_CAST(a.chunk_cursor AS DATE) < ? "
-        "ORDER BY TRY_CAST(a.chunk_cursor AS DATE) DESC, a.finished_at DESC",
-        [PRICE_SOURCE, MODE, OK, MODE, FAILED, earliest, session],
+        "SELECT TRY_CAST(chunk_cursor AS DATE), finished_at, message FROM ingestion_runs "
+        "WHERE source = ? AND mode = ? AND status = ? "
+        "AND TRY_CAST(chunk_cursor AS DATE) >= ? "
+        "AND TRY_CAST(chunk_cursor AS DATE) < ? "
+        "ORDER BY TRY_CAST(chunk_cursor AS DATE) DESC, finished_at DESC",
+        [PRICE_SOURCE, MODE, OK, earliest, session],
     ).fetchall()
     latest = conn.execute(
         "SELECT finished_at, message FROM ingestion_runs "
@@ -7839,13 +7890,14 @@ def _edgar_gap_names(
         "ORDER BY finished_at DESC LIMIT 1",
         [PRICE_SOURCE, MODE, OK],
     ).fetchone()
-    last_fetch = latest[0] if latest else None
     last_message = (latest[1] or "") if latest else ""
+    last_fetch = _master_seen(last_message, latest[0]) if latest else None
     retry_scan = "edgar-gap scan skipped:" in last_message
     days: dict[date, datetime] = {}
-    for day, fetched_at in evenings:
-        if day is not None and fetched_at is not None:
-            days.setdefault(day, fetched_at)
+    for day, finished_at, message in evenings:
+        seen = _master_seen(message, finished_at)
+        if day is not None and finished_at is not None and seen is not None:
+            days.setdefault(day, seen)
     stored = {
         (day, sid)
         for day, sid in conn.execute(

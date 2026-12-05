@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The EDGAR job (#4153): EDGAR runs after the 18:30 price job, never inside it.
+     Step 0, the price ingest (source alpaca): tonight's prices first. A Mac asleep through 18:30
+     and 19:00 fires both jobs together on wake; this step makes EDGAR start only after
+     prices are committed. On an ordinary night it rewrites nothing (about 1-2 minutes),
+     sends no heartbeat, and its exit code is not the job's.
+     Step 1, the EDGAR ingest (source edgar): master, listings, delistings, filing index, SEC forms.
+     Step 2, maintain, statements stage, 30 minutes at most: statements, bounded and resumable.
+     Each step runs whatever the other did; the job exits non-zero if either failed.
+     Replace REPO with the production checkout's absolute path and HOME_DIR with your home
+     directory; launchd expands neither ~ nor $HOME. Times are the Mac's local time, which
+     must be US Eastern. See docs/runbooks/scheduling.md, "The EDGAR job".
+     No secret goes in a plist: keys stay in .env, read by the CLI. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.tradepartner.edgar</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/caffeinate</string>
+        <string>-i</string>
+        <string>/bin/zsh</string>
+        <string>-c</string>
+        <string>/opt/homebrew/bin/uv run --frozen tradepartner ingest --source alpaca; /opt/homebrew/bin/uv run --frozen tradepartner ingest --source edgar; e=$?; /opt/homebrew/bin/uv run --frozen tradepartner maintain --stage statements --max-minutes 30; m=$?; exit $(( e || m ))</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>REPO</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>19</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <false/>
+
+    <key>StandardOutPath</key>
+    <string>HOME_DIR/Library/Logs/tradepartner/edgar.log</string>
+    <key>StandardErrorPath</key>
+    <string>HOME_DIR/Library/Logs/tradepartner/edgar.err.log</string>
+</dict>
+</plist>
