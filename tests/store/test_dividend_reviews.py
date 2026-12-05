@@ -16,6 +16,8 @@ from tradepartner.store.dividend_reviews import (
     COLUMNS,
     ReviewedGroup,
     ReviewsError,
+    combined_groups,
+    dividend_groups,
     equal_amount_groups,
     parse_recurring_pairs,
     parse_reviews,
@@ -390,3 +392,98 @@ def test_the_pair_loader_refuses_malformed_rows_naming_them() -> None:
             parse_recurring_pairs(f"{PAIRS_HEADER}\n{row}\n")
     with pytest.raises(ReviewsError, match="header"):
         parse_recurring_pairs("x\n")
+
+
+# --- combined row beside its legs (#4098) ----------------------------------------------
+
+
+def _combined(sid: str, retract: str, amount: float, verdict: str = "duplicate") -> ReviewedGroup:
+    return ReviewedGroup(sid, DAY, amount, verdict, retract, "", "test")  # type: ignore[arg-type]
+
+
+def test_a_combined_row_beside_its_legs_is_a_violation_naming_the_legs() -> None:
+    """RLI 2026-11-30's shape: 0.18 + 3.00 stored beside the combined 3.18. The amounts
+    differ, so `equal_amount_groups` sees nothing; the combined rule fails the day."""
+    live = _live(
+        ("RLI", DAY, 3.0, "a", T1), ("RLI", DAY, 0.18, "b", T1), ("RLI", DAY, 3.18, "c", T2)
+    )
+    assert equal_amount_groups(live, []) == ()
+    [group] = combined_groups(live, [])
+    assert (group.key, group.group_class, group.reviewed) == (("RLI", DAY, 3.18), "violation", None)
+    assert [(i.source_action_id, i.known_at) for i in group.identities] == [("c", T2)]
+    assert [(leg.source_action_id, leg.amount) for leg in group.legs] == [("a", 3.0), ("b", 0.18)]
+    assert dividend_groups(live, []) == (group,)
+
+
+@pytest.mark.parametrize(
+    "amounts",
+    [
+        (0.115, 0.775, 0.89),  # CQP: the float sum is 0.89 only to float noise
+        (0.0087, 0.0098, 0.0185),  # CHKR
+        (0.075, 0.075, 0.15),  # FCX: equal legs
+        (0.13, 0.16, 0.29),  # UVE
+    ],
+)
+def test_the_real_shapes_match_to_float_noise(amounts: tuple[float, float, float]) -> None:
+    live = _live(*((("X", DAY, a, f"id{i}", T1)) for i, a in enumerate(amounts)))
+    [group] = combined_groups(live, [])
+    assert group.amount == amounts[2]
+    assert len(group.legs) == 2
+
+
+def test_no_combined_group_without_an_exact_sum() -> None:
+    """A fund's 2023-11-22 day: 0.0021767 + 0.1474458 is 0.1496225, not the stored
+    0.149622, so it is no combined row; nor is a two-row day or a sum of one row."""
+    fund = _live(
+        *(
+            ("F", DAY, a, f"id{i}", T1)
+            for i, a in enumerate((0.0021767, 0.094517, 0.1474458, 0.149622))
+        )
+    )
+    assert combined_groups(fund, []) == ()
+    assert combined_groups(_live(("X", DAY, 0.1, "a", T1), ("X", DAY, 0.2, "b", T1)), []) == ()
+    other_day = _live(
+        ("X", DAY, 0.1, "a", T1), ("X", DAY, 0.2, "b", T1), ("X", date(2021, 6, 16), 0.3, "c", T1)
+    )
+    assert combined_groups(other_day, []) == ()
+    splits = _live(("X", DAY, 1.0, "a", T1), ("X", DAY, 2.0, "b", T1), ("X", DAY, 3.0, "c", T1))
+    assert combined_groups(splits.with_columns(pl.lit("split").alias("action_type")), []) == ()
+
+
+def test_a_sum_of_some_rows_of_the_day_is_a_combined_row() -> None:
+    """GIC 2026-11-16: 1.00 + 0.28 beside two 1.28 rows. Each 1.28 is the sum of the two
+    legs, so the combined group holds both; the equal pair stays its own violation."""
+    live = _live(
+        ("GIC", DAY, 1.0, "a", T1),
+        ("GIC", DAY, 0.28, "b", T1),
+        ("GIC", DAY, 1.28, "c", T1),
+        ("GIC", DAY, 1.28, "d", T1),
+    )
+    [group] = combined_groups(live, [])
+    assert [i.source_action_id for i in group.identities] == ["c", "d"]
+    assert [leg.source_action_id for leg in group.legs] == ["a", "b"]
+    [pair] = equal_amount_groups(live, [])
+    assert (pair.amount, pair.group_class) == (1.28, "violation")
+    assert dividend_groups(live, []) == (pair, group)  # the equal key first on one amount
+
+
+def test_a_listed_combined_key_is_classed_by_its_verdict() -> None:
+    """A reviewed row on the combined row's key explains the day: `duplicate` naming the
+    combined id is pending (the legs apply), `distinct` accepted, `unresolved` shown."""
+    rows = (("R", DAY, 3.0, "a", T1), ("R", DAY, 0.18, "b", T1), ("R", DAY, 3.18, "c", T1))
+    live = _live(*rows)
+    cases = [
+        (_combined("R", "c", 3.18), "pending"),
+        (_combined("R", "", 3.18, "distinct"), "accepted"),
+        (_combined("R", "", 3.18, "unresolved"), "unresolved"),
+        (_combined("R", "a", 3.18), "violation"),  # a leg is not the combined id
+    ]
+    for review, group_class in cases:
+        [group] = combined_groups(live, [review])
+        assert (group.group_class, group.reviewed) == (group_class, review)
+    # The listed key holds one identity: `equal_amount_groups` leaves it to this rule.
+    for review, _ in cases[:3]:
+        assert equal_amount_groups(live, [review]) == ()
+    # Repaired: the combined id deleted, the legs alone are no group and not returned.
+    repaired = _live(*rows[:2])
+    assert dividend_groups(repaired, [_combined("R", "c", 3.18)]) == ()

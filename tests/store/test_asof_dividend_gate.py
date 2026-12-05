@@ -283,3 +283,62 @@ def test_a_pair_split_across_the_chain_is_one_group(store: duckdb.DuckDBPyConnec
     assert _close(store, ()) == pytest.approx(100.0)
     assert [r[3] for r in _dropped(store, ())] == [UNEXPLAINED_DUPLICATE] * 2
     assert _close(store, (_listed("duplicate", retract="a"),)) == pytest.approx(99.0)
+
+
+# --- a combined row beside its legs (#4098) ---------------------------------------------
+
+
+def test_an_unexplained_combined_row_is_unapplied_and_its_legs_apply(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    """RLI 2026-11-30's shape: legs 3.00 and 0.18 beside the combined 3.18. Ungated, all
+    three apply (the #4098 overcount); gated, the payment applies once, as its legs, and
+    the combined row is reported."""
+    _dividend(store, "a", amount=3.0)
+    _dividend(store, "b", amount=0.18)
+    _dividend(store, "c", amount=3.18)
+    legs = 100.0 * 0.97 * (1 - 0.18 / 100)
+    assert _close(store, None) == pytest.approx(legs * (1 - 3.18 / 100))
+    assert _close(store, ()) == pytest.approx(legs)
+    assert _dropped(store, ()) == [(SID, EX, 3.18, UNEXPLAINED_DUPLICATE)]
+    assert _close(store, (), spin_offs=True) == pytest.approx(legs)
+
+
+def test_equal_legs_beside_their_combined_row_apply_once(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    """FCX 2026-10-15's shape: a base and a variable of 0.075 each beside the combined
+    0.15. The legs are explained by the combined row, so they apply and it does not."""
+    _dividend(store, "a", amount=0.075)
+    _dividend(store, "b", amount=0.075)
+    _dividend(store, "c", amount=0.15)
+    assert _close(store, ()) == pytest.approx(100.0 * (1 - 0.075 / 100) ** 2)
+    assert _dropped(store, ()) == [(SID, EX, 0.15, UNEXPLAINED_DUPLICATE)]
+
+
+def test_a_reviewed_combined_duplicate_applies_the_legs(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    _dividend(store, "a", amount=3.0)
+    _dividend(store, "b", amount=0.18)
+    _dividend(store, "c", amount=3.18)
+    reviews = (
+        ReviewedGroup(SID, EX, 3.18, "duplicate", "c", "X", "the combined record of a and b"),
+    )
+    assert _close(store, reviews) == pytest.approx(100.0 * 0.97 * (1 - 0.18 / 100))
+    assert _dropped(store, reviews) == []
+    distinct = (ReviewedGroup(SID, EX, 3.18, "distinct", "", "X", "a third payment"),)
+    assert _close(store, distinct) == pytest.approx(
+        100.0 * 0.97 * (1 - 0.18 / 100) * (1 - 3.18 / 100)
+    )
+
+
+def test_a_record_in_two_groups_is_reported_once(store: duckdb.DuckDBPyConnection) -> None:
+    """GIC 2026-11-16's shape: legs 1.00 and 0.28 beside two 1.28 rows, an equal pair
+    that are also both combined rows. The legs apply; each 1.28 is unapplied once."""
+    _dividend(store, "a", amount=1.0)
+    _dividend(store, "b", amount=0.28)
+    _dividend(store, "c", amount=1.28)
+    _dividend(store, "d", amount=1.28)
+    assert _close(store, ()) == pytest.approx(100.0 * 0.99 * (1 - 0.28 / 100))
+    assert _dropped(store, ()) == [(SID, EX, 1.28, UNEXPLAINED_DUPLICATE)] * 2
