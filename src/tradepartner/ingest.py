@@ -275,6 +275,7 @@ from tradepartner.adapters.filings import (
     CompanySnapshotEntry,
     CoverPage,
     DelistingFiling,
+    ExchangeTransferRegistration,
     FactRecord,
     FilenameListing,
     FilingEvent,
@@ -384,6 +385,7 @@ from tradepartner.store.delistings import (
     TRANSFERRED,
     build_delistings,
     listing_ends_as_of,
+    transfer_listing_rows,
 )
 from tradepartner.store.filing_index import snapshot_id as index_snapshot_id
 from tradepartner.store.listing_selection import prefer_current_listing
@@ -1709,6 +1711,14 @@ class _Recorded(FilingSource):
             if self.limited_ciks is not None
             else rows
         )
+
+    def transfer_registrations(
+        self, filings: Sequence[DelistingFiling]
+    ) -> list[ExchangeTransferRegistration]:
+        """Record a bounded 8-A read alongside the Form 25 fetch pass."""
+        if not callable(getattr(self._source, "transfer_registrations", None)):
+            return []
+        return list(self._ask("transfer_registrations", tuple(filings)))
 
     def filename_listings(self, cik: str) -> list[FilenameListing]:
         """Record the CIK's filename evidence in the fetch pass, before the lock."""
@@ -3076,6 +3086,10 @@ def _prepare_indexed_filings(
     batch = _prepare_index(settings, source, now, dry_run=dry_run)
     with open_read_only(settings, retry=True) as conn:
         old = _last_ok_index_row(conn)
+        delisting_cursor_row = conn.execute(
+            "SELECT max(finished_at) FROM ingestion_runs WHERE source = 'edgar' AND status = 'ok'"
+        ).fetchone()
+        delisting_cursor = delisting_cursor_row[0] if delisting_cursor_row else None
     previous: Mapping[str, Any] = {}
     previous_touch: Mapping[str, Any] = {}
     previous_at: datetime | None = None
@@ -3142,9 +3156,18 @@ def _prepare_indexed_filings(
             batch.proposal.listings,
             touched_ciks=touched | rotation,
         )
+        use_delisting_cursor = getattr(source, "use_delisting_cursor", None)
+        if callable(use_delisting_cursor) and delisting_cursor is not None:
+            use_delisting_cursor(delisting_cursor)
         _prefetch(recorded, settings, dry_run=dry_run)
         if rotated is not None:
-            _fetch_and_gate(rotated, settings)
+            if callable(use_delisting_cursor):
+                use_delisting_cursor(None)
+            try:
+                _fetch_and_gate(rotated, settings)
+            finally:
+                if callable(use_delisting_cursor):
+                    use_delisting_cursor(delisting_cursor)
             rotated.frozen = True
     else:
         _prefetch(recorded, settings, dry_run=dry_run)
@@ -5618,7 +5641,19 @@ def _build_filings(
     )
     if progress is not None:
         progress.phase("build delistings")
-    delistings = build_delistings(filings.delistings(), master, ingested_at=ingested_at)
+    form25 = filings.delistings()
+    delistings = build_delistings(form25, master, ingested_at=ingested_at)
+    registration_reader = getattr(filings, "transfer_registrations", None)
+    if callable(registration_reader):
+        transfer_rows = transfer_listing_rows(
+            master,
+            delistings,
+            form25,
+            registration_reader(form25),
+            ingested_at=ingested_at,
+        )
+        if transfer_rows:
+            master = replace(master, listings=(*master.listings, *transfer_rows))
     if progress is not None:
         progress.phase("build classifications")
     classes = build_classifications(filings, master, settings, ingested_at=ingested_at)

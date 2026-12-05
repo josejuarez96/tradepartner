@@ -290,6 +290,33 @@ def test_first_known_can_filter_before_ranking() -> None:
     assert len(filing_index.first_known(conn, RUN, cik="2")) == 1
 
 
+def test_first_known_acceptance_cursor_excludes_older_revisions() -> None:
+    conn = duckdb.connect(":memory:")
+    schema.init_schema(conn)
+    old = _entry(form="25")
+    new = replace(old, cik="2", accession="0002", accepted_at=ACCEPTED + timedelta(days=1))
+    filing_index.insert_listings(conn, [old, new], RUN)
+    filing_index.insert_listings(
+        conn,
+        [replace(old, filed_on=date(2026, 4, 2), listed_on=date(2026, 4, 4))],
+        RUN + timedelta(days=2),
+    )
+    rows = filing_index.first_known(
+        conn, RUN + timedelta(days=2), form="25", accepted_after=ACCEPTED
+    )
+    assert [(row.cik, row.accession) for row in rows] == [("2", "0002")]
+
+
+def test_first_known_accession_scope_excludes_other_documents() -> None:
+    conn = duckdb.connect(":memory:")
+    schema.init_schema(conn)
+    old = _entry(form="25")
+    new = replace(old, cik="2", accession="0002")
+    filing_index.insert_listings(conn, [old, new], RUN)
+    rows = filing_index.first_known(conn, RUN, form="25", accessions={"0002"})
+    assert [(row.cik, row.accession) for row in rows] == [("2", "0002")]
+
+
 def test_quarter_read_returns_only_latest_same_quarter_revision() -> None:
     conn = duckdb.connect(":memory:")
     schema.init_schema(conn)

@@ -40,6 +40,11 @@ a filing ends only a listing already known at T.
 
 **Nothing derived is stored.** At T, from rows with `known_at <= T` only:
 
+- An `old_symbol` to `old_symbol + "Q"` action ends the prior exchange
+  listing at its `process_date`, visible from the action's `known_at`. The
+  read-side episode uses form `Q-SYMBOL`; bars after that date belong to the
+  Q line and never extend the exchange listing's end session.
+
 - A delisting ends the latest listing of its security on its exchange with
   `valid_from` on or before the filing session (so after a ticker change
   only the current ticker ends). The earliest such filing wins.
@@ -137,7 +142,7 @@ from typing import Any
 import duckdb
 import polars as pl
 
-from tradepartner.adapters.filings import DelistingFiling
+from tradepartner.adapters.filings import DelistingFiling, ExchangeTransferRegistration
 from tradepartner.calendar import is_session, next_session, previous_session
 from tradepartner.config import Settings
 from tradepartner.store.asof import (
@@ -146,6 +151,7 @@ from tradepartner.store.asof import (
     _security_filter,
     _validate_t,
     listings_as_of,
+    symbol_changes_as_of,
 )
 from tradepartner.store.db import insert_row
 from tradepartner.store.master import (
@@ -353,6 +359,77 @@ def write_delistings(conn: duckdb.DuckDBPyConnection, build: DelistingBuild) -> 
     for row in build.delistings:
         insert_row(conn, "delistings", row)
     return len(build.delistings)
+
+
+def transfer_listing_rows(
+    master: MasterBuild,
+    build: DelistingBuild,
+    filings: Sequence[DelistingFiling],
+    registrations: Sequence[ExchangeTransferRegistration],
+    *,
+    ingested_at: datetime,
+) -> tuple[Row, ...]:
+    """New-exchange listing rows proved by paired Form 25 and 8-A documents.
+
+    Resolve the Form 25 class first: a notes or preferred notice cannot borrow
+    the common class's listing. The row becomes known only once both filings
+    have been accepted.
+    """
+    by_identity = {
+        (filing.accession, filing.class_title, filing.exchange): filing for filing in filings
+    }
+    rows: list[Row] = []
+    for registration in registrations:
+        filing = by_identity.get(
+            (registration.form25_accession, registration.old_class, registration.old_exchange)
+        )
+        if filing is None or filing.cik != registration.cik:
+            continue
+        resolved = [
+            row
+            for row in build.delistings
+            if row["filed_at"] == filing.accepted_at
+            and row["form"] == filing.form
+            and row["class_title"] == filing.class_title
+            and row["exchange"] == filing.exchange
+        ]
+        for episode in resolved:
+            sid = episode["security_id"]
+            old = [
+                row
+                for row in master.listings
+                if row["security_id"] == sid
+                and row["exchange"] == filing.exchange
+                and row["valid_from"] <= registration.valid_from
+            ]
+            if not old:
+                continue
+            source = max(old, key=lambda row: row["valid_from"])
+            if any(
+                row["security_id"] == sid
+                and row["ticker"] == source["ticker"]
+                and row["exchange"] == registration.exchange
+                and row["valid_from"] <= registration.valid_from
+                for row in master.listings
+            ):
+                continue
+            known_at = max(filing.accepted_at, registration.accepted_at, source["known_at"])
+            if known_at > ingested_at:
+                continue
+            rows.append(
+                {
+                    **source,
+                    "exchange": registration.exchange,
+                    "class_title": source["class_title"] or filing.class_title,
+                    "valid_from": registration.valid_from,
+                    "known_at": known_at,
+                    "ingested_at": ingested_at,
+                    "source": "edgar",
+                    "provenance": "filing",
+                    "retracted": False,
+                }
+            )
+    return tuple(rows)
 
 
 def delistings_as_of(
@@ -681,6 +758,7 @@ def derive_listing_ends(
     bars = _bars_by_security(bar_sessions)
 
     ended: dict[int, Row] = {}  # listing index -> the filing that ends it
+    superseded: dict[int, date] = {}  # untitled snapshot replaced by a later titled line
     counted: set[tuple[str, str]] = set()  # (security_id, exchange) with a filing
     for delisting in sorted(delistings.to_dicts(), key=lambda r: (r["filed_at"], r["form"])):
         security_id = delisting["security_id"]
@@ -705,13 +783,28 @@ def derive_listing_ends(
             # on its exchange from the same day are that one line (#3242:
             # AEVA and IPV, two cover-page tickers of one NYSE line).
             for tied in by_security.get(security_id, []):
-                if (
-                    tied["_index"] != target["_index"]
-                    and tied["exchange"] == target["exchange"]
-                    and tied["valid_from"] == target["valid_from"]
-                    and (tied["class_title"] is None) == (target["class_title"] is None)
-                ):
+                if tied["_index"] == target["_index"] or tied["exchange"] != target["exchange"]:
+                    continue
+                same_day = tied["valid_from"] == target["valid_from"] and (
+                    (tied["class_title"] is None) == (target["class_title"] is None)
+                )
+                prior_snapshot = (
+                    tied["valid_from"] < target["valid_from"]
+                    and tied["ticker"] == target["ticker"]
+                    and tied["class_title"] is None
+                    and target["class_title"] is not None
+                    and not _spares(delisting, tied)
+                    and not any(
+                        other["ticker"] == target["ticker"]
+                        and other["exchange"] != target["exchange"]
+                        and tied["valid_from"] < other["valid_from"] <= target["valid_from"]
+                        for other in by_security.get(security_id, [])
+                    )
+                )
+                if same_day or prior_snapshot:
                     ended.setdefault(tied["_index"], delisting)
+                    if prior_snapshot:
+                        superseded[tied["_index"]] = previous_session(target["valid_from"])
     reopened = _reopened(by_security, ended, bars)
     ended.update(reopened)
 
@@ -731,6 +824,40 @@ def derive_listing_ends(
             )
             continue
         siblings = by_security[row["security_id"]]
+        if index in superseded:
+            out.append(
+                {
+                    **row,
+                    "status": TRANSFERRED,
+                    "end_session": superseded[index],
+                    "delisting_form": filing["form"],
+                    "delisting_filed_at": filing["filed_at"],
+                    "effective_on": filing["effective_on"],
+                }
+            )
+            continue
+        if filing["form"] == "Q-SYMBOL":
+            cutoff = previous_session(filing["effective_on"])
+            stop = min(
+                (o["valid_from"] for o in siblings if o["valid_from"] > row["valid_from"]),
+                default=date.max,
+            )
+            prior_bars = [
+                s
+                for s in bars.get(row["security_id"], [])
+                if row["valid_from"] <= s <= cutoff and s < stop
+            ]
+            out.append(
+                {
+                    **row,
+                    "status": DELISTED,
+                    "end_session": max(prior_bars, default=None),
+                    "delisting_form": filing["form"],
+                    "delisting_filed_at": filing["filed_at"],
+                    "effective_on": filing["effective_on"],
+                }
+            )
+            continue
         low, high = _window(_filing_session(filing["filed_at"]), transfer_window_sessions)
         successors = sorted(
             other["valid_from"]
@@ -817,6 +944,50 @@ def listing_ends_as_of(
     t = _validate_t(t)
     listings = listings_as_of(conn, t, security_ids)
     delistings = delistings_as_of(conn, t, security_ids)
+    # A move from an exchange ticker to its Q line is an observed end of the
+    # exchange listing. Keep it in the same read-side derivation as Form 25s;
+    # the action itself already has a point-in-time row in symbol_changes.
+    q_rows: list[Row] = []
+    by_security: dict[str, list[Row]] = defaultdict(list)
+    for listing in listings.to_dicts():
+        by_security[listing["security_id"]].append(listing)
+    for change in symbol_changes_as_of(conn, t, security_ids).to_dicts():
+        old, new = change["old_symbol"], change["new_symbol"]
+        if old.endswith("Q") or new != f"{old}Q":
+            continue
+        if any(
+            row["ticker"] == new
+            and row["exchange"] not in _OFF_EXCHANGE
+            and row["valid_from"] <= change["process_date"]
+            for row in by_security.get(change["security_id"], ())
+        ):
+            continue
+        matches = [
+            row
+            for row in by_security.get(change["security_id"], ())
+            if row["ticker"] == old
+            and row["exchange"] not in _OFF_EXCHANGE
+            and row["valid_from"] <= change["process_date"]
+        ]
+        if not matches:
+            continue
+        current = max(matches, key=lambda row: row["valid_from"])
+        q_rows.append(
+            {
+                "security_id": change["security_id"],
+                "form": "Q-SYMBOL",
+                "class_title": current["class_title"] or "Common Stock",
+                "exchange": current["exchange"],
+                "filed_at": change["known_at"],
+                "effective_on": change["process_date"],
+                "known_at": change["known_at"],
+                "ingested_at": change["ingested_at"],
+                "source": change["source"],
+                "provenance": "action",
+            }
+        )
+    if q_rows:
+        delistings = pl.concat([delistings, pl.DataFrame(q_rows, schema=delistings.schema)])
     delisted_ids = sorted(set(delistings["security_id"].to_list()))
     bar_sessions = _bar_sessions(conn, t, delisted_ids)
     return derive_listing_ends(
