@@ -5775,6 +5775,20 @@ def test_a_pending_combined_row_is_paid_on_its_legs_only(
     assert found.dividends == pytest.approx({SPY: 31.8})  # not 63.6
 
 
+def test_an_unlisted_combined_row_on_a_name_not_held_yields_nothing(
+    journal_settings: Settings,
+    fake: BookedFake,
+    open_window: PaperWindowRow,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(reconcile_run, "reviewed_groups", lambda: [])
+    _hold(journal_settings, fake, open_window, {(MTUM, "MTUM"): 4.0})
+    _combined_day(journal_settings, (3.00, 0.18), 3.18)  # SPY, not held
+    found = _explain_at_cut(journal_settings, open_window)
+    assert found.dividends == {}
+    assert found.dividend_findings == {}
+
+
 def test_an_unlisted_pair_on_a_name_not_held_is_no_finding(
     journal_settings: Settings,
     fake: BookedFake,
