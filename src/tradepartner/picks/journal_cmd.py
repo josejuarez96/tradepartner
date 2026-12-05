@@ -10,7 +10,6 @@ from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-import duckdb
 from pydantic import ValidationError
 
 from tradepartner.calendar import all_sessions, last_completed_session, session_close
@@ -27,6 +26,7 @@ from tradepartner.picks.journal_risk import RISK, JournalConfig, book_risk, dail
 from tradepartner.picks.ledger_cmd import sectors_of
 from tradepartner.picks.record import RecordError
 from tradepartner.picks.rules import PickList, PicksConfig
+from tradepartner.store.db import open_read_only
 
 
 def _sessions_since(entry: date, session: date) -> int:
@@ -93,7 +93,7 @@ def write_snapshot(s: Settings, book: str, at: datetime) -> tuple[bool, str]:
     if held:
         if not Path(s.store.path).exists():
             raise RecordError(f"no store at {s.store.path}")
-        with duckdb.connect(s.store.path, read_only=True) as conn:
+        with open_read_only(s) as conn:
             for sym in held:
                 last, close, _ = store_facts(conn, [sym], at, 1)[sym]
                 entered = held[sym].entry_at.astimezone(reconcile.NEW_YORK).date()
@@ -175,7 +175,7 @@ def note_list_risk(
         if not weights or not Path(s.store.path).exists():
             return False
         since = picks.list_date - timedelta(days=jcfg.lookback_days)
-        with duckdb.connect(s.store.path, read_only=True) as conn:
+        with open_read_only(s) as conn:
             market = load_series(
                 conn,
                 sorted(weights),

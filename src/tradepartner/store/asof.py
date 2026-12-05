@@ -276,7 +276,7 @@ import threading
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Any, Final, Literal, overload
 from zoneinfo import ZoneInfo
 
@@ -1877,7 +1877,9 @@ def _latest_assets_observation(conn: duckdb.DuckDBPyConnection, t: datetime) -> 
         "AND TRY_CAST(chunk_cursor AS TIMESTAMPTZ) <= ?",
         [ASSETS_SOURCE, t],
     ).fetchone()
-    return None if row is None or row[0] is None else row[0]
+    # A connection that skipped `configure_connection` hands the value back
+    # in the session's (the shell's) time zone; the read is UTC (#4140).
+    return None if row is None or row[0] is None else row[0].astimezone(UTC)
 
 
 def borrow_status_as_of(
@@ -1934,11 +1936,19 @@ def borrow_status_as_of(
         ORDER BY l.symbol, l.asset_id
     """
     frame = conn.execute(sql, params).pl()
+    # `known_at` comes back in the session's time zone too; pin it
+    # to UTC so an unconfigured connection reads the same frame (#4140).
+    utc = [
+        pl.col(name).dt.convert_time_zone("UTC")
+        for name, dtype in frame.schema.items()
+        if isinstance(dtype, pl.Datetime) and dtype.time_zone not in (None, "UTC")
+    ]
     return frame.with_columns(
+        *utc,
         pl.lit(
             _latest_assets_observation(conn, t),
             dtype=pl.Datetime(time_unit="us", time_zone="UTC"),
-        ).alias("observed_at")
+        ).alias("observed_at"),
     )
 
 

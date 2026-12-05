@@ -64,6 +64,7 @@ from tradepartner.store.asof import (
     statement_facts_as_of,
 )
 from tradepartner.store.classify import classifications_as_of
+from tradepartner.store.db import open_read_only
 from tradepartner.store.delistings import delistings_as_of
 from tradepartner.store.filing_index import accepted_by_forms
 from tradepartner.store.master import securities_as_of
@@ -117,7 +118,7 @@ def pack_picks(
     s, cfg, now = settings(), PicksConfig().select(book), clock()
     if not Path(s.store.path).exists():
         raise _fail(f"no store at {s.store.path}")
-    with duckdb.connect(s.store.path, read_only=True) as conn:
+    with open_read_only(s) as conn:
         if as_of is None:
             row = conn.execute(
                 "SELECT max(session) FROM prices_daily WHERE known_at <= ?", [now]

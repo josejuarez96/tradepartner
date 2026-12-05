@@ -8,6 +8,7 @@ from __future__ import annotations
 import csv
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 
 import duckdb
 import pytest
@@ -276,3 +277,45 @@ def test_quarter_trend_needs_two_abutting_quarters() -> None:
         quarter_trend([older, a, q(date(2026, 9, 30), date(2026, 7, 1), None)], "revenue") is None
     )
     assert quarter_trend([a, q(date(2026, 9, 30), date(2026, 7, 1), None)], "revenue") is None
+
+
+def test_the_pack_builds_from_a_new_york_shell_with_borrow_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4140: the desk runs `picks pack` from a New York-time shell. The pack's connection
+    pins the session to UTC, so a stored borrow snapshot (with its `ok` assets run) reads
+    and the pack builds instead of raising a polars time-zone `TypeError`."""
+    import time
+
+    st = _settings(tmp_path)
+    _build(st)
+    known = datetime(2026, 12, 4, 22, 10, tzinfo=UTC)
+    with duckdb.connect(st.store.path) as conn:
+        conn.execute(
+            "INSERT INTO borrow_status VALUES ('id-AAA', 'AAA', 'NYSE', 'active', TRUE, TRUE, "
+            "TRUE, FALSE, 'x', TRUE, TRUE, ?, ?, 'x', 'snapshot')",
+            [known, known],
+        )
+        conn.execute(
+            "INSERT INTO ingestion_runs (run_id, started_at, finished_at, status, source, mode, "
+            "rows_added, chunk_cursor, message) VALUES ('r1', ?, ?, 'ok', 'alpaca_assets', "
+            "'daily', 1, ?, 'x')",
+            [known, known, known.isoformat()],
+        )
+    zones: list[str] = []
+    real = pack_cmd.borrow_status_as_of
+
+    def spy(conn: duckdb.DuckDBPyConnection, *args: Any, **kwargs: Any) -> Any:
+        zones.append(str(conn.execute("SELECT current_setting('TimeZone')").fetchone()[0]))  # type: ignore[index]
+        return real(conn, *args, **kwargs)
+
+    monkeypatch.setattr(pack_cmd, "borrow_status_as_of", spy)
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    try:
+        row, _ = _run(st, tmp_path)
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    assert zones == ["UTC"]  # the pack's own connection is pinned, not only the reader
+    assert row["shortable"] == "True" and row["easy_to_borrow"] == "False"
