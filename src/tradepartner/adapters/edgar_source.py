@@ -785,6 +785,12 @@ class EdgarFilingSource(FilingSource):
         # T11e: the `companyfacts.zip` path and member names once downloaded,
         # False once the per-CIK API was chosen, None until decided.
         self._facts_bulk: tuple[Path, frozenset[str]] | bool | None = None
+        # #4027: the bulk zip's open handle (its central directory read once,
+        # not per CIK), the file's (mtime_ns, size) when opened, and the lock
+        # that serialises reads of the shared handle across threads.
+        self._facts_zip: zipfile.ZipFile | None = None
+        self._facts_zip_stamp: tuple[int, int] | None = None
+        self._facts_zip_lock = threading.Lock()
         self._facts_memo: dict[tuple[str, str], _FactsCache] = {}
         # T77a (#660): plain counts set by the fetch pass (module docstring),
         # and the conflicts withheld, each listed once.
@@ -1008,7 +1014,9 @@ class EdgarFilingSource(FilingSource):
         self._stored = _StoredReads()
 
     def close(self) -> None:
-        """Release a store connection opened for an explicit full repair."""
+        """Release a store connection opened for an explicit full repair, and
+        the open `companyfacts.zip` handle (#4027; a later read reopens it)."""
+        self._close_facts_zip()
         if self._owned_index_conn is not None:
             self._owned_index_conn.close()
             self._owned_index_conn = None
@@ -1025,6 +1033,7 @@ class EdgarFilingSource(FilingSource):
         process fails closed with `StoreLockedError`, never walking the
         quarterly files instead.
         """
+        self._close_facts_zip()
         if self._owned_index_conn is not None:
             self.close()
             self._index_released = True
@@ -5751,10 +5760,40 @@ class EdgarFilingSource(FilingSource):
             path = edgar_raw.bulk_company_facts(
                 settings=self._settings, client=self._client, reuse_cached=self._reuse_cached
             )
-            with zipfile.ZipFile(path) as bulk:
-                self._facts_bulk = (path, frozenset(bulk.namelist()))
+            self._facts_bulk = (path, frozenset(self._facts_zip_names(path)))
         else:
             self._facts_bulk = False
+
+    def _close_facts_zip(self) -> None:
+        """Close the shared `companyfacts.zip` handle (#4027)."""
+        with self._facts_zip_lock:
+            if self._facts_zip is not None:
+                self._facts_zip.close()
+            self._facts_zip = None
+            self._facts_zip_stamp = None
+
+    def _facts_zip_handle(self, path: Path) -> zipfile.ZipFile:
+        """The open bulk zip (#4027), reopened when the file's mtime or size
+        changed since it was opened (a new bulk download mid-run). The caller
+        holds `_facts_zip_lock`."""
+        stat = path.stat()
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        if self._facts_zip is None or self._facts_zip_stamp != stamp:
+            if self._facts_zip is not None:
+                self._facts_zip.close()
+                self._facts_zip = None
+            self._facts_zip = zipfile.ZipFile(path)
+            self._facts_zip_stamp = stamp
+        return self._facts_zip
+
+    def _facts_zip_names(self, path: Path) -> list[str]:
+        with self._facts_zip_lock:
+            return self._facts_zip_handle(path).namelist()
+
+    def _facts_zip_read(self, path: Path, name: str) -> bytes:
+        """One member of the bulk zip, read through the shared handle."""
+        with self._facts_zip_lock:
+            return self._facts_zip_handle(path).read(name)
 
     def _absent_and_empty(self, cik: str, path: Path, latest: SubmissionRecord) -> bool:
         """#2837: whether the cached zip, built at or after `latest`'s
@@ -5821,8 +5860,7 @@ class EdgarFilingSource(FilingSource):
             def member() -> tuple[Any | None, str, bool]:
                 """The member's payload (`None` when `{}`), its shape
                 ("empty", "keyless" or "keyed") and whether it holds `latest`."""
-                with zipfile.ZipFile(bulk_path) as bulk:
-                    payload = json.loads(bulk.read(f"CIK{cik}.json"))
+                payload = json.loads(self._facts_zip_read(bulk_path, f"CIK{cik}.json"))
                 if not _keyless_member(payload):
                     return payload, "keyed", _holds_accession(payload, cik, latest)
                 if "facts" not in payload:
