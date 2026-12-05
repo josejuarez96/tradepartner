@@ -55,6 +55,11 @@ REVIEWED_SCHEMA_VERSIONS = {
         "No column, default or derivation rule changed, so the EDGAR build's output for the "
         "same inputs is unchanged and EDGAR_SCHEMA_VERSION stays 49 (orchestrator, 2026-12-05)."
     ),
+    51: (
+        "v51: work_units added, the data-processing-v2 unit ledger (#4056, DP4b). A state "
+        "table, not EDGAR-derived: no EDGAR-derived table's shape or data changes, so "
+        "EDGAR_SCHEMA_VERSION stays 49 (spec #4035 'Data / interfaces')."
+    ),
 }
 
 #: (EDGAR_SCHEMA_VERSION, sha256 of the derived tables' shape) as reviewed.

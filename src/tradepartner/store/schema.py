@@ -647,7 +647,15 @@ registry; #83 took version 2 first, so the registry is version 3):
   rebuilds the table through a staging copy that keeps every row and its
   `retraction_id`. A read-only version-49 store opens as before (the old `CHECK`
   only matters to a write). Existing flag-retracted rows read unchanged.
-- **A later DDL change goes to version 51**, with its own migration and a
+- **Version 51** (#4056, DP4b, data processing v2 #4035): additive `work_units`,
+  the unit ledger: one row per committed `(stage, unit_key)` with its input and
+  rules digests, status (`done`, `failed`, `fenced`), the batch's run id and
+  `committed_at`. A state table like `edgar_filers`, not a fact table: no
+  `known_at`, kept out of `TABLE_NAMES` so the look-ahead harness never sees it,
+  and not EDGAR-derived, so `EDGAR_SCHEMA_VERSION` is unchanged. The migration
+  creates the table and changes no row; a read-only version-50 store opens and
+  simply has no ledger (nothing reads it before the units path, DP5).
+- **A later DDL change goes to version 52**, with its own migration and a
   note here, never a silent edit of the DDL below.
 
 Registry tables are not fact tables: like `ingestion_runs` they carry no
@@ -985,9 +993,10 @@ STATEMENT_FACT_BASIS_VALUES: tuple[str, ...] = ("reported", "derived")
 #: - 49 (#3281, T389): additive `retracted_rows` side table.
 #: - 50 (#4024, T425, #3526 option A): `retracted_rows.table_name` also takes
 #:   `securities` and `successor_chains`.
-#: - A later DDL change goes to version 51, with its own migration and a
+#: - 51 (#4056, DP4b): additive `work_units` ledger (data processing v2).
+#: - A later DDL change goes to version 52, with its own migration and a
 #:   note here, never a silent edit of the DDL below.
-CURRENT_SCHEMA_VERSION = 50
+CURRENT_SCHEMA_VERSION = 51
 
 #: The last version without `delisting_reasons` (T326, version 43): the
 #: `snapshot_sightings` version (#2665). A named constant, not
@@ -1024,6 +1033,10 @@ _PRE_RETRACTED_ROWS_VERSION = 48
 #: `successor_chains` (#4024, T425, version 50): the `retracted_rows` version.
 #: Named, never `CURRENT_SCHEMA_VERSION - 1`.
 _PRE_RETRACTED_MASTER_VERSION = 49
+
+#: The last version without `work_units` (#4056, DP4b, version 51): the widened
+#: `retracted_rows` version. Named, never `CURRENT_SCHEMA_VERSION - 1`.
+_PRE_WORK_UNITS_VERSION = 50
 
 #: Last version without the owner-entered Form 8937 allocation table.
 _PRE_SPINOFF_ALLOCATIONS_VERSION = 38
@@ -1587,6 +1600,31 @@ CREATE TABLE IF NOT EXISTS retracted_rows (
 RETRACTED_ROWS_TABLE_NAMES: tuple[str, ...] = ("retracted_rows",)
 _RETRACTED_ROWS_TABLE_DDL: tuple[str, ...] = (_CREATE_RETRACTED_ROWS,)
 
+# Data processing v2 (#4035 "Data / interfaces", DP4b): the unit ledger. One row per
+# committed unit, replaced in place in its batch's transaction; history lives on the
+# batch's `ingestion_runs` row. `input_digest` is 16 hex, or a sentinel
+# (`store.work_units.UNKNOWN_DIGEST`, `RETRY_DIGEST`) that is never current.
+_CREATE_WORK_UNITS = """
+CREATE TABLE IF NOT EXISTS work_units (
+    stage VARCHAR NOT NULL,
+    unit_key VARCHAR NOT NULL,
+    input_digest VARCHAR NOT NULL,
+    rules_digest VARCHAR NOT NULL,
+    status VARCHAR NOT NULL CHECK (status IN ('done', 'failed', 'fenced')),
+    rows_written BIGINT NOT NULL,
+    run_id VARCHAR NOT NULL,
+    committed_at TIMESTAMPTZ NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 1,
+    last_error VARCHAR,
+    PRIMARY KEY (stage, unit_key)
+)
+"""
+
+#: The version-51 state table: listed in `MASTER_CHECK_TABLE_NAMES` (state tables),
+#: out of `TABLE_NAMES` (no `known_at`) and of the registry and journal tuples.
+WORK_UNITS_TABLE_NAMES: tuple[str, ...] = ("work_units",)
+_WORK_UNITS_TABLE_DDL: tuple[str, ...] = (_CREATE_WORK_UNITS,)
+
 # Ownership events keep the subject and every reporting owner separate from the
 # issuer-only 8-K table. The identity excludes known_at so a re-read cannot revise it.
 _CREATE_SEC_FILING_EVENTS = f"""
@@ -2032,6 +2070,7 @@ MASTER_CHECK_TABLE_NAMES: tuple[str, ...] = (
     "edgar_filers",
     "edgar_index_files",
     "retracted_rows",  # version 49, ADR 0029: rows a repair moved out of a fact table
+    "work_units",  # version 51, #4035 DP4b: the unit ledger, current state only
 )
 _MASTER_UNDERIVED_TABLE_DDL: tuple[str, ...] = (_CREATE_MASTER_UNDERIVED,)
 
@@ -3628,6 +3667,7 @@ def _check_read_only(conn: duckdb.DuckDBPyConnection) -> None:
         _PRE_ISSUER_CLASS_VERSION,
         _PRE_RETRACTED_ROWS_VERSION,
         _PRE_RETRACTED_MASTER_VERSION,
+        _PRE_WORK_UNITS_VERSION,
         CURRENT_SCHEMA_VERSION,
     ):
         # Version 4 serves fact and registry reads; versions 5 to 8 every journal
@@ -3678,7 +3718,8 @@ def _check_read_only(conn: duckdb.DuckDBPyConnection) -> None:
         # returns no `issuer_class` column there, which readers take as no tag,
         # #3076); version 48 every read (no `retracted_rows` until 49, #3281:
         # `store.retracted_rows` finds no table there and reports no retraction);
-        # version 49 every read (only a write needs the widened `CHECK`, #4024).
+        # version 49 every read (only a write needs the widened `CHECK`, #4024);
+        # version 50 every read (no `work_units` until 51; nothing reads it yet).
 
         return
     if max_version == _PRE_ACTION_IDENTITY_VERSION:
@@ -4972,6 +5013,7 @@ def init_schema(conn: duckdb.DuckDBPyConnection) -> None:
         _PRE_ISSUER_CLASS_VERSION,
         _PRE_RETRACTED_ROWS_VERSION,
         _PRE_RETRACTED_MASTER_VERSION,
+        _PRE_WORK_UNITS_VERSION,
     )
     if max_version not in (None, *migratable, CURRENT_SCHEMA_VERSION):
         raise SchemaVersionError(
@@ -5027,6 +5069,7 @@ def init_schema(conn: duckdb.DuckDBPyConnection) -> None:
             + _DELISTING_REASONS_TABLE_DDL
             + _FILING_INDEX_TABLE_DDL
             + _RETRACTED_ROWS_TABLE_DDL
+            + _WORK_UNITS_TABLE_DDL
         ):
             conn.execute(ddl)
         _migrate_retracted(conn)
