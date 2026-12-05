@@ -101,26 +101,10 @@ Lines are in `src/tradepartner/ingest.py` unless a file is named.
 
 ## Stages, inputs and rules
 
-Form 25/25-NSE episodes use the document's class and exchange. A paired 8-A12B
-or 8-A12G accepted within the transfer window creates the destination exchange
-listing for the same class; the prior exchange line ends as a transfer. A
-notes or preferred notice does not close common stock. A symbol change from
-`old_symbol` to exactly `old_symbol + "Q"` closes its old exchange listing on
-`process_date`, and is visible only from the action's `known_at`. Its read-side
-episode has form `Q-SYMBOL`; later Q-line bars cannot extend the end date.
-An observed exchange listing for the new Q ticker suppresses this inference;
-when no destination listing is known, the symbol action alone is the evidence.
-The backtest values a `Q-SYMBOL` exit as a performance failure under the
-selected exchange shock policy, even without a separate reason row.
-
-Nightly Form 25 reads use the index insertion cursor so a late indexed filing
-is still fetched. The scoped backfill selects missing accessions for CIKs with
-live exchange listings and advances in bounded accession batches.
-
 | Stage | Key | Writes | Input digest (per key) | Rules digest |
 |---|---|---|---|---|
 | `index` | quarter | `filing_index`, `edgar_filers`, `edgar_index_files` | the settled quarter file's sha256, or its listed daily files' (path, last_modified, size) | `index_first_year`, `index_settle_days`, `master.issuer_forms`, `events.sec_forms`, `STAMPS_LAYOUT`, `INDEX_RULES_VERSION` |
-| `master` | CIK | `securities`, `listings`, `delistings`, `classifications`, the CIK's `master_underived` and snapshot sightings | the **contents** of the CIK's `filing_index` rows (accession, known_at, form, listed_on), not the index units' digests; the submissions cache file's (path, mtime, size); the CIK's snapshot entries; its per-name list entries; its failure-store entries; the clock-derived values the #2629 touched rules name (settled quarters in its span, the FSN lag start, its unread-run count) | the master keys of `HASHED_SETTINGS_KEYS` (including `benchmarks`), `COVER_VERSION`, `HEADER_VERSION`, `DELISTING_VERSION`, `DELISTING_HTML_VERSION`, `TRANSFER_8A_VERSION`, `FSN_VERSION`, `FILENAME_VERSION`, `MASTER_RULES_VERSION`, `EDGAR_SCHEMA_VERSION` |
+| `master` | CIK | `securities`, `listings`, `delistings`, `classifications`, the CIK's `master_underived` and snapshot sightings | the **contents** of the CIK's `filing_index` rows (accession, known_at, form, listed_on), not the index units' digests; the submissions cache file's (path, mtime, size); the CIK's snapshot entries; its per-name list entries; its failure-store entries; the clock-derived values the #2629 touched rules name (settled quarters in its span, the FSN lag start, its unread-run count) | the master keys of `HASHED_SETTINGS_KEYS` (including `benchmarks`), `COVER_VERSION`, `HEADER_VERSION`, `DELISTING_VERSION`, `DELISTING_HTML_VERSION`, `FSN_VERSION`, `FILENAME_VERSION`, `MASTER_RULES_VERSION`, `EDGAR_SCHEMA_VERSION` |
 | `facts` | CIK | `facts` | the bulk companyfacts member's (CRC-32, size) from the zip's central directory, or the API cache file's (path, mtime, size); the CIK's `master` unit digests | `class_member_*`, `dead_class_filings`, `lettered_member_max_minor_share`, `PARSER_VERSION`, `FACTS_RULES_VERSION`, `EDGAR_SCHEMA_VERSION`, plus the master rules digest |
 | `statements` | CIK | `statement_facts` | the statement cache file's (path, mtime, size); the CIK's stamps file's (path, mtime, size); its `master` unit digests | `statement_*` keys, `STATEMENT_VERSION`, `EDGAR_SCHEMA_VERSION`, plus the master rules digest |
 | `events` | CIK | `filing_events` | the submissions cache file's (path, mtime, size); its `master` unit digests | `filing_events_enabled`, `event_forms`, `EVENTS_RULES_VERSION`, `EDGAR_SCHEMA_VERSION`, plus the master rules digest |

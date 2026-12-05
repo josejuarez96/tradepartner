@@ -305,7 +305,81 @@ def _resolve(
         if hits:
             found.append((hits[0][0], security_id, [row["class_title"] for _, row in hits]))
     titles = {security_id: named for _, security_id, named in sorted(found)}
-    return _form25_classes(filing.class_title, titles)
+    resolved = _form25_classes(filing.class_title, titles)
+    if resolved:
+        return resolved
+    # #4104: the one equity class on the exchange, for a title the rules above
+    # cannot place ("Common Stock" against "United States Steel Corporation
+    # Common Stock"). Only listings known at the filing's acceptance count.
+    known_titles = {
+        security_id: [
+            row["class_title"]
+            for _, row in rows.listings_by_id.get(security_id, ())
+            if row["exchange"] == filing.exchange and row["known_at"] <= filing.accepted_at
+        ]
+        for security_id in titles
+    }
+    return _sole_equity_class(filing.class_title, {k: v for k, v in known_titles.items() if v})
+
+
+#: Words of a class that is not an issuer's equity line: debt, preferred,
+#: warrants, rights, units, depositary receipts and funds (#4104). Read on a
+#: title with its parentheses and an attached share-purchase-rights tail removed.
+_NON_EQUITY = re.compile(
+    r"%|\b(?:notes?|debentures?|bonds?|preferred|preference|warrants?|rights?|units?|"
+    r"guarantee[sd]?|due|etns?|subordinated|senior|depositary|depository|receipts?|"
+    r"funds?|etfs?|trust|certificates?|exchangeable|convertible|subscription|"
+    r"options?|contingent|paired)\b",
+    re.IGNORECASE,
+)
+_EQUITY = re.compile(
+    r"\b(?:common|ordinary|capital\s+stock|shares?|beneficial\s+interest)\b", re.IGNORECASE
+)
+_RIGHTS_TAIL = re.compile(
+    r"\b(?:and\s+|with\s+|including\s+)?(?:the\s+)?(?:associated\s+)?"
+    r"(?:series\s+\w+\s+)?(?:junior\s+)?(?:participating\s+)?preferred\s+"
+    r"(?:share|stock)\s+purchase\s+rights?\b",
+    re.IGNORECASE,
+)
+_DESIGNATOR = re.compile(r"\b(?:class|series)\s+([a-z0-9]{1,2})\b", re.IGNORECASE)
+
+
+def _equity_title(title: str) -> bool:
+    """`title` names an equity line (common, ordinary or capital stock,
+    shares, beneficial interest) and no other kind of class."""
+    plain = _RIGHTS_TAIL.sub(" ", re.sub(r"\([^)]*\)", " ", title))
+    return _EQUITY.search(plain) is not None and _NON_EQUITY.search(plain) is None
+
+
+def _designators(title: str) -> frozenset[str]:
+    return frozenset(m.lower() for m in _DESIGNATOR.findall(re.sub(r"\([^)]*\)", " ", title)))
+
+
+def _sole_equity_class(title: str, classes: dict[str, list[str | None]]) -> tuple[str, ...]:
+    """Rule 5 of Form 25 class matching (#4104), only when `_form25_classes`
+    resolves nothing: the one class on the filing's exchange that is an equity
+    line, when the filing's title names an equity line.
+
+    - The filing's title is read part by part (split on `;`): exactly one part
+      may name an equity line, and that part is the one matched (LXP's "Common
+      Stock (Maryland REIT); 6.5% Series C ... Preferred Stock").
+    - A class counts when each of its titles names an equity line or is untitled;
+      a class with only debt, preferred, warrant, unit or depositary titles never
+      does, so a notes or preferred Form 25 never ends common stock.
+    - A class or series letter in the filing must be in the class's titles
+      ("Class B Common Stock" never ends the only listed class, Class A).
+    - Two or more such classes, or none, is `()`: never a guess."""
+    parts = [part for part in title.split(";") if _equity_title(part)]
+    if len(parts) != 1:
+        return ()
+    wanted = _designators(parts[0])
+    equity = [
+        key for key, named in classes.items() if all(t is None or _equity_title(t) for t in named)
+    ]
+    if len(equity) != 1:
+        return ()
+    have = frozenset().union(*(_designators(t) for t in classes[equity[0]] if t is not None))
+    return (equity[0],) if wanted <= have else ()
 
 
 def build_delistings(
@@ -359,6 +433,21 @@ def write_delistings(conn: duckdb.DuckDBPyConnection, build: DelistingBuild) -> 
     for row in build.delistings:
         insert_row(conn, "delistings", row)
     return len(build.delistings)
+
+
+def resolved_filings(
+    filings: Sequence[DelistingFiling], build: DelistingBuild
+) -> list[DelistingFiling]:
+    """The filings of `filings` that `build` resolved to at least one class."""
+    keys = {
+        (row["form"], row["filed_at"], row["class_title"], row["exchange"])
+        for row in build.delistings
+    }
+    return [
+        filing
+        for filing in filings
+        if (filing.form, filing.accepted_at, filing.class_title, filing.exchange) in keys
+    ]
 
 
 def transfer_listing_rows(

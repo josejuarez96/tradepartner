@@ -426,8 +426,11 @@ FSN_VERSION = 7
 COVER_VERSION = 7
 #: As `COVER_VERSION`, for per-document `parse_sgml_header` results (T11d).
 HEADER_VERSION = 1
-# Parsed 8-A exchange transfer pair, keyed by both accessions and Form 25 class.
+#: As `COVER_VERSION`, for per-pair `parse_8a_exchange_transfer` results (#4114),
+#: cached under the 8-A accession, keyed by the Form 25 accession and class.
 TRANSFER_8A_VERSION = 1
+#: The registration forms an exchange transfer pairs with its Form 25 (#4114).
+_TRANSFER_8A_FORMS = ("8-A12B", "8-A12G")
 #: As `COVER_VERSION`, for per-document `parse_delisting` results (T11f).
 #: #3106 (linear script/style strip, size cap) shipped without a bump: its
 #: output differs only for a document with an unclosed script or style tag or
@@ -759,7 +762,6 @@ class EdgarFilingSource(FilingSource):
         self._index_new_rows: tuple[stored_index.FilingRow | stored_index.Listing, ...] = ()
         self._index_touched_ciks: frozenset[str] | None = None
         self._index_touched_only = False
-        self._delisting_cursor: datetime | None = None
         self.fsn_duplicates = 0
         self.fsn_reissued = 0
         self.fsn_reissue_undetected = 0
@@ -1044,67 +1046,6 @@ class EdgarFilingSource(FilingSource):
         if stored_index.snapshot_id(self._index_conn) is None:
             raise RuntimeError("index_from_store: the stored index has no committed quarter")
         self._filing_index_ran = True
-
-    def use_delisting_cursor(self, indexed_after: datetime | None) -> None:
-        """Reuse stored episodes and read only newer Form 25 documents at night."""
-        self._delisting_cursor = (
-            ensure_tz_aware_utc(indexed_after, field_name="indexed_after")
-            if indexed_after is not None
-            else None
-        )
-
-    def _stored_delisting_filings(self) -> list[DelistingFiling]:
-        """The already derived episodes needed by a fresh master build."""
-        assert self._index_conn is not None
-        where = "1 = 1"
-        params: list[object] = [self._now(), self._now()]
-        if self._index_touched_ciks is not None:
-            where += " AND substr(d.security_id, 1, 10) IN (SELECT unnest(?::VARCHAR[]))"
-            params.append(sorted(self._index_touched_ciks))
-        rows = self._index_conn.execute(
-            "WITH latest AS (SELECT * FROM delistings WHERE known_at <= ? "
-            "QUALIFY row_number() OVER (PARTITION BY security_id, form, class_title, "
-            "exchange, filed_at ORDER BY known_at DESC) = 1) "
-            "SELECT substr(d.security_id, 1, 10), d.form, d.class_title, d.exchange, "
-            "d.filed_at, d.effective_on, min(f.accession), count(DISTINCT f.accession) "
-            "FROM latest d "
-            "LEFT JOIN filing_index f ON f.cik = substr(d.security_id, 1, 10) "
-            "AND f.form = d.form AND f.accepted_at = d.filed_at AND f.known_at <= ? "
-            "WHERE " + where + " GROUP BY ALL ORDER BY d.filed_at, d.form, d.class_title",
-            params,
-        ).fetchall()
-        return [
-            DelistingFiling(
-                cik,
-                form,
-                title,
-                exchange,
-                accession if count == 1 else f"stored:{cik}:{form}:{filed_at.isoformat()}",
-                filed_at,
-                effective_on,
-            )
-            for cik, form, title, exchange, filed_at, effective_on, accession, count in rows
-        ]
-
-    def _unresolved_delisting_accessions(self) -> set[str]:
-        """Unresolved forms only for CIKs already in this nightly master batch."""
-        if self._index_conn is None or not self._index_touched_ciks:
-            return set()
-        floor = self._settings.edgar.delisting_documents_since
-        return {
-            row[0]
-            for row in self._index_conn.execute(
-                "SELECT DISTINCT f.accession FROM filing_index f "
-                "WHERE f.cik IN (SELECT unnest(?::VARCHAR[])) "
-                "AND f.form IN ('25', '25/A', '25-NSE', '25-NSE/A') "
-                "AND f.known_at <= ? AND f.accepted_at <= ? "
-                "AND CAST(f.accepted_at AT TIME ZONE 'America/New_York' AS DATE) >= ? "
-                "AND NOT EXISTS (SELECT 1 FROM delistings d "
-                "WHERE substr(d.security_id, 1, 10) = f.cik "
-                "AND d.form = f.form AND d.filed_at = f.accepted_at AND d.known_at <= ?)",
-                [sorted(self._index_touched_ciks), self._now(), self._now(), floor, self._now()],
-            ).fetchall()
-        }
 
     def close(self) -> None:
         """Release a store connection opened for an explicit full repair, and
@@ -1585,8 +1526,6 @@ class EdgarFilingSource(FilingSource):
         forms: Collection[str],
         *,
         first: bool,
-        accepted_after: datetime | None = None,
-        indexed_after: datetime | None = None,
         accessions: Collection[str] | None = None,
     ) -> list[stored_index.FilingRow | stored_index.Listing]:
         """Visible table rows of selected forms, with uncommitted rows added."""
@@ -1599,8 +1538,6 @@ class EdgarFilingSource(FilingSource):
                         self._index_conn,
                         self._now(),
                         form=form,
-                        accepted_after=accepted_after,
-                        indexed_after=indexed_after,
                         accessions=accessions,
                     )
                 )
@@ -1616,7 +1553,6 @@ class EdgarFilingSource(FilingSource):
                 row.form in forms
                 and self._new_index_row_visible(row)
                 and row.listed_on >= first_day
-                and (accepted_after is None or row.accepted_at > accepted_after)
                 and (accessions is None or row.accession in accessions)
             ):
                 key = (row.cik, row.accession)
@@ -3976,13 +3912,12 @@ class EdgarFilingSource(FilingSource):
         since: datetime | None = None,
         *,
         accessions: Collection[str] | None = None,
-        indexed_after: datetime | None = None,
     ) -> list[DelistingFiling]:
-        """Forms 25, 25/A, 25-NSE and 25-NSE/A, de-duplicated by
+        """Every Form 25, 25/A, 25-NSE and 25-NSE/A over full history
+        (`since` filters the result, never the scan), de-duplicated by
         accession as `filing_index` de-duplicates its own rows (the
-        exchange's own copy of a 25-NSE dropped). With a bound stored index,
-        `since` limits the index read before documents or stamps are scanned.
-        An issuer's own Form 25
+        exchange's own copy of a 25-NSE dropped). `accessions` (#4104, the
+        scoped backfill) reads only those documents. An issuer's own Form 25
         or 25/A filed as HTML, under one CIK, is read by
         `parse_delisting_html` (#3084; most issuer notices since 2019 are
         HTML, not XML); one naming no class or exchange is counted on
@@ -3994,28 +3929,6 @@ class EdgarFilingSource(FilingSource):
         A filing accepted before `edgar.delisting_documents_since` (#3814)
         keeps its index row but is neither fetched nor returned: counted on
         `.pre_floor_delistings`."""
-        if (
-            since is None
-            and accessions is None
-            and indexed_after is None
-            and self._delisting_cursor is not None
-        ):
-            previous = self._stored_delisting_filings()
-            fresh = self.delistings(indexed_after=self._delisting_cursor)
-            unresolved = self._unresolved_delisting_accessions()
-            if unresolved:
-                fresh.extend(self.delistings(accessions=unresolved))
-            keys = {
-                (row.cik, row.form, row.class_title, row.exchange, row.accepted_at): row
-                for row in previous
-            }
-            keys.update(
-                {
-                    (row.cik, row.form, row.class_title, row.exchange, row.accepted_at): row
-                    for row in fresh
-                }
-            )
-            return sorted(keys.values(), key=lambda row: (row.accepted_at, row.accession))
         if since is not None:
             since = ensure_tz_aware_utc(since, field_name="since")
         self._maybe_use_stored_index()
@@ -4034,16 +3947,8 @@ class EdgarFilingSource(FilingSource):
         kept: dict[str, dict[str, tuple[UnstampedFiling, Quarter]]] = {}
         preferred_cik: dict[str, str] = {}
         if self._index_conn is not None:
-            stored = self._stored_form_rows(
-                _DELISTING_FORMS,
-                first=True,
-                accepted_after=since - timedelta(microseconds=1) if since is not None else None,
-                indexed_after=indexed_after,
-                accessions=accessions,
-            )
-            # An unstamped pending row has no acceptance to compare to the
-            # cursor. It will be picked up once stamped into filing_index.
-            pending = self._pending_rows(_DELISTING_FORMS) if since is None else []
+            stored = self._stored_form_rows(_DELISTING_FORMS, first=True, accessions=accessions)
+            pending = self._pending_rows(_DELISTING_FORMS)
             if accessions is not None:
                 pending = [row for row in pending if row.accession in accessions]
             pending_keys = {(row.cik, row.accession) for row in pending}
@@ -4188,92 +4093,32 @@ class EdgarFilingSource(FilingSource):
     def transfer_registrations(
         self, filings: Sequence[DelistingFiling]
     ) -> list[ExchangeTransferRegistration]:
-        """Nearby 8-A documents that name a Form 25 class on a new exchange.
+        """The 8-A12B/8-A12G documents that move a Form 25's class to another
+        exchange (#4114): an 8-A from the Form 25's CIK accepted within
+        `master.transfer_window_sessions` sessions of it whose document names
+        the same class and one other exchange (`parse_8a_exchange_transfer`).
 
-        The index supplies the pair and acceptance times; the document supplies
-        class and destination. Only selected fresh Form 25s are asked, so this
-        never walks every 8-A in the index during nightly ingest.
-        """
-        if self._index_conn is None:
+        The index pairs the filings (one read per 8-A form, not one per CIK);
+        only a paired 8-A's document is read, once, then cached per Form 25
+        class. A failed read is recorded like any document failure (the CIK
+        is fenced, never judged on a missing pair) and yields no transfer."""
+        if self._index_conn is None or not filings:
             return []
-        result: list[ExchangeTransferRegistration] = []
+        window = self._settings.master.transfer_window_sessions
         by_cik: dict[str, list[stored_index.FilingRow | stored_index.Listing]] = {}
+        for row in self._stored_form_rows(_TRANSFER_8A_FORMS, first=True):
+            by_cik.setdefault(row.cik, []).append(row)
+        result: list[ExchangeTransferRegistration] = []
         for filing in filings:
-            if filing.accession.startswith("stored:"):
-                continue
-            if filing.cik not in by_cik:
-                by_cik[filing.cik] = self._index_for_cik(filing.cik, first=True)
-            rows = by_cik[filing.cik]
             filed_day = filing.accepted_at.astimezone(_EASTERN).date()
-            for row in rows:
-                if row.form not in {"8-A12B", "8-A12G"}:
-                    continue
+            for row in by_cik.get(filing.cik, ()):
                 registered_day = row.accepted_at.astimezone(_EASTERN).date()
-                low, high = sorted((filed_day, registered_day))
-                sessions = 0
-                while low < high and sessions <= self._settings.master.transfer_window_sessions:
-                    low = next_session(low)
-                    sessions += 1
-                if low != high or sessions > self._settings.master.transfer_window_sessions:
+                if not _within_sessions(filed_day, registered_day, window):
                     continue
                 record = self._read_stamps(row.cik).get(row.accession)
                 if record is None or not _is_html_document(record.primary_document):
                     continue
-                class_key = hashlib.sha256(
-                    f"{filing.class_title}\0{filing.exchange}".encode()
-                ).hexdigest()[:16]
-                cache_path = (
-                    self._cache
-                    / "transfer_8a"
-                    / f"v{TRANSFER_8A_VERSION}"
-                    / row.accession
-                    / f"{filing.accession}-{class_key}.json"
-                )
-                parsed = None
-                cached = False
-                try:
-                    data = json.loads(cache_path.read_text(encoding="utf-8"))
-                    if (
-                        data.get("version") == TRANSFER_8A_VERSION
-                        and data.get("old_class") == filing.class_title
-                        and data.get("old_exchange") == filing.exchange
-                    ):
-                        cached = True
-                        if data.get("exchange") and data.get("valid_from"):
-                            parsed = (data["exchange"], date.fromisoformat(data["valid_from"]))
-                except (OSError, ValueError, TypeError):
-                    pass
-                if not cached:
-                    path = edgar_raw.download_filing_file(
-                        row.cik,
-                        row.accession,
-                        record.primary_document,
-                        settings=self._settings,
-                        client=self._client,
-                        max_bytes=self._settings.edgar.form25_html_max_bytes,
-                    )
-                    try:
-                        html_text = path.read_bytes().decode("utf-8", errors="replace")
-                    finally:
-                        path.unlink(missing_ok=True)
-                    parsed = parse_8a_exchange_transfer(
-                        html_text,
-                        old_class=filing.class_title,
-                        old_exchange=filing.exchange,
-                        accepted_day=registered_day,
-                    )
-                    edgar_raw.write_atomic(
-                        cache_path,
-                        json.dumps(
-                            {
-                                "version": TRANSFER_8A_VERSION,
-                                "old_class": filing.class_title,
-                                "old_exchange": filing.exchange,
-                                "exchange": parsed[0] if parsed else None,
-                                "valid_from": parsed[1].isoformat() if parsed else None,
-                            }
-                        ).encode("utf-8"),
-                    )
+                parsed = self._transfer_8a(filing, row, record.primary_document, registered_day)
                 if parsed is not None:
                     exchange, valid_from = parsed
                     result.append(
@@ -4289,6 +4134,84 @@ class EdgarFilingSource(FilingSource):
                         )
                     )
         return result
+
+    def _transfer_8a(
+        self,
+        filing: DelistingFiling,
+        row: stored_index.FilingRow | stored_index.Listing,
+        primary_document: str,
+        registered_day: date,
+    ) -> tuple[str, date] | None:
+        """One paired 8-A's reading for `filing`'s class, from the cache or the
+        document (a failed read is recorded by `_guarded` and returns None)."""
+        edgar_raw.validate_accession(row.accession)
+        edgar_raw.validate_accession(filing.accession)
+        class_key = hashlib.sha256(f"{filing.class_title}\0{filing.exchange}".encode()).hexdigest()
+        cache_path = (
+            self._cache
+            / "transfer_8a"
+            / f"v{TRANSFER_8A_VERSION}"
+            / row.accession
+            / f"{filing.accession}-{class_key[:16]}.json"
+        )
+        try:
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            if (
+                data.get("version") == TRANSFER_8A_VERSION
+                and data.get("old_class") == filing.class_title
+                and data.get("old_exchange") == filing.exchange
+            ):
+                if data.get("exchange") and data.get("valid_from"):
+                    return str(data["exchange"]), date.fromisoformat(data["valid_from"])
+                return None
+        except (OSError, ValueError, TypeError):
+            pass
+
+        def read() -> tuple[str, date] | None:
+            path = edgar_raw.download_filing_file(
+                row.cik,
+                row.accession,
+                primary_document,
+                settings=self._settings,
+                client=self._client,
+                max_bytes=self._settings.edgar.form25_html_max_bytes,
+            )
+            try:
+                html_text = path.read_bytes().decode("utf-8", errors="replace")
+            finally:
+                path.unlink(missing_ok=True)
+            return parse_8a_exchange_transfer(
+                html_text,
+                old_class=filing.class_title,
+                old_exchange=filing.exchange,
+                accepted_day=registered_day,
+            )
+
+        failed: list[bool] = []
+
+        def guarded_read() -> tuple[str, date] | None:
+            try:
+                return read()
+            except BaseException:
+                failed.append(True)
+                raise
+
+        parsed = self._guarded(row.accession, row.form, guarded_read)
+        if failed:
+            return None
+        edgar_raw.write_atomic(
+            cache_path,
+            json.dumps(
+                {
+                    "version": TRANSFER_8A_VERSION,
+                    "old_class": filing.class_title,
+                    "old_exchange": filing.exchange,
+                    "exchange": parsed[0] if parsed else None,
+                    "valid_from": parsed[1].isoformat() if parsed else None,
+                }
+            ).encode("utf-8"),
+        )
+        return parsed
 
     def _fetch_html_delisting(
         self, cik: str, accession: str, form: str, primary_document: str, accepted_at: datetime
@@ -6617,6 +6540,17 @@ class _StoredReads:
     pending: tuple[UnstampedFiling, ...] | None = None
     accession_ciks: dict[str, frozenset[str]] | None = None
     new_by_cik: dict[str, list[stored_index.FilingRow | stored_index.Listing]] | None = None
+
+
+def _within_sessions(first: date, second: date, sessions: int) -> bool:
+    """True when `first` and `second` (Eastern days) are at most `sessions`
+    trading sessions apart, counted from the earlier day."""
+    low, high = sorted((first, second))
+    for _ in range(sessions):
+        if low >= high:
+            break
+        low = next_session(low)
+    return low >= high
 
 
 def _is_html_document(name: str) -> bool:

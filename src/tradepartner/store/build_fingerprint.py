@@ -20,7 +20,6 @@ from tradepartner.store.listing_reviews import reviewed_listings
 
 # Bump when a builder changes its derivation from unchanged inputs. Cache
 # versions below are read from their owners at call time, never copied.
-# 13: #4104, paired 8-A transfer listings and incremental Form 25 derivation;
 # 12: #3325, fact class matching ignores later-known and retracted listing titles;
 # 11: #3390, a notes-only issuer's first note takes a suffixed id, not the main id;
 # 10: #3362, a relisting successor id starts at its 8-A12B session;
@@ -28,7 +27,7 @@ from tradepartner.store.listing_reviews import reviewed_listings
 # 8: #3190, a class conflict fails closed with no pre-cover 10-K;
 # 7: #3076, issuer_class tags and rule 8 waits for a SIC or periodic report;
 # 6: #3084, issuer HTML Form 25s and unit/comma class titles; 5: #3056
-BUILD_RULES_VERSION = 13
+BUILD_RULES_VERSION = 12
 
 # The store-schema version the EDGAR-derived tables are fingerprinted under (#4029).
 # Bump it by hand only when a migration changes the shape or meaning of an
@@ -148,7 +147,6 @@ CACHE_VERSION_NAMES = (
     "HEADER_VERSION",
     "DELISTING_VERSION",
     "DELISTING_HTML_VERSION",  # #3084: a bump re-reads unread issuer HTML Form 25s
-    "TRANSFER_8A_VERSION",
     "FSN_VERSION",
     "STAMPS_LAYOUT",
     # Not in the amendment's list of six, but a bump re-parses cached entries, so
@@ -222,8 +220,7 @@ def build_fingerprint(settings: Settings) -> BuildFingerprint:
 # stage's constant here; the pinned stage digests in tests/store/test_build_fingerprint.py
 # make either bump a reviewed edit.
 INDEX_RULES_VERSION = 13
-# 14: #4104, paired 8-A transfer listings and Form 25 class resolution.
-MASTER_RULES_VERSION = 14
+MASTER_RULES_VERSION = 13
 FACTS_RULES_VERSION = 13
 STATEMENTS_RULES_VERSION = 13
 EVENTS_RULES_VERSION = 13
@@ -330,7 +327,6 @@ STAGE_RULES: dict[str, StageRules] = {
             "HEADER_VERSION",
             "DELISTING_VERSION",
             "DELISTING_HTML_VERSION",
-            "TRANSFER_8A_VERSION",
             "FSN_VERSION",
             "FILENAME_VERSION",
         ),

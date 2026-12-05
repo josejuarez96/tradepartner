@@ -1,12 +1,20 @@
-"""Select only missing Form 25 episodes for a bounded one-time replay."""
+"""Store side of the scoped Form 25 backfill (#4104): which missing Form 25
+accessions to replay, a scratch index for the adapter, and the batch write.
+The runner is `tradepartner.backfill_delistings`."""
 
 from __future__ import annotations
 
-from datetime import date, datetime
+import json
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, date, datetime
+from typing import Any
 
 import duckdb
 
 from tradepartner.config import Settings
+from tradepartner.store import filing_index, schema
+from tradepartner.store.db import configure_connection, insert_row
 from tradepartner.store.delistings import LISTED, listing_ends_as_of
 from tradepartner.timeutil import ensure_tz_aware_utc
 
@@ -63,3 +71,93 @@ def candidate_accessions(
     return tuple(dict.fromkeys(accession for cik, accession in candidates if cik in live_ciks))[
         :limit
     ]
+
+
+def security_ids_for_ciks(
+    conn: duckdb.DuckDBPyConnection, ciks: Sequence[str], t: datetime
+) -> list[str]:
+    """Every `securities` id of `ciks` known at `t`, sorted."""
+    t = ensure_tz_aware_utc(t, field_name="t")
+    rows = conn.execute(
+        "SELECT DISTINCT security_id FROM securities "
+        "WHERE cik IN (SELECT unnest(?::VARCHAR[])) AND known_at <= ? ORDER BY 1",
+        [list(ciks), t],
+    ).fetchall()
+    return [row[0] for row in rows]
+
+
+def scratch_index(rows: Sequence[filing_index.FilingRow]) -> duckdb.DuckDBPyConnection:
+    """An in-memory store holding only `rows` in `filing_index` (and as
+    pending copies, so the adapter stamps only them): the backfill reads
+    SEC documents without holding a store connection."""
+    index = configure_connection(duckdb.connect(":memory:"))
+    schema.init_schema(index)
+    for row in rows:
+        index.execute(
+            "INSERT INTO filing_index VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'edgar', 'filing')",
+            [
+                row.cik,
+                row.accession,
+                row.form,
+                row.company_name,
+                row.filed_on,
+                row.accepted_at,
+                row.listed_on,
+                row.list_position,
+                row.known_at,
+                row.ingested_at,
+            ],
+        )
+        index.execute(
+            "INSERT INTO filing_index_pending VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                row.cik,
+                row.accession,
+                row.form,
+                row.company_name,
+                row.filed_on,
+                row.listed_on,
+                row.list_position,
+            ],
+        )
+    return index
+
+
+def write_batch(
+    conn: duckdb.DuckDBPyConnection,
+    write: Callable[[str, Sequence[Mapping[str, Any]]], int],
+    *,
+    listings: Sequence[Mapping[str, Any]],
+    delistings: Sequence[Mapping[str, Any]],
+    started_at: datetime,
+    last_accession: str,
+    message: Mapping[str, Any],
+) -> int:
+    """One backfill batch in one transaction: `write` (the ingest's
+    as-of-changing row writer) adds the transfer listings and the delistings,
+    and an `ok` `ingestion_runs` row (source `edgar_delisting_backfill`,
+    cursor the batch's last accession) records it. Returns delistings added."""
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        write("listings", listings)
+        added = write("delistings", delistings)
+        insert_row(
+            conn,
+            "ingestion_runs",
+            {
+                "run_id": uuid.uuid4().hex,
+                "started_at": started_at,
+                "finished_at": datetime.now(UTC),
+                "status": "ok",
+                "source": "edgar_delisting_backfill",
+                "mode": "delisting_backfill",
+                "rows_added": added,
+                "chunk_cursor": last_accession,
+                "message": json.dumps(dict(message), sort_keys=True),
+            },
+        )
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    return added

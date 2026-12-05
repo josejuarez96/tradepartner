@@ -194,8 +194,6 @@ def first_known(
     cik: str | None = None,
     ciks: Collection[str] | None = None,
     form: str | None = None,
-    accepted_after: datetime | None = None,
-    indexed_after: datetime | None = None,
     accessions: Collection[str] | None = None,
 ) -> list[FilingRow]:
     """First visible revision per accession, for immutable backfill cutoffs.
@@ -215,12 +213,6 @@ def first_known(
     if form is not None:
         predicates.append("form = ?")
         params.append(form)
-    if accepted_after is not None:
-        predicates.append("accepted_at > ?")
-        params.append(_utc(accepted_after))
-    if indexed_after is not None:
-        predicates.append("ingested_at > ?")
-        params.append(_utc(indexed_after))
     if accessions is not None:
         predicates.append("accession IN (SELECT unnest(?::VARCHAR[]))")
         params.append(sorted(accessions))

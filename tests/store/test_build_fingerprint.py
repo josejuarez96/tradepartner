@@ -67,8 +67,8 @@ def test_every_listed_setting_changes_hash(key: str) -> None:
 # then #3792's added statement names and the default EPS units (at 12 with the eight
 # names the hash is 12d62e30...bb4437; a store seeded then backfills additively),
 # then #3808's two debt balance names (before them the hash is c7555f68...edaa99).
-PRE_3792_DEFAULT_HASH = "66278a2f0a64efe2a4b6077f4d1078f25da2272e872f65ae3bfdc21a6a13cb45"
-MAIN_DEFAULT_HASH = "f2f495a3c0bcfd455db08e00641b67f6aaca5b5d3a3183877b73dbc9375f8330"
+PRE_3792_DEFAULT_HASH = "12d62e301d2eb3b01b74e30e447c6fd3d85d381a47a0939a61865f0b82bb4437"
+MAIN_DEFAULT_HASH = "d845bdde25b007919e9887d0f5eb03e4068a1b41e02a790865bdbb4cba456972"
 
 
 def test_hash_at_defaults_equals_the_hex_pinned_from_main() -> None:
@@ -444,14 +444,14 @@ def test_the_global_hash_is_byte_identical_beside_the_stage_digests() -> None:
 # and re-pins here.
 MAIN_DEFAULT_STAGE_DIGESTS = {
     "index": "4de1464f61feccf4",
-    "master": "36b01d2a035ed319",
-    "facts": "98988672454cb51c",
-    "statements": "084f81a56e9a41c5",
-    "events": "a11108a222cf864e",
+    "master": "902b9e34e74dd9d2",
+    "facts": "444a47b10df73627",
+    "statements": "640341c6108d5795",
+    "events": "84f5810d37f8b8ae",
     "sec_forms_13d": "be2d0c048c31d065",
     "form4": "2f633a6f31f56fbb",
     "sec_forms_subject": "02b2b8c0e8749204",
-    "cross": "ef4dfa49e16e2f22",
+    "cross": "b41d57a5422d5c32",
 }
 
 
@@ -501,7 +501,7 @@ def test_a_stage_rules_version_moves_only_its_stages_and_downstream(
     settings = Settings(_env_file=None)
     before = module.stage_rules_digests(settings)
     global_before = module.build_fingerprint(settings).hash
-    assert getattr(module, constant) == (14 if constant == "MASTER_RULES_VERSION" else 13)
+    assert getattr(module, constant) == 13
     monkeypatch.setattr(module, constant, getattr(module, constant) + 1)
     owners = {s for s, rules in module.STAGE_RULES.items() if rules.rules_version == constant}
     assert _moved(before, module.stage_rules_digests(settings)) == _downstream(owners)

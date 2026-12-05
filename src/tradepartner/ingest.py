@@ -385,6 +385,7 @@ from tradepartner.store.delistings import (
     TRANSFERRED,
     build_delistings,
     listing_ends_as_of,
+    resolved_filings,
     transfer_listing_rows,
 )
 from tradepartner.store.filing_index import snapshot_id as index_snapshot_id
@@ -3094,10 +3095,6 @@ def _prepare_indexed_filings(
     batch = _prepare_index(settings, source, now, dry_run=dry_run)
     with open_read_only(settings, retry=True) as conn:
         old = _last_ok_index_row(conn)
-        delisting_cursor_row = conn.execute(
-            "SELECT max(finished_at) FROM ingestion_runs WHERE source = 'edgar' AND status = 'ok'"
-        ).fetchone()
-        delisting_cursor = delisting_cursor_row[0] if delisting_cursor_row else None
     previous: Mapping[str, Any] = {}
     previous_touch: Mapping[str, Any] = {}
     previous_at: datetime | None = None
@@ -3164,18 +3161,9 @@ def _prepare_indexed_filings(
             batch.proposal.listings,
             touched_ciks=touched | rotation,
         )
-        use_delisting_cursor = getattr(source, "use_delisting_cursor", None)
-        if callable(use_delisting_cursor) and delisting_cursor is not None:
-            use_delisting_cursor(delisting_cursor)
         _prefetch(recorded, settings, dry_run=dry_run)
         if rotated is not None:
-            if callable(use_delisting_cursor):
-                use_delisting_cursor(None)
-            try:
-                _fetch_and_gate(rotated, settings)
-            finally:
-                if callable(use_delisting_cursor):
-                    use_delisting_cursor(delisting_cursor)
+            _fetch_and_gate(rotated, settings)
             rotated.frozen = True
     else:
         _prefetch(recorded, settings, dry_run=dry_run)
@@ -5853,11 +5841,13 @@ def _build_filings(
     delistings = build_delistings(form25, master, ingested_at=ingested_at)
     registration_reader = getattr(filings, "transfer_registrations", None)
     if callable(registration_reader):
+        # #4114: only a Form 25 that ended a class can move it to another exchange.
+        resolved = resolved_filings(form25, delistings)
         transfer_rows = transfer_listing_rows(
             master,
             delistings,
-            form25,
-            registration_reader(form25),
+            resolved,
+            registration_reader(resolved) if resolved else [],
             ingested_at=ingested_at,
         )
         if transfer_rows:
