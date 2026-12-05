@@ -224,6 +224,8 @@ class MaintainResult:
     legacy_row: bool = False
     failed_past_cap: int = 0
     dry_run: bool = False
+    #: CIKs settled without a batch (#4090); in a dry run, the CIKs that would be.
+    settled: int = 0
 
     @property
     def exit_code(self) -> int:
@@ -619,6 +621,7 @@ def _closing_row(
     queued = ", ".join(f"{s}={n}" for s, n in sorted(result.queued.items())) or "none"
     message = (
         f"{result.message}; units: {by_stage}; queued: {queued}; quarters: {result.quarters}; "
+        f"settled: {result.settled}; "
         f"batches: {len(result.batches)}; skipped_batches: {result.skipped_batches}; "
         f"legacy_row: {str(result.legacy_row).lower()}; "
         f"failed_past_cap: {result.failed_past_cap}; {run.probe.fields()}"
@@ -751,6 +754,59 @@ def _batch_phase(
             source = _renewed(run, source)
             _refresh_fsn(source, _reader(settings, run.probe, gate=run.wait_for_waiters), [])
             served = 0
+
+
+def _settle_phase(
+    settings: Settings,
+    source: FilingSource,
+    clock: Callable[[], datetime],
+    run: _Run,
+    found: Scan,
+    components: Sequence[frozenset[str]],
+    snapshot: Sequence[CompanySnapshotEntry],
+    connect: units.Connect,
+    dry_run: bool,
+    result: MaintainResult,
+) -> tuple[str | None, frozenset[str]]:
+    """Settle the queued CIKs no per-CIK builder reads (#4090) in one short write, so
+    no batch prepares them: each is a component of its own (nothing couples it) and
+    `ingest_units.settle_candidates` names it. Returns the status that stops the run
+    (or None) and the settled CIKs; a dry run writes nothing and returns the CIKs it
+    would settle. A write that does not commit leaves its CIKs to the batches."""
+    singles = frozenset(next(iter(c)) for c in components if len(c) == 1)
+    if not singles:
+        return None, frozenset()
+    run.progress.phase("settle")
+    with connect() as conn:
+        version = store_version(conn)  # before the candidates' reads: the write's check
+    started = run.edges.monotonic()
+    candidates = units.settle_candidates(settings, source, singles, connect, snapshot)
+    seconds = run.edges.monotonic() - started
+    if dry_run or not candidates:
+        result.settled = len(candidates)
+        run.echo(
+            f"maintain: settle: {len(candidates)} ciks file no form a builder reads "
+            f"(found in {seconds:.1f}s)" + ("; dry run, nothing written" if dry_run else "")
+        )
+        return None, candidates
+    if (stop := run.wait_turn(resume="settle")) is not None:
+        return stop, frozenset()
+    if (reason := _disk_stop(settings)) is not None:
+        result.message = reason
+        return PAUSED_DISK, frozenset()
+    outcome = units.settle_units(settings, candidates, found.digests, clock, version, mode=MODE)
+    if outcome.status != OK:
+        run.echo(f"maintain: settle {outcome.status}: {outcome.message}; its ciks go to batches")
+        return None, frozenset()
+    run.probe.record_hold("write", outcome.lock_seconds)
+    result.settled = len(outcome.ciks)
+    for stage in PER_CIK_STAGES:
+        run.units_by_stage[stage] = run.units_by_stage.get(stage, 0) + len(outcome.ciks)
+    run.echo(
+        f"maintain: settled {len(outcome.ciks)} ciks no builder reads "
+        f"(found in {seconds:.1f}s, write lock {outcome.lock_seconds:.1f}s)"
+    )
+    return None, outcome.ciks
 
 
 def _renewed(run: _Run, old: FilingSource) -> FilingSource:
@@ -907,6 +963,15 @@ def _phases(
         edges = coupling.coupling_edges(conn, settings, at=now) if queue else []
         priced = priced_ciks(conn)
     components = coupling.close(queue, edges) if queue else []
+    stop, settled = _settle_phase(
+        settings, source, clock, run, found, components, snapshot, connect, dry_run, result
+    )
+    if stop is not None:
+        result.status = stop
+        return result
+    if settled:
+        components = [c for c in components if not c <= settled]
+        queue = queue - settled
     ordered = order_components(components, touched=touched, priced=priced)
     predicted = _predicted(connect, queue)
     budget = settings.maintenance
@@ -921,6 +986,7 @@ def _phases(
     run.echo(
         "maintain: queue: "
         + ", ".join(f"{s} {result.queued.get(s, 0)}" for s in per_cik)
+        + f"; {result.settled} ciks settled without a build"
         + f"; {len(queue)} ciks in {len(ordered)} components, about {len(planned)} batches; "
         f"largest component {coupling.largest_component(ordered)}"
     )

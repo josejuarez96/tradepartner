@@ -807,6 +807,105 @@ def ciks_without_row(conn: duckdb.DuckDBPyConnection, stage: str) -> int:
     return int(found[0]) if found is not None else 0
 
 
+#: Every CIK with store evidence a per-CIK build could read or judge (#4090): an index
+#: row of a form in `$forms` (or its amendment), a pending index row, a snapshot
+#: sighting, a name change, a chain or underived row, or a row in any table a per-CIK
+#: stage writes (`STAGE_TABLES`). One `UNION` of `DISTINCT` CIK columns, no row loaded.
+_BUSY_PARTS = (
+    "SELECT cik FROM filing_index WHERE form IN (SELECT unnest($forms::VARCHAR[])) "
+    "OR regexp_replace(form, '/A$', '') IN (SELECT unnest($forms::VARCHAR[]))",
+    "SELECT cik FROM filing_index_pending",
+    "SELECT cik FROM snapshot_sightings",
+    f"SELECT {_SYMBOL_CIK} FROM symbol_changes",
+    "SELECT substr(security_id, 1, 10) FROM master_underived",
+    "SELECT substr(predecessor_id, 1, 10) FROM successor_chains",
+    "SELECT substr(successor_id, 1, 10) FROM successor_chains",
+)
+
+
+def busy_ciks(conn: duckdb.DuckDBPyConnection, forms: Collection[str]) -> frozenset[str]:
+    """The CIKs a per-CIK build may write or judge something for (#4090, `_BUSY_PARTS`):
+    every other `filing_index` CIK files only forms no builder reads and has nothing
+    stored, so a batch would write no derived row for it. `forms` is
+    `ingest_units.builder_forms`."""
+    stored = [
+        f"SELECT {cik_sql} FROM {table}"
+        for tables in STAGE_TABLES.values()
+        for table, cik_sql in tables
+    ]
+    sql = " UNION ".join((*_BUSY_PARTS, *stored))
+    found = conn.execute(sql, {"forms": sorted(set(forms))}).fetchall()
+    return frozenset(cik for (cik,) in found if cik)
+
+
+def month_edge_rows(
+    conn: duckdb.DuckDBPyConnection, since: date
+) -> list[tuple[str, date, datetime]]:
+    """Every `filing_index` row (any revision) filed on or after `since` in a later
+    month than its UTC acceptance: (cik, filed_on, accepted_at). The superset of the
+    rows `ingest_units.fsn_edge_ciks` takes from `first_known`, read in one pass."""
+    rows = conn.execute(
+        "SELECT DISTINCT cik, filed_on, accepted_at FROM filing_index "
+        "WHERE filed_on >= ? AND accepted_at IS NOT NULL "
+        "AND date_trunc('month', filed_on) "
+        "> date_trunc('month', CAST(timezone('UTC', accepted_at) AS DATE))",
+        [since],
+    ).fetchall()
+    return [(str(cik), filed_on, accepted_at) for cik, filed_on, accepted_at in rows]
+
+
+def record_settled(
+    conn: duckdb.DuckDBPyConnection,
+    rows: Sequence[UnitRow],
+    checks: Collection[str],
+    run_id: str,
+    checked_at: datetime,
+) -> int:
+    """Replace each of `rows`' ledger rows and add one `underived_checks` row per CIK
+    of `checks` (as `retraction.record_underived_checks` does, a repeat is no row), in
+    two statements inside the caller's transaction (#4090: hundreds of thousands of
+    units in one short write). Returns the ledger rows written."""
+    checked_at = ensure_tz_aware_utc(checked_at, field_name="checked_at")
+    if rows:
+        frame = pl.DataFrame(
+            {
+                "stage": [r.stage for r in rows],
+                "unit_key": [r.unit_key for r in rows],
+                "input_digest": [r.input_digest for r in rows],
+                "rules_digest": [r.rules_digest for r in rows],
+                "status": [r.status for r in rows],
+                "rows_written": [r.rows_written for r in rows],
+                "run_id": [r.run_id for r in rows],
+                "committed_at": [
+                    ensure_tz_aware_utc(r.committed_at, field_name="committed_at") for r in rows
+                ],
+                "attempts": [r.attempts for r in rows],
+                "last_error": pl.Series([r.last_error for r in rows], dtype=pl.Utf8),
+            }
+        )
+        conn.register("_settled_units", frame)
+        try:
+            conn.execute(
+                f"INSERT OR REPLACE INTO work_units ({_COLUMNS}) SELECT {_COLUMNS} "
+                "FROM _settled_units"
+            )
+        finally:
+            conn.unregister("_settled_units")
+    wanted = sorted(set(checks))
+    if wanted:
+        checked = pl.DataFrame({"cik": wanted})
+        conn.register("_settled_checks", checked)
+        try:
+            conn.execute(
+                "INSERT INTO underived_checks SELECT ?, cik, ? FROM _settled_checks "
+                "ON CONFLICT DO NOTHING",
+                [run_id, checked_at],
+            )
+        finally:
+            conn.unregister("_settled_checks")
+    return len(rows)
+
+
 def insert_absent(conn: duckdb.DuckDBPyConnection, rows: Sequence[UnitRow]) -> int:
     """Insert the `rows` whose (stage, key) has no ledger row yet, in one statement
     inside the caller's transaction (adoption never replaces a row); returns how many."""

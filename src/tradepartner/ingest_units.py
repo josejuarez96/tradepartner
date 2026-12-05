@@ -184,6 +184,24 @@ def _quarantined(settings: Settings, entry: Mapping[str, Any]) -> bool:
     )
 
 
+def _failing(
+    settings: Settings, source: object, connect: Connect
+) -> dict[str, set[tuple[str, bool, bool]]]:
+    """Each CIK's failure-store entries (accession, quarantined, accepted): every CIK
+    any stored revision lists under the accession, and the accession's own filer."""
+    failing: dict[str, set[tuple[str, bool, bool]]] = {}
+    store = getattr(source, "_failure_store", None)
+    entries: Mapping[str, Mapping[str, Any]] = store() if callable(store) else {}
+    if entries:
+        with connect() as conn:
+            listed = _ingest._stored_ciks_of(conn, list(entries))
+        for accession, entry in entries.items():
+            state = (accession, _quarantined(settings, entry), bool(entry.get("accepted", False)))
+            for cik in listed.get(accession, set()) | {accession[:10]}:
+                failing.setdefault(cik, set()).add(state)
+    return failing
+
+
 def unit_digests(
     settings: Settings,
     source: object,
@@ -201,16 +219,7 @@ def unit_digests(
     wanted = frozenset(ciks)
     by_cik = _ingest._snapshot_values([e for e in snapshot if e.cik in wanted])
     names = _per_name(settings)
-    failing: dict[str, set[tuple[str, bool, bool]]] = {}
-    store = getattr(source, "_failure_store", None)
-    entries: Mapping[str, Mapping[str, Any]] = store() if callable(store) else {}
-    if entries:
-        with connect() as conn:
-            listed = _ingest._stored_ciks_of(conn, list(entries))
-        for accession, entry in entries.items():
-            state = (accession, _quarantined(settings, entry), bool(entry.get("accepted", False)))
-            for cik in listed.get(accession, set()) | {accession[:10]}:
-                failing.setdefault(cik, set()).add(state)
+    failing = _failing(settings, source, connect)
     cache = getattr(source, "_cache", None)
     stamps = getattr(source, "_stamps_path", None)
     statements = getattr(source, "_statement_cache_path", None)
@@ -278,14 +287,15 @@ def fsn_edge_ciks(
 def retry_ciks(
     settings: Settings,
     source: object,
-    recorded: _ingest._Recorded,
+    recorded: _ingest._Recorded | None,
     ciks: Collection[str],
     connect: Connect,
 ) -> frozenset[str]:
     """The batch's CIKs whose units are written `RETRY_DIGEST` (#4062, DP4b): an
     incomplete facts or statement cache, a live unquarantined failure (every CIK
     listing its accession), an incomplete filename fetch, an item that failed, an
-    unread-run count at `edgar.stamp_sgml_fallback_runs`, a `master.chains` CIK."""
+    unread-run count at `edgar.stamp_sgml_fallback_runs`, a `master.chains` CIK.
+    `recorded` is None where no fetch pass ran (`settle_candidates`)."""
     wanted = frozenset(ciks)
     facts, statements = _ingest._cache_completeness(cast(FilingSource, source), wanted)
     retry = {cik for cik, done in facts.items() if not done}
@@ -302,7 +312,8 @@ def retry_ciks(
             for listed in _ingest._stored_ciks_of(conn, live).values():
                 retry |= listed
     retry |= set(getattr(source, "filename_incomplete_ciks", ()))
-    retry |= set(recorded.filename_incomplete_ciks)
+    if recorded is not None:
+        retry |= set(recorded.filename_incomplete_ciks)
     retry |= set(getattr(source, "item_failed_ciks", ()))
     unread = getattr(source, "_unread_runs", None)
     if callable(unread):
@@ -775,6 +786,162 @@ def run_batch(
     if callable(record):  # T11h's after-commit hook; never rewrites the committed batch
         record()
     return replace(outcome, lock_seconds=lock_seconds)
+
+
+# --- settling the CIKs no builder reads (#4090) ---------------------------------------
+
+#: A settle write found the store moved since its candidates were read.
+MOVED = "moved"
+
+
+def builder_forms(settings: Settings) -> frozenset[str]:
+    """Every filing form a per-CIK stage's builder reads (#4090), from the builders'
+    own lists: the adapter's issuer rule (`master.issuer_forms`, and a delisting form
+    whose subject is an issuer) and its ranged-header registration forms; the master
+    builder's marker, successor-evidence and filename-route forms; the classifier's
+    form sets; the cover-page forms `facts` and `statements` key their caches by; the
+    event forms `events` keeps. Every builder reads only an issuer's entries, so the
+    issuer rule alone decides; the union keeps the set a superset by construction."""
+    from tradepartner.adapters import edgar_source
+    from tradepartner.store import classify
+    from tradepartner.store import master as master_rules
+
+    edgar = settings.edgar
+    return frozenset(
+        {
+            *settings.master.issuer_forms,
+            *edgar_source._DELISTING_FORMS,
+            *edgar_source._REGISTRATION_FORMS,
+            *master_rules._MARKER_FORMS,
+            *master_rules.SUCCESSOR_EVIDENCE_FORMS,
+            *edgar.filename_listing_forms,
+            *classify.FUND_FORMS,
+            *classify.F6_FORMS,
+            *classify.DOMESTIC_FORMS,
+            *classify.FOREIGN_FORMS,
+            *classify.PERIODIC_FORMS,
+            *classify.BDC_ELECTION_FORMS,
+            *classify.BDC_WITHDRAWAL_FORMS,
+            *classify.CLOSED_END_REPORT_FORMS,
+            classify.N2_FORM,
+            *edgar.cover_page_forms,
+            *edgar.event_forms,
+        }
+    )
+
+
+def settle_candidates(
+    settings: Settings,
+    source: object,
+    ciks: Collection[str],
+    connect: Connect,
+    snapshot: Sequence[CompanySnapshotEntry],
+) -> frozenset[str]:
+    """The CIKs of `ciks` a batch would write nothing for but their ledger rows and an
+    `underived_checks` row (#4090): no index row of a `builder_forms` form and nothing
+    stored (`work_units.busy_ciks`); no companies-snapshot, per-name or kept-successor
+    entry; no failure-store entry, unread-run count or failed filename fetch; none of
+    the rules a batch writes `RETRY_DIGEST` for (`retry_ciks`, the FSN edge). Reads
+    only: no fetch, no write. `source` is the run's adapter."""
+    unwrapped = _ingest._unwrap(cast(FilingSource, source))
+    cached = getattr(unwrapped, "_cached_fsn_periods", None)
+    periods = list(cached()) if callable(cached) else []
+    with connect() as conn:
+        busy = work_units.busy_ciks(conn, builder_forms(settings))
+        edge_rows = (
+            work_units.month_edge_rows(conn, date(settings.edgar.fsn_first_year, 1, 1))
+            if periods
+            else []
+        )
+    out = set(ciks) - busy
+    out -= {entry.cik for entry in snapshot}
+    out -= _per_name(settings).keys()
+    out -= _failing(settings, unwrapped, connect).keys()
+    unread = getattr(unwrapped, "_unread_runs", None)
+    out -= set(unread() if callable(unread) else ())
+    out -= set(getattr(unwrapped, "filename_fetch_failed_ciks", ()))
+    for kept in settings.master.keep_successors:
+        out -= set(_CIK.findall(kept))
+    if periods:  # as `_prepare_once`: the edge waits for its filed month's period
+        covered = covered_months(_fsn_starts(unwrapped), periods)
+        out -= fsn_edge_ciks(edge_rows, covered, first_year=settings.edgar.fsn_first_year)
+    if out:
+        out -= retry_ciks(settings, unwrapped, None, out, connect)
+    return frozenset(out)
+
+
+@dataclass(frozen=True)
+class SettleOutcome:
+    """One settle write: `ok` with the CIKs written, `moved`, `locked` or `failed`."""
+
+    status: str
+    ciks: frozenset[str] = frozenset()
+    run_id: str = ""
+    lock_seconds: float = 0.0
+    message: str = ""
+
+
+def settle_units(
+    settings: Settings,
+    ciks: Collection[str],
+    digests: Mapping[str, Mapping[str, str]],
+    clock: Callable[[], datetime],
+    version: tuple[str | None, int | None],
+    *,
+    mode: str = "maintain",
+) -> SettleOutcome:
+    """Write every per-CIK unit of `ciks` `done` at `digests` (the run's scan) and
+    today's rules with 0 rows, one `underived_checks` row per CIK and one `edgar_units`
+    run row, in one write transaction (#4090): what a batch over them writes, with no
+    prepare. Under the lock the index snapshot id and writer version must still be
+    `version`, read before the candidates were, and the clock later than every stored
+    `ingested_at`; else nothing is written and the CIKs stay queued for batches. A CIK
+    missing from any stage's `digests` is left out."""
+    wanted = frozenset(c for c in ciks if all(c in digests[s] for s in PER_CIK_STAGES))
+    run_id = uuid.uuid4().hex
+    if not wanted:
+        return SettleOutcome(OK, run_id=run_id)
+    started = ensure_tz_aware_utc(clock(), field_name="clock()")
+    rules = stage_rules_digests(settings)
+    budget = settings.maintenance
+    try:
+        with open_for_write(settings) as conn:
+            locked_at = time.monotonic()
+            work_units.configure_budget(
+                conn,
+                memory_limit=budget.duckdb_memory_limit,
+                threads=budget.duckdb_threads,
+                temp_limit=budget.duckdb_temp_limit,
+            )
+            init_schema(conn)
+            if (index_snapshot_id(conn), _ingest._writer_version(conn)) != version:
+                return SettleOutcome(MOVED, run_id=run_id, message="the store moved")
+            now = ensure_tz_aware_utc(clock(), field_name="clock()")
+            latest = store_max_ingested_at(conn)
+            if latest is not None and now <= latest:
+                raise ValueError(
+                    f"settle clock {now.isoformat()} is not later than the store's latest "
+                    f"ingested_at {latest.isoformat()}; refusing to back-date"
+                )
+            rows = [
+                UnitRow(stage, cik, digests[stage][cik], rules[stage], "done", 0, run_id, now)
+                for stage in PER_CIK_STAGES
+                for cik in sorted(wanted)
+            ]
+            work_units.record_settled(conn, rows, wanted, run_id, now)
+            text = f"settled: {len(wanted)} ciks no builder reads; units: {len(rows)}"
+            run = _ingest.SourceRun(
+                SOURCE, OK, 0, f"units: {len(rows)}", _ingest._clean(text, settings)
+            )
+            _ingest.write_run(conn, run_id, started, clock(), run, mode)
+        lock_seconds = time.monotonic() - locked_at
+    except StoreLockedError as exc:
+        return SettleOutcome(LOCKED, run_id=run_id, message=str(exc))
+    except Exception as exc:  # nothing committed: the CIKs stay queued for batches
+        text = _ingest._with_frames(f"{type(exc).__name__}: {exc}", exc, settings)
+        _record_failed(settings, run_id, started, clock, text)
+        return SettleOutcome(FAILED, run_id=run_id, message=text)
+    return SettleOutcome(OK, wanted, run_id, lock_seconds, text)
 
 
 # --- sizing, the row cap and the run loop ---------------------------------------------
