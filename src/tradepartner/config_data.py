@@ -136,6 +136,38 @@ class StoreConfig(_ClosedConfig):
         return self
 
 
+class MaintenanceConfig(_ClosedConfig):
+    """`tradepartner maintain` batch, memory and disk budgets (data-processing v2 spec,
+    "Config", #4035).
+
+    Transport and budget settings, not derivation: none of them enters a digest.
+    `duckdb_memory_limit` and `duckdb_temp_limit` are DuckDB size strings and
+    `duckdb_threads` a positive integer, applied to every maintenance connection.
+    Defined here by DP2; `Settings` gains the `maintenance` field with the first
+    consumer (DP3+), which is why nothing reads it yet.
+    """
+
+    batch_ciks: int = Field(default=200, ge=1)
+    batch_max_rows: int = Field(default=2_000_000, ge=1)
+    batch_max_lock_seconds: float = Field(default=30.0, gt=0)
+    batch_max_seconds: float = Field(default=120.0, gt=0)
+    duckdb_memory_limit: str = "2GB"
+    duckdb_threads: int = Field(default=4, ge=1)
+    duckdb_temp_limit: str = "2GB"
+    disk_headroom_gb: float = Field(default=2.0, ge=0)
+
+    @field_validator("duckdb_memory_limit", "duckdb_temp_limit")
+    @classmethod
+    def _validate_size(cls, value: str) -> str:
+        match = _DUCKDB_SIZE_RE.fullmatch(value.strip())
+        if match is None or float(match.group(1)) <= 0:
+            raise ValueError(
+                "must be a positive DuckDB size: a number and one of "
+                "KB, MB, GB, TB, KiB, MiB, GiB, TiB (e.g. '2GB')"
+            )
+        return f"{match.group(1)}{match.group(2)}"
+
+
 class IngestConfig(_ClosedConfig):
     """Daily ingest staleness and reference-symbol settings."""
 
