@@ -276,3 +276,66 @@ def test_quarter_trend_needs_two_abutting_quarters() -> None:
         quarter_trend([older, a, q(date(2026, 9, 30), date(2026, 7, 1), None)], "revenue") is None
     )
     assert quarter_trend([a, q(date(2026, 9, 30), date(2026, 7, 1), None)], "revenue") is None
+
+
+def _index(
+    conn: duckdb.DuckDBPyConnection,
+    cik: str,
+    acc: str,
+    form: str,
+    at: datetime,
+    known: datetime | None = None,
+) -> None:
+    known = known or at
+    conn.execute(
+        "INSERT INTO filing_index (cik, accession, form, company_name, filed_on, accepted_at, "
+        "listed_on, known_at, ingested_at, source, provenance) "
+        "VALUES (?, ?, ?, 'x', ?, ?, ?, ?, ?, 'x', 'filing')",
+        [cik, acc, form, at.date(), at, known.date(), known, known],
+    )
+
+
+def test_n_13d_falls_back_to_the_filing_index_for_the_subject_only(tmp_path: Path) -> None:
+    """#4108: with the parsed 13D read off, the index counts each 13D accession once, under
+    the subject company; the row listed under the submitting CIK (the accession number's
+    prefix) is the filer's, not counted."""
+    st = _settings(tmp_path, forms=False)
+    _build(st)
+    nov = datetime(2026, 11, 1, 14, tzinfo=UTC)
+    with duckdb.connect(st.store.path) as conn:
+        _index(conn, "0001", "0000000999-26-000001", "SC 13D", nov)  # AAA is the subject
+        _index(conn, "0000000999", "0000000999-26-000001", "SC 13D", nov)  # the filer's row
+        _index(conn, "0001", "0000000001-26-000002", "SC 13D/A", nov)  # AAA filed it: filer
+        _index(conn, "0001", "0000000999-26-000003", "SC 13D/A", nov)  # a second subject row
+        _index(conn, "0001", "0000000999-26-000004", "SC 13D", datetime(2026, 8, 1, tzinfo=UTC))
+        _index(conn, "0001", "0000000999-26-000005", "8-K", nov)
+    row, md = _run(st, tmp_path)
+    assert row["n_13d_90d"] == "2"
+    assert "n_13d_90d" in md and "filing_index" in md.split("n_13d_90d")[1].splitlines()[0]
+
+
+def test_n_13d_from_the_index_never_sees_a_filing_known_after_the_as_of(tmp_path: Path) -> None:
+    st = _settings(tmp_path, forms=False)
+    _build(st)
+    with duckdb.connect(st.store.path) as conn:
+        _index(conn, "0001", "0000000999-26-000001", "SC 13D", JUST_AFTER)
+        late = datetime(2026, 12, 9, tzinfo=UTC)  # accepted before, listed after the as-of
+        _index(conn, "0001", "0000000999-26-000002", "SC 13D", late, known=JUST_AFTER)
+    row, _ = _run(st, tmp_path)
+    assert row["n_13d_90d"] == ""
+
+
+def test_n_13d_prefers_parsed_rows_for_a_company_that_has_them(tmp_path: Path) -> None:
+    st = _settings(tmp_path)
+    _build(st)
+    nov = datetime(2026, 11, 1, 14, tzinfo=UTC)
+    with duckdb.connect(st.store.path) as conn:
+        conn.execute(
+            "INSERT INTO sec_filing_events VALUES ('0000000999-26-000001', 'SC 13D', ?, ?, "
+            "'0001', '0000000999', ?, ?, 'x', 'filing')",
+            [nov, nov.date(), nov, nov],
+        )
+        for k in (1, 2, 3):
+            _index(conn, "0001", f"0000000999-26-00000{k}", "SC 13D", nov)
+    row, _ = _run(st, tmp_path)
+    assert row["n_13d_90d"] == "1"
