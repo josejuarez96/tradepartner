@@ -23,6 +23,7 @@ Rules (stated once, they are the caveats the output prints):
 from __future__ import annotations
 
 import json
+import logging
 import math
 from bisect import bisect_left
 from collections import defaultdict
@@ -52,6 +53,7 @@ from tradepartner.store.asof import (
     _adjustment_events_as_of,
     _has_table,
     adjusted_prices_as_of,
+    live_actions_as_of,
     packaged_dividend_reviews,
     prices_as_of,
     refuse_forked_chains,
@@ -60,8 +62,10 @@ from tradepartner.store.asof import (
 )
 from tradepartner.store.classify import classification_revisions_as_of, classifications_as_of
 from tradepartner.store.delistings import listing_ends_as_of
+from tradepartner.store.jump_guard import flagged_name_months, mark_panel
 from tradepartner.store.master import securities_as_of
 
+_log = logging.getLogger(__name__)
 BLOCK_MIN = 21  # sessions in a month
 ORACLE_FAMILY = "oracle"  # test-only family; its holdout is not a real exam (store.registry)
 
@@ -760,6 +764,8 @@ class Loaded:
     revisions: pl.DataFrame | None = None
     stop_reads: _StopReads | None = None
     late_bars: set[tuple[str, date]] = field(default_factory=set)
+    # #4169: flagged name-months the jump guard dropped from this read (`p` carries `jbad`, `jms`)
+    jump_months: int = 0
 
 
 def load(
@@ -792,6 +798,16 @@ def load(
             "computed, which is not the same as zero events."
         )
     p, cal, raw = _panel(conn, settings, q, t, cut)
+    guard = settings.jump_guard
+    jump_months = flagged_name_months(
+        raw.select("security_id", "session", "close"),
+        live_actions_as_of(conn, t)
+        .filter(pl.col("action_type") == "split")
+        .select("security_id", "ex_date", "ratio_or_amount"),
+        guard,
+    )
+    p = mark_panel(p, jump_months, guard)
+    _log.info("jump guard: %d name-months dropped (as of %s)", jump_months.height, t.date())
     price_conditions = [
         c
         for c in (*q.event, *q.comparison)
@@ -842,13 +858,16 @@ def load(
     if release is not None:
         release()
     ctx = Ctx(p, cal, spy_id, ciks, f4, facts, windows)
-    return Loaded(p, cal, spy_id, ctx, bench, common_ids, revisions, stop_reads, late_bars)
+    return Loaded(
+        p, cal, spy_id, ctx, bench, common_ids, revisions, stop_reads, late_bars, jump_months.height
+    )
 
 
 def eligibility(q: Question, bench: list[str], common_ids: list[str] | None) -> pl.Expr:
     """The universe filter of `q` as one expression over the panel (shared with screens)."""
     u = q.universe
     elig = (pl.col("rclose") >= u.min_price) & (pl.col("dv20") >= u.min_median_dollar_volume)
+    elig = elig & ~pl.col("jbad")  # #4169: a fake jump in its month or a trailing window
     elig = elig & ~pl.col("security_id").is_in(bench)
     if common_ids is not None:
         elig = elig & pl.col("security_id").is_in(common_ids)
@@ -967,6 +986,8 @@ def run_question(
             if cost_bp and q.outcome != "vol_change":
                 y = y.with_columns(pl.col("y") - cost_bp / 1e4)  # round trip, every row alike
             dh = d.join(y, on="rid").drop_nulls("y")
+            # #4169: an outcome window that contains a flagged name-month has a fake return
+            dh = dh.filter(pl.col("jms").is_null() | (pl.col("jms") - pl.col("si") > h))
             if q.comparison_kind == "same_date_fail":
                 # comparison dates are those of the events that kept an outcome at this horizon
                 event_days = dh.filter(pl.col("ev"))["si"].unique().to_list()
@@ -1036,6 +1057,7 @@ def run_question(
         )
     notes = []
     notes.append(f"{edge[1]} {edge[0]} sets the limit; reads stop at the close of {cut}")
+    notes.append(jump_note(ld.jump_months))
     notes.append(
         "Event flags and price features use raw bars with splits and dividends effective "
         "and known by each event close; outcomes use prices known by the read limit. "
@@ -1120,6 +1142,14 @@ def _other_delisting_policy(policy: DelistingFailureReturn) -> DelistingFailureR
     if policy == "severe_v1":
         return "failure_v1"
     return None
+
+
+def jump_note(n: int) -> str:
+    """The jump guard's per-run line (#4169): the name-months it dropped."""
+    return (
+        f"jump guard: {n} name-months with a fake price jump dropped (events in them or in a "
+        "trailing window, and outcome windows containing them, are left out)"
+    )
 
 
 def _bp(x: float | None) -> str:

@@ -112,6 +112,7 @@ so the static count agrees with the universe.
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -165,6 +166,7 @@ from tradepartner.store.db import StoreLockedError
 from tradepartner.store.delisting_reasons import delisting_reasons_as_of
 from tradepartner.store.delistings import DELISTED, listing_ends_as_of
 from tradepartner.store.dividend_reviews import reviewed_groups
+from tradepartner.store.jump_guard import flagged_name_months
 from tradepartner.universe import Universe, _split_factors, shares_as_of, universe_as_of
 
 Connect = Callable[[], AbstractContextManager[duckdb.DuckDBPyConnection]]
@@ -325,6 +327,9 @@ def resolve_tickers_as_of(
     return {ticker: next(iter(ids)) for ticker, ids in matches.items() if len(ids) == 1}
 
 
+_log = logging.getLogger(__name__)
+
+
 class StoreProvider:
     """A `DataProvider` over the store; see the module docstring."""
 
@@ -362,6 +367,7 @@ class StoreProvider:
         self._step_t: datetime | None = None
         self._conn: duckdb.DuckDBPyConnection | None = None
         self._universe: Universe | None = None
+        self._jump_seen: set[tuple[str, date]] = set()
 
     # --- connections ---------------------------------------------------------
 
@@ -395,8 +401,34 @@ class StoreProvider:
         if step is not None:
             step.close()
 
+    def jump_months(
+        self, t: datetime, ids: Sequence[str], sessions_from: date | None = None
+    ) -> pl.DataFrame:
+        """The flagged name-months (#4169) of `ids` from raw bars and splits known at `t`:
+        `security_id`, `month`. Empty when `jump_guard.enabled` is off. Each distinct
+        name-month seen is counted for the run (`jump_months_seen`, logged at close)."""
+        t, wanted = check_t(t), _ids(ids)
+        raw = prices_as_of(
+            self._at(t), t, wanted, traded_only=True, sessions_from=sessions_from
+        ).select("security_id", "session", "close")
+        splits = (
+            live_actions_as_of(self._at(t), t, wanted)
+            .filter(pl.col("action_type") == "split")
+            .select("security_id", "ex_date", "ratio_or_amount")
+        )
+        months = flagged_name_months(raw, splits, self.settings.jump_guard)
+        self._jump_seen.update(months.iter_rows())
+        return months
+
+    @property
+    def jump_months_seen(self) -> int:
+        """Distinct flagged name-months this run's signal reads met so far."""
+        return len(self._jump_seen)
+
     def close(self) -> None:
         """Release the store: the same as `end_step`."""
+        if self._jump_seen:
+            _log.info("jump guard: %d name-months met by the signal reads", len(self._jump_seen))
         self.end_step()
 
     def __enter__(self) -> Self:

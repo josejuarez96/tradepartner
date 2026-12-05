@@ -23,6 +23,7 @@ from tradepartner.backtest.signals import (
 )
 from tradepartner.backtest.signals_combined import combined_rank
 from tradepartner.config import FAMILIES, HypothesisFamily, Settings
+from tradepartner.store.jump_guard import drop_windows_with_jump
 
 
 @dataclass(frozen=True)
@@ -212,6 +213,24 @@ def _screens(params: Settings) -> bool:
     return params.strategy.turnover_top_fraction < 1.0
 
 
+def _guarded(
+    provider: DataProvider,
+    params: Settings,
+    t: datetime,
+    members: Sequence[str],
+    frame: pl.DataFrame,
+    window_start: date,
+) -> pl.DataFrame:
+    """`frame` without the names that have a fake price jump (#4169) in the signal window
+    starting at `window_start`: the window holds the jump, so the name reports no history.
+    Providers with no `jump_months` read (the in-memory fakes) are left as they are."""
+    read = getattr(provider, "jump_months", None)
+    if read is None or not params.jump_guard.enabled:
+        return frame
+    months = read(t, members, window_start)
+    return drop_windows_with_jump(frame, months, window_start)[0]
+
+
 def _momentum_read(
     provider: DataProvider,
     params: Settings,
@@ -223,11 +242,18 @@ def _momentum_read(
     a_form, _ = anchor_sessions(
         session, strategy.formation_months, strategy.skip_months, schedule.signal_anchor
     )
-    frame = provider.adjusted_prices(
+    frame = _guarded(
+        provider,
+        params,
         t,
         members,
-        strategy.signal_total_return,
-        sessions_from=a_form,
+        provider.adjusted_prices(
+            t,
+            members,
+            strategy.signal_total_return,
+            sessions_from=a_form,
+        ),
+        a_form,
     )
     if not _screens(params):
         return _MomentumRead(frame)
@@ -343,11 +369,18 @@ def _combined_read(
         session, strategy.formation_months, strategy.skip_months, schedule.signal_anchor
     )
     return _CombinedRead(
-        provider.adjusted_prices(
+        _guarded(
+            provider,
+            params,
             t,
             members,
-            strategy.signal_total_return,
-            sessions_from=a_form,
+            provider.adjusted_prices(
+                t,
+                members,
+                strategy.signal_total_return,
+                sessions_from=a_form,
+            ),
+            a_form,
         ),
         provider.statement_facts(t, members),
         provider.sics(t, members),

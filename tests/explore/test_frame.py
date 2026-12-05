@@ -564,3 +564,34 @@ def test_frame_code_hash_covers_the_statement_derivation(monkeypatch: pytest.Mon
         lambda m: real(m) + ("# edited" if m is statement_derivation else ""),
     )
     assert fm._code_sha256() != before
+
+
+def test_a_fake_jump_drops_the_name_month_and_logs_the_count(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    """#4169: SEC_C doubles on S[64] with no split stored (a missing split), so its events
+    in that month and the outcome windows holding it leave the frame; the count is a note."""
+    store.execute(
+        "UPDATE prices_daily SET close = close * 2 WHERE security_id='SEC_C' AND session >= ?",
+        [S[64]],
+    )
+    base = fm.build_frame(
+        store,
+        Settings(
+            _env_file=None,
+            events={"sec_forms_read_enabled": True},
+            store={"path": "data/x.duckdb"},
+            jump_guard={"enabled": False},
+        ),
+        parse_question(SPEC),
+        NOW,
+    )
+    guarded = _build(store)
+    assert base.frame.filter(pl.col("security_id") == "SEC_C").height == 4
+    a = guarded.frame.filter(pl.col("security_id") == "SEC_C")
+    assert a.filter(pl.col("event_date") >= S[64].replace(day=1)).is_empty()  # own month gone
+    assert a["ret_h5"].null_count() == a.height  # every window reaching S[64] has no outcome
+    assert any(n.startswith("jump guard: 1 name-months") for n in guarded.manifest["notes"])
+    assert not any(n.startswith("jump guard: 1 ") for n in base.manifest["notes"])
+    # the untouched name keeps its events and outcomes
+    assert guarded.frame.filter(pl.col("security_id") == "SEC_A").height == 4
