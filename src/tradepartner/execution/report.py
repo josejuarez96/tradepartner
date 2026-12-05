@@ -85,7 +85,7 @@ from tradepartner.execution.lock import resolve_book
 from tradepartner.execution.marks import UnreadableMarkError, equity_at
 from tradepartner.execution.plan import residue as residue_of
 from tradepartner.execution.plan import stop_session as stop_session_of_request
-from tradepartner.execution.slippage import Slippage, window_slippage
+from tradepartner.execution.slippage import Slippage, repair_successors, window_slippage
 from tradepartner.execution.window import window_cadence
 from tradepartner.store import journal as store_journal
 from tradepartner.store import registry
@@ -1418,15 +1418,26 @@ def _price_of(
 ) -> PriceOf:
     """A `PriceOf` reading `fill_price_key`'s raw bar for `(security_id, session)`,
     known as of close(`session`) (ADR 0003 rule 2: a late bar is stamped at the
-    session close, so this is exactly the cutoff a same-day read would see)."""
+    session close, so this is exactly the cutoff a same-day read would see). An
+    id with no bar of its own there reads its repair successor's bar of the
+    session (`slippage.repair_successors`, #4155): `repair-resolution` moved
+    it there while the journal keeps the old id."""
+    successor_of = repair_successors(store)
 
-    def price(security_id: str, session: date) -> float | None:
+    def read(security_id: str, session: date) -> float | None:
         frame = prices_as_of(store, session_close(session), [security_id]).filter(
             pl.col("session") == session
         )
         if frame.is_empty():
             return None
         return float(frame[fill_price_key][0])
+
+    def price(security_id: str, session: date) -> float | None:
+        own = read(security_id, session)
+        if own is not None:
+            return own
+        successor = successor_of(security_id, session)
+        return None if successor is None else read(successor, session)
 
     return price
 

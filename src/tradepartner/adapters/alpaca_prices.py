@@ -2426,6 +2426,14 @@ def _company(security_id: str) -> str:
 _SUCCESSOR_ID = re.compile(r"(\d+)@(\d{4}-\d{2}-\d{2})(?:-(\d+))?")
 
 
+def repair_successor_cuts(
+    listings: Iterable[Mapping[str, Any]],
+) -> dict[str, tuple[date, str]]:
+    """`_successor_cuts`, for readers outside the resolver (#4155): per old id,
+    its earliest repair successor's first listing day and id. Pure."""
+    return _successor_cuts(listings)
+
+
 def _successor_cuts(listings: Iterable[Mapping[str, Any]]) -> dict[str, tuple[date, str]]:
     """Per old id, the first listing day and id of its earliest repair successor
     (`<cik>@<date>`, #3056) that covers it (#3474): an id of the successor's

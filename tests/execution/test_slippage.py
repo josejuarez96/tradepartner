@@ -716,3 +716,65 @@ def test_the_measured_cost_splits_at_the_orders_known_at_and_keeps_its_figure() 
     assert (split.count, split.total_wmean_bp) == (4, out.slippage.overall.wmean_bp)
     assert split.open_to_arrival_wmean_bp == 0.0
     assert split.arrival_to_fill_wmean_bp == split.total_wmean_bp
+
+
+OLD_ID = "0000000001"
+SUCCESSOR_ID = "0000000001@2026-10-01"
+
+
+def _listing(conn: duckdb.DuckDBPyConnection, sid: str, valid_from: date) -> None:
+    from tradepartner.store.db import insert_row
+
+    stamp = datetime(valid_from.year, valid_from.month, valid_from.day, 21, tzinfo=UTC)
+    insert_row(
+        conn,
+        "listings",
+        {
+            "security_id": sid,
+            "ticker": "GTX",
+            "exchange": "NASDAQ",
+            "class_title": "Common Stock",
+            "valid_from": valid_from,
+            "known_at": stamp,
+            "ingested_at": stamp,
+            "source": "edgar",
+            "provenance": "filing",
+        },
+    )
+
+
+def test_an_old_ids_fill_reads_its_repair_successors_bar(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    """#4155: `repair-resolution` moved the old id's bar to its `<cik>@<date>`
+    repair successor (#3474); a journal fill still keyed by the old id is
+    priced from the successor's bar of that session, as of its close."""
+    _listing(store, OLD_ID, date(2019, 1, 2))
+    _listing(store, SUCCESSOR_ID, date(2026, 10, 1))
+    _bar(store, SUCCESSOR_ID, open_=21.0, close=22.0)
+    opens = slippage.read_opens(store, [_fill("buy", OLD_ID, 21.2, 1)])
+    assert opens == {(OLD_ID, SESSION): 21.0}
+
+
+def test_a_session_before_the_successors_start_reads_no_successor_bar(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    _listing(store, OLD_ID, date(2019, 1, 2))
+    _listing(store, SUCCESSOR_ID, date(2026, 10, 15))  # starts after SESSION
+    _bar(store, SUCCESSOR_ID, open_=21.0, close=22.0)
+    assert slippage.read_opens(store, [_fill("buy", OLD_ID, 21.2, 1)]) == {}
+
+
+def test_the_reports_fill_price_reads_the_repair_successors_bar(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    """#4155: `paper report`'s fill-timing price for an old id the repair
+    moved is the successor's bar, so the report no longer stops on it."""
+    from tradepartner.execution.report import _price_of
+
+    _listing(store, OLD_ID, date(2019, 1, 2))
+    _listing(store, SUCCESSOR_ID, date(2026, 10, 1))
+    _bar(store, SUCCESSOR_ID, open_=21.0, close=22.0)
+    price = _price_of(store, "close")
+    assert price(OLD_ID, SESSION) == 22.0
+    assert price("0000000009", SESSION) is None
