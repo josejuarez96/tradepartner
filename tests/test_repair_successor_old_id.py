@@ -354,3 +354,48 @@ def test_an_identity_moves_with_all_its_revisions(settings: Settings) -> None:
         insert_row(conn, "corporate_actions", redated)
     result = repair_resolution(store, clock=lambda: RUN, dry_run=True)
     assert dict(result.action_moves) == {(OLD, DIV_LACKED): NEW, (OLD, date(2019, 3, 7)): NEW}
+
+
+def test_an_identity_the_old_id_keeps_on_an_owned_date_does_not_move(settings: Settings) -> None:
+    """quant-auditor on #4154: identity X sits on the old id before the cut
+    (kept) and, re-dated, after it (retracted); copying the later key would
+    count X twice. Neither key moves."""
+    store = _build(settings)
+    with open_for_write(store) as conn:
+        insert_row(conn, "corporate_actions", _dividend(OLD, BEFORE[1], aid="X"))
+        redated = _dividend(OLD, DIV_LACKED, aid="X")
+        redated["known_at"] = datetime(2019, 2, 25, 21, tzinfo=UTC)
+        insert_row(conn, "corporate_actions", redated)
+    result = repair_resolution(store, clock=lambda: RUN, dry_run=True)
+    assert (OLD, DIV_LACKED) in result.found.actions
+    assert not result.action_moves
+
+
+def test_one_identity_is_claimed_by_one_old_id() -> None:
+    """quant-auditor on #4154: two old ids carrying one identity copy it once."""
+    from tradepartner.repair import successor_action_moves
+
+    class _R:
+        def successor_from(self, sid: str, day: date) -> str:
+            return NEW
+
+        def holds(self, sid: str, day: date, *, actions: bool = False) -> bool:
+            return True
+
+        def resolve_action(self, t: str, day: date) -> None:
+            return None
+
+        def lead(self, t: str, day: date, *, actions: bool = False) -> None:
+            return None
+
+    keys = [("A", DIV_SHARED), ("B", DIV_LACKED)]
+    moves = successor_action_moves(
+        _R(),  # type: ignore[arg-type]
+        keys,
+        lambda _s, _d: (),
+        lambda _s, _d: frozenset({"X"}),
+        lambda _s, _d: False,
+        lambda _s, _i: False,
+        lambda s, _i: frozenset({d for k, d in keys if k == s}),
+    )
+    assert moves == {("A", DIV_SHARED): NEW}
