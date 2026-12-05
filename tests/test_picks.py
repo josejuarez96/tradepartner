@@ -1967,8 +1967,8 @@ def test_pack_prints_period_days_beside_each_figure(settings: Settings, tmp_path
     assert row["total_assets_instant"] == "9.0" and row["total_assets_instant_period_days"] == "0"
     assert row["book_equity_instant"] == "4.0" and row["book_equity_instant_period_days"] == "0"
     assert "total_equity_instant" not in reader.fieldnames
-    md = out.with_suffix(".md").read_text()
-    assert "`<fact>_ttm` is the sum of the latest four abutting quarters" in md
+    cols = out.with_suffix(".columns.md").read_text()  # the meanings live in the columns file
+    assert "- revenue_ttm — revenue, sum of the latest four abutting quarters" in cols
 
 
 def test_pack_prints_quarter_and_ttm_from_year_to_date_figures_known_by_the_day(
