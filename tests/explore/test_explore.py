@@ -444,6 +444,68 @@ def test_fundamental_quarters_mixing_concepts_are_not_subtracted() -> None:
     assert _quarter_g(rows, [datetime(2019, 9, 1, tzinfo=UTC)]) == [pytest.approx(1.0)]
 
 
+def _oracle_quarter_g(
+    rows: list[dict[str, object]], cl: datetime, max_age: int = 400
+) -> float | None:
+    """Growth at `cl` from `derive_statement_facts` alone: the quarters derivable from the
+    facts known by `cl`, each against the one 355-375 days earlier (the earliest-known
+    pair), the latest-known pair winning, and nothing once it is `max_age` days old."""
+    from tradepartner.store.statement_derivation import ReportedFact, derive_statement_facts
+
+    reported = [
+        ReportedFact(
+            "revenue",
+            r["value"],  # type: ignore[arg-type]
+            r["period_start"],  # type: ignore[arg-type]
+            r["period_end"],  # type: ignore[arg-type]
+            r["period_days"],  # type: ignore[arg-type]
+            r["known_at"],  # type: ignore[arg-type]
+            r["xbrl_tag"],  # type: ignore[arg-type]
+        )
+        for r in rows
+    ]
+    quarters = {
+        d.period_end: d
+        for d in derive_statement_facts(reported, cl)
+        if d.basis == "quarter" and d.value is not None
+    }
+    pairs: dict[date, tuple[datetime, float | None]] = {}
+    for end, cur in quarters.items():
+        found = []
+        for days in range(355, 376):
+            prior = quarters.get(end - timedelta(days=days))
+            if prior is not None:
+                assert cur.value is not None and prior.value is not None
+                g = cur.value / prior.value - 1 if cur.value > 0 and prior.value > 0 else None
+                found.append((max(cur.known_at, prior.known_at), g))
+        if found:
+            pairs[end] = min(found, key=lambda f: f[0])
+    if not pairs:
+        return None
+    ka, g = pairs[max(pairs, key=lambda e: (pairs[e][0], e))]
+    return g if (cl - ka).days <= max_age else None
+
+
+def test_fundamental_a_later_fact_that_empties_the_only_pair_clears_the_growth() -> None:
+    """#3942 (quant-auditor on #3938): a later-known figure that makes the only valid
+    quarter pair underivable must null the growth from its own known_at, not leave the
+    old figure up until max_age_days runs out."""
+    rows: list[dict[str, object]] = []
+    for year, a, x in ((2018, 10.0, 30.0), (2019, 20.0, 50.0)):
+        known = datetime(year, 8, 1, tzinfo=UTC)
+        rows += [
+            _fact_row(date(year, 1, 1), date(year, 4, 20), a, known),
+            _fact_row(date(year, 1, 1), date(year, 7, 20), x, known),
+        ]
+    # a later 2019 figure ending between them: the quarter ending 2019-07-20 is gone
+    later = datetime(2019, 10, 1, tzinfo=UTC)
+    rows.append(_fact_row(date(2019, 1, 1), date(2019, 5, 31), 33.0, later))
+    c1, c2 = datetime(2019, 9, 1, tzinfo=UTC), datetime(2019, 11, 1, tzinfo=UTC)
+    assert _quarter_g(rows, [c1]) == [pytest.approx(0.5)]
+    assert _quarter_g(rows, [c1, c2]) == [pytest.approx(0.5), None]
+    assert _quarter_g([r for r in rows if r["known_at"] <= c2], [c2]) == [None]  # type: ignore[operator]
+
+
 @pytest.mark.parametrize("seed", range(40))
 def test_fundamental_quarter_growth_at_a_close_ignores_every_later_fact(seed: int) -> None:
     """Property: the growth at each close equals the one computed from only the facts
@@ -454,13 +516,19 @@ def test_fundamental_quarter_growth_at_a_close_ignores_every_later_fact(seed: in
     rows: list[dict[str, object]] = []
     for year in range(2015, 2020):
         start = date(year, 1, 1)
-        ends = [date(year, 3, 31), date(year, 6, 30), date(year, 9, 30), date(year, 12, 31)]
+        ends = [
+            e + timedelta(days=rng.choice([0, 0, 0, -3, 2, 6]))  # 52/53-week year ends
+            for e in (date(year, 3, 31), date(year, 6, 30), date(year, 9, 30), date(year, 12, 31))
+        ]
         for i, end in enumerate(ends):
             filed = datetime(end.year, end.month, 1, tzinfo=UTC) + timedelta(days=75)
             known = filed + timedelta(days=rng.choice([0, 0, 0, 200, 500]))
             tag = rng.choice(["us-gaap:Revenues"] * 5 + ["us-gaap:SalesRevenueNet"])
             if rng.random() < 0.85:  # year to date
                 rows.append(_fact_row(start, end, rng.uniform(-5, 100) * (i + 1), known, tag))
+            if rng.random() < 0.15:  # an odd-length stub that is no quarter or year-to-date
+                stub = end - timedelta(days=rng.choice([20, 45, 120, 140]))
+                rows.append(_fact_row(stub, end, rng.uniform(1, 50), known, tag))
             if i and rng.random() < 0.4:  # a reported three months, maybe much later
                 q_known = known + timedelta(days=rng.choice([0, 30, 400]))
                 q_start = ends[i - 1] + timedelta(days=1)
@@ -471,6 +539,8 @@ def test_fundamental_quarter_growth_at_a_close_ignores_every_later_fact(seed: in
         known_rows = [r for r in rows if r["known_at"] <= cl]  # type: ignore[operator]
         alone = _quarter_g(known_rows, [cl]) if known_rows else [None]
         assert got == alone[0] or (got is not None and got == pytest.approx(alone[0])), cl
+        want = _oracle_quarter_g(rows, cl)
+        assert got == want or (got is not None and got == pytest.approx(want)), cl
 
 
 def test_insider_conditions_say_so_when_form4_reads_are_off(
