@@ -346,6 +346,31 @@ def _refresh_fsn(source: object, connect: units.Connect, holds: list[float]) -> 
     ensure()
 
 
+def _refresh_or_stop(
+    settings: Settings,
+    source: object,
+    connect: units.Connect,
+    holds: list[float],
+    result: MaintainResult,
+    label: str,
+) -> str | None:
+    """`_refresh_fsn`, or the status that stops the run when it raises (#4082): a
+    refresh fails like a batch, with a message, a closing row and a resume point
+    (committed batches stay; a rerun refreshes again). `locked` on a
+    `StoreLockedError`, else `failed`. A deadline `_Stop` passes through."""
+    try:
+        _refresh_fsn(source, connect, holds)
+    except _Stop:
+        raise
+    except StoreLockedError as exc:
+        result.message = _ingest._clean(f"{label}: locked: {exc}", settings)
+        return LOCKED
+    except Exception as exc:
+        result.message = _ingest._clean(f"{label}: {type(exc).__name__}: {exc}", settings)
+        return FAILED
+    return None
+
+
 @dataclass(frozen=True)
 class Scan:
     """The run's staleness scan: every CIK's digests and each stage's queue."""
@@ -749,7 +774,10 @@ def _batch_phase(
         served += 1
         if run.renew is not None and served >= RENEW_SOURCE_BATCHES:
             source = _renewed(run, source)
-            _refresh_fsn(source, _reader(settings, run.probe, gate=run.wait_for_waiters), [])
+            refresh = _reader(settings, run.probe, gate=run.wait_for_waiters)
+            label = f"batch {number}: fsn refresh"
+            if (stop := _refresh_or_stop(settings, source, refresh, [], result, label)) is not None:
+                return stop
             served = 0
 
 
@@ -893,7 +921,11 @@ def _phases(
         return result
     if not dry_run:
         run.progress.phase("fsn refresh")
-        _refresh_fsn(source, connect, holds)
+        if (
+            stop := _refresh_or_stop(settings, source, connect, holds, result, "fsn refresh")
+        ) is not None:
+            result.status = stop
+            return result
     run.progress.phase("scan")
     snapshot = list(source.companies_snapshot())
     now = ensure_tz_aware_utc(clock(), field_name="clock()")
