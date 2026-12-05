@@ -706,6 +706,7 @@ class RegistrantEvidence:
     filed_on: Mapping[tuple[str, date, str], date] = field(default_factory=dict)
     filed_bars: Mapping[tuple[str, date], date] = field(default_factory=dict)
     own_counts: Mapping[str, tuple[tuple[date, float, date], ...]] = field(default_factory=dict)
+    successor_count_tolerance: float = 0.05
 
     def _counts(self, security_id: str) -> dict[date, float]:
         """#4102: the share counts reported for `security_id` itself (not its
@@ -728,25 +729,37 @@ class RegistrantEvidence:
         The claimant's count is its latest for a date no more than
         `quiet_after_days` before `start`. With none, the holder keeps the
         ticker when it reported a count for `start` or later, else `None`.
-        Against it stands the holder's latest count for the earlier of
-        `start` and the claimant's date or later (a combined cover page gives
-        both one date): with none the holder has stopped reporting, and the
-        claimant holds; else the larger count holds (a subsidiary reports
-        the few shares its parent holds, a successor the exchanged float), a
-        tie stays disputed."""
+        A holder that never reported a count of its own (a tracking class
+        whose company reports under other ids) yields to the claimant.
+        Against the claimant stands the holder's latest count: the claimant
+        holds only when the holder reported nothing for the earlier of
+        `start` and the claimant's date or later (it stopped) and the two
+        counts lie within `successor_count_tolerance` (the float exchanged
+        one for one). The holder keeps it when both reported a count for one
+        date no more than `quiet_after_days` before `start` (one combined cover
+        page: Spire and Laclede Gas for 2023-01-27) and the holder's is the
+        larger (a subsidiary reports the few shares its parent holds); any
+        other case stays disputed (GS Acquisition II's GSAH beside Vertiv's
+        lagging rows). A subsidiary filing before its parent's
+        next count therefore never takes the ticker for a while."""
         mine = self._counts(claimant)
         fresh = [day for day in mine if day >= start - timedelta(days=self.quiet_after_days)]
         theirs = self._counts(holder)
         if not fresh:
             return holder if any(day >= start for day in theirs) else None
-        day = max(fresh)
-        later = [held for held in theirs if held >= min(start, day)]
-        if not later:
+        if not theirs:
             return claimant
-        held, value = theirs[max(later)], mine[day]
-        if held == value:
-            return None
-        return holder if held > value else claimant
+        day = max(fresh)
+        last = max(theirs)
+        held, value = theirs[last], mine[day]
+        stopped = last < min(start, day)
+        if stopped and abs(value - held) <= self.successor_count_tolerance * held:
+            return claimant
+        since = start - timedelta(days=self.quiet_after_days)
+        shared = [both for both in fresh if both in theirs and both >= since]
+        if shared and theirs[max(shared)] > mine[max(shared)]:
+            return holder  # one cover page reported both: the parent's is the listed stock
+        return None
 
     def tie_winner(self, one: str, other: str, start: date) -> str | None:
         """#4102: of two securities whose spans of one ticker start on
@@ -833,6 +846,7 @@ def registrant_evidence(
     transfer_window_sessions: int,
     class_symbols: Mapping[str, str] | None = None,
     filed_bars: Mapping[tuple[str, date], date] | None = None,
+    successor_count_tolerance: float = 0.05,
 ) -> RegistrantEvidence:
     """`RegistrantEvidence` from `facts` rows (`shares_outstanding` only;
     the UTC day of `known_at` is the filing day) and `listing_ends` rows
@@ -897,6 +911,7 @@ def registrant_evidence(
         filed_on=filed_on,
         filed_bars=dict(filed_bars or {}),
         own_counts={sid: tuple(sorted(rows)) for sid, rows in own.items()},
+        successor_count_tolerance=successor_count_tolerance,
     )
 
 

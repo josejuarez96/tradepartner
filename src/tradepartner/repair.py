@@ -190,6 +190,7 @@ def store_resolver(
         listing_ends_as_of(conn, at, settings).iter_rows(named=True),
         as_of=at.date(),
         quiet_after_days=settings.alpaca.registrant_quiet_days,
+        successor_count_tolerance=settings.alpaca.successor_count_tolerance,
         transfer_window_sessions=settings.master.transfer_window_sessions,
         class_symbols=settings.alpaca.class_symbols,
         filed_bars=filed_bars(conn, at),

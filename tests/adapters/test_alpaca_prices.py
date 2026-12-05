@@ -609,6 +609,8 @@ MGEE_LISTINGS = [
 ]
 MGEE_FACTS = [
     _shares(MGE, date(2015, 7, 31), 34668370, date(2015, 8, 6)),
+    _shares(MGEE, date(2025, 10, 30), 36541849, date(2025, 11, 5)),
+    _shares(MGEE, date(2026, 2, 20), 36563899, date(2026, 2, 24)),
     _shares(MGE, date(2026, 2, 20), 17347894, date(2026, 2, 27)),
     _shares(MGEE, date(2026, 7, 31), 37784012, date(2026, 8, 5)),
 ]
@@ -638,9 +640,10 @@ NAVI_LISTINGS = [
     _listing(NAVIENT_HOLDINGS, "NAVI", date(2026, 11, 2)),
     _listing(NAVIENT_HOLDINGS, "NAVI", date(2026, 11, 4), "Common stock, par value $.01 per share"),
 ]
+NAVI_KNOWN = date(2026, 11, 4)
 NAVI_FACTS = [
     _shares(NAVIENT, date(2026, 6, 30), 93783828, date(2026, 8, 7)),
-    _shares(NAVIENT_HOLDINGS, date(2026, 9, 30), 92713474, date(2026, 11, 4)),
+    _shares(NAVIENT_HOLDINGS, date(2026, 9, 30), 92713474, NAVI_KNOWN),
 ]
 
 
@@ -743,6 +746,46 @@ class TestRegistrantCheck:
         assert "1 subsidiary and 0 successor claims settled by share counts" in (
             resolver.report.summary()
         )
+
+    def test_a_subsidiary_filing_before_the_parents_next_count_never_takes_the_ticker(
+        self,
+    ) -> None:
+        # quant-auditor on #4135: replayed on 2026-03-15, MG&E's count (known
+        # 02-27) is newer than MGE Energy's (known 02-24); both are for
+        # 2026-02-20, so the parent keeps MGEE, never the subsidiary for a while.
+        known = [f for f in MGEE_FACTS if f["known_at"] <= datetime(2026, 3, 15, tzinfo=UTC)]
+        resolver = ListingResolver(MGEE_LISTINGS, _evidence(known, as_of=date(2026, 3, 15)))
+        assert resolver.resolve("MGEE", date(2026, 3, 13)) == MGEE
+        assert resolver.symbols(MGE, date(2026, 2, 2), date(2026, 3, 13)) == []
+
+    def test_a_successor_whose_count_is_far_from_the_holders_stays_disputed(self) -> None:
+        # A holder that stopped reporting, but a claimant whose count is not
+        # the exchanged float: not proof of a successor.
+        facts = [NAVI_FACTS[0], _shares(NAVIENT_HOLDINGS, date(2026, 9, 30), 300000000, NAVI_KNOWN)]
+        resolver = ListingResolver(NAVI_LISTINGS, _evidence(facts, as_of=date(2026, 12, 5)))
+        assert resolver.resolve("NAVI", date(2026, 11, 2)) is None
+        assert resolver.report.disputed_spans == 1
+
+    def test_a_smaller_count_from_another_cover_page_proves_no_subsidiary(self) -> None:
+        # GS Acquisition Holdings II lists GSAH from 2020-08-14 while Vertiv's
+        # rows still name it: Vertiv's count is larger, but no cover page
+        # reported both, so the claim stays disputed (never Vertiv's bars).
+        vertiv, spac = "0001674101", "0001809987"
+        resolver = ListingResolver(
+            [
+                _listing(vertiv, "GSAH", date(2019, 8, 6), "Class A Common Stock"),
+                _listing(spac, "GSAH", date(2020, 8, 14), "Class A Common Stock"),
+            ],
+            _evidence(
+                [
+                    _shares(vertiv, date(2020, 7, 31), 342000000, date(2020, 8, 5)),
+                    _shares(spac, date(2020, 8, 10), 75000000, date(2020, 8, 14)),
+                    _shares(vertiv, date(2026, 7, 31), 381000000, date(2026, 8, 5)),
+                ]
+            ),
+        )
+        assert resolver.resolve("GSAH", date(2021, 1, 4)) is None
+        assert resolver.report.disputed_spans == 1
 
     def test_the_parent_keeps_its_ticker_from_the_subsidiarys_first_day(self) -> None:
         # #4102: Spire's SR, listed by Laclede Gas from 2023-04-25 (no bar
