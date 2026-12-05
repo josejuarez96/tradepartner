@@ -10,7 +10,7 @@ import duckdb
 import pytest
 
 from tradepartner.config import Settings
-from tradepartner.store import filing_index, schema
+from tradepartner.store import coupling, filing_index, schema
 from tradepartner.store.coupling import (
     close,
     components,
@@ -320,6 +320,47 @@ def test_exchange_copy_of_a_25_nse_couples_nothing(conn: duckdb.DuckDBPyConnecti
     # A real co-registrant pair on a 25-NSE still couples, without the copy.
     _filing(conn, (C, D, x), f"{x}-20-000003", form="25-NSE")
     assert _of(components(conn, [C], _settings(), at=AT), C) == {C, D}
+
+
+#: `_SHARED_ACCESSIONS` before #4075's candidate prefilter: the reference it must equal.
+_NAIVE_SHARED = f"""
+    SELECT accession, coalesce(list(DISTINCT cik) FILTER (WHERE {coupling._EXCHANGE_COPY}), [])
+    FROM filing_index WHERE known_at <= $at
+    GROUP BY accession
+    HAVING count(DISTINCT cik) FILTER (WHERE NOT {coupling._EXCHANGE_COPY}) >= 2
+       AND bool_or(list_contains($forms::VARCHAR[], form))
+"""
+
+
+def test_the_shared_accession_prefilter_keeps_exactly_the_naive_rows(
+    conn: duckdb.DuckDBPyConnection,
+) -> None:
+    """#4075: the hash-keyed candidate prefilter changes no row. Mixed forms in one
+    accession (the issuer form under one CIK only), exchange copies, a single-CIK
+    accession, a non-issuer form and a co-registrant known only after `at`."""
+    x = "0000876661"
+    _filing(conn, (A, B), "0000000001-20-000001")
+    _filing(conn, (A,), "0000000001-20-000002", form="8-K")
+    _filing(conn, (A,), "0000000001-20-000003", form="10-Q")
+    _filing(conn, (C,), "0000000001-20-000003", form="SC 13D")
+    _filing(conn, (C, D), "0000000001-20-000004", form="SC 13D")
+    _filing(conn, (A, x), f"{x}-20-000001", form="25-NSE")
+    _filing(conn, (C, D, x), f"{x}-20-000003", form="25-NSE")
+    _filing(conn, (E, F), "0000000001-20-000005", accepted=AT + timedelta(days=3))
+    params = {"at": AT, "forms": sorted(_settings().master.issuer_forms)}
+
+    def read(sql: str) -> list[tuple[str, list[str]]]:
+        rows = conn.execute(sql, params).fetchall()
+        return sorted((accession, sorted(copies)) for accession, copies in rows)
+
+    expected = read(_NAIVE_SHARED)
+    assert read(coupling._SHARED_ACCESSIONS) == expected
+    assert [a for a, _ in expected] == [
+        "0000000001-20-000001",
+        "0000000001-20-000003",
+        f"{x}-20-000003",
+    ]
+    assert _of(components(conn, [C], _settings(), at=AT), C) == {A, B, C, D}
 
 
 def test_rename_holder_joins_at_any_gap(conn: duckdb.DuckDBPyConnection) -> None:

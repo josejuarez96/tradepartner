@@ -881,9 +881,12 @@ def _phases(
     queue = frozenset().union(*found.stale.values()) if found.stale else frozenset()
     for stage, keys in found.stale.items():
         result.queued[stage] = len(keys)
+    # The edges are read on the connection; closing them over the queue is pure
+    # Python and runs after it is released, so the hold is the reads alone (#4075).
     with connect() as conn:
-        components = coupling.components(conn, sorted(queue), settings, at=now) if queue else []
+        edges = coupling.coupling_edges(conn, settings, at=now) if queue else []
         priced = priced_ciks(conn)
+    components = coupling.close(queue, edges) if queue else []
     ordered = order_components(components, touched=touched, priced=priced)
     predicted = _predicted(connect, queue)
     budget = settings.maintenance
