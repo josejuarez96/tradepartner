@@ -47,7 +47,7 @@ class Progress:
         self.path = data_dir(settings) / "progress" / f"{job}.json"
         self.interval = settings.progress.interval_seconds
         self.started_at = datetime.now(UTC)
-        self._start = time.monotonic()
+        self._t0 = time.monotonic()
         self._last = float("-inf")
         self._warned = False
         self._phase = "starting"
@@ -87,7 +87,7 @@ class Progress:
         now = time.monotonic()
         if not force and now - self._last < self.interval:
             return
-        elapsed = max(now - self._start, 0.001)
+        elapsed = max(now - self._t0, 0.001)
         rate = self._done / elapsed
         eta = ((self._total - self._done) / rate) if self._total is not None and rate > 0 else None
         payload = {
@@ -153,3 +153,39 @@ def same_process(pid: int, started_at: object) -> bool:
         return launched <= recorded + timedelta(seconds=2)
     except (OSError, ValueError, subprocess.CalledProcessError):
         return False
+
+
+class StackRequestError(Exception):
+    """A `jobs --stack` request that must not signal; `usage` marks a bad request."""
+
+    def __init__(self, message: str, *, usage: bool) -> None:
+        super().__init__(message)
+        self.usage = usage
+
+
+def request_stack(settings: Settings, pid: int) -> str:
+    """Signal a running job that has a progress file and a handler; return its new stack text."""
+    if not hasattr(signal, "SIGUSR1"):
+        raise StackRequestError("stack dumps require SIGUSR1", usage=True)
+    matches = [
+        row
+        for _, row, _ in read_jobs(settings)
+        if row.get("pid") == pid and row.get("status") == "running"
+    ]
+    if not matches:
+        raise StackRequestError(f"no running progress file for pid {pid}", usage=True)
+    if matches[0].get("stack_dump") is not True:
+        raise StackRequestError(f"pid {pid} has no stack dump handler installed", usage=True)
+    if not same_process(pid, matches[0].get("started_at")):
+        raise StackRequestError(f"progress file does not identify pid {pid}", usage=True)
+    path = data_dir(settings) / "logs" / f"stack-{pid}.txt"
+    before = path.stat().st_size if path.exists() else 0
+    try:
+        os.kill(pid, signal.SIGUSR1)
+    except OSError as exc:
+        raise StackRequestError(f"cannot signal pid {pid}: {exc}", usage=False) from None
+    for _ in range(20):
+        if path.exists() and path.stat().st_size > before:
+            return path.read_text(encoding="utf-8")[before:]
+        time.sleep(0.1)
+    raise StackRequestError(f"no new stack dump for pid {pid}", usage=False)
