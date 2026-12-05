@@ -103,14 +103,30 @@ def test_each_cache_version_changes_hash(monkeypatch: pytest.MonkeyPatch, name: 
     assert module.build_fingerprint(settings).hash != original
 
 
-def test_build_rules_and_schema_versions_change_hash(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_build_rules_and_edgar_schema_versions_change_hash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     settings = Settings(_env_file=None)
     original = module.build_fingerprint(settings).hash
     monkeypatch.setattr(module, "BUILD_RULES_VERSION", module.BUILD_RULES_VERSION + 1)
     assert module.build_fingerprint(settings).hash != original
     monkeypatch.undo()
-    monkeypatch.setattr(schema, "CURRENT_SCHEMA_VERSION", schema.CURRENT_SCHEMA_VERSION + 1)
+    monkeypatch.setattr(module, "EDGAR_SCHEMA_VERSION", module.EDGAR_SCHEMA_VERSION + 1)
     assert module.build_fingerprint(settings).hash != original
+
+
+def test_bumping_the_store_schema_version_alone_leaves_the_hash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#4029: a migration to a non-EDGAR table must not force a reseed."""
+    settings = Settings(_env_file=None)
+    original = module.build_fingerprint(settings).hash
+    monkeypatch.setattr(schema, "CURRENT_SCHEMA_VERSION", schema.CURRENT_SCHEMA_VERSION + 1)
+    assert module.build_fingerprint(settings).hash == original
+
+
+def test_edgar_schema_version_is_the_seeded_49() -> None:
+    assert module.EDGAR_SCHEMA_VERSION == 49
 
 
 @pytest.mark.parametrize(
@@ -323,7 +339,7 @@ def test_statement_version_cache_versions_rules_and_schema_are_not_additive(
         patch.setattr(module, "BUILD_RULES_VERSION", module.BUILD_RULES_VERSION + 1)
         assert _refused(change, row)
     with monkeypatch.context() as patch:
-        patch.setattr(schema, "CURRENT_SCHEMA_VERSION", schema.CURRENT_SCHEMA_VERSION + 1)
+        patch.setattr(module, "EDGAR_SCHEMA_VERSION", module.EDGAR_SCHEMA_VERSION + 1)
         assert _refused(change, row)
 
 
