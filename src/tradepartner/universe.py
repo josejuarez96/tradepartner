@@ -349,6 +349,7 @@ def _current_listings(
     whether any row of the security at or before `session`, whatever its
     `valid_from`, is live at `session` on a venue in `universe.exchanges`."""
     exchanges = frozenset(settings.universe.exchanges)
+    listed = alpaca_listed_symbols(conn, t, exchanges)  # #4103
     current: dict[str, dict[str, Any]] = {}
     on_list: set[str] = set()
     for row in listing_ends_as_of(conn, t, settings).iter_rows(named=True):
@@ -367,7 +368,14 @@ def _current_listings(
                 current[row["security_id"]] = row
         elif prefer_current_listing(row, held, session, exchanges):
             current[row["security_id"]] = row
-    return {sid: {**row, "on_listed_exchange": sid in on_list} for sid, row in current.items()}
+    return {
+        sid: {
+            **row,
+            "on_listed_exchange": sid in on_list,
+            "alpaca_listed": listed_on_alpaca(row, listed, settings.alpaca.class_symbols),
+        }
+        for sid, row in current.items()
+    }
 
 
 def on_list_ids(
@@ -392,15 +400,64 @@ def on_list_ids(
     }
 
 
+#: A cover page naming no exchange (#4103): `NONE` or blank.
+_UNNAMED_VENUES = frozenset({"NONE", ""})
+#: Alpaca's asset exchanges and the `universe.exchanges` name of each (#4103).
+_ALPACA_EXCHANGES = {"NASDAQ": "NASDAQ", "NYSE": "NYSE", "AMEX": "NYSE_AMERICAN"}
+
+
 def on_universe_exchange(row: Mapping[str, Any], exchanges: Collection[str]) -> bool:
     """Whether a listing `row` counts as on `exchanges` for rule 2: its
     exchange is on the list, or it is a secondary-quote venue
     (`_SECONDARY_VENUES`) and the row carries `on_listed_exchange` (its
     security has a live row on the list, `on_list_ids`). A row without that
-    key is judged by its exchange alone."""
+    key is judged by its exchange alone. (#4103) A row naming no exchange
+    (`NONE`, blank) counts too when its security has a live row on the list
+    and the row carries `alpaca_listed` (`alpaca_listed_symbols`: Alpaca's
+    assets snapshot known at the read lists its symbol, active and
+    tradable, on an exchange of the list): a cover page that leaves the
+    exchange out does not take a listed line off the list (Caris's `CAI`,
+    whose 2026-11-04 10-Q names none). Without that snapshot it still fails,
+    as a NONE row after a delisting to OTC must."""
     if row["exchange"] in exchanges:
         return True
-    return bool(row.get("on_listed_exchange")) and row["exchange"] in _SECONDARY_VENUES
+    if not row.get("on_listed_exchange"):
+        return False
+    if (row["exchange"] or "") in _UNNAMED_VENUES:
+        return bool(row.get("alpaca_listed"))
+    return row["exchange"] in _SECONDARY_VENUES
+
+
+def alpaca_listed_symbols(
+    conn: duckdb.DuckDBPyConnection, t: datetime, exchanges: Collection[str]
+) -> frozenset[str]:
+    """#4103: the Alpaca symbols of the assets active and tradable at `t`
+    (`borrow_status_as_of`, known at `t` only) on an exchange that is on
+    `exchanges` (`_ALPACA_EXCHANGES`); empty before the first snapshot or on
+    a store without the table."""
+    from tradepartner.adapters.alpaca_prices import alpaca_symbol  # cycle: it imports this module
+
+    if not _assets_snapshot_known(conn, t):
+        return frozenset()
+    frame = borrow_status_as_of(conn, t)
+    keys = {
+        alpaca_symbol(symbol)
+        for symbol, exchange, status, tradable in frame.select(
+            "symbol", "exchange", "status", "tradable"
+        ).iter_rows()
+        if tradable and status == _ASSET_ACTIVE and _ALPACA_EXCHANGES.get(exchange) in exchanges
+    }
+    return frozenset(key for key in keys if key is not None)
+
+
+def listed_on_alpaca(
+    row: Mapping[str, Any], listed: Collection[str], class_symbols: Mapping[str, str] | None
+) -> bool:
+    """#4103: whether a listing `row`'s Alpaca symbol is in `listed`
+    (`alpaca_listed_symbols`)."""
+    from tradepartner.adapters.alpaca_prices import master_symbol  # cycle: it imports this module
+
+    return bool(listed) and master_symbol(row, class_symbols) in listed
 
 
 def _listing_reason(listing: dict[str, Any] | None, session: date, exchanges: list[str]) -> str:

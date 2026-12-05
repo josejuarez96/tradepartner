@@ -428,6 +428,8 @@ from tradepartner.store.sec_forms import priced_ciks, security_ciks
 from tradepartner.timeutil import ensure_tz_aware_utc
 from tradepartner.universe import (
     SHARES_FACT,
+    alpaca_listed_symbols,
+    listed_on_alpaca,
     member_links_title,
     on_list_ids,
     on_universe_exchange,
@@ -7969,8 +7971,15 @@ def _price_names(
     # A newer secondary-quote row (`NYSE_CHICAGO`, `NYSETX`) does not take a
     # security off the list while a row on it is live (universe rule 2; #2937).
     on_list = on_list_ids(rows, settings.universe.exchanges, session)
+    # #4103: a row naming no exchange keeps a listed line on the fetch while
+    # Alpaca's assets snapshot known now lists its symbol on the list.
+    alpaca = alpaca_listed_symbols(conn, now, settings.universe.exchanges)
     for listed_row in rows:
-        row = {**listed_row, "on_listed_exchange": listed_row["security_id"] in on_list}
+        row = {
+            **listed_row,
+            "on_listed_exchange": listed_row["security_id"] in on_list,
+            "alpaca_listed": listed_on_alpaca(listed_row, alpaca, settings.alpaca.class_symbols),
+        }
         sid = row["security_id"]
         _first_listed(earliest, row, settings)
         held = current.get(sid)
