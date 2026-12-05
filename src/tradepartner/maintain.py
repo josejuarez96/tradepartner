@@ -60,6 +60,7 @@ backtest, and no row it writes carries a `known_at`.
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 import uuid
@@ -81,8 +82,15 @@ from tradepartner.ingest_status import FAILED, LOCKED, OK
 from tradepartner.progress import Progress, ResourceProbe, peak_rss_bytes
 from tradepartner.store import coupling, work_units
 from tradepartner.store.build_fingerprint import build_fingerprint, stage_rules_digests
-from tradepartner.store.db import live_waiters, open_for_write, open_read_only, utc_now
+from tradepartner.store.db import (
+    StoreLockedError,
+    live_waiters,
+    open_for_write,
+    open_read_only,
+    utc_now,
+)
 from tradepartner.store.filing_index import snapshot_id as index_snapshot_id
+from tradepartner.store.registry import store_max_ingested_at
 from tradepartner.store.schema import init_schema
 from tradepartner.store.sec_forms import priced_ciks
 from tradepartner.store.work_units import (
@@ -120,6 +128,15 @@ MAX_LOCKED_RETRIES = 3
 #: so a fresh adapter loses nothing; renewing costs one FSN validator pass.
 RENEW_SOURCE_BATCHES = 25
 
+
+class _Stop(Exception):
+    """A run-wide read phase stopped (its deadline passed while a job waited)."""
+
+    def __init__(self, status: str) -> None:
+        super().__init__(status)
+        self.status = status
+
+
 _QUARTER = re.compile(r"^(\d{4})Q([1-4])$")
 _FINGERPRINT = re.compile(r"rule_fingerprint: ([0-9a-f]+)")
 
@@ -127,12 +144,20 @@ _FINGERPRINT = re.compile(r"rule_fingerprint: ([0-9a-f]+)")
 # --- connections, the clock and the edges ---------------------------------------------
 
 
-def _reader(settings: Settings, probe: ResourceProbe | None = None) -> units.Connect:
-    """Short, budgeted read-only connections (req 7, 12); each hold goes to `probe`."""
+def _reader(
+    settings: Settings,
+    probe: ResourceProbe | None = None,
+    gate: Callable[[], None] | None = None,
+) -> units.Connect:
+    """Short, budgeted read-only connections (req 7, 12); each hold goes to `probe`.
+    `gate` runs before each one opens: the run's waiter check, so a run-wide read
+    phase (the scan's slices) steps aside for a daily job between connections."""
     budget = settings.maintenance
 
     @contextmanager
     def connect() -> Iterator[duckdb.DuckDBPyConnection]:
+        if gate is not None:
+            gate()
         with open_read_only(settings, retry=True) as conn:
             started = time.monotonic()
             try:
@@ -266,6 +291,12 @@ def run_quarter(
         _budget(conn, settings)
         batch = held["batch"]
         at = ensure_tz_aware_utc(clock(), field_name="clock()")
+        latest = store_max_ingested_at(conn)
+        if latest is not None and at <= latest:
+            raise ValueError(
+                f"quarter clock {at.isoformat()} is not later than the store's latest "
+                f"ingested_at {latest.isoformat()}; refusing to back-date"
+            )
         added, counts = _ingest._write_index_state(conn, batch, at, run_id, mode=MODE)
         digest = quarter_digest(conn, key) or UNKNOWN_DIGEST
         work_units.record_units(
@@ -436,15 +467,23 @@ def _legacy_cursor(
     return _ingest._index_run_cursor(settings, last, snapshot, touch)
 
 
+def store_version(conn: duckdb.DuckDBPyConnection) -> tuple[str | None, int | None]:
+    """The index snapshot id and writer version (`ingest_units._write`'s check)."""
+    return index_snapshot_id(conn), _ingest._writer_version(conn)
+
+
 def write_legacy_row(
     settings: Settings,
     source: FilingSource,
     clock: Callable[[], datetime],
     digests: Mapping[str, Mapping[str, str]],
+    version: tuple[str | None, int | None],
 ) -> bool:
     """Write the legacy-compatible `ok` `edgar_index` row (req 15) when every unit is
-    complete and the legacy gate is closed; re-checked under the write lock. Returns
-    whether a row was written."""
+    complete and the legacy gate is closed; re-checked under the write lock, where
+    the index snapshot id and writer version must still be `version`, the ones read
+    before the scan that built `digests` (else another writer moved the store and
+    the digests may miss its rows). Returns whether a row was written."""
     now = ensure_tz_aware_utc(clock(), field_name="clock()")
     with _reader(settings)() as conn:
         retry = {
@@ -456,6 +495,8 @@ def write_legacy_row(
     cursor = _legacy_cursor(settings, source, now, retry)
     with open_for_write(settings) as conn:
         _budget(conn, settings)
+        if store_version(conn) != version:
+            return False
         if legacy_gate_open(conn, settings) or not legacy_complete(settings, conn, digests, now):
             return False
         run = _ingest.SourceRun(
@@ -500,7 +541,16 @@ class _Run:
     def expired(self) -> bool:
         return self.deadline is not None and self.edges.monotonic() >= self.deadline
 
-    def wait_turn(self) -> str | None:
+    def wait_for_waiters(self) -> None:
+        """Before each read connection of a run-wide phase: sleep while a daily job
+        waits on the store; raise `_Stop` when the deadline passes meanwhile."""
+        while self.edges.waiters(self.settings):
+            if self.expired():
+                raise _Stop(PAUSED_QUIET)
+            self.progress.tick(self.done, self.total)
+            self.edges.sleep(WAITER_POLL_SECONDS)
+
+    def wait_turn(self, resume: str = "batches") -> str | None:
         """Block until a batch may start (None), or return the status that stops the
         run: `partial` when the deadline passed first, `paused_quiet` when it passed
         during a pause. No connection is held while it waits."""
@@ -513,7 +563,7 @@ class _Run:
             )
             if reason is None:
                 if paused:
-                    self.progress.phase("batches", self.done, self.total)
+                    self.progress.phase(resume, self.done, self.total)
                 return None
             if not paused:
                 self.progress.phase(f"paused ({reason})", self.done, self.total)
@@ -646,7 +696,16 @@ def _batch_phase(
             return PAUSED_DISK
         ciks = frozenset().union(*batch)
         started = run.edges.monotonic()
-        if units._current(settings, source, ciks, clock, snapshot, None):
+        try:
+            current = units._current(settings, source, ciks, clock, snapshot, None)
+        except StoreLockedError as exc:
+            if locked >= MAX_LOCKED_RETRIES:
+                result.message = f"batch {number}: locked: {exc}"
+                return LOCKED
+            locked += 1  # a daily job holds the store: yield, then look again
+            retry = batch
+            continue
+        if current:
             result.skipped_batches += 1
             run.done += len(ciks)
             run.heartbeat(f"batch {number}", len(ciks), "current, skipped", 0.0)
@@ -713,7 +772,7 @@ def run_maintain(
     unknown = set(stages) - set(STAGES)
     if unknown or not chosen:
         raise ValueError(f"--stage must be among {', '.join(STAGES)}; got {sorted(stages)}")
-    if max_minutes is not None and max_minutes <= 0:
+    if max_minutes is not None and not (math.isfinite(max_minutes) and max_minutes > 0):
         raise ValueError(f"--max-minutes must be positive, got {max_minutes}")
     edges = edges or Edges()
     store = Path(settings.store.path)
@@ -748,7 +807,8 @@ def run_maintain(
             try:
                 _closing_row(settings, clock, started_at, result, run)
             except Exception as exc:  # the batches are committed; only the row is lost
-                echo(f"maintain: closing row not written: {type(exc).__name__}: {exc}")
+                text = _ingest._clean(f"{type(exc).__name__}: {exc}", settings)
+                echo(f"maintain: closing row not written: {text}")
         else:
             echo("maintain: closing row skipped (a daily job holds the store's turn)")
     echo(
@@ -769,7 +829,24 @@ def _maintain(
     touched: Collection[str],
 ) -> MaintainResult:
     result = MaintainResult(OK)
-    connect = _reader(settings, run.probe)
+    try:
+        return _phases(settings, source, clock, stages, run, dry_run, touched, result)
+    except _Stop as stop:
+        result.status = stop.status
+        return result
+
+
+def _phases(
+    settings: Settings,
+    source: FilingSource,
+    clock: Callable[[], datetime],
+    stages: tuple[str, ...],
+    run: _Run,
+    dry_run: bool,
+    touched: Collection[str],
+    result: MaintainResult,
+) -> MaintainResult:
+    connect = _reader(settings, run.probe, gate=run.wait_for_waiters)
     now = ensure_tz_aware_utc(clock(), field_name="clock()")
     if "index" in stages:
         with connect() as conn:
@@ -785,13 +862,18 @@ def _maintain(
     per_cik = tuple(stage for stage in stages if stage in PER_CIK_STAGES)
     if not per_cik:
         return result
+    holds: list[float] = []
+    # The scan is hundreds of short reads: start it only when a batch could start, and
+    # step aside between its connections for a waiting daily job (`connect`'s gate).
+    if (stop := run.wait_turn(resume="scan")) is not None:
+        result.status = stop
+        return result
     with connect() as conn:
         seeded = index_snapshot_id(conn) is not None
     if not seeded:
         result.status = REFUSED
         result.message = "EDGAR index has no committed quarter; run maintain --stage index first"
         return result
-    holds: list[float] = []
     if not dry_run:
         run.progress.phase("fsn refresh")
         _refresh_fsn(source, connect, holds)
@@ -830,10 +912,15 @@ def _maintain(
             result.status = stop
             return result
     if set(stages) == set(STAGES):
+        if (stop := run.wait_turn(resume="legacy check")) is not None:
+            result.status = stop
+            return result
         run.progress.phase("legacy check")
         now = ensure_tz_aware_utc(clock(), field_name="clock()")
+        with connect() as conn:
+            version = store_version(conn)
         final = scan(settings, source, snapshot, now, connect, ())
-        result.legacy_row = write_legacy_row(settings, source, clock, final.digests)
+        result.legacy_row = write_legacy_row(settings, source, clock, final.digests, version)
         if result.legacy_row:
             run.echo("maintain: every unit is complete: legacy ok edgar_index row written")
     return result
@@ -903,25 +990,35 @@ def plan_adoption(
     rules = stage_rules_digests(settings)
     seeds = work_units.seed_rows(conn)
     last, partials = seeds.last_ok, seeds.partials
-    proven: set[str] = set()
+    # The newest row that covers or names a quarter decides it (rowid order): the last
+    # ok row covers every quarter up to its cursor, each later partial its own quarter.
+    newest: dict[str, str | None] = {}
     last_ok = "none"
-    covered = 0
     if last is not None:
         last_fp, through = _fingerprint_of(last[0]), _row_quarter(last[1])
         last_ok = f"fingerprint {str(last_fp)[:8]}, cursor {through or '?'}"
-        if last_fp == fingerprint and through is not None:
+        if through is not None:
             for year, number in _ingest._index_quarters(settings.edgar.index_first_year, now):
                 if quarter_key(year, number) <= through:
-                    proven.add(quarter_key(year, number))
-                    covered += 1
+                    newest[quarter_key(year, number)] = last_fp
+    for message, cursor in partials:
+        if (quarter := _row_quarter(cursor)) is not None:
+            newest[quarter] = _fingerprint_of(message)
+    proven = {quarter for quarter, found in newest.items() if found == fingerprint}
+    covered = sum(
+        1
+        for quarter in proven
+        if last is not None
+        and _fingerprint_of(last[0]) == fingerprint
+        and quarter <= (_row_quarter(last[1]) or "")
+    )
     matching = [
         q for m, c in partials if _fingerprint_of(m) == fingerprint and (q := _row_quarter(c))
     ]
-    proven.update(matching)
     index_case = (
-        f"{covered} quarters covered by the last ok row under today's hash; "
+        f"{len(proven)} quarters proven under today's hash ({covered} by the last ok row); "
         f"{len(matching)} of {len(partials)} partial rebuild_index rows after it "
-        "are under today's hash"
+        "are under today's hash; a quarter whose newest row is under another hash is pending"
     )
     plan = AdoptionPlan(fingerprint, last_ok, index_case)
     plan.backfill_rows = seeds.backfill_rows
@@ -958,16 +1055,34 @@ def plan_adoption(
     return plan
 
 
+def _adopt_turn(settings: Settings, edges: Edges, echo: Callable[[str], None]) -> None:
+    """Wait until a batch could start: adoption's reads and write step aside for the
+    daily jobs as a batch does."""
+    told = False
+    while (
+        reason := yield_reason(
+            edges.now(), settings, edges.waiters(settings), settings.maintenance.batch_max_seconds
+        )
+    ) is not None:
+        if not told:
+            echo(f"adopt: paused ({reason})")
+            told = True
+        edges.sleep(QUIET_POLL_SECONDS if reason == "quiet" else WAITER_POLL_SECONDS)
+
+
 def adopt(
     settings: Settings,
     *,
     clock: Callable[[], datetime] = utc_now,
     dry_run: bool = False,
     echo: Callable[[str], None] = print,
+    edges: Edges | None = None,
 ) -> AdoptionPlan:
     """`maintain --adopt` (module docstring): report, then (unless `dry_run`) write the
     ledger rows the plan lists and one `edgar_units` run row, in one transaction. A
     store whose keys all have ledger rows gets nothing, not even the run row."""
+    edges = edges or Edges()
+    _adopt_turn(settings, edges, echo)
     now = ensure_tz_aware_utc(clock(), field_name="clock()")
     run_id = uuid.uuid4().hex
     with _reader(settings)() as conn:
@@ -981,12 +1096,13 @@ def adopt(
     if not rows:
         echo("adopt: nothing to adopt; nothing written")
         return plan
+    _adopt_turn(settings, edges, echo)
     with open_for_write(settings) as conn:
+        locked_at = time.monotonic()
         _budget(conn, settings)
         init_schema(conn)
-        # Re-planned under the lock, so a concurrent writer's rows are never replaced.
-        plan = plan_adoption(conn, settings, now, run_id)
-        rows = [*plan.index_rows, *plan.unit_rows]
+        # Only keys with no ledger row are inserted (`NOT EXISTS`), so a row another
+        # writer committed since the plan is never replaced; no re-plan under the lock.
         written = work_units.insert_absent(conn, rows)
         if written:
             by_stage = ", ".join(
@@ -1000,7 +1116,9 @@ def adopt(
                 _ingest._clean(f"adopted: {by_stage}; {plan.index_case}", settings),
             )
             _ingest.write_run(conn, run_id, now, clock(), run, ADOPT_MODE)
-    echo(f"adopt: {written} ledger rows written")
+    echo(
+        f"adopt: {written} ledger rows written; write lock held {time.monotonic() - locked_at:.1f}s"
+    )
     return plan
 
 

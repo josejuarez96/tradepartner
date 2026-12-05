@@ -53,6 +53,8 @@ MAX_READ_SECONDS = 5.0
 #: working set of the run-wide reads (the scan, coupling, the store-wide write checks),
 #: about +15 MB per 4x of store: sub-linear, capped by `maintenance.duckdb_memory_limit`,
 #: but on the 1.15 line, so it stays `xfail` (not strict) until runs show it clear.
+#: The ratio means something only when 1x runs several batches: at `TP_BENCH_CIKS`
+#: below about 100 (five `BENCH_BATCH_CIKS` batches) fixed costs dominate (25 gave 1.31).
 RATIO_XFAIL = (
     "growth over the import baseline is 1.12-1.20x at 4x (DuckDB's run-wide reads, "
     "sub-linear and capped); on the 1.15 line, so not claimed (#4069, #4064 item 4)"

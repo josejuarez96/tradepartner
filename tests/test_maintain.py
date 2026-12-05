@@ -9,8 +9,10 @@ directory. The yield edges (wall clock, waiters, sleep) are injected, so no test
 
 from __future__ import annotations
 
+import functools
 import json
 import shutil
+import uuid
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -107,6 +109,16 @@ def _sec(night: datetime) -> Any:
 def _rows(settings: Settings, sql: str, params: Sequence[Any] = ()) -> list[tuple[Any, ...]]:
     with open_read_only(settings) as conn:
         return conn.execute(sql, list(params)).fetchall()
+
+
+@pytest.fixture(autouse=True)
+def _free_wall(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Runs that build their own `Edges()` (the CLI, `adopt` without edges) see a free
+    wall clock and no waiters, so a test never pauses on the real time of day."""
+    free = functools.partial(
+        maintain.Edges, now=lambda: FREE, waiters=lambda settings: (), sleep=lambda s: None
+    )
+    monkeypatch.setattr(maintain, "Edges", free)
 
 
 class _Edges:
@@ -379,7 +391,11 @@ def _partial(conn: duckdb.DuckDBPyConnection, quarter: str, fingerprint: str) ->
         "INSERT INTO ingestion_runs (run_id, started_at, finished_at, status, source, mode, "
         "rows_added, chunk_cursor, message) VALUES (?, now(), now(), 'partial', 'edgar_index', "
         "'rebuild_index', 0, ?, ?)",
-        [f"p-{quarter}", quarter, f"rule_fingerprint: {fingerprint}; files_read: 1"],
+        [
+            f"p-{quarter}-{uuid.uuid4().hex[:8]}",
+            quarter,
+            f"rule_fingerprint: {fingerprint}; files_read: 1",
+        ],
     )
 
 
@@ -455,7 +471,90 @@ def test_adoption_takes_a_partial_seed_newer_than_the_last_ok_row_under_todays_h
     adopted = sorted(r.unit_key for r in plan.index_rows)
     assert adopted == named
     assert plan.counts["index"]["pending"] == len(quarters) - len(named)
-    assert "0 quarters covered" in plan.index_case
+    assert "(0 by the last ok row)" in plan.index_case
+
+
+@pytest.mark.parametrize(
+    "sequence",
+    [("ok", "other"), ("ok", "today", "other"), ("ok", "other", "today")],
+    ids=["other-after-ok", "other-after-today", "today-after-other"],
+)
+def test_the_newest_row_naming_a_quarter_decides_its_adoption(
+    base: _Base, tmp_path: Path, sequence: tuple[str, ...]
+) -> None:
+    """A quarter another hash re-read after today's rows is not proven (quant-auditor)."""
+    settings = _copy(base, tmp_path / "s")
+    today = build_fingerprint(settings).hash
+    quarter = _quarters(settings, base.night)[0]
+    with open_for_write(settings) as conn:
+        for kind in sequence[1:]:
+            _partial(conn, quarter, today if kind == "today" else "b" * 64)
+    plan = maintain.adopt(settings, clock=_Clock(base.night), echo=lambda line: None)
+    adopted = {r.unit_key for r in plan.index_rows}
+    assert (quarter in adopted) == (sequence[-1] == "today")
+    assert len(adopted) == len(_quarters(settings, base.night)) - (sequence[-1] != "today")
+
+
+def test_adoption_steps_aside_for_a_waiting_job(base: _Base, tmp_path: Path) -> None:
+    settings = _copy(base, tmp_path / "s")
+    edges = _Edges(waiters=[(99,), (99,), ()])
+    maintain.adopt(settings, clock=_Clock(base.night), echo=lambda line: None, edges=edges.edges())
+    assert edges.sleeps == [maintain.WAITER_POLL_SECONDS] * 2
+    assert _ledger(settings)
+
+
+@pytest.mark.parametrize(
+    ("status", "digest", "complete"),
+    [
+        ("done", "d", True),
+        ("done", work_units.RETRY_DIGEST, True),
+        ("fenced", "d", True),
+        ("failed", "d", False),
+        ("done", UNKNOWN_DIGEST, False),
+        ("done", "older", False),
+    ],
+    ids=["current", "retry", "fenced", "failed", "unknown", "stale"],
+)
+def test_which_unit_states_let_the_legacy_row_through(
+    base: _Base, tmp_path: Path, status: str, digest: str, complete: bool
+) -> None:
+    settings = _copy(base, tmp_path / "s")
+    clock = _Clock(base.night)
+    maintain.adopt(settings, clock=clock, echo=lambda line: None)  # every quarter done
+    cik = "0000000101"
+    rules = maintain.stage_rules_digests(settings)
+    with open_for_write(settings) as conn:
+        work_units.record_units(
+            conn,
+            [
+                work_units.UnitRow(stage, cik, digest, rules[stage], status, 0, "r", clock())
+                for stage in PER_CIK_STAGES
+            ],
+        )
+    with open_read_only(settings) as conn:
+        digests = {stage: {cik: "d"} for stage in PER_CIK_STAGES}
+        assert maintain.legacy_complete(settings, conn, digests, clock.now) is complete
+
+
+def test_a_waiting_job_holds_the_scan_before_its_first_read(
+    base: _Base, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """safety-reviewer: the scan's reads step aside too, not only the batches."""
+    settings = _copy(base, tmp_path / "s")
+    edges = _Edges(now=QUIET)
+    opened: list[int] = []
+    real = maintain.open_read_only
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        opened.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(maintain, "open_read_only", counted)
+    result = _maintain(
+        settings, base.night, _Clock(base.night), edges, stages=PER_CIK_STAGES, max_minutes=2
+    )
+    assert result.status == "paused_quiet"
+    assert opened == []  # no read connection inside the quiet interval
 
 
 def test_adoption_with_a_mismatched_index_fingerprint_adopts_no_quarter(
@@ -530,6 +629,29 @@ def test_no_legacy_row_while_a_unit_is_stale(base: _Base, tmp_path: Path) -> Non
         assert not maintain.legacy_gate_open(conn, settings)
         digests = {stage: {"0000000101": "x"} for stage in PER_CIK_STAGES}
         assert not maintain.legacy_complete(settings, conn, digests, clock.now)
+
+
+@pytest.mark.parametrize("moved", [False, True], ids=["same-store", "store-moved"])
+def test_the_legacy_row_is_refused_when_the_store_moved_after_the_scan(
+    base: _Base, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moved: bool
+) -> None:
+    """quant-auditor: digests from before the lock count only if no writer moved the
+    index snapshot or writer version between the final scan and the lock."""
+    settings = _copy(base, tmp_path / "s")
+    with open_for_write(settings) as conn:
+        _partial(conn, _quarters(settings, base.night)[-1], build_fingerprint(settings).hash)
+    monkeypatch.setattr(maintain, "legacy_complete", lambda *args, **kwargs: True)
+    with open_read_only(settings) as conn:
+        snapshot, writer = maintain.store_version(conn)
+    version = (snapshot, (writer or 0) + 1) if moved else (snapshot, writer)
+    source = _UnitsSource(settings, _sec(base.night))
+    try:
+        written = maintain.write_legacy_row(settings, source, _Clock(base.night), {}, version)
+    finally:
+        source.close()
+    assert written is not moved
+    with open_read_only(settings) as conn:
+        assert maintain.legacy_gate_open(conn, settings) is not moved
 
 
 # --- the commands ---------------------------------------------------------------------

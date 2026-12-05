@@ -445,6 +445,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 import re
 import subprocess
@@ -3463,10 +3464,16 @@ def make_app(
                 USAGE_ERROR,
             )
 
+        clients: list[httpx.Client] = []
+
         def adapter() -> EdgarFilingSource:
+            client = edgar_client
+            if client is None:  # the adapter never closes a client it made: we do
+                client = httpx.Client(timeout=s.edgar.request_timeout_seconds)
+                clients.append(client)
             return EdgarFilingSource(
                 s,
-                client=edgar_client,
+                client=client,
                 clock=clock,
                 reuse_cached=bulk_from_cache,
                 event_forms=s.edgar.event_forms,
@@ -3488,6 +3495,8 @@ def make_app(
             raise _fail(_scrubbed(f"refused: {exc}", s), 1) from None
         finally:
             _close_source(filings)
+            for client in clients:
+                client.close()
         raise typer.Exit(result.exit_code)
 
     @app.command("maintain")
@@ -3525,7 +3534,7 @@ def make_app(
                 f"--stage must be among {', '.join(maintain_module.STAGES)}; got {unknown}",
                 USAGE_ERROR,
             )
-        if max_minutes is not None and max_minutes <= 0:
+        if max_minutes is not None and not (math.isfinite(max_minutes) and max_minutes > 0):
             raise _fail(f"--max-minutes must be positive, got {max_minutes}", USAGE_ERROR)
         if adopt and (stage or max_minutes is not None or bulk_from_cache):
             raise _fail("--adopt takes only --dry-run", USAGE_ERROR)
