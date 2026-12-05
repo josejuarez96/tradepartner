@@ -53,7 +53,6 @@ from tradepartner.store.asof import (
     _adjustment_events_as_of,
     _has_table,
     adjusted_prices_as_of,
-    live_actions_as_of,
     packaged_dividend_reviews,
     prices_as_of,
     refuse_forked_chains,
@@ -62,7 +61,11 @@ from tradepartner.store.asof import (
 )
 from tradepartner.store.classify import classification_revisions_as_of, classifications_as_of
 from tradepartner.store.delistings import listing_ends_as_of
-from tradepartner.store.jump_guard import flagged_name_months, mark_panel
+from tradepartner.store.jump_guard import (
+    flagged_days_as_of,
+    jump_name_months,
+    mark_panel,
+)
 from tradepartner.store.master import securities_as_of
 
 _log = logging.getLogger(__name__)
@@ -766,6 +769,7 @@ class Loaded:
     late_bars: set[tuple[str, date]] = field(default_factory=set)
     # #4169: flagged name-months the jump guard dropped from this read (`p` carries `jbad`, `jms`)
     jump_months: int = 0
+    jump_bare: int = 0  # flagged days with no share count on both sides (bare rule)
 
 
 def load(
@@ -799,15 +803,16 @@ def load(
         )
     p, cal, raw = _panel(conn, settings, q, t, cut)
     guard = settings.jump_guard
-    jump_months = flagged_name_months(
-        raw.select("security_id", "session", "close"),
-        live_actions_as_of(conn, t)
-        .filter(pl.col("action_type") == "split")
-        .select("security_id", "ex_date", "ratio_or_amount"),
-        guard,
-    )
+    jump_days = flagged_days_as_of(conn, t, raw.select("security_id", "session", "close"), guard)
+    jump_months = jump_name_months(jump_days)
     p = mark_panel(p, jump_months, guard)
-    _log.info("jump guard: %d name-months dropped (as of %s)", jump_months.height, t.date())
+    n_bare = jump_days.filter(pl.col("basis") == "no_shares").height
+    _log.info(
+        "jump guard: %d name-months dropped (as of %s); %d flagged days rest on the bare rule",
+        jump_months.height,
+        t.date(),
+        n_bare,
+    )
     price_conditions = [
         c
         for c in (*q.event, *q.comparison)
@@ -859,7 +864,17 @@ def load(
         release()
     ctx = Ctx(p, cal, spy_id, ciks, f4, facts, windows)
     return Loaded(
-        p, cal, spy_id, ctx, bench, common_ids, revisions, stop_reads, late_bars, jump_months.height
+        p,
+        cal,
+        spy_id,
+        ctx,
+        bench,
+        common_ids,
+        revisions,
+        stop_reads,
+        late_bars,
+        jump_months.height,
+        n_bare,
     )
 
 
@@ -1055,7 +1070,7 @@ def run_question(
         )
     notes = []
     notes.append(f"{edge[1]} {edge[0]} sets the limit; reads stop at the close of {cut}")
-    notes.append(jump_note(ld.jump_months))
+    notes.append(jump_note(ld.jump_months, ld.jump_bare))
     notes.append(
         "Event flags and price features use raw bars with splits and dividends effective "
         "and known by each event close; outcomes use prices known by the read limit. "
@@ -1142,10 +1157,11 @@ def _other_delisting_policy(policy: DelistingFailureReturn) -> DelistingFailureR
     return None
 
 
-def jump_note(n: int) -> str:
+def jump_note(n: int, bare: int = 0) -> str:
     """The jump guard's per-run line (#4169): the name-months it dropped."""
     return (
-        f"jump guard: {n} name-months with a fake price jump dropped (events in them or in a "
+        f"jump guard: {n} name-months with a fake price jump dropped ({bare} flagged days rest "
+        "on the bare integer-ratio rule, no share count on both sides; events in them or in a "
         "trailing window are left out; an outcome window holding one is NOT, see #4169)"
     )
 

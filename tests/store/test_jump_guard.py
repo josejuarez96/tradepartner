@@ -9,7 +9,9 @@ import polars as pl
 from tradepartner.calendar import all_sessions
 from tradepartner.config import JumpGuardConfig, Settings
 from tradepartner.store.jump_guard import (
+    confirm_with_shares,
     drop_windows_with_jump,
+    flagged_days,
     flagged_name_months,
     jump_days,
     mark_panel,
@@ -126,3 +128,33 @@ def test_drop_windows_with_jump_removes_names_with_a_flagged_month_in_the_window
     assert kept["security_id"].unique().to_list() == ["B"] and n == 1
     kept, n = drop_windows_with_jump(frame, months, S[59])  # window starts after the month
     assert kept.height == frame.height and n == 0
+
+
+def _counts(sid: str, rows: list[tuple[date, float]]) -> pl.DataFrame:
+    return pl.DataFrame(
+        {"security_id": sid, "as_of_date": [d for d, _ in rows], "value": [v for _, v in rows]}
+    )
+
+
+def test_share_count_confirms_a_missing_split_and_drops_a_genuine_move() -> None:
+    bars = _bars("A", [10.0] * 30 + [40.0] * 30)  # price x4 (a 1-for-4 reverse split, unstored)
+    cfg = CFG
+    moved = _counts("A", [(S[10], 4000.0), (S[40], 1000.0)])  # shares / 4: confirmed
+    out = flagged_days(bars, NO_SPLITS, cfg, moved)
+    assert out["basis"].to_list() == ["shares"]
+    flat = _counts("A", [(S[10], 4000.0), (S[40], 4010.0)])  # count unchanged: a real move
+    assert flagged_days(bars, NO_SPLITS, cfg, flat).is_empty()
+    only_before = _counts("A", [(S[10], 4000.0)])  # nothing after: the bare rule stands
+    assert flagged_days(bars, NO_SPLITS, cfg, only_before)["basis"].to_list() == ["no_shares"]
+    assert flagged_days(bars, NO_SPLITS, cfg)["basis"].to_list() == ["no_shares"]
+    off = cfg.model_copy(update={"confirm_with_shares": False})
+    assert flagged_days(bars, NO_SPLITS, off, flat)["basis"].to_list() == ["bare"]
+
+
+def test_share_confirmation_counts_the_splits_stored_between_the_two_counts() -> None:
+    bars = _bars("A", [10.0] * 20 + [5.0] * 10 + [20.0] * 30)  # 2-for-1 on 20, x4 on 30
+    other = _splits("A", S[20], 2.0)  # a stored 2-for-1 between the counts doubles the count
+    counts = _counts("A", [(S[10], 4000.0), (S[40], 2000.0)])  # x2 split, /4 reverse: /2
+    days = jump_days(bars, other, CFG)
+    assert days["session"].to_list() == [S[30]]
+    assert confirm_with_shares(days, counts, other, CFG)["basis"].to_list() == ["shares"]

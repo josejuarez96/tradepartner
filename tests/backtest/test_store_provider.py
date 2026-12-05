@@ -1916,3 +1916,47 @@ def test_the_other_reads_ignore_reason_and_merger_rows(tmp_path: Path) -> None:
             assert_frame_equal(before, after)
         else:
             assert before == after
+
+
+def _flagged(*_args: Any, **_kw: Any) -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "security_id": ["SEC_DIV_REVISED"],
+            "session": [date(2019, 2, 12)],
+            "ratio": [4.0],
+            "split_ratio": [None],
+            "kind": ["missing_split"],
+            "month": [date(2019, 2, 1)],
+            "basis": ["no_shares"],
+        },
+        schema_overrides={"split_ratio": pl.Float64},
+    )
+
+
+def test_the_jump_guard_is_off_for_paper_planning_reads(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4169: a provider built the way paper planning builds it (no `jump_guard`) reads
+    nothing from the guard even with the guard configured on, so a running book's signal
+    reads are unchanged; the research entry points opt in."""
+    from tradepartner.backtest import store_provider as sp
+
+    calls: list[int] = []
+
+    def spy(*a: Any, **k: Any) -> pl.DataFrame:
+        calls.append(1)
+        return _flagged()
+
+    monkeypatch.setattr(sp, "flagged_days_as_of", spy)
+    assert store.settings.jump_guard.enabled
+    ids = ["SEC_DIV_REVISED"]
+    with StoreProvider(store.connect, store.handle, store.settings) as paper:
+        assert paper.jump_months(T_MAR, ids).is_empty()
+        assert calls == [] and paper.jump_months_seen == 0
+    with StoreProvider(store.connect, store.handle, store.settings, jump_guard=True) as research:
+        assert research.jump_months(T_MAR, ids)["security_id"].to_list() == ids
+        assert calls == [1]
+    # the planning entry builds its provider without the research flag
+    planning = Path(sp.__file__).parents[1] / "execution" / "planning.py"
+    text = planning.read_text()
+    assert "jump_guard" not in text

@@ -166,7 +166,7 @@ from tradepartner.store.db import StoreLockedError
 from tradepartner.store.delisting_reasons import delisting_reasons_as_of
 from tradepartner.store.delistings import DELISTED, listing_ends_as_of
 from tradepartner.store.dividend_reviews import reviewed_groups
-from tradepartner.store.jump_guard import flagged_name_months
+from tradepartner.store.jump_guard import flagged_days_as_of, jump_name_months
 from tradepartner.universe import Universe, _split_factors, shares_as_of, universe_as_of
 
 Connect = Callable[[], AbstractContextManager[duckdb.DuckDBPyConnection]]
@@ -341,6 +341,7 @@ class StoreProvider:
         registry_connect: Connect | None = None,
         *,
         refuse_forked_chains: bool = False,
+        jump_guard: bool = False,
     ) -> None:
         if not isinstance(handle, registry.TrialHandle):
             raise TypeError(
@@ -357,6 +358,9 @@ class StoreProvider:
         #: A backtest run refuses a read through a forked chain (#3323); paper
         #: planning keeps its own per-name handling and leaves this off.
         self._refuse_forks = refuse_forked_chains
+        #: Research runs only (#4169): the backtest entry points pass True; paper planning
+        #: and live reads leave it off, so a running book's reads are unchanged.
+        self._jump_guard = jump_guard
         self.handle = handle
         self.settings = frozen_settings
         self._dividend_reviews = reviewed_groups()
@@ -368,6 +372,7 @@ class StoreProvider:
         self._conn: duckdb.DuckDBPyConnection | None = None
         self._universe: Universe | None = None
         self._jump_seen: set[tuple[str, date]] = set()
+        self._jump_bare: set[tuple[str, date]] = set()
 
     # --- connections ---------------------------------------------------------
 
@@ -408,15 +413,21 @@ class StoreProvider:
         `security_id`, `month`. Empty when `jump_guard.enabled` is off. Each distinct
         name-month seen is counted for the run (`jump_months_seen`, logged at close)."""
         t, wanted = check_t(t), _ids(ids)
+        if not self._jump_guard:  # paper planning and live reads: never guarded (#4169)
+            return pl.DataFrame(
+                schema={"security_id": pl.Utf8, "month": pl.Date, "session": pl.Date}
+            )
         raw = prices_as_of(
             self._at(t), t, wanted, traded_only=True, sessions_from=sessions_from
         ).select("security_id", "session", "close")
-        splits = (
-            live_actions_as_of(self._at(t), t, wanted)
-            .filter(pl.col("action_type") == "split")
-            .select("security_id", "ex_date", "ratio_or_amount")
+        days = flagged_days_as_of(self._at(t), t, raw, self.settings.jump_guard, wanted)
+        self._jump_bare.update(
+            (sid, day)
+            for sid, day in days.filter(pl.col("basis") == "no_shares")
+            .select("security_id", "session")
+            .iter_rows()
         )
-        months = flagged_name_months(raw, splits, self.settings.jump_guard)
+        months = jump_name_months(days)
         self._jump_seen.update(months.iter_rows())
         # `session` (the month's end) lets a shared read bound it like a price frame
         return months.with_columns(pl.col("month").dt.month_end().alias("session"))
@@ -429,7 +440,12 @@ class StoreProvider:
     def close(self) -> None:
         """Release the store: the same as `end_step`."""
         if self._jump_seen:
-            _log.info("jump guard: %d name-months met by the signal reads", len(self._jump_seen))
+            _log.info(
+                "jump guard: %d name-months met by the signal reads; %d flagged days rest on "
+                "the bare integer-ratio rule (no share count on both sides)",
+                len(self._jump_seen),
+                len(self._jump_bare),
+            )
         self.end_step()
 
     def __enter__(self) -> Self:

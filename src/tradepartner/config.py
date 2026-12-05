@@ -1460,7 +1460,12 @@ class JumpGuardConfig(_ClosedConfig):
     1/k, k from 2 to `max_round_k`), or a split is stored and the move it leaves is still
     `split_disagree_factor` times off (the raw move and the split disagree by 2x or more).
     `trailing_sessions` is how far after the name-month an event's trailing features reach
-    (the longest feature window of an event frame). Not frozen into any hypothesis; `enabled`
+    (the longest feature window of an event frame). A missing-split flag also needs the
+    stored shares-outstanding count to have moved by the price ratio's inverse (within
+    `share_confirm_tolerance`) between the last count dated before the jump and the first dated
+    on or after it (a real price move leaves the count alone); with no count on both sides the
+    bare integer-ratio rule stands, and the run reports how many flags rest on it
+    (`confirm_with_shares` off: the bare rule everywhere). Not frozen into any hypothesis; `enabled`
     off restores the unguarded reads.
     """
 
@@ -1471,6 +1476,8 @@ class JumpGuardConfig(_ClosedConfig):
     max_round_k: int = Field(default=100, ge=2)
     split_disagree_factor: float = Field(default=2.0, gt=1)
     trailing_sessions: int = Field(default=252, ge=1)
+    confirm_with_shares: bool = True
+    share_confirm_tolerance: float = Field(default=0.15, gt=0, lt=1)
 
 
 class RawArchiveConfig(_ClosedConfig):

@@ -16,9 +16,13 @@ depends on a bar after it (`tests/store/test_jump_guard.py`).
 
 from __future__ import annotations
 
+from datetime import date, datetime
+
+import duckdb
 import polars as pl
 
 from tradepartner.config import JumpGuardConfig
+from tradepartner.store.asof import facts_as_of, live_actions_as_of
 
 JUMP_COLUMNS = ("security_id", "session", "ratio", "split_ratio", "kind", "month")
 MONTH_COLUMNS = ("security_id", "month")
@@ -116,18 +120,91 @@ def jump_days(bars: pl.DataFrame, splits: pl.DataFrame, cfg: JumpGuardConfig) ->
     return out
 
 
+def confirm_with_shares(
+    days: pl.DataFrame,
+    shares: pl.DataFrame,
+    splits: pl.DataFrame,
+    cfg: JumpGuardConfig,
+) -> pl.DataFrame:
+    """`days` with a `basis` column, the unconfirmed `missing_split` days left out.
+
+    `shares` has `security_id`, `as_of_date`, `value` (the stored shares-outstanding counts,
+    as filed). A `missing_split` day with a count dated before it and one dated on or after
+    it is confirmed (`shares`) when the count moved by the price ratio's inverse, times the
+    stored splits between the two dates, within `share_confirm_tolerance`, else dropped (a
+    price move that left the share count alone). With no count on both sides it stays on
+    the bare rule (`no_shares`). A `split_mismatch` day is not tested (`mismatch`). With
+    `confirm_with_shares` off every day stays (`bare`).
+    """
+    if not cfg.confirm_with_shares:
+        return days.with_columns(pl.lit("bare").alias("basis"))
+    counts: dict[str, list[tuple[date, float]]] = {}
+    for sid, as_of, value in shares.sort("as_of_date").iter_rows():
+        if value is not None and value > 0:
+            counts.setdefault(sid, []).append((as_of, float(value)))
+    stored: dict[str, list[tuple[date, float]]] = {}
+    for sid, ex, ratio in splits.select("security_id", "ex_date", "ratio_or_amount").iter_rows():
+        stored.setdefault(sid, []).append((ex, float(ratio)))
+    keep: list[str] = []
+    for sid, day, ratio, kind in days.select("security_id", "session", "ratio", "kind").iter_rows():
+        if kind != "missing_split":
+            keep.append("mismatch")
+            continue
+        rows = counts.get(sid, [])
+        before = [r for r in rows if r[0] < day]
+        after = [r for r in rows if r[0] >= day]
+        if not before or not after:
+            keep.append("no_shares")
+            continue
+        (d0, v0), (d1, v1) = before[-1], after[0]
+        expected = 1.0 / ratio
+        for ex, r in stored.get(sid, []):
+            if d0 < ex <= d1:
+                expected *= r
+        ok = abs((v1 / v0) / expected - 1.0) <= cfg.share_confirm_tolerance
+        keep.append("shares" if ok else "")
+    return days.with_columns(pl.Series("basis", keep, dtype=pl.Utf8)).filter(pl.col("basis") != "")
+
+
 def jump_name_months(days: pl.DataFrame) -> pl.DataFrame:
     """The distinct `(security_id, month)` the flagged `days` fall in."""
     return days.select(*MONTH_COLUMNS).unique().sort(*MONTH_COLUMNS)
 
 
-def flagged_name_months(
-    bars: pl.DataFrame, splits: pl.DataFrame, cfg: JumpGuardConfig
+def flagged_days(
+    bars: pl.DataFrame,
+    splits: pl.DataFrame,
+    cfg: JumpGuardConfig,
+    shares: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
-    """`jump_name_months(jump_days(...))`; empty when the guard is off."""
+    """The flagged days after the share-count confirmation, with their `basis`
+    (`shares`, `no_shares`, `mismatch` or `bare`); `shares=None` reads no counts, so
+    every missing-split day rests on the bare rule. Empty when the guard is off."""
     if not cfg.enabled:
-        return _empty_days().select(*MONTH_COLUMNS).clear()
-    return jump_name_months(jump_days(bars, splits, cfg))
+        return _empty_days().with_columns(pl.lit(None, dtype=pl.Utf8).alias("basis"))
+    days = jump_days(bars, splits, cfg)
+    if shares is None:
+        return days.with_columns(pl.lit("no_shares").alias("basis"))
+    return confirm_with_shares(days, shares, splits, cfg)
+
+
+def flagged_name_months(
+    bars: pl.DataFrame,
+    splits: pl.DataFrame,
+    cfg: JumpGuardConfig,
+    shares: pl.DataFrame | None = None,
+) -> pl.DataFrame:
+    """The distinct flagged `(security_id, month)`; empty when the guard is off."""
+    return jump_name_months(flagged_days(bars, splits, cfg, shares))
+
+
+def candidate_ids(bars: pl.DataFrame, splits: pl.DataFrame, cfg: JumpGuardConfig) -> list[str]:
+    """The securities with a `missing_split` candidate: the only ones whose share counts the
+    confirmation reads."""
+    if not cfg.enabled:
+        return []
+    days = jump_days(bars, splits, cfg).filter(pl.col("kind") == "missing_split")
+    return sorted(days["security_id"].unique().to_list())
 
 
 def drop_windows_with_jump(
@@ -192,4 +269,54 @@ def mark_panel(p: pl.DataFrame, months: pl.DataFrame, cfg: JumpGuardConfig) -> p
         .join(nxt, on="rid", how="left")
         .with_columns(pl.col("_bad").fill_null(False).alias("jbad"), pl.col("_jms").alias("jms"))
         .drop("_bad", "_jms")
+    )
+
+
+SHARES_FACT = "shares_outstanding"
+
+
+def flagged_days_as_of(
+    conn: duckdb.DuckDBPyConnection,
+    t: datetime,
+    bars: pl.DataFrame,
+    cfg: JumpGuardConfig,
+    security_ids: list[str] | None = None,
+) -> pl.DataFrame:
+    """`flagged_days` for raw `bars` (`security_id`, `session`, `close`), reading the stored
+    splits and, for the securities with a missing-split candidate, the shares-outstanding
+    counts, each as known at `t`."""
+    if not cfg.enabled:
+        return flagged_days(bars, _no_splits(), cfg)
+    splits = (
+        live_actions_as_of(conn, t, security_ids)
+        .filter(pl.col("action_type") == "split")
+        .select("security_id", "ex_date", "ratio_or_amount")
+    )
+    if not cfg.confirm_with_shares:
+        return flagged_days(bars, splits, cfg)
+    ids = candidate_ids(bars, splits, cfg)
+    shares = (
+        facts_as_of(conn, t, ids)
+        .filter(pl.col("fact_name") == SHARES_FACT)
+        .sort("security_id", "as_of_date", "class_member", nulls_last=False)
+        .group_by("security_id", "as_of_date", maintain_order=True)
+        .agg(
+            # the undimensioned total when the date has one, else the largest class row
+            pl.col("value")
+            .filter(pl.col("class_member").is_null())
+            .first()
+            .fill_null(pl.col("value").max())
+            .alias("value")
+        )
+        if ids
+        else pl.DataFrame(
+            schema={"security_id": pl.Utf8, "as_of_date": pl.Date, "value": pl.Float64}
+        )
+    )
+    return flagged_days(bars, splits, cfg, shares.select("security_id", "as_of_date", "value"))
+
+
+def _no_splits() -> pl.DataFrame:
+    return pl.DataFrame(
+        schema={"security_id": pl.Utf8, "ex_date": pl.Date, "ratio_or_amount": pl.Float64}
     )

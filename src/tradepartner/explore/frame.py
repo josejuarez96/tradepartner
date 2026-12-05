@@ -594,7 +594,9 @@ def build_frame(
             f"block_h{h}",
         ]
     out = out.sort("event_date", "security_id").select(lead + feature_cols + label_cols)
-    notes = _notes(edge, cut, values, unclassified, cfg.delisting_failure_return, ld.jump_months)
+    notes = _notes(
+        edge, cut, values, unclassified, cfg.delisting_failure_return, ld.jump_months, ld.jump_bare
+    )
     manifest = _manifest(q, out, fp, spec, cut, edge, vintage, notes, horizons, settings)
     return Frame(q.name, out, fp, manifest)
 
@@ -606,9 +608,10 @@ def _notes(
     unclassified: int,
     policy: str,
     jump_months: int,
+    jump_bare: int,
 ) -> list[str]:
     notes = [f"{edge[1]} {edge[0]} sets the limit; reads stop at the close of {cut}"]
-    notes.append(jump_note(jump_months))
+    notes.append(jump_note(jump_months, jump_bare))
     if unclassified:
         notes.append(
             f"{unclassified} events had no classification known at their close and are not "
