@@ -13,7 +13,9 @@ known at 2019-05-01, which the current rules never derive. After the apply:
 
 from __future__ import annotations
 
+import shutil
 from datetime import UTC, date, datetime
+from pathlib import Path
 
 import duckdb
 import polars as pl
@@ -32,7 +34,7 @@ from test_retract import (
 from lookahead.harness import TruncatedStore
 from tradepartner.config import Settings
 from tradepartner.repair_restore import repair_restore
-from tradepartner.store import registry
+from tradepartner.store import registry, reproduce
 from tradepartner.store.asof import listings_as_of
 from tradepartner.store.db import open_for_write
 from tradepartner.store.master import securities_as_of
@@ -110,3 +112,32 @@ def test_repair_restore_puts_the_row_back_with_its_original_known_at(
         assert stamps == [(FALSE_KNOWN,)]
         counts = conn.execute("SELECT count(restored_at), count(*) FROM retracted_rows")
         assert counts.fetchone() == (2, 2)
+
+
+def test_a_trial_started_before_the_void_gets_the_row_back_on_its_reproduction_copy(
+    store: Settings,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    _apply(store, RETRACT_AT)
+    copy = tmp_path / "copy.duckdb"
+    shutil.copy(store.store.path, copy)
+    trial = reproduce.TrialFacts(
+        trial_id=1,
+        hypothesis_id=1,
+        kind="in_sample",
+        started_at=CHECK,
+        start_session=date(2019, 5, 1),
+        end_session=date(2019, 6, 28),
+        data_cutoff=CHECK,
+        store_max_ingested_at=CHECK,
+        data_vintage=None,
+        code_tree_sha256=None,
+        synthetic=False,
+        status=None,
+    )
+    with duckdb.connect(str(copy)) as conn:
+        summary = reproduce.restore_for_trial(conn, trial)
+        assert summary.reinserted == 2
+        listed, known = _reads(conn, AFTER)
+        assert FALSE_ID in listed["security_id"].to_list()
+        assert FALSE_ID in known["security_id"].to_list()
