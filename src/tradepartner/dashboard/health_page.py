@@ -57,6 +57,7 @@ issue 2125).
 from __future__ import annotations
 
 import bisect
+import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -122,6 +123,16 @@ class HealthView:
 
 _CACHE_LIMIT: Final = 8
 _health_cache: OrderedDict[tuple[object, ...], tuple[float, HealthView]] = OrderedDict()
+_health_cache_lock = threading.Lock()
+
+
+def _file_signature(path: Path) -> tuple[int, int]:
+    """(mtime_ns, size) of a file, or (-1, -1) when absent (a WAL may not exist)."""
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return (-1, -1)
+    return (stat.st_mtime_ns, stat.st_size)
 
 
 def _cached_health_view(
@@ -134,11 +145,12 @@ def _cached_health_view(
 ) -> HealthView:
     """Keep only fully fetched views, invalidating on store, input or rule changes."""
     path = Path(settings.store.path).expanduser().resolve()
-    stat = path.stat()
+    # Commits land in the .wal before a checkpoint moves the main file, so the
+    # WAL's signature belongs in the key too.
     key: tuple[object, ...] = (
         str(path),
-        stat.st_mtime_ns,
-        stat.st_size,
+        _file_signature(path),
+        _file_signature(path.with_name(path.name + ".wal")),
         t,
         window,
         with_coverage_reference,
@@ -146,17 +158,19 @@ def _cached_health_view(
         build_fingerprint(settings).hash,
     )
     now = time.monotonic()
-    cached = _health_cache.get(key)
-    if cached is not None and now - cached[0] < settings.dashboard.health_cache_ttl_seconds:
-        _health_cache.move_to_end(key)
-        return cached[1]
+    with _health_cache_lock:
+        cached = _health_cache.get(key)
+        if cached is not None and now - cached[0] < settings.dashboard.health_cache_ttl_seconds:
+            _health_cache.move_to_end(key)
+            return cached[1]
     view = load_health_view(
         conn, t, settings, window, with_coverage_reference=with_coverage_reference
     )
-    _health_cache[key] = (now, view)
-    _health_cache.move_to_end(key)
-    while len(_health_cache) > _CACHE_LIMIT:
-        _health_cache.popitem(last=False)
+    with _health_cache_lock:
+        _health_cache[key] = (now, view)
+        _health_cache.move_to_end(key)
+        while len(_health_cache) > _CACHE_LIMIT:
+            _health_cache.popitem(last=False)
     return view
 
 

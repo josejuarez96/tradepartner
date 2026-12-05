@@ -860,3 +860,35 @@ def test_a_sec_forms_backfill_run_is_not_last_updated(store_path: Path) -> None:
             conn, later + timedelta(minutes=1), _settings(store_path), WINDOW
         )
     assert view.last_updated == FINISHED
+
+
+def test_health_cache_key_sees_a_wal_change_and_stays_bounded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A commit sitting in the .wal misses the cache; the cache never outgrows its limit."""
+    store = tmp_path / "s.duckdb"
+    store.write_bytes(b"x")
+    wal = tmp_path / "s.duckdb.wal"
+    settings = Settings.model_validate({"store": {"path": str(store)}})
+    calls = 0
+
+    def fake(*args: Any, **kwargs: Any) -> object:
+        nonlocal calls
+        calls += 1
+        return object()
+
+    monkeypatch.setattr(health_page, "load_health_view", fake)
+    health_page._health_cache.clear()
+    conn = cast(duckdb.DuckDBPyConnection, None)
+    health_page._cached_health_view(conn, T, settings, None, with_coverage_reference=False)
+    health_page._cached_health_view(conn, T, settings, None, with_coverage_reference=False)
+    assert calls == 1
+    wal.write_bytes(b"w")  # the WAL appears: same main file, new commit
+    health_page._cached_health_view(conn, T, settings, None, with_coverage_reference=False)
+    assert calls == 2
+    for i in range(30):
+        health_page._cached_health_view(
+            conn, T + timedelta(minutes=i + 1), settings, None, with_coverage_reference=False
+        )
+    assert len(health_page._health_cache) <= health_page._CACHE_LIMIT
+    health_page._health_cache.clear()
