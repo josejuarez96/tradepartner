@@ -200,7 +200,7 @@ from tradepartner.store.master import first_session, securities_as_of
 from tradepartner.store.registry import open_release
 from tradepartner.store.schema import init_schema
 from tradepartner.timeutil import ensure_tz_aware_utc
-from tradepartner.universe import on_list_ids
+from tradepartner.universe import alpaca_listed_symbols, listed_on_alpaca, on_list_ids
 
 BACKFILL = "backfill"
 #: `fill_holes`' run mode, and the status of a month it committed (never `ok`).
@@ -1280,7 +1280,19 @@ def _window_names(
         return row["status"] in (LISTED, DELISTED, TRANSFERRED) and not gone
 
     on_list = on_list_ids(listed_rows, settings.universe.exchanges, last, live=in_window)
-    rows = [{**row, "on_listed_exchange": row["security_id"] in on_list} for row in listed_rows]
+    alpaca = (
+        alpaca_listed_symbols(conn, t, settings.universe.exchanges)
+        if any(not (row["exchange"] or "") or row["exchange"] == "NONE" for row in listed_rows)
+        else frozenset()
+    )  # #4103
+    rows = [
+        {
+            **row,
+            "on_listed_exchange": row["security_id"] in on_list,
+            "alpaca_listed": listed_on_alpaca(row, alpaca, settings.alpaca.class_symbols),
+        }
+        for row in listed_rows
+    ]
     starts: dict[str, set[date]] = defaultdict(set)
     for row in rows:
         starts[row["security_id"]].add(row["valid_from"])
