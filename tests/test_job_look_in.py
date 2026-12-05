@@ -184,3 +184,16 @@ def test_phase_writes_at_once_and_restarts_the_counts(tmp_path: Path) -> None:
         progress.phase("two")
         row = json.loads(progress.path.read_text(encoding="utf-8"))
     assert (row["phase"], row["done"], row["total"]) == ("two", 0, None)
+
+
+def test_phase_can_start_with_counts(tmp_path: Path) -> None:
+    """A loop's opening counts are written with its phase, not throttled (#4016)."""
+    settings = Settings(
+        _env_file=None,
+        store={"path": str(tmp_path / "data" / "store.duckdb")},
+        progress={"interval_seconds": 3600},
+    )
+    with Progress("job", settings) as progress:
+        progress.phase("chunk", 3, 10)
+        row = json.loads(progress.path.read_text(encoding="utf-8"))
+    assert (row["done"], row["total"]) == (3, 10)

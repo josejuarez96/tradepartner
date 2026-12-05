@@ -12797,9 +12797,9 @@ class _PhaseLog:
         self.events: list[tuple[str, int, int | None]] = []
         self._phase = ""
 
-    def phase(self, name: str) -> None:
+    def phase(self, name: str, done: int = 0, total: int | None = None) -> None:
         self._phase = name
-        self.events.append((name, 0, None))
+        self.events.append((name, done, total))
 
     def tick(self, done: int, total: int | None = None) -> None:
         self.events.append((self._phase, done, total))

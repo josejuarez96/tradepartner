@@ -3371,8 +3371,7 @@ def _rebuild_index_session(
         batches: dict[str, _IndexBatch] = {}
         cursor = f"{year}Q{number}"
         if progress is not None:
-            progress.phase(f"chunk {cursor}")
-            progress.tick(chunk_number - 1, len(quarters))
+            progress.phase(f"chunk {cursor}", chunk_number - 1, len(quarters))
         # The seed writes about 2 GB over ~135 chunks: read the floor before each one
         # (#2841). Stopping here writes no row (the disk is low) and leaves the
         # earlier partial rows, so a rerun resumes at this quarter.
@@ -3705,8 +3704,7 @@ def _statement_backfill_session(
     through = start.through
     for first in range(0, len(remaining), size):
         chunk = remaining[first : first + size]
-        progress.phase(f"statement CIKs {chunk[0]} to {chunk[-1]}")
-        progress.tick(first, len(remaining))
+        progress.phase(f"statement CIKs {chunk[0]} to {chunk[-1]}", first, len(remaining))
         cursor = f"{STATEMENT_BACKFILL};through={chunk[-1]};tags={digest}"
         if not dry_run and (refusal := ingest_floor_refusal(settings)) is not None:
             return IngestResult(
