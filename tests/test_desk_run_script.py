@@ -477,6 +477,14 @@ def test_zero_eligible_securities_stops_before_the_analyst(tmp_path: Path) -> No
     assert len([c for c in calls if c.startswith("run tradepartner discovery alert desk")]) == 1
 
 
+def test_a_summary_without_a_price_session_stops_before_the_analyst(tmp_path: Path) -> None:
+    session, _ = _sessions()
+    code, _, stderr, claude = _run_with_pack(tmp_path, _pack_md("None", 3), date=session)
+    assert code == 1
+    assert claude == ""
+    assert "no latest price session" in stderr
+
+
 def _pack_stop(date: str, pack_md: str, tmp_path: Path) -> str:
     """Run the script's own pack-stop snippet, so a date that the live-run guard refuses
     (a market holiday) can still be checked."""

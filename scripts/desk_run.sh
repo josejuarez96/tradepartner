@@ -152,7 +152,9 @@ text = open(sys.argv[2], encoding="utf-8").read()
 session = list_date if is_session(list_date) else previous_session(list_date)
 price = re.search(r"^- latest price session: (\d{4}-\d{2}-\d{2})$", text, re.M)
 problems = []
-if price and date.fromisoformat(price.group(1)) < session:
+if price is None:
+    problems.append("pack summary has no latest price session")
+elif date.fromisoformat(price.group(1)) < session:
     problems.append(
         f"pack's latest price session {price.group(1)} is older than the list date's session {session}"
     )
