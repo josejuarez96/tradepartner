@@ -583,7 +583,9 @@ class ResolverReport:
     security lost to a `filing_name` span; and (#1696) the stored symbol
     changes followed, those refused and those matching no listing
     (`_follow_changes`), and (#3471) the refused ones that still end their
-    old ticker because a sibling class lists the new one."""
+    old ticker because a sibling class lists the new one; (#4120) the rename
+    rows read as their change because a sibling class lists the ticker later
+    (`_drop_sibling_renames`)."""
 
     placeholder: int = 0
     non_equity: Mapping[str, int] = field(default_factory=dict)
@@ -612,6 +614,8 @@ class ResolverReport:
     symbol_changes_ended: int = 0
     chain_early_starts: int = 0
     successor_cut_spans: int = 0
+    sibling_renames_dropped: int = 0
+    return_leads: int = 0
 
     def summary(self) -> str:
         """One line for an `ingestion_runs` message."""
@@ -643,7 +647,10 @@ class ResolverReport:
             "lists the new one), "
             f"{self.symbol_changes_unmatched} matching no listing; "
             f"{self.chain_early_starts} chained spans started early (rule 9); "
-            f"{self.successor_cut_spans} old-id spans ended at a repair successor's start"
+            f"{self.successor_cut_spans} old-id spans ended at a repair successor's start; "
+            f"{self.sibling_renames_dropped} rename rows read as their change (a sibling "
+            "class lists the ticker later); "
+            f"{self.return_leads} old symbols leading back to their registrant after a change"
         )
 
 
@@ -680,6 +687,25 @@ class RegistrantEvidence:
     stop_after_sessions: int | None = None
     filed_on: Mapping[tuple[str, date, str], date] = field(default_factory=dict)
     filed_bars: Mapping[tuple[str, date], date] = field(default_factory=dict)
+    filed_days: Mapping[str, tuple[date, ...]] = field(default_factory=dict)
+    #: #4103: the Alpaca symbols active and tradable, on an exchange of
+    #: `universe.exchanges`, in the assets snapshot known at the run
+    #: (`universe.alpaca_listed_symbols`); empty before the first snapshot.
+    listed_symbols: frozenset[str] = frozenset()
+    #: #4103: the Alpaca symbols of every asset in that snapshot, whatever its
+    #: status or exchange (`universe.alpaca_asset_symbols`).
+    asset_symbols: frozenset[str] = frozenset()
+
+    def files_since(self, security_id: str, day: date) -> bool:
+        """#4103: True when `security_id`'s company filed a share count after
+        `day`, known by the run's day, and is not quiet at the run (its last
+        such filing no more than `quiet_after_days` before `as_of`): the
+        registrant went on after `day`."""
+        days = [d for d in self.filed_days.get(_company(security_id), ()) if d <= self.as_of]
+        if not days:
+            return False
+        last = max(days)
+        return last > day and (self.as_of - last).days <= self.quiet_after_days
 
     def stopped_at(self, security_id: str, valid_from: date, ticker: str) -> date | None:
         """The session after the last bar of the delisted listing
@@ -757,6 +783,8 @@ def registrant_evidence(
     transfer_window_sessions: int,
     class_symbols: Mapping[str, str] | None = None,
     filed_bars: Mapping[tuple[str, date], date] | None = None,
+    listed_symbols: Collection[str] = (),
+    asset_symbols: Collection[str] = (),
 ) -> RegistrantEvidence:
     """`RegistrantEvidence` from `facts` rows (`shares_outstanding` only;
     the UTC day of `known_at` is the filing day) and `listing_ends` rows
@@ -771,6 +799,7 @@ def registrant_evidence(
     filing day)` to the security's last traded bar on or before it."""
     last: dict[str, date] = {}
     counts: dict[str, set[tuple[date, float]]] = defaultdict(set)
+    filed_days: dict[str, set[date]] = defaultdict(set)
     for row in facts:
         if row["fact_name"] != SHARES_FACT:
             continue
@@ -778,6 +807,7 @@ def registrant_evidence(
         filed = ensure_tz_aware_utc(row["known_at"], field_name="known_at").date()
         last[company] = max(last.get(company, filed), filed)
         counts[company].add((row["as_of_date"], float(row["value"])))
+        filed_days[company].add(filed)
     delisted: dict[str, set[date]] = defaultdict(set)
     ended: dict[str, set[tuple[date, str, date]]] = defaultdict(set)
     last_bars: dict[tuple[str, date, str], date] = {}
@@ -818,6 +848,9 @@ def registrant_evidence(
         stop_after_sessions=transfer_window_sessions,
         filed_on=filed_on,
         filed_bars=dict(filed_bars or {}),
+        filed_days={company: tuple(sorted(days)) for company, days in filed_days.items()},
+        listed_symbols=frozenset(listed_symbols),
+        asset_symbols=frozenset(asset_symbols),
     )
 
 
@@ -906,6 +939,18 @@ class FirstSpanLead:
 
 
 @dataclass(frozen=True)
+class ReturnLead:
+    """A return lead (#4103): `security_id`'s span under `ticker` was ended
+    on `start` by a stored change into a symbol it never filed under (a
+    bankruptcy `Q` symbol); from `start` on, rows under `ticker` may be its
+    own again (see `ListingResolver.lead`)."""
+
+    security_id: str
+    ticker: str
+    start: date
+
+
+@dataclass(frozen=True)
 class Handover:
     """A rule-8 window (#1314): `security_id` held `ticker` until its last
     bar; from `start` (the session after it, H) to `end` (the first span of
@@ -956,6 +1001,9 @@ _DISPUTED = "disputed"
 _FILING_NAME = "filing_name"
 #: A listing row taken from today's snapshot and dated back (`store.master`).
 _SNAPSHOT_STATIC = "snapshot_static"
+#: The `provenance` of a rename row `store.master.derive_rename_listings`
+#: writes (#3057), among other companies-snapshot rows.
+_SNAPSHOT = "snapshot"
 
 
 class ListingResolver:
@@ -1011,6 +1059,11 @@ class ListingResolver:
             for change in symbol_changes
         ]
         changes = _carry_orphan_changes(listings, changes, class_symbols)
+        # #4120: a rename row on an id whose sibling class lists the new
+        # ticker later is read as the change itself (#3471 then ends it at
+        # the sibling's first row), never as a span that makes the
+        # sibling's own cover pages later-class.
+        listings, sibling_renames = _drop_sibling_renames(listings, changes, class_symbols)
         alias_changes = list(changes)
         options: dict[str, Any] = {
             "rename_lead_days": rename_lead_days,
@@ -1063,6 +1116,8 @@ class ListingResolver:
                 if sibling is not None:
                     ends.add((security_id, day, old, new, sibling if sibling > day else None))
         self._ends = frozenset(ends)  # #3471, for an audit of which changes ended
+        if sibling_renames:
+            self.report = replace(self.report, sibling_renames_dropped=sibling_renames)
         if refused:
             self.report = replace(
                 self.report,
@@ -1148,6 +1203,7 @@ class ListingResolver:
             )
         self._by_ticker: dict[str, list[TickerSpan]] = defaultdict(list)
         self._by_security: dict[str, list[TickerSpan]] = defaultdict(list)
+        self._filed_tickers: dict[str, set[str]] = {}
         self._history: dict[str, list[TickerSpan]] = defaultdict(list)  # no placeholders
         self._equity_ids: set[str] = set()  # ids with an equity span (#3080)
         # Spans that hold no ticker but shadow other companies' older spans.
@@ -1174,6 +1230,8 @@ class ListingResolver:
             rows, pair_day, typos, ignored = _clean_rows(listed)
             same_day_typos += typos
             unreadable += ignored
+            # #4103: the tickers the security's own rows name, before any change.
+            self._filed_tickers[security_id] = {r.ticker for r in rows if r.kind == EQUITY}
             rows, applied, missed = _follow_changes(rows, changes_of.get(security_id, ()))
             followed += [(security_id, *change) for change in applied]
             unmatched += missed
@@ -1362,6 +1420,10 @@ class ListingResolver:
                         lead = RenameLead(security_id, old.ticker, new.ticker, start, new.start)
                         self._leads[new.ticker].append(lead)
                         self._leads_of[security_id].append(lead)
+        self._returns: dict[str, list[ReturnLead]] = defaultdict(list)  # by ticker
+        self._returns_of: dict[str, list[ReturnLead]] = defaultdict(list)  # by security
+        if evidence is not None:
+            self._return_leads(followed, evidence)
         self._first_leads: dict[str, list[FirstSpanLead]] = defaultdict(list)  # by ticker
         self._first_lead_of: dict[str, FirstSpanLead] = {}  # by security
         first_span_refused, first_span_clipped = (
@@ -1400,6 +1462,7 @@ class ListingResolver:
                 for _, old, new in own
             ),
             chain_early_starts=chain_early_starts,
+            return_leads=sum(len(leads) for leads in self._returns.values()),
             filename_disputes=(
                 self._filing_name_disputes(
                     listings,
@@ -1422,6 +1485,73 @@ class ListingResolver:
             if self.resolve(alpaca_symbol(new) or new, day) != security_id
         }
         return late, followed
+
+    def _return_leads(
+        self, followed: Sequence[tuple[str, date, str, str]], evidence: RegistrantEvidence
+    ) -> None:
+        """#4103: a return lead for each followed change `(security_id, day,
+        old, new)` that ended the security's assigned span under `old` on
+        `day` and started its assigned span under `new` there, when the
+        security never filed under `new` (Alpaca's symbol alone: a
+        bankruptcy `Q`, a suffix), no later span of `old` (its own or another
+        issuer's, of any kind but placeholder) starts on or after `day`, and
+        its company filed a share count after `day` and is not quiet at the
+        run (`RegistrantEvidence.files_since`), and Alpaca's assets snapshot
+        known at the run lists `old` active and tradable on an exchange of
+        the list (`RegistrantEvidence.listed_symbols`) while no asset of it
+        carries `new` (`RegistrantEvidence.asset_symbols`): the change was a
+        stage, undone, not a rename (Howard Hughes' `HHC -> HHH` is not), and
+        `old` is not another issuer's while the asset still trades as `new`
+        (`HLTH -> HLTHQ`, HLTHQ still on OTC). Vroom's `VRM -> VRMMQ`
+        (2024-12-02), then `VRM` again on NASDAQ after the reorganisation."""
+        starts: dict[str, list[TickerSpan]] = defaultdict(list)
+        for history in self._history.values():
+            for span in history:
+                starts[span.ticker].append(span)
+        for security_id, day, old, new in followed:
+            own = self._by_security.get(security_id, [])
+            ended = next(
+                (
+                    span
+                    for span in own
+                    if same_alpaca_symbol(span.ticker, old)
+                    and span.end == day
+                    and span in self._assigned_spans
+                ),
+                None,
+            )
+            if ended is None or any(
+                same_alpaca_symbol(ticker, new)
+                for ticker in self._filed_tickers.get(security_id, ())
+            ):
+                continue
+            if not any(
+                span.start == day
+                and same_alpaca_symbol(span.ticker, new)
+                and span in self._assigned_spans
+                for span in own
+            ):
+                continue
+            if any(span.start >= day for span in starts.get(ended.ticker, [])):
+                continue  # a later span of the old symbol: the master knows its holder
+            if not evidence.files_since(security_id, day):
+                continue
+            if alpaca_symbol(ended.ticker) not in evidence.listed_symbols:
+                continue  # Alpaca does not list the old symbol today
+            if alpaca_symbol(new) in evidence.asset_symbols:
+                continue  # the asset still trades as `new`: `old` is another's
+            lead = ReturnLead(security_id, ended.ticker, day)
+            self._returns[ended.ticker].append(lead)
+            self._returns_of[security_id].append(lead)
+
+    def returned_from(self, security_id: str, ticker: str) -> date | None:
+        """The first day `ticker` leads back to `security_id` by a return
+        lead (#4103), or `None`: `AlpacaPriceSource.bars` asks it without
+        `asof` from then, Alpaca's symbol today being the relisted line."""
+        return min(
+            (lead.start for lead in self._returns_of.get(security_id, []) if lead.ticker == ticker),
+            default=None,
+        )
 
     def _takes(self, base: ListingResolver, change: tuple[str, date, str, str]) -> bool:
         """True when following `change` (`security_id`, day, old, new) gives
@@ -2137,6 +2267,9 @@ class ListingResolver:
             for lead in self._first_leads.get(ticker, [])
             if lead.start <= session < lead.end
         }
+        first |= {  # #4103: a return lead takes actions too (no second symbol serves them)
+            lead.security_id for lead in self._returns.get(ticker, []) if lead.start <= session
+        }
         owners = first | {
             lead.security_id
             for lead in self._leads.get(ticker, [])
@@ -2168,6 +2301,12 @@ class ListingResolver:
             and self.lead(first.ticker, session, actions=actions) == security_id
         ):
             return True
+        if any(
+            back.start <= session
+            and self.lead(back.ticker, session, actions=actions) == security_id
+            for back in self._returns_of.get(security_id, [])
+        ):
+            return True  # #4103
         return not actions and any(
             rename.start <= session < rename.end and self.lead(rename.new, session) == security_id
             for rename in self._leads_of.get(security_id, [])
@@ -2188,6 +2327,9 @@ class ListingResolver:
         for lead in self._leads_of.get(security_id, []):  # #843: the new symbol too
             if lead.start <= end and start < lead.end and lead.new not in out:
                 out.append(lead.new)
+        for back in self._returns_of.get(security_id, []):  # #4103: the old symbol again
+            if back.start <= end and back.ticker not in out:
+                out.append(back.ticker)
         first = self._first_lead_of.get(security_id)  # #974: before every span
         if (
             first is not None
@@ -2565,6 +2707,51 @@ def _equity_rows_under(
             continue
         if same_alpaca_symbol(master_symbol(row, class_symbols) or ticker, symbol):
             yield str(row["security_id"]), row["valid_from"]
+
+
+def _drop_sibling_renames(
+    listings: Sequence[Mapping[str, Any]],
+    changes: Sequence[tuple[str, date, str, str]],
+    class_symbols: Mapping[str, str] | None,
+) -> tuple[list[Mapping[str, Any]], int]:
+    """`listings` without each `snapshot` row that only restates a stored
+    symbol change of its security into a ticker another id of its issuer
+    lists from a later day (#4120), and how many were dropped.
+
+    `store.master.derive_rename_listings` (#3057) writes a change's new
+    ticker as a `snapshot` row on the changed security from the change's
+    session, open-ended. When the change was SPAC-era (the bare id's
+    `DCRC -> SLDP` of 2021-12-09) and the company's common later got its
+    own class id listing the ticker from its first cover page (`:common-stock`
+    from 2022-03-23), that row makes the bare id the earlier holder, so the
+    later-class rule (`_holds_before`) took every session of the ticker from
+    the class id: one company-class priced under two ids. Without the row
+    the change is followed and refused for the sibling, and #3471's window
+    gives the bare id the ticker only up to the sibling's first row, as the
+    resolver did before the row was written. A row is dropped only when
+    its security has a stored change into its ticker (same Alpaca symbol)
+    whose session it starts on (`process_date`, or the next session), and
+    the sibling's first row under the ticker (`_sibling_start`) is later
+    than the row. Pure: the listings and changes are those known at the run."""
+    starts: dict[str, list[tuple[date, str]]] = defaultdict(list)
+    for security_id, day, _old, new in changes:
+        session = day if is_session(day) else next_session(day)
+        starts[security_id].append((session, new))
+    out: list[Mapping[str, Any]] = []
+    dropped = 0
+    for row in listings:
+        security_id = str(row["security_id"])
+        ticker = str(row["ticker"])
+        if row.get("provenance") == _SNAPSHOT and any(
+            row["valid_from"] == session and same_alpaca_symbol(ticker, new)
+            for session, new in starts.get(security_id, ())
+        ):
+            sibling = _sibling_start(listings, security_id, ticker, class_symbols)
+            if sibling is not None and sibling > row["valid_from"]:
+                dropped += 1
+                continue
+        out.append(row)
+    return out, dropped
 
 
 def _sibling_start(
@@ -3707,7 +3894,12 @@ class AlpacaPriceSource(PriceSource):
                 symbol = alpaca_symbol(ticker)
                 if symbol is None:
                     continue
-                day = self._resolver.asof(security_id, ticker, self._asof_offset)
+                back = self._resolver.returned_from(security_id, ticker)
+                day = (
+                    None
+                    if back is not None and start >= back  # #4103: today's line is its own
+                    else self._resolver.asof(security_id, ticker, self._asof_offset)
+                )
                 if day is None:
                     plain[symbol].add(security_id)
                     continue

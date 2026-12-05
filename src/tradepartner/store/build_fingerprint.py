@@ -254,6 +254,9 @@ STAGE_EXCLUDED_EVENTS_KEYS = (
     "events.form4_after_acceptance_days",  # read side only (asof, explore frame)
     "events.sec_forms_max_requests",  # fetch budget (spec: kept out of every digest)
     "events.form4_bulk_max_member_bytes",  # refusal cap on a member, not a derivation
+    "events.sec_forms_current_days",  # fetch scope of the current step (#4096), not a rule
+    "events.sec_forms_catchup_max_days",  # catch-up refusal bound (#4096), not a rule
+    "events.sec_forms_catchup_horizon_seconds",  # catch-up yield timing (#4096)
 )
 
 

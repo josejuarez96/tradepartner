@@ -451,3 +451,42 @@ def test_bulk_listing_orders_no_look_ahead() -> None:
             _shared_store(until=cutoff), accessions, cutoff
         )
         assert full == truncated
+
+
+def test_accepted_by_forms_reads_only_listings_known_and_accepted_by_t() -> None:
+    """#4137, no look-ahead: a listing the index learned after `t` is not read, nor is one
+    of another form."""
+    conn = duckdb.connect(":memory:")
+    schema.init_schema(conn)
+    filing_index.insert_listings(conn, [_entry(form="8-K")], RUN)
+    late = filing_index.Listing(
+        "2",
+        "0002",
+        "8-K/A",
+        "Late",
+        date(2026, 4, 9),
+        RUN + timedelta(days=6),
+        date(2026, 4, 10),
+        True,
+    )
+    other = filing_index.Listing(
+        "3", "0003", "10-Q", "Other", date(2026, 3, 31), ACCEPTED, date(2026, 4, 1), True
+    )
+    filing_index.insert_listings(conn, [late, other], RUN + timedelta(days=7))
+    forms = ["8-K", "8-K/A"]
+    assert filing_index.accepted_by_forms(conn, forms, ACCEPTED - timedelta(seconds=1)) == []
+    assert filing_index.accepted_by_forms(conn, forms, RUN) == [("1", "0001", ACCEPTED)]
+    later = filing_index.accepted_by_forms(conn, forms, RUN + timedelta(days=8))
+    assert sorted(cik for cik, _, _ in later) == ["1", "2"]
+
+
+def test_accepted_by_forms_limits_to_the_given_ciks() -> None:
+    """#4108: with `ciks`, only those companies' listings are read."""
+    conn = duckdb.connect(":memory:")
+    schema.init_schema(conn)
+    other = filing_index.Listing(
+        "2", "0002", "SC 13D", "Other", date(2026, 3, 31), ACCEPTED, date(2026, 4, 1), True
+    )
+    filing_index.insert_listings(conn, [_entry(form="SC 13D"), other], RUN)
+    assert filing_index.accepted_by_forms(conn, ["SC 13D"], RUN, {"2"}) == [("2", "0002", ACCEPTED)]
+    assert filing_index.accepted_by_forms(conn, ["SC 13D"], RUN, set()) == []

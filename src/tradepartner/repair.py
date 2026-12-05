@@ -150,6 +150,7 @@ from tradepartner.store.master import (
     first_session,
     session_of,
     stored_rename_changes,
+    stored_security_ids,
     stored_snapshot_history,
 )
 from tradepartner.store.registry import open_release, record_approved_orphans
@@ -160,7 +161,15 @@ from tradepartner.store.restamp_precheck import (
 )
 from tradepartner.store.retracted_rows import retract
 from tradepartner.store.spinoff_splits import SpinoffSplit, spinoff_splits
+from tradepartner.store.successor_actions import (
+    action_identities,
+    copy_actions,
+    holds_action,
+    holds_identity,
+    identity_ex_dates,
+)
 from tradepartner.timeutil import ensure_tz_aware_utc
+from tradepartner.universe import alpaca_asset_symbols, alpaca_listed_symbols
 
 REPAIR = "repair"
 REPAIRED = "repaired"
@@ -193,6 +202,8 @@ def store_resolver(
         transfer_window_sessions=settings.master.transfer_window_sessions,
         class_symbols=settings.alpaca.class_symbols,
         filed_bars=filed_bars(conn, at),
+        listed_symbols=alpaca_listed_symbols(conn, at, settings.universe.exchanges),
+        asset_symbols=alpaca_asset_symbols(conn, at),
     )
     return ListingResolver(
         listings_as_of(conn, at).iter_rows(named=True),
@@ -413,6 +424,79 @@ def successor_moves(
     return out
 
 
+def successor_action_moves(
+    resolver: ListingResolver,
+    action_keys: Iterable[Key],
+    tickers: Callable[[str, date], Sequence[str]],
+    identities: Callable[[str, date], frozenset[str]],
+    successor_holds_day: Callable[[str, date], bool],
+    successor_holds_identity: Callable[[str, str], bool],
+    identity_days: Callable[[str, str], frozenset[date]] = lambda _sid, _i: frozenset(),
+) -> dict[Key, str]:
+    """The misattributed split and dividend keys `(security_id, ex_date)` a
+    real run copies to their company's repair successor before retracting
+    them (#4127), as `successor_moves` does for bars. Judged on the session
+    before the ex-date (#843), a key moves only when
+
+    - its company's repair successor owns that session
+      (`resolver.successor_from`) and the resolver assigns it the session;
+    - every ticker the old id held that session (`tickers`) resolves, for an
+      action or a first-span lead, to the successor or to no one: never to
+      another security, whose own payment a fetch by that ticker may have
+      stored here (quant-auditor on #4154);
+    - the successor holds no split or dividend on the ex-date
+      (`successor_holds_day`) and no revision of any of the key's action
+      identities on any ex-date (`successor_holds_identity`), so a re-dated
+      payment it already holds is not copied back at a superseded date;
+    - every other key of the old id carrying one of those identities moves
+      too (all of an identity's revisions or none), including any the old id
+      keeps (`identity_days`: every ex-date the old id stores the identity
+      on), and no key moved earlier in this run, from this or another old
+      id, already claims the successor's ex-date or identity.
+
+    Returns `{key: successor}`. Pure."""
+    candidates: dict[Key, str] = {}
+    for sid, ex_date in action_keys:
+        day = previous_session(ex_date)
+        successor = resolver.successor_from(sid, day)
+        if successor is None or not resolver.holds(successor, day, actions=True):
+            continue
+        held = tickers(sid, day)
+        owners = {resolver.resolve_action(t, day) for t in held}
+        owners |= {resolver.lead(t, day, actions=True) for t in held}
+        if owners - {None, sid, successor}:
+            continue
+        ids = identities(sid, ex_date)
+        if successor_holds_day(successor, ex_date) or any(
+            successor_holds_identity(successor, i) for i in ids
+        ):
+            continue
+        candidates[(sid, ex_date)] = successor
+    keys_of: dict[tuple[str, str], set[Key]] = defaultdict(set)
+    for sid, ex_date in action_keys:
+        for i in identities(sid, ex_date):
+            keys_of[(sid, i)].add((sid, ex_date))
+    out: dict[Key, str] = {}
+    claimed_days: set[tuple[str, date]] = set()
+    claimed_ids: dict[tuple[str, str], str] = {}
+    for key in sorted(candidates):
+        sid, ex_date = key
+        successor = candidates[key]
+        ids = identities(sid, ex_date)
+        if any(other not in candidates for i in ids for other in keys_of[(sid, i)]) or any(
+            not identity_days(sid, i) <= {d for _, d in keys_of[(sid, i)]} for i in ids
+        ):
+            continue  # an identity's other revision stays: move none of it
+        if (successor, ex_date) in claimed_days or any(
+            claimed_ids.get((successor, i), sid) != sid for i in ids
+        ):
+            continue
+        claimed_days.add((successor, ex_date))
+        claimed_ids.update({(successor, i): sid for i in ids})
+        out[key] = successor
+    return out
+
+
 def _move_bars(
     conn: duckdb.DuckDBPyConnection, sources: list[str], moves: Mapping[Key, str], at: datetime
 ) -> int:
@@ -476,22 +560,34 @@ def bar_owners(
 
 
 def _holds_bar(
-    conn: duckdb.DuckDBPyConnection, sources: list[str], stale: Mapping[Key, int]
+    conn: duckdb.DuckDBPyConnection,
+    sources: list[str],
+    stale: Mapping[Key, int],
+    resolver: ListingResolver | None = None,
 ) -> Callable[[str, date], bool]:
     """`(security_id, session)` to whether the store holds a bar of that
-    security there that stays: not one of the `stale` keys this run retracts.
+    security there that stays: not one of the `stale` keys this run retracts,
+    and, given `resolver`, one it assigns (`resolver.holds`). A whole-store
+    run's `stale` is exactly the stored keys the resolver does not assign, so
+    the resolver test changes nothing there; a scoped run (#3541), whose
+    `stale` holds only the scoped keys, then judges an unscoped owner's
+    misattributed bar as not held, exactly as the whole-store run does.
     Reads every stored bar, like `_Counted` (the same view as `found_bars`)."""
     cache: dict[Key, bool] = {}
 
     def holds(sid: str, day: date) -> bool:
         key = (sid, day)
         if key not in cache:
-            cache[key] = key not in stale and bool(
-                conn.execute(
-                    "SELECT 1 FROM prices_daily WHERE security_id = ? AND session = ? "
-                    "AND source IN (SELECT unnest(?)) LIMIT 1",
-                    [sid, day, sources],
-                ).fetchone()
+            cache[key] = (
+                key not in stale
+                and (resolver is None or resolver.holds(sid, day))
+                and bool(
+                    conn.execute(
+                        "SELECT 1 FROM prices_daily WHERE security_id = ? AND session = ? "
+                        "AND source IN (SELECT unnest(?)) LIMIT 1",
+                        [sid, day, sources],
+                    ).fetchone()
+                )
             )
         return cache[key]
 
@@ -674,6 +770,17 @@ class RepairResult:
     #: The bar keys a real run copies to their company's repair successor
     #: before retracting them (#3474, `successor_moves`): key to successor.
     moves: Mapping[Key, str] = field(default_factory=dict)
+    #: The securities whose keys the run judged (#3541), sorted; `None` for the
+    #: whole store.
+    scope: tuple[str, ...] | None = None
+    #: The split and dividend keys a real run copies to their company's repair
+    #: successor before retracting them (#4127, `successor_action_moves`).
+    action_moves: Mapping[Key, str] = field(default_factory=dict)
+
+    @property
+    def scope_text(self) -> str:
+        """`scope: <ids>` or `scope: whole store`, for the summary and rules."""
+        return "scope: " + (", ".join(self.scope) if self.scope is not None else "whole store")
 
     @property
     def orphan_keys(self) -> int:
@@ -717,7 +824,14 @@ class RepairResult:
                 if self.moves
                 else ""
             )
+            + (
+                f"; {len(self.action_moves)} action keys "
+                f"{'to move' if self.dry_run else 'moved'} to a repair successor that lacks them"
+                if self.action_moves
+                else ""
+            )
             + (f"; {len(self.wider)} extra rows held by the same keys" if self.wider else "")
+            + f"; {self.scope_text}"
         )
 
     def lines(self) -> list[str]:
@@ -767,6 +881,16 @@ class RepairResult:
                 f"  MOVE {sid} ({name}): {len(days)} bar keys {min(days)}..{max(days)} "
                 f"to {owner}, which lacks them"
             )
+        moved_actions: dict[tuple[str, str], list[date]] = defaultdict(list)
+        for (sid, day), owner in self.action_moves.items():
+            moved_actions[(sid, owner)].append(day)
+        for sid, owner in sorted(moved_actions):
+            days = moved_actions[(sid, owner)]
+            name = self.names.get(_base_id(sid), "?")
+            out.append(
+                f"  MOVE ACTIONS {sid} ({name}): {len(days)} ex-dates {min(days)}..{max(days)} "
+                f"to {owner}, which lacks them"
+            )
         out += [f"  WIDER {line}" for line in self.wider]
         for chain in self.chains:
             ratio = "-" if chain.ratio is None else f"{chain.ratio:.4f}"
@@ -803,9 +927,16 @@ class RepairRefused(ValueError):
     nothing was deleted."""
 
 
+def _unknown_ids(conn: duckdb.DuckDBPyConnection, ids: Sequence[str]) -> list[str]:
+    """The `ids` with no stored listing, bar or corporate action (#3541)."""
+    known = stored_security_ids(conn, ids)
+    return [sid for sid in ids if sid not in known]
+
+
 class _Counted:
     """`(security_id, day, rows)` per stored key of one table and source
-    set, streamed; `seen` counts them once iterated."""
+    set (only `securities`' keys when given, #3541), streamed; `seen` counts
+    them once iterated."""
 
     def __init__(
         self,
@@ -814,12 +945,18 @@ class _Counted:
         day: str,
         sources: list[str],
         action_types: Sequence[str] | None = None,
+        securities: Sequence[str] | None = None,
     ) -> None:
         extra = " AND action_type IN (SELECT unnest(?))" if action_types is not None else ""
+        scope = " AND security_id IN (SELECT unnest(?))" if securities is not None else ""
         self._cursor = conn.execute(
             f"SELECT security_id, {day}, count(*) FROM {table} "
-            f"WHERE source IN (SELECT unnest(?)){extra} GROUP BY ALL",
-            [sources, *([list(action_types)] if action_types is not None else [])],
+            f"WHERE source IN (SELECT unnest(?)){extra}{scope} GROUP BY ALL",
+            [
+                sources,
+                *([list(action_types)] if action_types is not None else []),
+                *([list(securities)] if securities is not None else []),
+            ],
         )
         self.seen = 0
 
@@ -1149,6 +1286,7 @@ def repair_resolution(
     expect: tuple[int, int] | None = None,
     release: str | None = None,
     allow_orphans: int | None = None,
+    securities: Sequence[str] | None = None,
 ) -> RepairResult:
     """Delete the Alpaca bars and actions that the resolver built as of
     `clock()` does not assign to their security, and record the run (module
@@ -1162,12 +1300,22 @@ def repair_resolution(
     key no id receives (`orphan_bars`, #3265) is deleted only when
     `allow_orphans` equals the orphan key count exactly, else `RepairRefused`
     before anything is deleted. Raises `StoreLockedError` like ingest when
-    the store stays locked."""
+    the store stays locked.
+
+    `securities` (#3541) narrows the judged keys to those ids' bars and
+    actions, and a spin-off whose child or parent is one of them; the resolver
+    is still built over the whole store, since its evidence spans securities.
+    An id with no stored listing, bar or action raises `RepairRefused` before
+    any key is read. The scope is printed in the summary, the run row and
+    every retraction's reason; `None` judges the whole store."""
     if not dry_run and expect is None:
         raise ValueError("a repair deletes only the counts of a dry run: pass expect")
     if not dry_run and release is None:
         raise ValueError("a repair writes only inside a named data release: pass release")
     started = ensure_tz_aware_utc(clock(), field_name="clock()")
+    scope = tuple(sorted(set(securities))) if securities is not None else None
+    if scope == ():
+        raise ValueError("securities must name at least one id, or be None for the whole store")
     opened: AbstractContextManager[duckdb.DuckDBPyConnection] = (
         _read(settings) if dry_run else open_for_write(settings)
     )
@@ -1175,8 +1323,12 @@ def repair_resolution(
     with opened as conn:
         if release is not None and not dry_run and (why := release_refusal(conn, release)):
             raise RepairRefused(f"{why}; nothing retracted")
+        if scope is not None and (unknown := _unknown_ids(conn, scope)):
+            raise RepairRefused(
+                f"no stored listing, bar or action for {', '.join(unknown)}; nothing retracted"
+            )
         resolver = store_resolver(conn, started, settings)
-        bars = _Counted(conn, "prices_daily", "session", bar_sources)
+        bars = _Counted(conn, "prices_daily", "session", bar_sources, securities=scope)
         found_bars = misattributed(resolver, bars, ()).bars
         actions = _Counted(
             conn,
@@ -1184,12 +1336,19 @@ def repair_resolution(
             "ex_date",
             [ACTIONS_SOURCE],
             action_types=("split", "dividend"),
+            securities=scope,
         )
         ordinary = misattributed(resolver, (), actions).actions
+        spin_scope = (
+            " AND (security_id IN (SELECT unnest(?)) OR source_action_id IN (SELECT unnest(?)))"
+            if scope is not None
+            else ""
+        )
         spin_rows = conn.execute(
             "SELECT security_id, ex_date, source_action_id, count(*) "
-            "FROM corporate_actions WHERE source = ? AND action_type = 'spinoff' GROUP BY ALL",
-            [ACTIONS_SOURCE],
+            "FROM corporate_actions WHERE source = ? AND action_type = 'spinoff'"
+            f"{spin_scope} GROUP BY ALL",
+            [ACTIONS_SOURCE, *([list(scope), list(scope)] if scope is not None else [])],
         ).fetchall()
         spinoffs: dict[Key, int] = defaultdict(int)
         bad_spins: list[tuple[str, date, str]] = []  # (child, ex_date, parent)
@@ -1215,7 +1374,7 @@ def repair_resolution(
             + _wider_spinoffs(conn, bad_spins)
         )
         held_tickers = _with_successor_tickers(resolver, _held_tickers(conn, started))
-        holds_bar = _holds_bar(conn, bar_sources, found_bars)
+        holds_bar = _holds_bar(conn, bar_sources, found_bars, resolver)
         same_bar = _same_bar(conn, bar_sources, settings.store.release_move_price_tolerance)
         orphans = orphan_bars(resolver, found_bars, held_tickers, holds_bar, same_bar)
         duplicates = duplicate_bars(
@@ -1226,6 +1385,20 @@ def repair_resolution(
             [k for k in found_bars if k not in orphans and k not in duplicates],
             held_tickers,
             holds_bar,
+        )
+        action_ids = action_identities(conn, ordinary, ACTIONS_SOURCE, ("split", "dividend"))
+        action_moves = successor_action_moves(
+            resolver,
+            ordinary,
+            held_tickers,
+            lambda sid, ex_date: action_ids.get((sid, ex_date), frozenset()),
+            lambda sid, ex_date: holds_action(
+                conn, sid, ex_date, ACTIONS_SOURCE, ("split", "dividend")
+            ),
+            lambda sid, identity: holds_identity(conn, sid, identity, ACTIONS_SOURCE),
+            lambda sid, identity: identity_ex_dates(
+                conn, sid, identity, ACTIONS_SOURCE, ("split", "dividend")
+            ),
         )
         names = {
             _base_id(str(sid)): str(name)
@@ -1255,6 +1428,8 @@ def repair_resolution(
             names=names,
             wider=wider,
             moves=moves,
+            scope=scope,
+            action_moves=action_moves,
         )
         if not dry_run:
             if result.orphan_keys != (allow_orphans or 0):
@@ -1277,13 +1452,41 @@ def repair_resolution(
             )
             assert release is not None  # checked above
             why_rule = _resolution_rules(conn, started, settings)
-            reason = f"repair-resolution at {started.isoformat()}: the resolver no longer assigns"
+            reason = (
+                f"repair-resolution at {started.isoformat()} ({result.scope_text}): "
+                "the resolver no longer assigns"
+            )
             copied = _move_bars(conn, bar_sources, moves, started)
             if copied != sum(found.bars[key] for key in moves):  # never a partial move
                 raise RuntimeError(
                     f"repair copied {copied} bar rows to successors where it counted "
                     f"{sum(found.bars[key] for key in moves)}; rolled back"
                 )
+            want = sum(found.actions[key] for key in action_moves)
+            copied_actions = copy_actions(
+                conn, action_moves, ACTIONS_SOURCE, ("split", "dividend"), started
+            )
+            if copied_actions != want:  # never a partial move
+                raise RuntimeError(
+                    f"repair copied {copied_actions} action rows to successors where it "
+                    f"counted {want}; rolled back"
+                )
+            actions_to: dict[str, set[str]] = defaultdict(set)
+            for (sid, _), owner in action_moves.items():
+                actions_to[sid].add(owner)
+
+            def action_rule(sid: str, days: Sequence[date]) -> str:
+                text = why_rule(
+                    "the session before ex-date", sid, [previous_session(d) for d in days]
+                )
+                if sid in actions_to:
+                    count = sum(1 for key in action_moves if key[0] == sid)
+                    text += (
+                        f"; {count} of these ex-dates copied first to "
+                        f"{', '.join(sorted(actions_to[sid]))}, which lacked them (#4127)"
+                    )
+                return text
+
             moved_to: dict[str, set[str]] = defaultdict(set)
             for (sid, _), owner in moves.items():
                 moved_to[sid].add(owner)
@@ -1318,9 +1521,7 @@ def repair_resolution(
                     action_types=("split", "dividend"),
                     reason=reason,
                     release=release,
-                    rule=lambda sid, days: why_rule(
-                        "the session before ex-date", sid, [previous_session(d) for d in days]
-                    ),
+                    rule=action_rule,
                 )
                 + _delete_spinoffs(
                     conn,

@@ -22,14 +22,14 @@ from tradepartner.picks import journal, reconcile, record
 from tradepartner.picks.commands import eligible_rows, picks_dir, resolve_ids
 from tradepartner.picks.pack import (
     FACT_BASES,
-    FACT_SUFFIXES,
     FACTS,
-    WINDOWS,
     Form4Row,
     Holding,
     PackConfig,
     ScreenRow,
     candidate_screen,
+    columns,
+    columns_files,
     distance_from_high,
     events_section,
     exhausted,
@@ -56,14 +56,18 @@ from tradepartner.store.asof import (
     adjusted_prices_as_of,
     borrow_status_as_of,
     filing_events_as_of,
+    form4_original_expr,
     live_actions_as_of,
     rates_as_of,
     sec_filing_events_as_of,
+    sec_filing_events_newest_known_at,
+    sec_form4_newest_known_at,
     sec_form4_transactions_as_of,
     statement_facts_as_of,
 )
 from tradepartner.store.classify import classifications_as_of
 from tradepartner.store.delistings import delistings_as_of
+from tradepartner.store.filing_index import accepted_by_forms
 from tradepartner.store.master import securities_as_of
 from tradepartner.store.statement_derivation import (
     ReportedFact,
@@ -235,18 +239,8 @@ def _write_pack(
         for r in classifications_as_of(conn, t, ids).iter_rows(named=True)
     }
     filings_latest, filings_stale = staleness(filings_newest, day, pc.filings_stale_days)
-    fields = [
-        "ticker", "name", "close", "dollar_volume", "ret_1d", "gap", "volume_ratio", *WINDOWS,
-        "from_52w_high", "exhaustion", "sic", "sic_division", "screen_rank", "market_cap",
-        "shares_as_of", "revenue_qoq", "operating_cash_flow_qoq_change",
-        *(f"{n}_{b}{x}" for n in FACTS for b in FACT_BASES[n] for x in FACT_SUFFIXES),
-        "last_filing_form", "last_filing_date", "last_filing_known_at", "recent_actions",
-        "insider_net_shares_30d", "insider_net_usd_30d", "insider_net_shares_90d",
-        "insider_net_usd_90d", "insiders_90d", "insider_buy_usd_5d", "insider_sell_usd_5d",
-        "insider_buy_usd_30d", "insider_sell_usd_30d", "form4_latest_known_at", "form4_stale",
-        "n_8k_today", "n_8k_30d", "items_8k_30d", "filings_latest_known_at", "filings_stale",
-        "n_13d_90d", "delisting", "shortable", "easy_to_borrow", "candidates",
-    ]  # fmt: skip
+    registry = columns(pc)
+    fields = [c.name for c in registry]
     screen_rows = _screen_rows(s, day)
     listed = screens.candidates_by_security(screen_rows)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -321,6 +315,9 @@ def _write_pack(
     by_ticker = {str(r["ticker"]): r for r in out_rows}
     for rank, (name, _) in enumerate(screen, 1):
         by_ticker[name]["screen_rank"] = rank
+    unregistered = sorted({k for r in out_rows for k in r} - set(fields))
+    if unregistered:  # every column is described in the registry before it is written
+        raise _fail(f"pack columns not in the registry (picks/pack.py columns): {unregistered}")
     with path.open("w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=fields)
         w.writeheader()
@@ -347,6 +344,11 @@ def _write_pack(
     )
     events = screen_section(screen, by_ticker, len(rows), pc.screen_per_list) + events
     memory_md = _memory_text(s, cfg, t)
+    columns_path = path.with_suffix(".columns.md")
+    short_cols, full_cols = columns_files(
+        registry, out_rows, _source_states(conn, s, day, t, pc, filings_newest),
+        columns_path.name, day,
+    )  # fmt: skip
     md = summary(
         as_of=day, n_universe=len(rows), price_session=price_row[0] if price_row else None,
         edgar_known_at=edgar[0] if edgar else None, facts_known_at=stmt[0] if stmt else None,
@@ -354,8 +356,9 @@ def _write_pack(
         holds_unknown=holds_unknown,
         sources=sources,
         tbill=tbill, book=cfg.book, events=events, screens=_screens_text(screen_rows, day),
-        memory=memory_md,
+        memory=memory_md, columns=short_cols,
     )  # fmt: skip
+    columns_path.write_text(full_cols, encoding="utf-8")
     path.with_suffix(".md").write_text(md, encoding="utf-8")
     memory_file = path.with_suffix(".memory.md")
     if memory_md:  # the exact section text, for the desk manifest's memory_sha256
@@ -553,9 +556,22 @@ def _events(
 
 
 _GATED = (
-    "Form 4 and 13D readers are off (`events.sec_forms_read_enabled` is false, the owner's gate)"
+    "Form 4 and parsed 13D readers are off (`events.sec_forms_read_enabled` is false, the "
+    "owner's gate)"
 )
-_13D = ["SC 13D", "SC 13D/A", "SCHEDULE 13D", "SCHEDULE 13D/A"]
+#: How `n_13d_90d` is counted (#4108), printed with the sources in the pack .md.
+_13D_SOURCE = (
+    "13D counts (n_13d_90d) come from: parsed sec_filing_events rows where an accession is "
+    "parsed (its subjects only), else filing_index (one per accession, under each listed "
+    "company except the CIK the accession number is issued to, the submitter; the index does "
+    "not mark subject and filer, so a filer in the universe that filed through an agent is "
+    "counted too)"
+)
+
+
+def _13d_forms(s: Settings) -> list[str]:
+    """The configured 13D form names (`events.sec_forms` entries naming 13D)."""
+    return [f for f in s.events.sec_forms if "13D" in f.upper()]
 
 
 def _other_sources(
@@ -577,11 +593,14 @@ def _other_sources(
         by_cik.setdefault(cik, []).append(sid)
     out: dict[str, dict[str, object]] = {sid: {} for sid in ids}
     wanted = set(by_cik)
+    parsed_13d: dict[str, dict[str, datetime]] = {}
+    parsed_subjects: dict[str, set[str]] = {}
     try:
         f4: dict[str, list[Form4Row]] = {}
-        for r in sec_form4_transactions_as_of(conn, t, settings=s).iter_rows(named=True):
+        f4_rows = sec_form4_transactions_as_of(conn, t, settings=s).filter(form4_original_expr())
+        for r in f4_rows.iter_rows(named=True):
             # originals only: a 4/A restates its original's lines, not a second trade
-            if r["issuer_cik"] in wanted and r["date_of_original_submission"] is None:
+            if r["issuer_cik"] in wanted:
                 f4.setdefault(r["issuer_cik"], []).append(
                     Form4Row(
                         r["filer_cik"], r["transaction_code"], r["acquired_disposed"],
@@ -589,10 +608,8 @@ def _other_sources(
                         r["transaction_date"],
                     )
                 )  # fmt: skip
-        newest = conn.execute(
-            "SELECT max(known_at) FROM sec_form4_transactions WHERE known_at <= ?", [t]
-        ).fetchone()
-        latest, stale = staleness(newest[0] if newest else None, day, pc.form4_stale_days)
+        newest = sec_form4_newest_known_at(conn, t)
+        latest, stale = staleness(newest, day, pc.form4_stale_days)
         for cik, rows in f4.items():
             for sid in by_cik[cik]:
                 out[sid].update(insider_net(rows, day))
@@ -600,18 +617,24 @@ def _other_sources(
                     out[sid].update(insider_flow(rows, day, days))
                 out[sid]["form4_latest_known_at"] = latest
                 out[sid]["form4_stale"] = "stale" if stale else ""
-        d13: dict[str, int] = {}
-        for r in sec_filing_events_as_of(conn, t, _13D, settings=s).iter_rows(named=True):
-            if (
-                r["subject_cik"] in wanted
-                and (day - r["known_at"].astimezone(UTC).date()).days < 90
-            ):
-                d13[r["subject_cik"]] = d13.get(r["subject_cik"], 0) + 1
-        for cik, n in d13.items():
-            for sid in by_cik[cik]:
-                out[sid]["n_13d_90d"] = n
+        for r in sec_filing_events_as_of(conn, t, _13d_forms(s), settings=s).iter_rows(named=True):
+            parsed_subjects.setdefault(r["accession"], set()).add(r["subject_cik"])
+            if r["subject_cik"] in wanted:
+                parsed_13d.setdefault(r["subject_cik"], {})[r["accession"]] = r["known_at"]
     except PermissionError:
         pass
+    # per accession (#4108): a parsed accession counts for its parsed subjects only; any
+    # other accession counts from the filing index's rows
+    d13 = _index_13ds(conn, t, _13d_forms(s), wanted)
+    for cik in d13:
+        d13[cik] = {a: k for a, k in d13[cik].items() if cik in parsed_subjects.get(a, {cik})}
+    for cik, accs in parsed_13d.items():
+        d13.setdefault(cik, {}).update(accs)
+    for cik, accs in d13.items():
+        n = sum((day - k.astimezone(UTC).date()).days < 90 for k in accs.values())
+        if n:
+            for sid in by_cik[cik]:
+                out[sid]["n_13d_90d"] = n
     for cik, evs in eight_ks.items():
         for sid in by_cik.get(cik, []):
             out[sid]["n_8k_30d"], out[sid]["items_8k_30d"] = recent_filings(evs, day, 30)
@@ -635,16 +658,29 @@ def _index_8ks(conn: duckdb.DuckDBPyConnection, t: datetime) -> dict[str, list[d
     """cik -> acceptance instants of the 8-Ks (and 8-K/As) the filing index knew by `t`. The
     index holds no item codes; it is the fallback while `filing_events` is empty."""
     try:
-        got = conn.execute(
-            "SELECT DISTINCT cik, accession, accepted_at FROM filing_index "
-            "WHERE known_at <= ? AND accepted_at <= ? AND form = ANY(?)",
-            [t, t, ["8-K", "8-K/A"]],
-        ).fetchall()
+        got = accepted_by_forms(conn, ["8-K", "8-K/A"], t)
     except duckdb.CatalogException:
         return {}
     out: dict[str, list[datetime]] = {}
     for cik, _, accepted in got:
         out.setdefault(cik, []).append(accepted)
+    return out
+
+
+def _index_13ds(
+    conn: duckdb.DuckDBPyConnection, t: datetime, forms: list[str], wanted: set[str]
+) -> dict[str, dict[str, datetime]]:
+    """cik -> {accession: acceptance instant} of the 13Ds the filing index knew by `t`,
+    under each company in `wanted` it lists the accession for, except the CIK the accession
+    number is issued to (its 10-digit prefix: the submitter, never the subject)."""
+    try:
+        got = accepted_by_forms(conn, forms, t, wanted)
+    except duckdb.CatalogException:
+        return {}
+    out: dict[str, dict[str, datetime]] = {}
+    for cik, accession, accepted in got:
+        if accession.split("-")[0] != cik.strip().zfill(10):
+            out.setdefault(cik, {})[accession] = accepted
     return out
 
 
@@ -672,6 +708,51 @@ def _eight_ks(
         source = "filing_index, counts only (filing_events holds no rows, so no item codes)"
     newest = max((k for v in out.values() for k, _ in v), default=None)
     return out, (source if out else "none: no 8-K rows in filing_events or filing_index"), newest
+
+
+def _source_states(
+    conn: duckdb.DuckDBPyConnection,
+    s: Settings,
+    day: date,
+    t: datetime,
+    pc: PackConfig,
+    filings_newest: datetime | None,
+) -> dict[str, str]:
+    """The note each gated or aged source puts on its columns in the columns file: SOURCE
+    OFF when the owner's read gate is off or the table is missing, STALE when its newest row
+    known at `t` is older than the configured age (or there is none)."""
+
+    def stale(latest: datetime | None, days: int) -> str | None:
+        known, old = staleness(latest, day, days)
+        if latest is None:
+            return "STALE: no row stored"
+        if not old:
+            return None
+        return f"STALE: newest known_at {known}, more than {days} days before {day}"
+
+    out: dict[str, str] = {}
+    if (note := stale(filings_newest, pc.filings_stale_days)) is not None:
+        out["8k"] = note
+    if not s.events.sec_forms_read_enabled:
+        off = "SOURCE OFF: events.sec_forms_read_enabled is false"
+        return out | {"form4": off, "13d": off}
+    readers: tuple[tuple[str, Callable[[], datetime | None], int], ...] = (
+        ("form4", lambda: sec_form4_newest_known_at(conn, t), pc.form4_stale_days),
+        (
+            "13d",
+            lambda: sec_filing_events_newest_known_at(conn, t, _13d_forms(s)),
+            pc.filings_stale_days,
+        ),
+    )
+    for key, read, days in readers:
+        try:
+            newest = read()
+        except duckdb.CatalogException:
+            out[key] = "SOURCE OFF: no such table in this store"
+            continue
+        if (note := stale(newest, days)) is not None:
+            out[key] = note
+    return out
 
 
 def _source_ages(
@@ -709,8 +790,9 @@ def _source_ages(
             )
         lines.append(f"{table}: {n} rows, {stamp}")
     lines.append(f"8-K counts (n_8k_today, n_8k_30d) come from: {eight_k_source}")
+    lines.append(_13D_SOURCE)
     if not s.events.sec_forms_read_enabled:
-        lines.append(_GATED + "; their columns are left empty")
+        lines.append(_GATED + "; the Form 4 columns are left empty, n_13d_90d reads the index")
     lines.append("not stored, so not shown: short interest, options, analyst data, news")
     try:
         rates = rates_as_of(conn, t, "DTB3")
