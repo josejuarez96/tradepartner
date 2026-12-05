@@ -10,7 +10,7 @@
 5 backtest/hypothesis.py
 2 backtest/index_check_store.py
 2 backtest/lab.py
-5 backtest/promotion.py
+4 backtest/promotion.py
 5 backtest/run.py
 1 backtest/store_provider.py
 5 backtest/sweep.py
