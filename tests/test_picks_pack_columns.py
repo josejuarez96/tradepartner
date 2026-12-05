@@ -109,6 +109,9 @@ def test_the_columns_file_counts_each_column_and_flags_empty_ones(tmp_path: Path
     for n in FACTS:
         for b in FACT_BASES[n]:
             assert f"- {n}_{b} " in full
+    # each statement suffix is explained once in the file's header
+    assert "about 90 a quarter, 364 a year, 0 an instant" in full
+    assert "`<fact>_<basis>_known_at`" in full
     # the .md's section points to the file and names the empty columns, never a meaning list
     assert "## Columns" in md and "pack.columns.md" in md
     assert "delisting" in md.split("## Columns", 1)[1]
@@ -158,3 +161,8 @@ def test_columns_files_is_pure_and_counts_non_zero() -> None:
     assert "- a — an a [pack; count; as of the day] — 3 of 3 filled, 2 non-zero" in full
     assert "- b " in full and "0 of 3 filled" in full and "EMPTY" in full and "STALE" in full
     assert "x.columns.md" in short
+
+
+def test_equal_insider_windows_are_refused() -> None:
+    with pytest.raises(ValueError, match="must differ"):
+        PackConfig(insider_short_days=30, insider_long_days=30)

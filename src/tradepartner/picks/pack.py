@@ -10,7 +10,7 @@ from datetime import UTC, date, datetime, timedelta
 from math import prod
 from statistics import median
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from tradepartner.calendar import previous_session
@@ -62,6 +62,12 @@ class PackConfig(BaseSettings):
     #: exhaustion: within this share of the 52-week high AND up at least `exhaustion_ret_3m`
     exhaustion_near_high: float = Field(default=0.02, ge=0)
     exhaustion_ret_3m: float = Field(default=0.5, gt=0)
+
+    @model_validator(mode="after")
+    def _distinct_insider_windows(self) -> PackConfig:
+        if self.insider_short_days == self.insider_long_days:  # would repeat a CSV column
+            raise ValueError("insider_short_days and insider_long_days must differ")
+        return self
 
 
 def _on_or_before(series: Mapping[date, float], day: date) -> tuple[date, float] | None:
@@ -662,9 +668,10 @@ def columns(pc: PackConfig) -> tuple[Column, ...]:
         *_fact_columns(),
         c("last_filing_form", "form of the newest filing", "filing_index", "text", _AS_OF),
         c("last_filing_date", "filing date of the newest filing", "filing_index", "date", _AS_OF),
-        c("last_filing_known_at", "acceptance date of the newest filing", "filing_index", "date",
-          _AS_OF),
-        c("recent_actions", "splits and dividends as 'type amount@ex_date', newest first",
+        c("last_filing_known_at", "UTC date the store knew the newest filing (its acceptance, or a "
+          "later correction's record time)", "filing_index", "date", _AS_OF),
+        c("recent_actions", "splits and dividends as 'type amount@ex_date', newest first (a "
+          "split's amount is its ratio)",
           "actions", "text", "ex-date in the last 90 days or announced"),
         *(
             c(f"insider_net_{k}_{d}d", f"net open-market insider {w} (buys positive)", "form4",
@@ -680,8 +687,10 @@ def columns(pc: PackConfig) -> tuple[Column, ...]:
             for d in (s, lg)
             for k, w in (("buy", "buys"), ("sell", "sales"))
         ),
-        c("form4_latest_known_at", "newest Form 4 row in the store", "form4", "date", _AS_OF),
-        c("form4_stale", "'stale' when the newest Form 4 row is too old", "form4", "flag",
+        c("form4_latest_known_at", "newest Form 4 row in the store (blank on a name with no Form 4 "
+          "rows)", "form4", "date", _AS_OF),
+        c("form4_stale", "'stale' when the newest Form 4 row is too old (blank on a name with "
+          "no Form 4 rows)", "form4", "flag",
           "older than PICKS_PACK_FORM4_STALE_DAYS"),
         c("n_8k_today", "8-Ks accepted since the previous session's close", "8k", "count",
           "previous close to the end of the as-of day"),
@@ -691,7 +700,8 @@ def columns(pc: PackConfig) -> tuple[Column, ...]:
         c("filings_latest_known_at", "newest 8-K row in the store", "8k", "date", _AS_OF),
         c("filings_stale", "'stale' when the newest 8-K row is too old", "8k", "flag",
           "older than PICKS_PACK_FILINGS_STALE_DAYS"),
-        c("n_13d_90d", "13D/13D/A filings naming the company as subject", "13d", "count",
+        c("n_13d_90d", "13D/13D/A filer rows naming the company as subject (one per reporting "
+          "person per filing, so a joint filing counts once per filer)", "13d", "count",
           "known in the last 90 days"),
         c("delisting", "Form 25 form and effective date", "delistings", "text", _AS_OF),
         c("shortable", "broker marks it shortable", "borrow", "bool", _AS_OF),
@@ -746,8 +756,11 @@ def columns_files(
         "Sources: " + "; ".join(f"{k} = {v}" for k, v in SOURCES.items()),
         "",
         "Statement figures are like for like, never a mix of period lengths. Each"
-        " `<fact>_<basis>` line stands for the figure and its `_period_end`, `_period_days`,"
-        " `_known_at` and `_reason` columns.",
+        " `<fact>_<basis>` line stands for the figure and these columns of it:",
+        *(
+            f"- `<fact>_<basis>{x}`: {m.format(p='the figure')} [{u}]"
+            for x, (m, u) in _SUFFIX.items()
+        ),
         "",
     ]
     filled_list: list[str] = []
