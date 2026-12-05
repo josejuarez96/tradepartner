@@ -16,11 +16,10 @@ from typing import Any
 from tradepartner.adapters import edgar_source
 from tradepartner.config import Settings
 from tradepartner.config_edgar import PRE_2826_STATEMENT_FACTS
-from tradepartner.store import schema
 from tradepartner.store.listing_reviews import reviewed_listings
 
-# Bump when a builder changes its derivation from unchanged inputs. Cache and
-# schema versions below are read from their owners at call time, never copied.
+# Bump when a builder changes its derivation from unchanged inputs. Cache
+# versions below are read from their owners at call time, never copied.
 # 12: #3325, fact class matching ignores later-known and retracted listing titles;
 # 11: #3390, a notes-only issuer's first note takes a suffixed id, not the main id;
 # 10: #3362, a relisting successor id starts at its 8-A12B session;
@@ -29,6 +28,15 @@ from tradepartner.store.listing_reviews import reviewed_listings
 # 7: #3076, issuer_class tags and rule 8 waits for a SIC or periodic report;
 # 6: #3084, issuer HTML Form 25s and unit/comma class titles; 5: #3056
 BUILD_RULES_VERSION = 12
+
+# The store-schema version the EDGAR-derived tables are fingerprinted under (#4029).
+# Bump it by hand only when a migration changes the shape or meaning of an
+# EDGAR-derived table (`EDGAR_DERIVED_TABLES` in tests/store/test_edgar_schema_guard.py:
+# filing_index, securities, listings, delistings, facts, statement_facts,
+# filing_events, successor_chains, classifications, ...). A migration to any other
+# table (paper, lab, research, orders) leaves it alone, so it forces no reseed.
+# 49 is the version the production seed was fingerprinted under; the hash is unchanged.
+EDGAR_SCHEMA_VERSION = 49
 
 HASHED_SETTINGS_KEYS = (
     "benchmarks",
@@ -186,7 +194,7 @@ def build_fingerprint(settings: Settings) -> BuildFingerprint:
     payload = {
         "build_rules": BUILD_RULES_VERSION,
         "cache_versions": {name: getattr(edgar_source, name) for name in CACHE_VERSION_NAMES},
-        "schema_version": schema.CURRENT_SCHEMA_VERSION,
+        "schema_version": EDGAR_SCHEMA_VERSION,
         "settings": hashed,
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode()
