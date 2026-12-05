@@ -81,6 +81,46 @@ _SELECT = (
     "cik, accession, form, company_name, filed_on, accepted_at, listed_on, known_at, ingested_at, "
     "list_position"
 )
+#: `_SELECT` with every timestamp read as a naive UTC `TIMESTAMP` (#4009): the driver
+#: builds a TIMESTAMPTZ with pytz, about ten calls a value, which dominated a
+#: seed's final pass over millions of rows. `_utc_rows` attaches UTC again.
+_SELECT_NAIVE_UTC = (
+    "cik, accession, form, company_name, filed_on, accepted_at AT TIME ZONE 'UTC' AS accepted_utc, "
+    "listed_on, known_at AT TIME ZONE 'UTC' AS known_utc, "
+    "ingested_at AT TIME ZONE 'UTC' AS ingested_utc, list_position"
+)
+
+
+def _utc_rows(conn: duckdb.DuckDBPyConnection, sql: str, params: list[object]) -> list[FilingRow]:
+    """`_rows` for a `_SELECT_NAIVE_UTC` query: the same rows, UTC-aware, without pytz."""
+    return [
+        FilingRow(
+            cik,
+            accession,
+            form,
+            name,
+            filed_on,
+            accepted.replace(tzinfo=UTC),
+            listed_on,
+            known.replace(tzinfo=UTC),
+            ingested.replace(tzinfo=UTC),
+            position,
+        )
+        for (
+            cik,
+            accession,
+            form,
+            name,
+            filed_on,
+            accepted,
+            listed_on,
+            known,
+            ingested,
+            position,
+        ) in conn.execute(sql, params).fetchall()
+    ]
+
+
 _LATEST_CIK = (
     "WITH ranked AS (SELECT *, row_number() OVER (PARTITION BY cik, accession "
     "ORDER BY known_at DESC) AS rn FROM filing_index WHERE known_at <= ? AND cik = ?) "
@@ -154,10 +194,10 @@ def first_known(
         "ORDER BY known_at ASC) AS rn FROM filing_index WHERE "
         + " AND ".join(predicates)
         + ") "
-        + f"SELECT {_SELECT} FROM ranked WHERE rn = 1"
+        + f"SELECT {_SELECT_NAIVE_UTC} FROM ranked WHERE rn = 1"
         + _ORDER
     )
-    return _rows(conn, sql, params)
+    return _utc_rows(conn, sql, params)
 
 
 def accession_listing_order(
