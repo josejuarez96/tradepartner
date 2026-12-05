@@ -199,6 +199,15 @@ class EdgarConfig(BaseModel):
     retry_backoff_seconds: float = Field(default=1.0, gt=0)
     request_timeout_seconds: float = Field(default=30.0, gt=0)
     header_bytes: int = Field(default=4096, gt=0)
+    #: Statement scale guard (#4124): a stored value is flagged, and research never
+    #: reads it, when its ratio to the same filer's prior figure of the same field and
+    #: period length is within `statement_scale_tolerance` (a fraction) of
+    #: `statement_scale_factor` or of its inverse, and only when the two figures before it
+    #: agree within `statement_scale_recover_factor` (a stable baseline).
+    statement_scale_guard_enabled: bool = True
+    statement_scale_factor: float = Field(default=1000.0, gt=1)
+    statement_scale_tolerance: float = Field(default=0.10, gt=0, lt=1)
+    statement_scale_recover_factor: float = Field(default=10.0, gt=1)
     max_retry_after_seconds: float = Field(default=120.0, gt=0)
     retry_max_attempts: int = Field(default=5, gt=0)
     retry_backoff_cap_seconds: float = Field(default=60.0, gt=0)

@@ -550,6 +550,7 @@ from tradepartner.ingest import (
     OK,
     SKIPPED,
     SOURCES,
+    alpaca_listed,
     current_listings,
     stale_listed,
     staleness_population,
@@ -3817,7 +3818,10 @@ def _coverage(
     benchmarks = {r["security_id"] for r in securities.iter_rows(named=True) if r["benchmark"]}
     kinds = {r["security_id"]: r["security_type"] for r in classes.iter_rows(named=True)}
     # One definition with the ingest (#4106): `ingest.staleness_population`.
-    current = current_listings(listings.iter_rows(named=True), session, settings)
+    rows = list(listings.iter_rows(named=True))
+    current = current_listings(
+        rows, session, settings, alpaca=alpaca_listed(conn, t, rows, settings)
+    )
     counted = staleness_population(current, session, benchmarks, kinds, settings)
     live = tuple(sorted(counted))
     buckets: dict[str, list[str]] = defaultdict(list)
