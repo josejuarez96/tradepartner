@@ -10,7 +10,7 @@ from datetime import UTC, date, datetime, timedelta
 from math import prod
 from statistics import median
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from tradepartner.calendar import previous_session
@@ -62,6 +62,12 @@ class PackConfig(BaseSettings):
     #: exhaustion: within this share of the 52-week high AND up at least `exhaustion_ret_3m`
     exhaustion_near_high: float = Field(default=0.02, ge=0)
     exhaustion_ret_3m: float = Field(default=0.5, gt=0)
+
+    @model_validator(mode="after")
+    def _distinct_insider_windows(self) -> PackConfig:
+        if self.insider_short_days == self.insider_long_days:  # would repeat a CSV column
+            raise ValueError("insider_short_days and insider_long_days must differ")
+        return self
 
 
 def _on_or_before(series: Mapping[date, float], day: date) -> tuple[date, float] | None:
@@ -494,6 +500,7 @@ def summary(
     screens: str = "",
     memory: str = "",
     holds_unknown: bool = False,
+    columns: str = "",
 ) -> str:
     """The markdown summary: data age per source, coverage, and the book's holdings. With
     `holds_unknown` the fills record exists but cannot be read: the section says so and is
@@ -505,25 +512,9 @@ def summary(
         "",
         "Built only from rows the store knew at the end of that day (no look-ahead).",
         "",
-        "Statement figures are like for like, never a mix of period lengths. `<fact>_quarter`"
-        " is the latest discrete fiscal quarter (a reported three-month figure, or a"
-        " year-to-date figure less the earlier one of the same fiscal year: Q4 = year less"
-        " nine months). `<fact>_ttm` is the sum of the latest four abutting quarters."
-        " `<fact>_annual` is the latest reported fiscal year. `<fact>_instant` is the latest"
-        " balance-sheet value. Each has `_period_end`, `_period_days` (end minus start: about"
-        " 90 a quarter, about 364 a year, 0 an instant) and `_known_at` (the latest filing"
-        " it uses). A blank figure with a `_reason` could not be derived from what was"
-        " known; nothing is estimated. All blank: the store has no such figure.",
-        "",
-        "Day columns: `ret_1d` (last session's return), `gap` (open over the previous close),"
-        " `volume_ratio` (volume over the prior-session median), `n_8k_today` (8-Ks accepted"
-        " since the previous close). `sic`/`sic_division` are the stored SEC industry code and"
-        " its division. `insider_buy_usd_*` and `insider_sell_usd_*` are open-market dollars;"
-        " `form4_stale` and `filings_stale` say the source's newest row is too old. `exhaustion`"
-        " flags a close near its 52-week high after a large 3-month gain. `revenue_qoq` and"
-        " `operating_cash_flow_qoq_change` compare the latest two abutting quarters. A blank is"
-        " unknown (no stored row), never zero. `screen_rank` is the name's row in the candidate"
-        " screen below.",
+        "Statement figures are like for like, never a mix of period lengths; a blank is"
+        " unknown (no stored row), never zero. Each column's meaning, window and filled count"
+        " are in the Columns section below and its file.",
         "",
         "## Data age",
         f"- latest price session: {price_session}",
@@ -540,6 +531,7 @@ def summary(
     lines += ["", "## Other sources (rows known at as_of)"]
     lines += [f"- {x}" for x in sources]
     lines += [f"- T-bill: {tbill or 'no rate stored'}"]
+    lines += [columns.rstrip("\n")] if columns else []
     lines += [events.rstrip("\n")] if events else []
     if screens:
         lines += ["", "## Recorded screens (the `candidates` column)", *screens.splitlines()]
@@ -570,3 +562,228 @@ def summary(
         lines += ["", "## Listed, not yet filled (not held: no recorded fill)"]
         lines += [f"- {h.ticker} ({'short' if h.short else 'long'}): {h.reason}" for h in unfilled]
     return "\n".join(lines) + "\n"
+
+
+@dataclass(frozen=True)
+class Column:
+    """One CSV column of the pack: its meaning, the `SOURCES` key it is read from, its unit,
+    and the window or as-of rule it follows."""
+
+    name: str
+    meaning: str
+    source: str
+    unit: str
+    rule: str
+
+
+#: Where the pack's columns come from, by the key a `Column` names. Every row is read with
+#: `known_at` at or before the end of the as-of day.
+SOURCES: dict[str, str] = {
+    "universe": "the eligible universe (listings and prices_daily)",
+    "prices": "prices_daily, split- and dividend-adjusted",
+    "securities": "securities (the security master)",
+    "classifications": "classifications (SEC SIC code)",
+    "shares": "shares-outstanding facts and splits",
+    "statements": "statement_facts, derived like for like",
+    "filing_index": "filing_index (EDGAR)",
+    "8k": "filing_events (8-K items), or filing_index counts while that is empty",
+    "form4": "sec_form4_transactions (Form 4 lines, originals only)",
+    "13d": "sec_filing_events (13D and 13D/A)",
+    "actions": "corporate_actions",
+    "delistings": "delistings (Form 25)",
+    "borrow": "borrow_status (Alpaca assets)",
+    "screens": "the recorded screen lists for the day",
+    "pack": "computed in the pack from the columns above",
+}
+
+_AS_OF = "known by the end of the as-of day"
+_BASIS = {
+    "quarter": "latest discrete fiscal quarter (a reported quarter, or year-to-date less the"
+    " earlier year-to-date of the same year)",
+    "ttm": "sum of the latest four abutting quarters",
+    "annual": "latest reported fiscal year",
+    "instant": "latest balance-sheet value",
+}
+_SUFFIX = {
+    "_period_end": ("period end of {p}", "date"),
+    "_period_days": ("period end minus start of {p} (about 90 a quarter, 364 a year, 0 an instant)",
+                     "days"),
+    "_known_at": ("acceptance date of the latest filing {p} uses", "date"),
+    "_reason": ("why {p} is blank: it could not be derived; nothing is estimated", "text"),
+}  # fmt: skip
+
+
+def _fact_columns() -> list[Column]:
+    out: list[Column] = []
+    for n in FACTS:
+        unit = "USD per share" if n == "eps_diluted" else "USD"
+        for b in FACT_BASES[n]:
+            p = f"{n}_{b}"
+            out.append(Column(p, f"{n.replace('_', ' ')}, {_BASIS[b]}", "statements", unit, _AS_OF))
+            out += [
+                Column(f"{p}{x}", m.format(p=p), "statements", u, _AS_OF)
+                for x, (m, u) in _SUFFIX.items()
+            ]
+    return out
+
+
+def columns(pc: PackConfig) -> tuple[Column, ...]:
+    """Every CSV column of the pack, in CSV order: the one registry the CSV header, the
+    columns file and the `.md`'s Columns section are built from (#4136)."""
+    s, lg = pc.insider_short_days, pc.insider_long_days
+    c = Column
+    return (
+        c("ticker", "ticker listed for the security on the as-of day", "universe", "text", _AS_OF),
+        c("name", "company name", "securities", "text", _AS_OF),
+        c("close", "close on the as-of session (unadjusted)", "universe", "USD", "as-of session"),
+        c("dollar_volume", "median of close x volume", "universe", "USD",
+          "last liquidity-window sessions (PICKS_LIQUIDITY_WINDOW)"),
+        c("ret_1d", "return over the last session", "prices", "fraction",
+          "as-of session vs the one before; blank if either bar is missing"),
+        c("gap", "as-of open over the previous session's close, minus one", "prices", "fraction",
+          "blank if either bar is missing"),
+        c("volume_ratio", "as-of volume over the median of the prior sessions' volume", "prices",
+          "ratio", "prior liquidity-window sessions, split-adjusted; blank if any bar is missing"),
+        *(
+            c(k, f"trailing return over {d} calendar days", "prices", "fraction",
+              f"base close within {BASE_SLACK_DAYS} days of the window start, else blank")
+            for k, d in WINDOWS.items()
+        ),
+        c("from_52w_high", "last close over the highest close of the past year, minus one "
+          "(0 at the high)", "prices", "fraction", f"last {HIGH_DAYS} calendar days"),
+        c("exhaustion", "'exhausted' when the close is near its 52-week high after a large "
+          "3-month gain", "pack", "flag",
+          "cut-offs PICKS_PACK_EXHAUSTION_NEAR_HIGH and PICKS_PACK_EXHAUSTION_RET_3M"),
+        c("sic", "SEC industry code", "classifications", "code", _AS_OF),
+        c("sic_division", "SIC division (coarse sector) of the code", "classifications", "text",
+          _AS_OF),
+        c("screen_rank", "row in the .md's candidate screen", "pack", "rank",
+          "the day's screen; blank when not screened"),
+        c("market_cap", "shares outstanding (split-moved) x close", "shares", "USD", _AS_OF),
+        c("shares_as_of", "date of the shares-outstanding fact used", "shares", "date", _AS_OF),
+        c("revenue_qoq", "latest quarter's revenue over the quarter before, minus one",
+          "statements", "fraction", "two abutting discrete quarters, else blank"),
+        c("operating_cash_flow_qoq_change", "latest quarter's operating cash flow minus the "
+          "quarter before", "statements", "USD", "two abutting discrete quarters, else blank"),
+        *_fact_columns(),
+        c("last_filing_form", "form of the newest filing", "filing_index", "text", _AS_OF),
+        c("last_filing_date", "filing date of the newest filing", "filing_index", "date", _AS_OF),
+        c("last_filing_known_at", "UTC date the store knew the newest filing (its acceptance, or a "
+          "later correction's record time)", "filing_index", "date", _AS_OF),
+        c("recent_actions", "splits and dividends as 'type amount@ex_date', newest first (a "
+          "split's amount is its ratio)",
+          "actions", "text", "ex-date in the last 90 days or announced"),
+        *(
+            c(f"insider_net_{k}_{d}d", f"net open-market insider {w} (buys positive)", "form4",
+              u, f"transaction date in the last {d} days")
+            for d in (30, 90)
+            for k, w, u in (("shares", "shares", "shares"), ("usd", "dollars", "USD"))
+        ),
+        c("insiders_90d", "distinct insiders trading in the open market", "form4", "count",
+          "transaction date in the last 90 days"),
+        *(
+            c(f"insider_{k}_usd_{d}d", f"open-market insider {w} (unsigned)", "form4", "USD",
+              f"transaction date in the last {d} days")
+            for d in (s, lg)
+            for k, w in (("buy", "buys"), ("sell", "sales"))
+        ),
+        c("form4_latest_known_at", "newest Form 4 row in the store (blank on a name with no Form 4 "
+          "rows)", "form4", "date", _AS_OF),
+        c("form4_stale", "'stale' when the newest Form 4 row is too old (blank on a name with "
+          "no Form 4 rows)", "form4", "flag",
+          "older than PICKS_PACK_FORM4_STALE_DAYS"),
+        c("n_8k_today", "8-Ks accepted since the previous session's close", "8k", "count",
+          "previous close to the end of the as-of day"),
+        c("n_8k_30d", "8-Ks known", "8k", "count", "last 30 days"),
+        c("items_8k_30d", "distinct 8-K item codes", "8k", "text",
+          "last 30 days; blank under the filing_index fallback"),
+        c("filings_latest_known_at", "newest 8-K row in the store", "8k", "date", _AS_OF),
+        c("filings_stale", "'stale' when the newest 8-K row is too old", "8k", "flag",
+          "older than PICKS_PACK_FILINGS_STALE_DAYS"),
+        c("n_13d_90d", "13D/13D/A filer rows naming the company as subject (one per reporting "
+          "person per filing, so a joint filing counts once per filer)", "13d", "count",
+          "known in the last 90 days"),
+        c("delisting", "Form 25 form and effective date", "delistings", "text", _AS_OF),
+        c("shortable", "broker marks it shortable", "borrow", "bool", _AS_OF),
+        c("easy_to_borrow", "broker marks it easy to borrow", "borrow", "bool", _AS_OF),
+        c("candidates", "ids of the recorded screens that listed the name", "screens", "text",
+          "the screen record written for the as-of day"),
+    )  # fmt: skip
+
+
+def _filled(v: object) -> bool:
+    return v is not None and v != ""
+
+
+def _num(v: object) -> bool:
+    return isinstance(v, int | float) and not isinstance(v, bool)
+
+
+def columns_files(
+    cols: Sequence[Column],
+    rows: Sequence[Mapping[str, object]],
+    states: Mapping[str, str],
+    file_name: str,
+    as_of: date,
+) -> tuple[str, str]:
+    """(the `.md`'s short Columns section, the full columns file). The file gives every
+    column its meaning, source, unit, rule and filled count for this pack (statement columns
+    one line per fact and basis); a column with no value says EMPTY, and one whose source has
+    a `states` note (SOURCE OFF, STALE) says that note. The short section names the file,
+    the filled columns with their counts, and every empty, off or stale one."""
+    n = len(rows)
+
+    def count(name: str) -> tuple[int, int, bool]:
+        vals = [r.get(name) for r in rows]
+        got = [v for v in vals if _filled(v)]
+        nums = [v for v in got if _num(v)]
+        return len(got), sum(1 for v in nums if v != 0), bool(nums)
+
+    def flag(c: Column, filled: int) -> str:
+        notes = [states[c.source]] if c.source in states else []
+        if filled == 0 and c.unit != "flag":  # a blank flag is "not flagged", not missing
+            notes.insert(0, "EMPTY")
+        return f" — {'; '.join(notes)}" if notes else ""
+
+    stmt = {f"{f}_{b}": f for f in FACTS for b in FACT_BASES[f]}
+    full = [
+        f"# Pack columns as of {as_of}: {n} rows",
+        "",
+        "Meaning [source; unit; window or as-of rule] — filled count this pack. A blank cell"
+        " is unknown (no stored row), never zero; a blank flag is not flagged. EMPTY: no row"
+        " has a value. SOURCE OFF or STALE: do not read the column as current.",
+        "",
+        "Sources: " + "; ".join(f"{k} = {v}" for k, v in SOURCES.items()),
+        "",
+        "Statement figures are like for like, never a mix of period lengths. Each"
+        " `<fact>_<basis>` line stands for the figure and these columns of it:",
+        *(
+            f"- `<fact>_<basis>{x}`: {m.format(p='the figure')} [{u}]"
+            for x, (m, u) in _SUFFIX.items()
+        ),
+        "",
+    ]
+    filled_list: list[str] = []
+    flagged: dict[str, list[str]] = {}
+    skip = {f"{p}{x}" for p in stmt for x in FACT_SUFFIXES if x}
+    for c in cols:
+        if c.name in skip:
+            continue
+        got, nz, numeric = count(c.name)
+        tail = f"{got:,} of {n:,} filled" + (f", {nz:,} non-zero" if numeric else "")
+        if c.name in stmt:
+            tail += f", {count(c.name + '_reason')[0]:,} with a _reason"
+        f = flag(c, got)
+        full.append(f"- {c.name} — {c.meaning} [{c.source}; {c.unit}; {c.rule}] — {tail}{f}")
+        if f:
+            flagged.setdefault(f.removeprefix(" — "), []).append(c.name)
+        else:
+            filled_list.append(f"{c.name} {got:,}")
+    short = [
+        "",
+        f"## Columns ({file_name}: meaning, source, unit and window of each)",
+        "",
+        f"Filled rows of {n:,}: " + ", ".join(filled_list) + ".",
+    ]
+    short += [f"- {note}: {', '.join(names)}" for note, names in flagged.items()]
+    return "\n".join(short) + "\n", "\n".join(full) + "\n"

@@ -197,3 +197,111 @@ def test_a_reviewed_duplicate_applies_once_at_every_event(
     reviews = (ReviewedGroup(SID, EX, 1.0, DUPLICATE, "b", "DUP", "test"),)
     late = _event_windows(store, datetime(2021, 1, 15, 22, tzinfo=UTC), reviews)
     assert list(_jan8_seen_from(late).values()) == pytest.approx([99.0] * 4)
+
+
+# --- a combined row known after its legs (#4098) ----------------------------------------
+
+COMBINED = "SEC_COMBINED_LATE"
+
+
+@pytest.fixture
+def combined_store() -> Iterator[duckdb.DuckDBPyConnection]:
+    """Legs 3.00 and 0.18 known before the ex-date, the combined 3.18 after it."""
+    conn = duckdb.connect(":memory:")
+    configure_connection(conn)
+    schema.init_schema(conn)
+    for session in SESSIONS:
+        known_at = datetime(session.year, session.month, session.day, 21, tzinfo=UTC)
+        insert_row(
+            conn,
+            "prices_daily",
+            {
+                "security_id": COMBINED,
+                "session": session,
+                "open": 100.0,
+                "high": 100.0,
+                "low": 100.0,
+                "close": 100.0,
+                "volume": 1000,
+                "known_at": known_at,
+                "ingested_at": known_at,
+                "source": "test",
+                "provenance": "bar",
+            },
+        )
+    for action_id, amount, known_at in (
+        ("a", 3.0, FIRST_KNOWN),
+        ("b", 0.18, FIRST_KNOWN),
+        ("c", 3.18, SECOND_KNOWN),
+    ):
+        insert_row(
+            conn,
+            "corporate_actions",
+            {
+                "security_id": COMBINED,
+                "action_type": "dividend",
+                "ex_date": EX,
+                "ratio_or_amount": amount,
+                "source_action_id": action_id,
+                "cancelled": False,
+                "known_at": known_at,
+                "ingested_at": known_at,
+                "source": "test",
+                "provenance": "action",
+            },
+        )
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def test_combined_gate_invariant_under_truncation(
+    combined_store: duckdb.DuckDBPyConnection,
+) -> None:
+    truncated = TruncatedStore(combined_store)
+    try:
+        for t in probe_timestamps(combined_store):
+            cut = truncated.at(t)
+            full = adjusted_prices_as_of(
+                combined_store, t, include_dividends=True, dividend_reviews=()
+            )
+            got = adjusted_prices_as_of(cut, t, include_dividends=True, dividend_reviews=())
+            assert full.equals(got), f"adjusted disagreed at T={t!r}"
+            full_dropped = dropped_dividends_as_of(combined_store, t, dividend_reviews=())
+            got_dropped = dropped_dividends_as_of(cut, t, dividend_reviews=())
+            assert full_dropped.equals(got_dropped), f"dropped disagreed at T={t!r}"
+    finally:
+        truncated.close()
+
+
+def test_a_combined_row_known_later_gates_only_from_its_known_at(
+    combined_store: duckdb.DuckDBPyConnection,
+) -> None:
+    """Before the combined row is known the legs apply alone and nothing is dropped;
+    after, the legs still apply and only the combined row is left unapplied. The
+    event-vintage read (#3871) never unapplies a leg at any instant."""
+    legs = 100.0 * 0.97 * (1 - 0.18 / 100)
+
+    def close_before_ex(t: datetime) -> float:
+        frame = adjusted_prices_as_of(
+            combined_store, t, include_dividends=True, dividend_reviews=()
+        )
+        return float(frame.filter(pl.col("session") == date(2021, 1, 8))["close"].item())
+
+    before = datetime(2021, 1, 12, 22, tzinfo=UTC)
+    after = datetime(2021, 1, 14, 22, tzinfo=UTC)
+    assert close_before_ex(before) == pytest.approx(legs)
+    assert dropped_dividends_as_of(combined_store, before, dividend_reviews=()).is_empty()
+    assert close_before_ex(after) == pytest.approx(legs)
+    dropped = dropped_dividends_as_of(combined_store, after, dividend_reviews=())
+    assert dropped.select("ratio_or_amount", "reason").rows() == [(3.18, UNEXPLAINED_DUPLICATE)]
+    events = _adjustment_events_as_of(
+        combined_store, after, Settings(_env_file=None), dividend_reviews=()
+    ).filter(pl.col("action_type") == "dividend")
+    by_id = {
+        said: part.sort("known_at")["factor"].to_list()
+        for (said,), part in events.partition_by("source_action_id", as_dict=True).items()
+    }
+    assert all(f is not None for f in by_id["a"] + by_id["b"])
+    assert by_id["c"][-1] is None
