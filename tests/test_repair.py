@@ -31,7 +31,7 @@ from tradepartner.repair import (
     store_resolver,
 )
 from tradepartner.store import registry
-from tradepartner.store.asof import adjusted_prices_as_of, prices_as_of
+from tradepartner.store.asof import adjusted_prices_as_of, live_actions_as_of, prices_as_of
 from tradepartner.store.db import insert_row, open_for_write
 from tradepartner.store.delistings import listing_ends_as_of
 from tradepartner.store.dividend_reviews import ReviewedGroup
@@ -2663,3 +2663,92 @@ def test_the_helper_passes_with_no_window_or_nothing_affected(
         for day in (date(2021, 5, 27), date(2021, 5, 28)):  # before it, on it
             with pytest.raises(RepairRefused, match="first session 2021-05-28"):
                 repair.refuse_inside_open_window(conn, [day])
+
+
+# --- repair-dividends: a combined row beside its legs (#4099) -------------
+
+COMB = "0000000014"
+
+
+def _add_combined(settings: Settings, amounts: dict[str, float], sid: str = COMB) -> None:
+    with open_for_write(settings) as conn:
+        for action_id, amount in amounts.items():
+            insert_row(conn, "corporate_actions", _cash(sid, action_id, amount=amount))
+        insert_row(conn, "prices_daily", _bar(sid, date(2021, 6, 11), close=10.0))
+
+
+def _live_total(settings: Settings, sid: str) -> float:
+    with duckdb.connect(settings.store.path, read_only=True) as conn:
+        conn.execute("SET TimeZone='UTC'")
+        live = live_actions_as_of(conn, RUN, [sid])
+    return float(live.filter(pl.col("action_type") == "dividend")["ratio_or_amount"].sum())
+
+
+def test_combined_dividend_is_retracted_and_the_legs_kept(dividends: Settings) -> None:
+    _add_combined(dividends, {"leg1": 0.18, "leg2": 3.0, "sum": 3.18})
+    assert _live_total(dividends, COMB) == pytest.approx(6.36)  # counted twice
+    dry = _retract(dividends, dry_run=True)
+    assert (dry.combined, dry.identities, dry.action_rows) == (1, 2, 2)
+    assert "1 combined" in dry.summary()
+    assert any("sum" in line and "leg1" in line for line in dry.combined_lines)
+    assert _live_total(dividends, COMB) == pytest.approx(6.36)  # a dry run changes nothing
+    _retract(dividends, expect=2, release=REL)
+    assert _live_total(dividends, COMB) == pytest.approx(3.18)  # the legs only
+    kept = [a for a in _actions(dividends) if a[0] == COMB]
+    assert [a[2] for a in kept] == ["leg1", "leg2"]
+    # point-in-time (ADR 0029): the retracted row is kept with the rule that judged it
+    [(rule,)] = _rows(
+        dividends,
+        "SELECT rule FROM retracted_rows WHERE row_key[2] = 'sum' AND restored_at IS NULL",
+    )
+    assert "combined" in rule and "leg1" in rule and "leg2" in rule
+    again = _retract(dividends, expect=1, release=REL, dry_run=True)
+    assert again.combined == 0
+
+
+def test_a_combined_pair_with_an_equal_leg_pair_keeps_one_total(dividends: Settings) -> None:
+    """GIC's shape: 1.00 + 0.28 = 1.28, stored twice."""
+    _add_combined(dividends, {"a": 1.0, "b": 0.28, "c": 1.28, "d": 1.28})
+    _retract(dividends, expect=3, release=REL)
+    assert _live_total(dividends, COMB) == pytest.approx(1.28)
+
+
+def test_a_dividend_that_is_no_sum_is_left_alone(dividends: Settings) -> None:
+    _add_combined(dividends, {"a": 0.18, "b": 3.0, "c": 3.5})
+    result = _retract(dividends, dry_run=True)
+    assert result.combined == 0
+    assert result.action_rows == 1
+
+
+def test_the_combined_sum_matches_within_the_config_tolerance(dividends: Settings) -> None:
+    _add_combined(dividends, {"x": 0.1, "y": 0.2, "z": 0.3000004})
+
+    def combined(tolerance: float) -> int:
+        cfg = dividends.model_copy(
+            update={
+                "alpaca": dividends.alpaca.model_copy(
+                    update={"combined_dividend_tolerance": tolerance}
+                )
+            }
+        )
+        return repair.retract_dividends(
+            cfg, clock=lambda: RUN, reviewed=LIST, to=EX, dry_run=True
+        ).combined
+
+    assert combined(1e-6) == 1
+    assert combined(1e-9) == 0
+
+
+def test_a_combined_row_with_two_revisions_is_stale(dividends: Settings) -> None:
+    _add_combined(dividends, {"a": 0.18, "b": 3.0, "c": 3.18})
+    with open_for_write(dividends) as conn:
+        insert_row(
+            conn,
+            "corporate_actions",
+            _cash(COMB, "c", amount=3.18, known=KNOWN - timedelta(days=1)),
+        )
+    result = _retract(dividends, dry_run=True)
+    assert result.combined == 0
+    assert any("revisions" in line for line in result.stale)
+    with pytest.raises(RepairRefused, match="stale"):
+        _retract(dividends, expect=1, release=REL)

@@ -106,8 +106,10 @@ Phase 3 plan T42, backtest spec reqs 10-12 and 16).
   (#1613, data-foundation plan T186) under the same rules: it deletes the
   retract identity of every `duplicate` entry of the reviewed list
   (`store/dividend_reviews.csv`) with an ex-date on or before `--to`, counts
-  the later ones deferred, and lists every stale entry (a dry run exits 1 on
-  any; a real run refuses). `tradepartner repair-spinoff-splits --release
+  the later ones deferred, retracts and lists (`COMBINED`) every live dividend
+  that equals the sum of its key's other dividends (#4099), and lists every
+  stale entry (a dry run exits 1 on any; a real run refuses).
+  `tradepartner repair-spinoff-splits --release
   <name> [--dry-run | --expect-action-rows N]` runs
   `repair.retract_spinoff_splits` (#3058) under the same rules: it deletes
   every row of each split identity on the reviewed spin-off list

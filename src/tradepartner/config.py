@@ -238,6 +238,15 @@ class AlpacaConfig(BaseModel):
     #: not cash, and is skipped and counted. The 2016-2026 near echoes (CRESY, IRS, SBS)
     #: differ by at most 5e-6; #1617's 1.0062 vs 1.0063 stays cash.
     stock_dividend_echo_tolerance: float = Field(default=1e-5, ge=0)
+    #: #4099: `repair-dividends` retracts a stored cash dividend that equals (within this
+    #: absolute amount) the sum of two or more other live dividends of the same security
+    #: and ex-date: Alpaca sometimes sends a payment as a combined record plus its legs,
+    #: and the store keeps every id. Amounts have at most four decimals; the audit's ten
+    #: keys sum to within 1e-12.
+    combined_dividend_tolerance: float = Field(default=1e-6, ge=0)
+    #: #4099: the most legs one combined dividend may be summed from (a key holding more
+    #: live rows than this plus the combined row is not searched and is listed stale).
+    combined_dividend_max_legs: int = Field(default=4, ge=2, le=8)
     #: #1627: a stock dividend's whole-share growth and its `CIL` (cash in lieu of
     #: stock) activity can post on different sessions (Alpaca typically pays cash
     #: in lieu on the payable date), so reconciliation accepts a `CIL` dated from
