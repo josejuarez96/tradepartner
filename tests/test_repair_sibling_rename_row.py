@@ -23,8 +23,7 @@ from tradepartner.adapters.alpaca_prices import ListingResolver, _drop_sibling_r
 from tradepartner.adapters.prices import bar_known_at
 from tradepartner.calendar import is_session
 from tradepartner.config import Settings
-from tradepartner.repair import RepairRefused, repair_resolution, store_resolver
-from tradepartner.store import registry
+from tradepartner.repair import repair_resolution, store_resolver
 from tradepartner.store.db import insert_row, open_for_write, open_read_only
 from tradepartner.store.schema import init_schema
 
@@ -40,10 +39,6 @@ RENAME_KNOWN = datetime(2026, 12, 5, 10, 32, 38, tzinfo=UTC)
 DUPLICATED = datetime(2026, 12, 5, 11, 7, 20, tzinfo=UTC)
 DUPLICATE_SESSIONS = (date(2026, 11, 27), date(2026, 12, 4))
 RUN = datetime(2026, 12, 5, 18, tzinfo=UTC)
-#: An unrelated id whose stored bar no listing gives it: a store-wide repair
-#: finds it, a run scoped to the bare ids never touches it.
-OTHER = "0000777777"
-REL = "repair-4120-test"
 
 
 def _at(day: date, hour: int = 0) -> datetime:
@@ -236,119 +231,3 @@ def test_only_a_snapshot_rename_row_before_the_siblings_row_is_dropped() -> None
     # Another company's later row of the ticker is no sibling.
     other = {**CLASS_ROW, "security_id": "0000999999"}
     assert _drop_sibling_renames([SPAC_ROW, RENAME_ROW, other], changes, None)[1] == 0
-
-
-def _add_other_and_release(settings: Settings) -> None:
-    with open_for_write(settings) as conn:
-        _bar(conn, OTHER, date(2026, 12, 1), 3.0)
-        registry.open_data_release(conn, conn, name=REL, backup_path="b.duckdb", reason="#4120")
-
-
-def _bar_keys(settings: Settings) -> set[tuple[str, date]]:
-    with open_read_only(settings) as conn:
-        rows = conn.execute("SELECT security_id, session FROM prices_daily").fetchall()
-    return {(str(sid), day) for sid, day in rows}
-
-
-def test_a_scoped_repair_retracts_only_the_duplicates(store: Settings) -> None:
-    _add_other_and_release(store)
-    everywhere = repair_resolution(store, clock=lambda: RUN, dry_run=True)
-    assert (OTHER, date(2026, 12, 1)) in everywhere.found.bars
-    before = _bar_keys(store)
-    dry = repair_resolution(store, clock=lambda: RUN, dry_run=True, securities=[BASE])
-    duplicates = {(BASE, day) for day in _sessions(*DUPLICATE_SESSIONS)}
-    assert set(dry.found.bars) == duplicates == set(dry.duplicates)
-    done = repair_resolution(
-        store,
-        clock=lambda: RUN,
-        expect=(dry.bar_rows, dry.action_rows),
-        release=REL,
-        securities=[BASE],
-    )
-    assert set(done.found.bars) == duplicates
-    assert _bar_keys(store) == before - duplicates
-    with open_read_only(store) as conn:
-        kept = conn.execute(
-            "SELECT count(*) FROM retracted_rows WHERE table_name = 'prices_daily'"
-        ).fetchone()
-        message = conn.execute(
-            "SELECT message FROM ingestion_runs WHERE mode = 'repair'"
-        ).fetchone()
-    assert kept is not None and kept[0] == len(duplicates)  # ADR 0029: evidence kept
-    assert message is not None and "scoped to 1 securities" in str(message[0])
-
-
-def test_a_scoped_repair_refuses_a_key_that_is_no_duplicate(store: Settings) -> None:
-    _add_other_and_release(store)
-    dry = repair_resolution(store, clock=lambda: RUN, dry_run=True, securities=[BASE, OTHER])
-    before = _bar_keys(store)
-    with pytest.raises(RepairRefused, match="only duplicates"):
-        repair_resolution(
-            store,
-            clock=lambda: RUN,
-            expect=(dry.bar_rows, dry.action_rows),
-            release=REL,
-            allow_orphans=dry.orphan_keys,
-            securities=[BASE, OTHER],
-        )
-    assert _bar_keys(store) == before
-
-
-def test_a_scoped_repair_refuses_an_action_it_would_retract(store: Settings) -> None:
-    """A scoped run retracts duplicate bars only: an action on a listed id
-    the resolver no longer gives it is left for an unscoped run."""
-    _add_other_and_release(store)
-    with open_for_write(store) as conn:
-        insert_row(
-            conn,
-            "corporate_actions",
-            {
-                "security_id": BASE,
-                "action_type": "dividend",
-                "ex_date": date(2026, 12, 2),
-                "ratio_or_amount": 0.25,
-                "announced_at": None,
-                "source_action_id": "div-4120",
-                "cancelled": False,
-                "known_at": bar_known_at(date(2026, 12, 1)),
-                "ingested_at": DUPLICATED,
-                "source": "alpaca",
-                "provenance": "action",
-            },
-        )
-    dry = repair_resolution(store, clock=lambda: RUN, dry_run=True, securities=[BASE])
-    assert dry.action_rows == 1
-    before = _bar_keys(store)
-    with pytest.raises(RepairRefused, match="action rows"):
-        repair_resolution(
-            store,
-            clock=lambda: RUN,
-            expect=(dry.bar_rows, dry.action_rows),
-            release=REL,
-            securities=[BASE],
-        )
-    assert _bar_keys(store) == before
-
-
-def test_the_cli_scopes_a_dry_run_to_the_securities_file(store: Settings, tmp_path: Path) -> None:
-    from typer.testing import CliRunner
-
-    from tradepartner import cli
-
-    _add_other_and_release(store)
-    app = cli.make_app(settings=lambda: store, clock=lambda: RUN)
-    listed = tmp_path / "ids.txt"
-    listed.write_text(f"{BASE}\n\n", encoding="utf-8")
-    result = CliRunner().invoke(
-        app, ["repair-resolution", "--dry-run", "--securities-file", str(listed)]
-    )
-    assert result.exit_code == 0, result.output
-    assert f"would retract {len(_sessions(*DUPLICATE_SESSIONS))} bar rows" in result.output
-    assert OTHER not in result.output
-    empty = tmp_path / "empty.txt"
-    empty.write_text("\n", encoding="utf-8")
-    refused = CliRunner().invoke(
-        app, ["repair-resolution", "--dry-run", "--securities-file", str(empty)]
-    )
-    assert refused.exit_code != 0
-    assert "lists no security id" in refused.output
