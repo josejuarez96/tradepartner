@@ -1109,6 +1109,7 @@ class DashboardConfig(BaseModel):
     model_config = _PHASE3_MODEL_CONFIG
 
     page_row_limit: int = Field(default=500, gt=0)
+    health_cache_ttl_seconds: int = Field(default=300, gt=0)
 
 
 class UiConfig(_ClosedConfig):
