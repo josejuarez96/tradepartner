@@ -424,6 +424,7 @@ from tradepartner.store.retraction import (
     underived_as_of,
 )
 from tradepartner.store.schema import atomic, init_schema
+from tradepartner.store.sec_forms import priced_ciks, security_ciks
 from tradepartner.timeutil import ensure_tz_aware_utc
 from tradepartner.universe import (
     SHARES_FACT,
@@ -4936,11 +4937,13 @@ def _write_sec_forms(
     now: datetime,
     *,
     form4: bool,
+    form4_subjects: frozenset[str] | None = None,
     provenance: _Form4Provenance | None = None,
 ) -> tuple[int, str]:
     """The SEC ownership forms step: the Form 4 bulk backfill when `form4` is set
     (an EDGAR backfill) and the 13D filings `filings_13d` returns, each written for
-    its subject CIKs in `subjects`. Returns the rows added and the run-message clause.
+    its subject CIKs in `subjects`. Form 4 uses `form4_subjects` when supplied.
+    Returns the rows added and the run-message clause.
     The EDGAR chunk and `ingest_sec_forms` (#2624) both write through it.
     `provenance` is the writer run's Form 4 recorder (T348; `None` with the raw
     archive off); its manifest is written here even when the step stops early."""
@@ -4961,7 +4964,12 @@ def _write_sec_forms(
                 settings.events.sec_forms_max_requests,
             ):
                 form4_added, form4_message = _write_form4_bulk(
-                    conn, settings, raw_source, subjects, now, provenance=provenance
+                    conn,
+                    settings,
+                    raw_source,
+                    form4_subjects if form4_subjects is not None else subjects,
+                    now,
+                    provenance=provenance,
                 )
         except RequestBudgetStopped:
             form4_added = 0
@@ -5003,12 +5011,28 @@ _SEC_13D_FORMS = frozenset({"SC 13D", "SC 13D/A", "SCHEDULE 13D", "SCHEDULE 13D/
 
 
 def _with_sec_forms_lock(
-    settings: Settings, cursor: str, work: Callable[[], SourceRun]
+    settings: Settings,
+    cursor: str,
+    work: Callable[[], SourceRun],
+    *,
+    now: datetime | None = None,
+    clock: Callable[[], datetime] = utc_now,
+    mode: str = MODE,
+    dry_run: bool = False,
 ) -> SourceRun:
     """Hold the process-wide SEC forms lock through fetch, write and failure recording."""
     path = Path(f"{settings.store.path}.sec_forms.lock")
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as exc:
+        message = _with_frames(f"{type(exc).__name__}: {exc}", exc, settings)
+        run = SourceRun(SEC_FORMS_SOURCE, FAILED, 0, cursor, _clean(message, settings))
+        return (
+            run
+            if dry_run
+            else _record_only(settings, uuid.uuid4().hex, now or clock(), clock, run, mode)
+        )
     locked = False
     try:
         try:
@@ -5032,7 +5056,7 @@ def _ingest_13d_chunk(
     *,
     dry_run: bool,
     edgar_ok: bool = True,
-    fenced: frozenset[str] = frozenset(),
+    fenced: frozenset[str],
 ) -> SourceRun:
     """Fetch and write 13D rows after the other chunks have finished. CIKs the
     EDGAR chunk fenced (#3550) get no 13D rows, as before the move."""
@@ -5045,9 +5069,7 @@ def _ingest_13d_chunk(
         if callable(begin):
             begin()
         with open_read_only(settings, retry=True) as conn:
-            subjects = frozenset(
-                cik for (cik,) in conn.execute("SELECT DISTINCT cik FROM securities").fetchall()
-            )
+            subjects = priced_ciks(conn) - fenced
         if _SEC_13D_FORMS & frozenset(settings.events.sec_forms):
             held.extend(raw.sec_forms_13d(subjects))
         validation = getattr(raw, "validation_failures", None)
@@ -5058,16 +5080,12 @@ def _ingest_13d_chunk(
             _check_source_failures(raw, dry_run=dry_run, fence=False)
 
     def write(conn: duckdb.DuckDBPyConnection, _run_id: str) -> tuple[int, str]:
-        subjects = (
-            frozenset(
-                cik for (cik,) in conn.execute("SELECT DISTINCT cik FROM securities").fetchall()
-            )
-            - fenced
-        )
+        subjects = priced_ciks(conn) - fenced
         written_at = ensure_tz_aware_utc(clock(), field_name="clock()")
-        return _write_sec_forms(
+        added, message = _write_sec_forms(
             conn, settings, raw, lambda: held, subjects, written_at, form4=False
         )
+        return added, f"{len(subjects)} subjects{message}"
 
     return _with_sec_forms_lock(
         settings,
@@ -5083,6 +5101,9 @@ def _ingest_13d_chunk(
             prepare=prepare,
             after_commit=getattr(raw, "record_failures", None) if sec_check else None,
         ),
+        now=now,
+        clock=clock,
+        dry_run=dry_run,
     )
 
 
@@ -5096,9 +5117,10 @@ def ingest_sec_forms(
     --sec-forms-only`): the EDGAR backfill's SEC forms step with no filing index
     since 1993, master build, facts or events. It reads only the quarterly index
     rows from `events.sec_forms_backfill_start` and writes the Form 4 and 13D rows
-    and run rows the EDGAR chunk's step writes (`_write_sec_forms`), for the
-    subject CIKs of the stored `securities`. A CIK the day's master build would
-    add is not a subject until a full EDGAR run stores it. One run row, source
+    and run rows the EDGAR chunk's step writes (`_write_sec_forms`). 13D uses
+    subject CIKs with stored daily prices; Form 4 keeps all stored security CIKs.
+    A CIK the day's master build would add is not a 13D subject until prices
+    are stored for it. One run row, source
     `sec_forms`, mode `backfill`; no other table is written."""
     if not settings.events.sec_forms_enabled:
         raise ValueError("ingest_sec_forms needs events.sec_forms_enabled")
@@ -5114,23 +5136,28 @@ def ingest_sec_forms(
     def prepare() -> None:
         # The 13D fetches, with no store connection open, as `_prefetch` makes them.
         with open_read_only(settings, retry=True) as conn:
-            subjects = frozenset(
-                cik for (cik,) in conn.execute("SELECT DISTINCT cik FROM securities").fetchall()
-            )
+            subjects = priced_ciks(conn)
         if _SEC_13D_FORMS & frozenset(settings.events.sec_forms):
             held.extend(filings.sec_forms_13d(subjects))
         gate()
         _check_source_failures(filings, dry_run=False, fence=False)
 
     def work(conn: duckdb.DuckDBPyConnection, run_id: str) -> tuple[int, str]:
-        subjects = frozenset(
-            cik for (cik,) in conn.execute("SELECT DISTINCT cik FROM securities").fetchall()
-        )
+        subjects = priced_ciks(conn)
+        form4_subjects = security_ciks(conn)
         provenance = _Form4Provenance.start(
             settings, run_id=run_id, writer=SEC_FORMS_SOURCE, mode="backfill"
         )
         added, message = _write_sec_forms(
-            conn, settings, filings, lambda: held, subjects, now, form4=True, provenance=provenance
+            conn,
+            settings,
+            filings,
+            lambda: held,
+            subjects,
+            now,
+            form4=True,
+            form4_subjects=form4_subjects,
+            provenance=provenance,
         )
         gate()  # a quarter index the Form 4 walk could not parse fails the run
         # The manifest digest leads, before any text `max_message_chars` can cut (T348).
@@ -5152,6 +5179,9 @@ def ingest_sec_forms(
             prepare=prepare,
             after_commit=getattr(filings, "record_failures", None),
         ),
+        now=now,
+        clock=clock,
+        mode="backfill",
     )
     return IngestResult((run,))
 
