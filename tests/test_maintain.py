@@ -574,6 +574,77 @@ def test_which_unit_states_let_the_legacy_row_through(
         assert maintain.legacy_complete(settings, conn, digests, clock.now) is complete
 
 
+def _failed_unit_store(settings: Settings, night: datetime, attempts: int) -> tuple[str, _Clock]:
+    """A closed legacy gate (a newer partial seed), every quarter adopted, and one CIK
+    whose four units are `failed` after `attempts` tries (#4072)."""
+    clock = _Clock(night)
+    with open_for_write(settings) as conn:
+        _partial(conn, _quarters(settings, night)[-1], build_fingerprint(settings).hash)
+    maintain.adopt(settings, clock=clock, echo=lambda line: None)
+    cik = "0000000101"
+    rules = maintain.stage_rules_digests(settings)
+    with open_for_write(settings) as conn:
+        work_units.record_units(
+            conn,
+            [
+                work_units.UnitRow(
+                    stage, cik, "d", rules[stage], "failed", 0, "r", clock(), attempts, "boom"
+                )
+                for stage in PER_CIK_STAGES
+            ],
+        )
+    return cik, clock
+
+
+def _write_legacy(settings: Settings, base: _Base, clock: _Clock, cik: str) -> bool:
+    with open_read_only(settings) as conn:
+        version = maintain.store_version(conn)
+    source = _UnitsSource(settings, _sec(base.night))
+    try:
+        digests = {stage: {cik: "d"} for stage in PER_CIK_STAGES}
+        return maintain.write_legacy_row(settings, source, clock, digests, version)
+    finally:
+        source.close()
+
+
+def test_a_unit_failed_past_its_cap_counts_complete_and_rides_filename_incomplete(
+    base: _Base, tmp_path: Path
+) -> None:
+    """#4072: one bad CIK must not keep the flag-off gate closed; it is carried in
+    `filename_incomplete` like a `RETRY_DIGEST` CIK and counted."""
+    settings = _copy(base, tmp_path / "s")
+    cik, clock = _failed_unit_store(settings, base.night, attempts=3)
+    with open_read_only(settings) as conn:
+        assert not maintain.legacy_gate_open(conn, settings)
+        assert maintain.failed_past_cap_ciks(conn) == {cik}
+        digests = {stage: {cik: "d"} for stage in PER_CIK_STAGES}
+        assert maintain.legacy_complete(settings, conn, digests, clock.now)
+    assert _write_legacy(settings, base, clock, cik)
+    with open_read_only(settings) as conn:
+        assert maintain.legacy_gate_open(conn, settings)
+        cursor = conn.execute(
+            "SELECT chunk_cursor FROM ingestion_runs WHERE source = 'edgar_index' "
+            "AND status = 'ok' ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+        lines = maintain.census_lines(conn, settings, ("master",), clock.now)
+    assert cursor is not None and cik in json.loads(cursor[0])["touch"]["filename_incomplete"]
+    assert any("1 failed past cap" in line for line in lines)
+
+
+def test_a_unit_failed_under_its_cap_still_blocks_the_legacy_row(
+    base: _Base, tmp_path: Path
+) -> None:
+    settings = _copy(base, tmp_path / "s")
+    cik, clock = _failed_unit_store(settings, base.night, attempts=1)
+    with open_read_only(settings) as conn:
+        assert maintain.failed_past_cap_ciks(conn) == set()
+        digests = {stage: {cik: "d"} for stage in PER_CIK_STAGES}
+        assert not maintain.legacy_complete(settings, conn, digests, clock.now)
+    assert not _write_legacy(settings, base, clock, cik)
+    with open_read_only(settings) as conn:
+        assert not maintain.legacy_gate_open(conn, settings)
+
+
 def test_a_waiting_job_holds_the_scan_before_its_first_read(
     base: _Base, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
