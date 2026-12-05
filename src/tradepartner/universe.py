@@ -450,6 +450,18 @@ def alpaca_listed_symbols(
     return frozenset(key for key in keys if key is not None)
 
 
+def alpaca_asset_symbols(conn: duckdb.DuckDBPyConnection, t: datetime) -> frozenset[str]:
+    """#4103: the Alpaca symbols of every asset in the assets snapshot known
+    at `t` (`borrow_status_as_of`), whatever its status or exchange; empty
+    before the first snapshot or on a store without the table."""
+    from tradepartner.adapters.alpaca_prices import alpaca_symbol  # cycle: it imports this module
+
+    if not _assets_snapshot_known(conn, t):
+        return frozenset()
+    keys = {alpaca_symbol(symbol) for symbol in borrow_status_as_of(conn, t)["symbol"]}
+    return frozenset(key for key in keys if key is not None)
+
+
 def listed_on_alpaca(
     row: Mapping[str, Any], listed: Collection[str], class_symbols: Mapping[str, str] | None
 ) -> bool:

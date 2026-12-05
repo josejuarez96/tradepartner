@@ -687,6 +687,9 @@ class RegistrantEvidence:
     #: `universe.exchanges`, in the assets snapshot known at the run
     #: (`universe.alpaca_listed_symbols`); empty before the first snapshot.
     listed_symbols: frozenset[str] = frozenset()
+    #: #4103: the Alpaca symbols of every asset in that snapshot, whatever its
+    #: status or exchange (`universe.alpaca_asset_symbols`).
+    asset_symbols: frozenset[str] = frozenset()
 
     def files_since(self, security_id: str, day: date) -> bool:
         """#4103: True when `security_id`'s company filed a share count after
@@ -776,6 +779,7 @@ def registrant_evidence(
     class_symbols: Mapping[str, str] | None = None,
     filed_bars: Mapping[tuple[str, date], date] | None = None,
     listed_symbols: Collection[str] = (),
+    asset_symbols: Collection[str] = (),
 ) -> RegistrantEvidence:
     """`RegistrantEvidence` from `facts` rows (`shares_outstanding` only;
     the UTC day of `known_at` is the filing day) and `listing_ends` rows
@@ -841,6 +845,7 @@ def registrant_evidence(
         filed_bars=dict(filed_bars or {}),
         filed_days={company: tuple(sorted(days)) for company, days in filed_days.items()},
         listed_symbols=frozenset(listed_symbols),
+        asset_symbols=frozenset(asset_symbols),
     )
 
 
@@ -1478,8 +1483,11 @@ class ListingResolver:
         its company filed a share count after `day` and is not quiet at the
         run (`RegistrantEvidence.files_since`), and Alpaca's assets snapshot
         known at the run lists `old` active and tradable on an exchange of
-        the list (`RegistrantEvidence.listed_symbols`): the change was a
-        stage, undone, not a rename (Howard Hughes' `HHC -> HHH` is not). Vroom's `VRM -> VRMMQ`
+        the list (`RegistrantEvidence.listed_symbols`) while no asset of it
+        carries `new` (`RegistrantEvidence.asset_symbols`): the change was a
+        stage, undone, not a rename (Howard Hughes' `HHC -> HHH` is not), and
+        `old` is not another issuer's while the asset still trades as `new`
+        (`HLTH -> HLTHQ`, HLTHQ still on OTC). Vroom's `VRM -> VRMMQ`
         (2024-12-02), then `VRM` again on NASDAQ after the reorganisation."""
         starts: dict[str, list[TickerSpan]] = defaultdict(list)
         for history in self._history.values():
@@ -1515,6 +1523,8 @@ class ListingResolver:
                 continue
             if alpaca_symbol(ended.ticker) not in evidence.listed_symbols:
                 continue  # Alpaca does not list the old symbol today
+            if alpaca_symbol(new) in evidence.asset_symbols:
+                continue  # the asset still trades as `new`: `old` is another's
             lead = ReturnLead(security_id, ended.ticker, day)
             self._returns[ended.ticker].append(lead)
             self._returns_of[security_id].append(lead)

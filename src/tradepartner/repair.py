@@ -161,7 +161,7 @@ from tradepartner.store.restamp_precheck import (
 from tradepartner.store.retracted_rows import retract
 from tradepartner.store.spinoff_splits import SpinoffSplit, spinoff_splits
 from tradepartner.timeutil import ensure_tz_aware_utc
-from tradepartner.universe import alpaca_listed_symbols
+from tradepartner.universe import alpaca_asset_symbols, alpaca_listed_symbols
 
 REPAIR = "repair"
 REPAIRED = "repaired"
@@ -195,6 +195,7 @@ def store_resolver(
         class_symbols=settings.alpaca.class_symbols,
         filed_bars=filed_bars(conn, at),
         listed_symbols=alpaca_listed_symbols(conn, at, settings.universe.exchanges),
+        asset_symbols=alpaca_asset_symbols(conn, at),
     )
     return ListingResolver(
         listings_as_of(conn, at).iter_rows(named=True),

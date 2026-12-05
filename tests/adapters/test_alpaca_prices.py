@@ -580,6 +580,7 @@ def _evidence(
     as_of: date = RUN_DAY,
     filed_bars: dict[tuple[str, date], date] | None = None,
     listed_symbols: tuple[str, ...] = (),
+    asset_symbols: tuple[str, ...] = (),
 ) -> RegistrantEvidence:
     return registrant_evidence(
         facts,
@@ -589,6 +590,7 @@ def _evidence(
         transfer_window_sessions=5,
         filed_bars=filed_bars,
         listed_symbols=listed_symbols,
+        asset_symbols=asset_symbols,
     )
 
 
@@ -6052,11 +6054,15 @@ class TestReturnLead:
         facts: list[dict[str, object]] | None = None,
         as_of: date = RUN_DAY,
         listed: tuple[str, ...] = ("VRM",),
+        assets: tuple[str, ...] = ("VRM",),
     ) -> ListingResolver:
         return ListingResolver(
             listings if listings is not None else self.LISTINGS,
             _evidence(
-                facts if facts is not None else self.FACTS, as_of=as_of, listed_symbols=listed
+                facts if facts is not None else self.FACTS,
+                as_of=as_of,
+                listed_symbols=listed,
+                asset_symbols=assets,
             ),
             symbol_changes=[_change(self.VRM, "VRM", "VRMMQ", self.CHANGED)],
         )
@@ -6089,6 +6095,14 @@ class TestReturnLead:
         # Howard Hughes' HHC -> HHH (2023-08-14) is a rename: Alpaca's assets
         # snapshot does not list HHC, so no lead, however the company files.
         resolver = self._resolver(listed=())
+        assert resolver.lead("VRM", date(2026, 9, 15)) is None
+        assert resolver.report.return_leads == 0
+
+    def test_an_asset_still_trading_as_the_new_symbol_takes_no_lead(self) -> None:
+        # quant-auditor on #4149: HLTH -> HLTHQ, HLTHQ still an (OTC) asset
+        # while another issuer lists HLTH on NASDAQ: HLTH is not the
+        # bankrupt line's, whatever the master knows of its new holder.
+        resolver = self._resolver(assets=("VRM", "VRMMQ"))
         assert resolver.lead("VRM", date(2026, 9, 15)) is None
         assert resolver.report.return_leads == 0
 

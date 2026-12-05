@@ -22,7 +22,7 @@ from tradepartner.config import Settings
 from tradepartner.ingest import _price_names
 from tradepartner.store.db import configure_connection, insert_row
 from tradepartner.store.schema import init_schema
-from tradepartner.universe import on_universe_exchange
+from tradepartner.universe import _current_listings, on_universe_exchange
 
 NOW = datetime(2021, 6, 30, 21, tzinfo=UTC)
 SESSION = date(2021, 6, 29)
@@ -184,3 +184,19 @@ def test_rule_2_needs_both_a_live_list_row_and_the_alpaca_listing() -> None:
     assert not on_universe_exchange(
         {"exchange": "OTC", "on_listed_exchange": True, "alpaca_listed": True}, exchanges
     )
+
+
+def test_universe_membership_reads_the_snapshot_known_at_t(
+    conn: duckdb.DuckDBPyConnection,
+) -> None:
+    """No look-ahead in rule 2's membership rows: before the snapshot's
+    `known_at` no row carries `alpaca_listed`, so a NONE row stays off."""
+    settings = Settings(_env_file=None)
+    before = _current_listings(
+        conn, datetime(2021, 2, 26, 21, tzinfo=UTC), date(2021, 2, 26), settings
+    )
+    after = _current_listings(conn, NOW, SESSION, settings)
+    exchanges = settings.universe.exchanges
+    assert not any(on_universe_exchange(before[sid], exchanges) for sid in FETCHED)
+    assert all(on_universe_exchange(after[sid], exchanges) for sid in FETCHED)
+    assert not any(on_universe_exchange(after[sid], exchanges) for sid in REFUSED)
