@@ -36,7 +36,7 @@ Set `DESK_MODEL` to this session's full model id. `scripts/desk_run.sh --book sl
 - Reason column: `facts: ... | sell: ...` (fast adds `hold_days: N | event: ...`), quoted. Weights are equal.
 
 ## When a step fails
-- Pack fails or its summary shows stale or missing sources: stop; no list this run. Fix ingest first.
+- Pack fails or its summary shows stale or missing sources: stop; no list this run. Fix ingest first. `desk_run.sh` enforces this after step 1: when the summary's latest price session is older than the list date's session or it has 0 eligible securities, the script stops before any agent (non-zero, one stderr line, alert and sealed archive).
 - Analyst writes no draft, or fewer names than the book's minimum (`DESK_MIN_NAMES`: 15 slow, 3 fast): stop and read its notes; a rerun is a new run id and every attempt stays on disk. Do not hand-write picks.
 - On an under-minimum stop, the journal records the analyst's `Stop reason:` text in the run journal and as a `refused_list` intervention. If the analyst did not state one, the run journal says so.
 - Skeptic returns no pick file or an unparsable one: stop; the draft is not a list. Do not send the draft.

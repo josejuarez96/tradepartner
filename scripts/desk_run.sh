@@ -138,6 +138,40 @@ PY
 echo "1/4 pack"
 uv run tradepartner picks pack "${BOOKFLAG[@]}" --as-of "$DATE" --out "$PACK"
 
+# #3991: the pack can succeed and still be unusable: its prices older than the list date's own
+# session (today's bar is not stored yet, because of the ingest settle delay), or nothing eligible.
+# Read both values from the summary and stop here, through the EXIT trap (alert + sealed archive),
+# the same path as the under-minimum stop below. One line on stderr, no agent runs.
+PACK_STOP="$(uv run python - "$DATE" "${PACK%.csv}.md" <<'PY'
+import re, sys
+from datetime import date
+from tradepartner.calendar import is_session, previous_session
+
+list_date = date.fromisoformat(sys.argv[1])
+text = open(sys.argv[2], encoding="utf-8").read()
+session = list_date if is_session(list_date) else previous_session(list_date)
+price = re.search(r"^- latest price session: (\d{4}-\d{2}-\d{2})$", text, re.M)
+universe = re.search(r"^## Universe: (\d+) eligible securities$", text, re.M)
+problems = []
+if price is None:
+    problems.append("pack summary has no latest price session")
+elif date.fromisoformat(price.group(1)) < session:
+    problems.append(
+        f"pack's latest price session {price.group(1)} is older than the list date's session {session}"
+    )
+if universe is None:
+    problems.append("pack summary has no eligible-securities count")
+elif int(universe.group(1)) == 0:
+    problems.append("pack has 0 eligible securities")
+if problems:
+    print("; ".join(problems))
+PY
+)"
+if [[ -n "$PACK_STOP" ]]; then
+  echo "desk: $PACK_STOP; stop before any agent (runbook: when a step fails)" >&2
+  exit 1
+fi
+
 BRIEF="Book: $BOOK. List date: $DATE. Run id: $RUN_ID. Model id for the model: line: $DESK_MODEL. Name cap: $MAX_NAMES. Equal weight per name: $WEIGHT. Pack CSV: $PACK (summary beside it, .md). Journal folder: $JOURNAL_DIR."
 
 # --restricted ignores the project settings files (whose allow rules would widen Bash) and
