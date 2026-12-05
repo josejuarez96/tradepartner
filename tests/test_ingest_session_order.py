@@ -187,7 +187,9 @@ def test_a_held_sec_forms_lock_records_skipped_and_health_reports_it(
 ) -> None:
     enabled = _sec_forms_on(settings)
     _seeded(enabled)
-    lock_path = Path(f"{enabled.store.path}.sec_forms.lock")
+    # The nightly's current step has its own lock since #4096; the history lock
+    # (`.sec_forms.lock`) no longer skips it.
+    lock_path = Path(f"{enabled.store.path}.sec_forms_current.lock")
     with lock_path.open("w") as held:
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         nightly = _run(enabled, filings=_filings(), source="all", now=TONIGHT)
