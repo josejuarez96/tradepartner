@@ -174,6 +174,12 @@ class AlpacaConfig(BaseModel):
     gaps between one company's share-count filings are 91 days at the median, 124 at the
     90th and 168 at the 99th percentile, so 180 marks a missed filing.
 
+    `successor_count_tolerance`: #4102, how far apart (as a fraction of the holder's
+    count) a claimant's first share count and a holder's last may be for the claimant to
+    take a live holder's ticker as a successor once the holder has stopped reporting:
+    a holding-company reorganisation exchanges the float one for one (Navient Holdings'
+    92.7M against Navient's 93.8M, 1.1%).
+
     `max_catchup_sessions`: how many XNYS sessions a daily ingest run may fetch that the
     store lacks before its expected session (#1572, from #1550), so a day a failed run
     left out is caught up by the next one instead of leaving a hole that empties the
@@ -203,6 +209,7 @@ class AlpacaConfig(BaseModel):
     #: (the store's bars start 2016-01-04).
     name_change_backfill_floor: date = date(2016, 1, 1)
     registrant_quiet_days: int = Field(default=180, ge=1)
+    successor_count_tolerance: float = Field(default=0.05, ge=0, le=1)
     # #843: how far before a rename's first cover-page row the new ticker may fill the
     # renamed company's bar hole (`ListingResolver.lead`). The 2016-2026 store's longest
     # liquid hole is GSX -> GOTU's 356 days; 0 turns the lead off.

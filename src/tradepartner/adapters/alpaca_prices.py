@@ -585,7 +585,11 @@ class ResolverReport:
     (`_follow_changes`), and (#3471) the refused ones that still end their
     old ticker because a sibling class lists the new one; (#4120) the rename
     rows read as their change because a sibling class lists the ticker later
-    (`_drop_sibling_renames`)."""
+    (`_drop_sibling_renames`); (#4102) the claims share counts settled for
+    the holder (a subsidiary's) or the claimant (a successor's), the
+    same-day spans dropped for another security's count, and the tickers of
+    the live disputed, ambiguous and contested spans that leave a ticker to
+    no one on the run's day (`unassigned`)."""
 
     placeholder: int = 0
     non_equity: Mapping[str, int] = field(default_factory=dict)
@@ -615,6 +619,10 @@ class ResolverReport:
     chain_early_starts: int = 0
     successor_cut_spans: int = 0
     sibling_renames_dropped: int = 0
+    subsidiary_spans: int = 0
+    successor_spans: int = 0
+    tie_spans: int = 0
+    unassigned: tuple[str, ...] = ()
     return_leads: int = 0
 
     def summary(self) -> str:
@@ -650,8 +658,25 @@ class ResolverReport:
             f"{self.successor_cut_spans} old-id spans ended at a repair successor's start; "
             f"{self.sibling_renames_dropped} rename rows read as their change (a sibling "
             "class lists the ticker later); "
-            f"{self.return_leads} old symbols leading back to their registrant after a change"
+            f"{self.subsidiary_spans} subsidiary and {self.successor_spans} successor claims "
+            f"settled by share counts, {self.tie_spans} same-day spans by one; "
+            f"{self.return_leads} old symbols leading back to their registrant after a change; "
+            f"live spans no one holds: {_named(self.unassigned)}"
         )
+
+
+#: How many tickers `ResolverReport.summary` names before it counts the rest.
+_NAMED_MAX = 20
+
+
+def _named(tickers: Sequence[str]) -> str:
+    """`tickers` comma-joined, the first `_NAMED_MAX` named and the rest
+    counted; `none` for none (#4102: a live name can't sit unnoticed)."""
+    if not tickers:
+        return "none"
+    shown = ", ".join(tickers[:_NAMED_MAX])
+    rest = len(tickers) - _NAMED_MAX
+    return shown if rest <= 0 else f"{shown} and {rest} more"
 
 
 @dataclass(frozen=True)
@@ -706,6 +731,87 @@ class RegistrantEvidence:
             return False
         last = max(days)
         return last > day and (self.as_of - last).days <= self.quiet_after_days
+
+    own_counts: Mapping[str, tuple[tuple[date, float, date], ...]] = field(default_factory=dict)
+    successor_count_tolerance: float = 0.05
+
+    def _counts(self, security_id: str) -> dict[date, float]:
+        """#4102: the share counts reported for `security_id` itself (not its
+        company's other ids), per `as_of_date` the largest, from filings
+        known on or before the run's day (no later filing settles a claim)."""
+        counts: dict[date, float] = {}
+        for day, value, known in self.own_counts.get(security_id, ()):
+            if known <= self.as_of:
+                counts[day] = max(value, counts.get(day, value))
+        return counts
+
+    def settle(self, holder: str, claimant: str, start: date) -> str | None:
+        """#4102: which of a live `holder` and a `claimant` listing its
+        ticker from `start` (no shared count, rule 6) the share counts each
+        security reported for itself show trading under it: `holder` (the
+        claimant is a subsidiary or a late cover page), `claimant` (a
+        holding-company successor, or a reuse while the holder's rows lag), or
+        `None` (still disputed).
+
+        The claimant's count is its latest for a date no more than
+        `quiet_after_days` before `start`. With none, the holder keeps the
+        ticker when its latest count for `start` or later lies within
+        `successor_count_tolerance` of its latest count before `start` (the
+        same float still trades under it), else `None`: a predecessor that
+        goes on filing as a 100-share subsidiary of its successor does not
+        keep the ticker.
+        A holder that never reported a count of its own (a tracking class
+        whose company reports under other ids) yields to the claimant.
+        Against the claimant stands the holder's latest count: the claimant
+        holds only when the holder reported nothing for the earlier of
+        `start` and the claimant's date or later (it stopped) and the two
+        counts lie within `successor_count_tolerance` (the float exchanged
+        one for one). The holder keeps it when both reported a count for one
+        date no more than `quiet_after_days` before `start` (one combined cover
+        page: Spire and Laclede Gas for 2023-01-27) and the holder's is the
+        larger (a subsidiary reports the few shares its parent holds); any
+        other case stays disputed (GS Acquisition II's GSAH beside Vertiv's
+        lagging rows). A subsidiary filing before its parent's
+        next count therefore never takes the ticker for a while."""
+        mine = self._counts(claimant)
+        fresh = [day for day in mine if day >= start - timedelta(days=self.quiet_after_days)]
+        theirs = self._counts(holder)
+        if not fresh:
+            return holder if self._kept_count(theirs, start) else None
+        if not theirs:
+            return claimant
+        day = max(fresh)
+        last = max(theirs)
+        held, value = theirs[last], mine[day]
+        stopped = last < min(start, day)
+        if stopped and abs(value - held) <= self.successor_count_tolerance * held:
+            return claimant
+        since = start - timedelta(days=self.quiet_after_days)
+        shared = [both for both in fresh if both in theirs and both >= since]
+        if shared and theirs[max(shared)] > mine[max(shared)]:
+            return holder  # one cover page reported both: the parent's is the listed stock
+        return None
+
+    def _kept_count(self, counts: Mapping[date, float], start: date) -> bool:
+        """#4102: whether `counts` hold a count for `start` or later within
+        `successor_count_tolerance` of the latest count before `start`."""
+        after = [day for day in counts if day >= start]
+        before = [day for day in counts if day < start]
+        if not after:
+            return False
+        if not before:
+            return True  # no earlier float to have collapsed (a new registrant)
+        prior = counts[max(before)]
+        return abs(counts[max(after)] - prior) <= self.successor_count_tolerance * prior
+
+    def tie_winner(self, one: str, other: str, start: date) -> str | None:
+        """#4102: of two securities whose spans of one ticker start on
+        `start`, the one that alone reported a share count for itself for
+        `start` or later (Atlanta Braves Holdings' Series C beside Liberty
+        Media's late cover page for `BATRK`); `None` when both or neither
+        did."""
+        reporting = [sid for sid in (one, other) if any(day >= start for day in self._counts(sid))]
+        return reporting[0] if len(reporting) == 1 else None
 
     def stopped_at(self, security_id: str, valid_from: date, ticker: str) -> date | None:
         """The session after the last bar of the delisted listing
@@ -783,6 +889,7 @@ def registrant_evidence(
     transfer_window_sessions: int,
     class_symbols: Mapping[str, str] | None = None,
     filed_bars: Mapping[tuple[str, date], date] | None = None,
+    successor_count_tolerance: float = 0.05,
     listed_symbols: Collection[str] = (),
     asset_symbols: Collection[str] = (),
 ) -> RegistrantEvidence:
@@ -799,6 +906,7 @@ def registrant_evidence(
     filing day)` to the security's last traded bar on or before it."""
     last: dict[str, date] = {}
     counts: dict[str, set[tuple[date, float]]] = defaultdict(set)
+    own: dict[str, set[tuple[date, float, date]]] = defaultdict(set)
     filed_days: dict[str, set[date]] = defaultdict(set)
     for row in facts:
         if row["fact_name"] != SHARES_FACT:
@@ -807,6 +915,7 @@ def registrant_evidence(
         filed = ensure_tz_aware_utc(row["known_at"], field_name="known_at").date()
         last[company] = max(last.get(company, filed), filed)
         counts[company].add((row["as_of_date"], float(row["value"])))
+        own[str(row["security_id"])].add((row["as_of_date"], float(row["value"]), filed))
         filed_days[company].add(filed)
     delisted: dict[str, set[date]] = defaultdict(set)
     ended: dict[str, set[tuple[date, str, date]]] = defaultdict(set)
@@ -848,6 +957,8 @@ def registrant_evidence(
         stop_after_sessions=transfer_window_sessions,
         filed_on=filed_on,
         filed_bars=dict(filed_bars or {}),
+        own_counts={sid: tuple(sorted(rows)) for sid, rows in own.items()},
+        successor_count_tolerance=successor_count_tolerance,
         filed_days={company: tuple(sorted(days)) for company, days in filed_days.items()},
         listed_symbols=frozenset(listed_symbols),
         asset_symbols=frozenset(asset_symbols),
@@ -995,6 +1106,10 @@ class _Row:
 _PLACEHOLDER = "placeholder"
 _CO_REGISTRANT = "co-registrant"
 _DISPUTED = "disputed"
+#: #4102: a claim the share counts settle for the holder (the claimant is a
+#: subsidiary or a late cover page) or for the claimant (a successor).
+_SUBSIDIARY = "subsidiary"
+_SUCCESSOR = "successor"
 #: The `provenance` of a listing row read from a filing's own file names
 #: (#1597, `store.schema`), the rows whose spans only the backfill's
 #: collision and dispute counts judge.
@@ -1124,6 +1239,25 @@ class ListingResolver:
                 symbol_changes_refused=refused,
                 symbol_changes_ended=self._ends_applied,
             )
+        # #4102: name every ticker a live disputed, ambiguous or contested
+        # span leaves to no one on the run's day, so a live name never sits
+        # without bars unnoticed.
+        day = self.run_day
+        live = {
+            span.ticker
+            for span in (*self._disputed, *self._ambiguous, *self._contested)
+            if span.covers(day)
+        }
+        self.report = replace(
+            self.report,
+            unassigned=tuple(
+                sorted(
+                    ticker
+                    for ticker in live
+                    if self.resolve(ticker, day) is None and self.lead(ticker, day) is None
+                )
+            ),
+        )
         # #3054: each security's listing rows (day, ticker, provenance), for
         # `backdated`, and its first session, the alias's lower bound.
         self._listing_rows: dict[str, list[tuple[date, str, str | None]]] = defaultdict(list)
@@ -1333,6 +1467,7 @@ class ListingResolver:
             spans[:] = [span for span in spans if span not in later_class]
         for span in later_class:
             self._blockers[span.ticker].append(span)
+        self._successors: set[TickerSpan] = set()  # #4102, filled by `_claim`
         claims = {
             span: claim
             for spans in self._by_ticker.values()
@@ -1356,6 +1491,7 @@ class ListingResolver:
                 rivals.append(held)
                 own = self._by_security[span.security_id]
                 own[own.index(span)] = held
+        tie_spans = self._settle_ties(evidence)
         # Rule 8 (#1314): a span ends when another issuer takes its ticker.
         self._handovers: dict[str, list[Handover]] = defaultdict(list)  # by ticker
         self._handovers_of: dict[str, list[Handover]] = defaultdict(list)  # by security
@@ -1390,6 +1526,8 @@ class ListingResolver:
             if any(o.security_id != span.security_id and o.start == span.start for o in spans)
         }
         self._assigned_spans = frozenset(s for spans in self._by_ticker.values() for s in spans)
+        self._ambiguous = frozenset(ambiguous)  # #4102, for `ResolverReport.unassigned`
+        self._disputed = frozenset(span for span, (v, _) in claims.items() if v == _DISPUTED)
         # Only a span that still holds the ticker after rules 3 and 6 (a
         # claim held from its wait's end included) vacates it.
         cut_ends = {(span.security_id, span.ticker, span.end) for span in cut}
@@ -1441,6 +1579,9 @@ class ListingResolver:
             contested_spans=len(self._contested),
             co_registrant_spans=sum(v == _CO_REGISTRANT for v, _ in claims.values()),
             disputed_spans=sum(v == _DISPUTED for v, _ in claims.values()),
+            subsidiary_spans=sum(v == _SUBSIDIARY for v, _ in claims.values()),
+            successor_spans=len(self._successors),
+            tie_spans=tie_spans,
             ended_spans=len(ended),
             same_day_typos=same_day_typos,
             kept_spans=kept_spans,
@@ -1485,6 +1626,36 @@ class ListingResolver:
             if self.resolve(alpaca_symbol(new) or new, day) != security_id
         }
         return late, followed
+
+    def _settle_ties(self, evidence: RegistrantEvidence | None) -> int:
+        """#4102: drop from each ticker's assigned spans those of a same-day
+        pair of two other companies' securities that the share counts give to
+        the other (`RegistrantEvidence.tie_winner`), so rule 4 never leaves a
+        reporting registrant's ticker to no one for a late cover page's row
+        beside it. The dropped span holds and shadows nothing. Returns how
+        many were dropped."""
+        if evidence is None:
+            return 0
+        dropped = 0
+        for spans in self._by_ticker.values():
+            starts: dict[date, set[str]] = defaultdict(set)
+            for span in spans:
+                starts[span.start].add(span.security_id)
+            losers: set[tuple[str, date]] = set()
+            for start, ids in starts.items():
+                if len(ids) != 2:
+                    continue
+                one, other = sorted(ids)
+                if _same_issuer(one, other):
+                    continue
+                winner = evidence.tie_winner(one, other, start)
+                if winner is not None:
+                    losers.add((other if winner == one else one, start))
+            if losers:
+                kept = [span for span in spans if (span.security_id, span.start) not in losers]
+                dropped += len(spans) - len(kept)
+                spans[:] = kept
+        return dropped
 
     def _return_leads(
         self, followed: Sequence[tuple[str, date, str, str]], evidence: RegistrantEvidence
@@ -2055,15 +2226,26 @@ class ListingResolver:
         ]
         if not waits:
             return None
+        if all(verdict == _SUCCESSOR for verdict, _ in waits):
+            self._successors.add(span)  # #4102: the newer span wins, as without evidence
+            return None
+        waits = [wait for wait in waits if wait[0] != _SUCCESSOR]
         ends = [until for _, until in waits]
         until = None if None in ends else max(end for end in ends if end is not None)
         verdicts = {verdict for verdict, _ in waits}
-        return (_DISPUTED if _DISPUTED in verdicts else _CO_REGISTRANT), until
+        if _DISPUTED in verdicts:
+            return _DISPUTED, until
+        return (_CO_REGISTRANT if _CO_REGISTRANT in verdicts else _SUBSIDIARY), until
 
     def _wait(self, holder: TickerSpan, claimant: TickerSpan) -> tuple[str, date | None] | None:
         """The claim `claimant` makes on `holder`'s ticker, or `None` when
         the evidence is silent on the holder or shows it left by the
-        claimant's start."""
+        claimant's start. On a holder that has not left and still lists the
+        ticker (no later row ends its span), with no shared count, the share
+        counts may settle it (#4102,
+        `RegistrantEvidence.settle`): `_SUBSIDIARY` (the holder keeps it, as
+        from a co-registrant) or `_SUCCESSOR` (the claimant holds it from its
+        start); else it is `_DISPUTED`."""
         evidence = self._evidence
         if evidence is None or not evidence.knows(holder.security_id):
             return None  # no evidence: the newer span wins, as under #735
@@ -2076,6 +2258,12 @@ class ListingResolver:
             holder.security_id, claimant.security_id, claimant.start
         ):
             return _CO_REGISTRANT, until
+        if left is None and holder.end is None:  # a count after a move is the new ticker's
+            settled = evidence.settle(holder.security_id, claimant.security_id, claimant.start)
+            if settled == holder.security_id:
+                return _SUBSIDIARY, until
+            if settled == claimant.security_id:
+                return _SUCCESSOR, None
         return _DISPUTED, until
 
     def _live_at(self, span: TickerSpan, day: date) -> bool:
