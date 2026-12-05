@@ -674,6 +674,14 @@ class RepairResult:
     #: The bar keys a real run copies to their company's repair successor
     #: before retracting them (#3474, `successor_moves`): key to successor.
     moves: Mapping[Key, str] = field(default_factory=dict)
+    #: The securities whose keys the run judged (#3541), sorted; `None` for the
+    #: whole store.
+    scope: tuple[str, ...] | None = None
+
+    @property
+    def scope_text(self) -> str:
+        """`scope: <ids>` or `scope: whole store`, for the summary and rules."""
+        return "scope: " + (", ".join(self.scope) if self.scope is not None else "whole store")
 
     @property
     def orphan_keys(self) -> int:
@@ -718,6 +726,7 @@ class RepairResult:
                 else ""
             )
             + (f"; {len(self.wider)} extra rows held by the same keys" if self.wider else "")
+            + f"; {self.scope_text}"
         )
 
     def lines(self) -> list[str]:
@@ -803,9 +812,25 @@ class RepairRefused(ValueError):
     nothing was deleted."""
 
 
+def _unknown_ids(conn: duckdb.DuckDBPyConnection, ids: Sequence[str]) -> list[str]:
+    """The `ids` with no stored listing, bar or corporate action (#3541)."""
+    known = {
+        str(sid)
+        for (sid,) in conn.execute(
+            "SELECT security_id FROM listings WHERE security_id IN (SELECT unnest($ids)) "
+            "UNION SELECT security_id FROM prices_daily WHERE security_id IN (SELECT unnest($ids)) "
+            "UNION SELECT security_id FROM corporate_actions "
+            "WHERE security_id IN (SELECT unnest($ids))",
+            {"ids": list(ids)},
+        ).fetchall()
+    }
+    return [sid for sid in ids if sid not in known]
+
+
 class _Counted:
     """`(security_id, day, rows)` per stored key of one table and source
-    set, streamed; `seen` counts them once iterated."""
+    set (only `securities`' keys when given, #3541), streamed; `seen` counts
+    them once iterated."""
 
     def __init__(
         self,
@@ -814,12 +839,18 @@ class _Counted:
         day: str,
         sources: list[str],
         action_types: Sequence[str] | None = None,
+        securities: Sequence[str] | None = None,
     ) -> None:
         extra = " AND action_type IN (SELECT unnest(?))" if action_types is not None else ""
+        scope = " AND security_id IN (SELECT unnest(?))" if securities is not None else ""
         self._cursor = conn.execute(
             f"SELECT security_id, {day}, count(*) FROM {table} "
-            f"WHERE source IN (SELECT unnest(?)){extra} GROUP BY ALL",
-            [sources, *([list(action_types)] if action_types is not None else [])],
+            f"WHERE source IN (SELECT unnest(?)){extra}{scope} GROUP BY ALL",
+            [
+                sources,
+                *([list(action_types)] if action_types is not None else []),
+                *([list(securities)] if securities is not None else []),
+            ],
         )
         self.seen = 0
 
@@ -1149,6 +1180,7 @@ def repair_resolution(
     expect: tuple[int, int] | None = None,
     release: str | None = None,
     allow_orphans: int | None = None,
+    securities: Sequence[str] | None = None,
 ) -> RepairResult:
     """Delete the Alpaca bars and actions that the resolver built as of
     `clock()` does not assign to their security, and record the run (module
@@ -1162,12 +1194,22 @@ def repair_resolution(
     key no id receives (`orphan_bars`, #3265) is deleted only when
     `allow_orphans` equals the orphan key count exactly, else `RepairRefused`
     before anything is deleted. Raises `StoreLockedError` like ingest when
-    the store stays locked."""
+    the store stays locked.
+
+    `securities` (#3541) narrows the judged keys to those ids' bars and
+    actions, and a spin-off whose child or parent is one of them; the resolver
+    is still built over the whole store, since its evidence spans securities.
+    An id with no stored listing, bar or action raises `RepairRefused` before
+    any key is read. The scope is printed in the summary, the run row and
+    every retraction's reason; `None` judges the whole store."""
     if not dry_run and expect is None:
         raise ValueError("a repair deletes only the counts of a dry run: pass expect")
     if not dry_run and release is None:
         raise ValueError("a repair writes only inside a named data release: pass release")
     started = ensure_tz_aware_utc(clock(), field_name="clock()")
+    scope = tuple(sorted(set(securities))) if securities is not None else None
+    if scope == ():
+        raise ValueError("securities must name at least one id, or be None for the whole store")
     opened: AbstractContextManager[duckdb.DuckDBPyConnection] = (
         _read(settings) if dry_run else open_for_write(settings)
     )
@@ -1175,8 +1217,12 @@ def repair_resolution(
     with opened as conn:
         if release is not None and not dry_run and (why := release_refusal(conn, release)):
             raise RepairRefused(f"{why}; nothing retracted")
+        if scope is not None and (unknown := _unknown_ids(conn, scope)):
+            raise RepairRefused(
+                f"no stored listing, bar or action for {', '.join(unknown)}; nothing retracted"
+            )
         resolver = store_resolver(conn, started, settings)
-        bars = _Counted(conn, "prices_daily", "session", bar_sources)
+        bars = _Counted(conn, "prices_daily", "session", bar_sources, securities=scope)
         found_bars = misattributed(resolver, bars, ()).bars
         actions = _Counted(
             conn,
@@ -1184,12 +1230,19 @@ def repair_resolution(
             "ex_date",
             [ACTIONS_SOURCE],
             action_types=("split", "dividend"),
+            securities=scope,
         )
         ordinary = misattributed(resolver, (), actions).actions
+        spin_scope = (
+            " AND (security_id IN (SELECT unnest(?)) OR source_action_id IN (SELECT unnest(?)))"
+            if scope is not None
+            else ""
+        )
         spin_rows = conn.execute(
             "SELECT security_id, ex_date, source_action_id, count(*) "
-            "FROM corporate_actions WHERE source = ? AND action_type = 'spinoff' GROUP BY ALL",
-            [ACTIONS_SOURCE],
+            "FROM corporate_actions WHERE source = ? AND action_type = 'spinoff'"
+            f"{spin_scope} GROUP BY ALL",
+            [ACTIONS_SOURCE, *([list(scope), list(scope)] if scope is not None else [])],
         ).fetchall()
         spinoffs: dict[Key, int] = defaultdict(int)
         bad_spins: list[tuple[str, date, str]] = []  # (child, ex_date, parent)
@@ -1255,6 +1308,7 @@ def repair_resolution(
             names=names,
             wider=wider,
             moves=moves,
+            scope=scope,
         )
         if not dry_run:
             if result.orphan_keys != (allow_orphans or 0):
@@ -1277,7 +1331,10 @@ def repair_resolution(
             )
             assert release is not None  # checked above
             why_rule = _resolution_rules(conn, started, settings)
-            reason = f"repair-resolution at {started.isoformat()}: the resolver no longer assigns"
+            reason = (
+                f"repair-resolution at {started.isoformat()} ({result.scope_text}): "
+                "the resolver no longer assigns"
+            )
             copied = _move_bars(conn, bar_sources, moves, started)
             if copied != sum(found.bars[key] for key in moves):  # never a partial move
                 raise RuntimeError(
