@@ -8014,6 +8014,16 @@ def make_app(
         except PicksRefused as err:
             raise picks_refusal(err) from None
 
+    @picks_app.command("score")
+    def picks_score(
+        book: Annotated[str, typer.Option(help="pick book: fast, slow or all")] = "all",
+    ) -> None:
+        """Score resolved probability forecasts against 0.50 and prior base rate."""
+        try:
+            picks_ledger.score_book(settings=settings, clock=clock, out=typer.echo, book=book)
+        except PicksRefused as err:
+            raise picks_refusal(err) from None
+
     @picks_app.command("shadow")
     def picks_shadow_command(
         book: Annotated[str, typer.Option(help="pick book id")],
