@@ -423,6 +423,7 @@ def sweep_by_slug(conn: duckdb.DuckDBPyConnection, slug: str) -> SweepRecord | N
 
 def sweep_is_retired(conn: duckdb.DuckDBPyConnection, slug: str) -> bool:
     """Whether any registration of `slug` has a `sweep_retired` decision."""
+    require_lab(conn)
     row = conn.execute(
         "SELECT 1 FROM owner_decisions d JOIN sweeps s ON s.sweep_id = "
         "TRY_CAST(json_extract_string(d.values_json, '$.sweep_id') AS BIGINT) "
@@ -434,6 +435,7 @@ def sweep_is_retired(conn: duckdb.DuckDBPyConnection, slug: str) -> bool:
 
 def sweep_retirement_decision_id(conn: duckdb.DuckDBPyConnection, slug: str) -> int | None:
     """The first retirement decision id for any registration of `slug`, if any."""
+    require_lab(conn)
     row = conn.execute(
         "SELECT d.decision_id FROM owner_decisions d JOIN sweeps s ON s.sweep_id = "
         "TRY_CAST(json_extract_string(d.values_json, '$.sweep_id') AS BIGINT) "
