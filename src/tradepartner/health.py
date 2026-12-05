@@ -3642,6 +3642,7 @@ def last_ingests(conn: duckdb.DuckDBPyConnection, t: datetime) -> tuple[IngestSt
         rows = by_source.get(source, [])
         ok_rows = [r for r in rows if r[1] == OK and r[3] is not None]
         last_ok = max(ok_rows, key=lambda r: (r[3], r[4] or ""), default=None)
+        rows = _unmasked(rows)
         latest = rows[-1] if rows else None
         status, message = (None, None) if latest is None else _latest_line(rows)
         out.append(
@@ -3697,6 +3698,16 @@ def _freshness(
             entry("sec_forms", max(stamps, default=None), settings.ingest.edgar_max_age_sessions)
         )
     return tuple(out)
+
+
+def _unmasked(rows: list[tuple[Any, ...]]) -> list[tuple[Any, ...]]:
+    """`rows` (in start order) without each `skipped` row that another run of the
+    source finished after (#4058): a skip written while a longer run held the lease
+    must not hide how that run ended."""
+    finished = [r[3] for r in rows if r[1] != SKIPPED and r[3] is not None]
+    return [
+        r for r in rows if r[1] != SKIPPED or r[3] is None or not any(f > r[3] for f in finished)
+    ]
 
 
 def _latest_line(rows: list[tuple[Any, ...]]) -> tuple[str, str | None]:

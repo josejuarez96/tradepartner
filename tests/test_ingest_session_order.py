@@ -246,3 +246,31 @@ def test_health_verdict_names_a_skipped_source_without_failing(settings: Setting
         report = health_report(conn, t, settings)
     assert report.skipped == ()
     assert "skipped" not in health_verdict(report)
+
+
+def test_a_skip_never_hides_how_a_longer_run_ended(settings: Settings) -> None:
+    """A backfill holds the lease from 18:00; the nightly skips at 20:00; the backfill
+    fails at 02:00. Health shows the failure, not the skip (#4058)."""
+    _seeded(settings)
+    start = datetime(2019, 7, 1, 22, 0, tzinfo=UTC)
+    rows = [
+        ("long", start, start + timedelta(hours=8), FAILED, "backfill", "boom"),
+        ("skip", start + timedelta(hours=2), start + timedelta(hours=2), SKIPPED, "session", "x"),
+    ]
+    with duckdb.connect(settings.store.path) as conn:
+        for run_id, began, ended, status, mode, message in rows:
+            conn.execute(
+                "INSERT INTO ingestion_runs VALUES (?, ?, ?, ?, 'sec_forms', ?, 0, 'c', ?)",
+                [run_id, began, ended, status, mode, message],
+            )
+    with duckdb.connect(settings.store.path, read_only=True) as conn:
+        during = next(
+            i for i in last_ingests(conn, start + timedelta(hours=3)) if i.source == "sec_forms"
+        )
+        after = next(
+            i for i in last_ingests(conn, start + timedelta(hours=9)) if i.source == "sec_forms"
+        )
+    # Before the backfill ended, the skip is the latest thing known.
+    assert during.latest_status == SKIPPED
+    # Once it ended, its failure is the latest run, not the earlier-written skip.
+    assert (after.latest_status, after.latest_message) == (FAILED, "boom")
