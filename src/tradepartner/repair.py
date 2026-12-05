@@ -150,6 +150,7 @@ from tradepartner.store.master import (
     first_session,
     session_of,
     stored_rename_changes,
+    stored_security_ids,
     stored_snapshot_history,
 )
 from tradepartner.store.registry import open_release, record_approved_orphans
@@ -826,16 +827,7 @@ class RepairRefused(ValueError):
 
 def _unknown_ids(conn: duckdb.DuckDBPyConnection, ids: Sequence[str]) -> list[str]:
     """The `ids` with no stored listing, bar or corporate action (#3541)."""
-    known = {
-        str(sid)
-        for (sid,) in conn.execute(
-            "SELECT security_id FROM listings WHERE security_id IN (SELECT unnest($ids)) "
-            "UNION SELECT security_id FROM prices_daily WHERE security_id IN (SELECT unnest($ids)) "
-            "UNION SELECT security_id FROM corporate_actions "
-            "WHERE security_id IN (SELECT unnest($ids))",
-            {"ids": list(ids)},
-        ).fetchall()
-    }
+    known = stored_security_ids(conn, ids)
     return [sid for sid in ids if sid not in known]
 
 
