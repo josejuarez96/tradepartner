@@ -604,30 +604,32 @@ class _Buffered:
 
 
 #: Stored rows per CIK in the tables that size a batch (req 7): `facts` by its
-#: security's CIK, `statement_facts` and `filing_index` by `cik`.
+#: security's CIK, `statement_facts` and `filing_index` by `cik`. Grouped over each
+#: whole table, with no CIK filter: a `list_contains($ciks, ...)` filter cannot
+#: prune, so a sliced read re-scanned every table per slice (#4075, 2.4 s x 170
+#: slices on the 340k-CIK store), while one grouped pass over all three takes a
+#: fraction of a second and returns one row per stored CIK.
 _PREDICTED_SQL = """
 SELECT cik, sum(n) FROM (
-    SELECT substr(security_id, 1, 10) AS cik, count(*) AS n FROM facts
-    WHERE list_contains($ciks::VARCHAR[], substr(security_id, 1, 10)) GROUP BY 1
+    SELECT substr(security_id, 1, 10) AS cik, count(*) AS n FROM facts GROUP BY 1
     UNION ALL
-    SELECT cik, count(*) FROM statement_facts
-    WHERE list_contains($ciks::VARCHAR[], cik) GROUP BY 1
+    SELECT cik, count(*) FROM statement_facts GROUP BY 1
     UNION ALL
-    SELECT cik, count(*) FROM filing_index
-    WHERE list_contains($ciks::VARCHAR[], cik) GROUP BY 1
+    SELECT cik, count(*) FROM filing_index GROUP BY 1
 ) GROUP BY cik
 """
 
 
 def predicted_rows(conn: duckdb.DuckDBPyConnection, ciks: Collection[str]) -> dict[str, int]:
     """Each CIK's predicted batch rows (req 7): its stored rows in `facts`,
-    `statement_facts` and `filing_index`. A CIK with none is 0. Read in CIK slices
-    by the caller, so each hold stays short."""
-    wanted = sorted(set(ciks))
-    out = dict.fromkeys(wanted, 0)
-    if wanted:
-        for cik, count in conn.execute(_PREDICTED_SQL, {"ciks": wanted}).fetchall():
-            out[cik] = int(count)
+    `statement_facts` and `filing_index`. A CIK with none is 0. One grouped read
+    over each whole table, whatever the number of `ciks` (#4075); the counts of
+    CIKs not asked for are dropped here."""
+    out = dict.fromkeys(sorted(set(ciks)), 0)
+    if out:
+        for cik, count in conn.execute(_PREDICTED_SQL).fetchall():
+            if cik in out:
+                out[cik] = int(count)
     return out
 
 

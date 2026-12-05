@@ -396,13 +396,10 @@ def order_components(
     return sorted(found, key=rank)
 
 
-def _predicted(connect: units.Connect, ciks: Collection[str], slice_ciks: int) -> dict[str, int]:
-    ordered = sorted(set(ciks))
-    out: dict[str, int] = {}
-    for i in range(0, len(ordered), slice_ciks):
-        with connect() as conn:
-            out.update(work_units.predicted_rows(conn, ordered[i : i + slice_ciks]))
-    return out
+def _predicted(connect: units.Connect, ciks: Collection[str]) -> dict[str, int]:
+    """The queue's predicted rows: one short connection, one grouped read (#4075)."""
+    with connect() as conn:
+        return work_units.predicted_rows(conn, ciks)
 
 
 # --- legacy completeness and its row (req 15) -----------------------------------------
@@ -888,7 +885,7 @@ def _phases(
         components = coupling.components(conn, sorted(queue), settings, at=now) if queue else []
         priced = priced_ciks(conn)
     ordered = order_components(components, touched=touched, priced=priced)
-    predicted = _predicted(connect, queue, work_units.SCAN_SLICE_CIKS)
+    predicted = _predicted(connect, queue)
     budget = settings.maintenance
     planned = (
         units.size_batches(
