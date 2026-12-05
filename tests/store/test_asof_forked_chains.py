@@ -18,6 +18,7 @@ import pytest
 
 from tradepartner.calendar import session_close
 from tradepartner.config import Settings
+from tradepartner.store import asof
 from tradepartner.store.asof import (
     ForkedChainError,
     adjusted_prices_as_of,
@@ -32,6 +33,12 @@ PRED, SUCC, SUCC2 = "0001000010", "0001000011", "0001000099"
 CHAIN_AT = datetime(2020, 2, 7, 20, 30, tzinfo=UTC)
 FORK_AT = datetime(2020, 6, 1, 20, 30, tzinfo=UTC)
 LOGGER = "tradepartner.store.asof"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_warning_memo() -> None:
+    """The warning logs once per `(t, fork set)` per process (#4026)."""
+    asof._WARNED_FORKS.clear()
 
 
 def _chain(pred: str, succ: str, known_at: datetime) -> dict[str, object]:
