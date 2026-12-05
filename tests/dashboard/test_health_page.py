@@ -8,6 +8,7 @@ it is the page's only reader and needs no Streamlit.
 
 from __future__ import annotations
 
+import os
 import re
 import tomllib
 from dataclasses import fields, is_dataclass, replace
@@ -119,6 +120,43 @@ def _text(at: AppTest) -> str:
     parts += [f"{m.label} {m.value}" for m in at.metric]
     parts += [e.value for kind in (at.info, at.warning, at.error, at.success) for e in kind]
     return "\n".join(str(p) for p in parts)
+
+
+def test_health_render_reuses_view_until_store_or_inputs_change(
+    monkeypatch: pytest.MonkeyPatch, store_path: Path
+) -> None:
+    calls = 0
+    original = health_page.load_health_view
+    current = [T]
+
+    def counted(*args: Any, **kwargs: Any) -> health_page.HealthView:
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(health_page, "load_health_view", counted)
+    at = _app(monkeypatch, store_path)
+    monkeypatch.setattr(health_page, "_now", lambda: current[0])
+    assert not at.exception
+    assert calls == 1
+    at.run()
+    assert not at.exception
+    assert calls == 1
+
+    stat = store_path.stat()
+    os.utime(store_path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+    at.run()
+    assert not at.exception
+    assert calls == 2
+
+    current[0] = T + timedelta(minutes=1)
+    at.run()
+    assert not at.exception
+    assert calls == 3
+
+    at.date_input(key="health_window").set_value((date(2020, 6, 2), LAST)).run()
+    assert not at.exception
+    assert calls == 4
 
 
 def test_page_shows_filename_listing_block(
@@ -466,7 +504,7 @@ def test_a_half_picked_window_keeps_the_rest_of_the_page(
     assert "Pick an end date" in text
 
 
-def test_page_opens_only_short_read_only_connections(
+def test_cached_page_rerun_opens_only_a_read_only_probe(
     monkeypatch: pytest.MonkeyPatch, store_path: Path
 ) -> None:
     opened: list[object] = []
@@ -480,8 +518,7 @@ def test_page_opens_only_short_read_only_connections(
     monkeypatch.setattr(duckdb, "connect", _counting_connect)
     at.run()
     assert not at.exception
-    assert len(opened) > 1
-    assert all(mode is True for mode in opened)
+    assert opened == [True]
 
 
 # --- Statement facts (#660, T77c) -------------------------------------------
