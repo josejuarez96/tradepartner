@@ -1046,10 +1046,7 @@ def _print_report(report: HealthReport) -> None:
     if c.stale:
         echo(f"  missing, stale listings ({len(c.stale)}): {', '.join(c.stale)}")
         rest = len(c.live) - len(c.stale)
-        echo(
-            f"  less stale listings (as the ingest counts): {rest - len(c.missing) + len(c.stale)}"
-            f" of {rest} have a bar"
-        )
+        echo(f"  less stale listings: {rest - len(c.missing) + len(c.stale)} of {rest} have a bar")
     for bucket, ids in c.excluded.items():
         echo(f"  not counted, {bucket} ({len(ids)}): off the ingest's exchange list")
     echo(
