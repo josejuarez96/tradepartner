@@ -431,6 +431,8 @@ from tradepartner.store.sec_forms import priced_ciks, security_ciks
 from tradepartner.timeutil import ensure_tz_aware_utc
 from tradepartner.universe import (
     SHARES_FACT,
+    alpaca_listed_symbols,
+    listed_on_alpaca,
     member_links_title,
     on_list_ids,
     on_universe_exchange,
@@ -8041,22 +8043,41 @@ def _counted(
     )
 
 
-def current_listings(rows: Iterable[Row], session: date, settings: Settings) -> dict[str, Row]:
+def current_listings(
+    rows: Iterable[Row], session: date, settings: Settings, *, alpaca: Collection[str] = ()
+) -> dict[str, Row]:
     """Each security's current listing at `session` from listing-end `rows`
     (`listing_ends_as_of`): the one `prefer_current_listing` picks among
     rows starting on or before `session`, carrying `on_listed_exchange`
     (`on_list_ids`), so a newer secondary-quote row (`NYSE_CHICAGO`,
     `NYSETX`) does not take a security off the list while a row on it is
-    live (universe rule 2; #2937)."""
+    live (universe rule 2; #2937), and `alpaca_listed` (#4103: its symbol is
+    in `alpaca`, `alpaca_listed`'s set), so a row naming no exchange does
+    not either while Alpaca lists the symbol on the list."""
     rows = list(rows)
     on_list = on_list_ids(rows, settings.universe.exchanges, session)
+    listed = frozenset(alpaca)
     current: dict[str, Row] = {}
     for listed_row in rows:
         sid = listed_row["security_id"]
-        row = {**listed_row, "on_listed_exchange": sid in on_list}
+        row = {
+            **listed_row,
+            "on_listed_exchange": sid in on_list,
+            "alpaca_listed": listed_on_alpaca(listed_row, listed, settings.alpaca.class_symbols),
+        }
         if row["valid_from"] <= session and prefer_current_listing(row, current.get(sid), session):
             current[sid] = row
     return current
+
+
+def alpaca_listed(
+    conn: duckdb.DuckDBPyConnection, t: datetime, rows: Sequence[Row], settings: Settings
+) -> frozenset[str]:
+    """#4103: `universe.alpaca_listed_symbols` at `t`, read only when one of
+    `rows` names no exchange (the only rows the set can keep on the list)."""
+    if not any(not (row["exchange"] or "") or row["exchange"] == "NONE" for row in rows):
+        return frozenset()
+    return alpaca_listed_symbols(conn, t, settings.universe.exchanges)
 
 
 def is_live(row: Mapping[str, Any], session: date) -> bool:
@@ -8274,7 +8295,9 @@ def _price_names(
     rows = list(listing_ends_as_of(conn, now, settings).iter_rows(named=True))
     for row in rows:
         _first_listed(earliest, row, settings)
-    current = current_listings(rows, session, settings)
+    current = current_listings(
+        rows, session, settings, alpaca=alpaca_listed(conn, now, rows, settings)
+    )
     kinds = {
         row["security_id"]: row["security_type"]
         for row in classifications_as_of(conn, now).iter_rows(named=True)
