@@ -752,6 +752,7 @@ class EdgarFilingSource(FilingSource):
         self._prefer_stored_index = prefer_stored_index
         self._index_new_rows: tuple[stored_index.FilingRow | stored_index.Listing, ...] = ()
         self._index_touched_ciks: frozenset[str] | None = None
+        self._index_touched_only = False
         self.fsn_duplicates = 0
         self.fsn_reissued = 0
         self.fsn_reissue_undetected = 0
@@ -996,13 +997,21 @@ class EdgarFilingSource(FilingSource):
         new_rows: Sequence[stored_index.FilingRow | stored_index.Listing] = (),
         *,
         touched_ciks: frozenset[str] | None = None,
+        touched_only: bool = False,
     ) -> None:
         """Read stored filings plus this run's uncommitted listings for builds.
 
         The caller owns the connection and keeps it open through the build.
         Rows are read at this source's clock; a later revision cannot enter an
         earlier build. ``new_rows`` is independent of the incremental reader.
+
+        ``touched_only`` (maintain's batch binding, #4085) says the caller keeps
+        only the touched CIKs' rows of every cross-CIK read: `delistings` then
+        stamps only the accessions a touched CIK lists, not every delisting CIK
+        of the store. Every other binding (the nightly's) reads as before.
         """
+        if touched_only and touched_ciks is None:
+            raise ValueError("touched_only needs touched_ciks")
         if self._owned_index_conn is not None:
             self.close()
         self._index_checked = True
@@ -1010,6 +1019,7 @@ class EdgarFilingSource(FilingSource):
         self._index_conn = conn
         self._index_new_rows = tuple(new_rows)
         self._index_touched_ciks = touched_ciks
+        self._index_touched_only = touched_only
         self._filing_index_entries = None
         self._stored = _StoredReads()
 
@@ -3903,6 +3913,8 @@ class EdgarFilingSource(FilingSource):
             preferred_cik = {
                 accession: row.cik for accession, row in first_per_accession(selected).items()
             }
+            if self._index_touched_only and self._index_touched_ciks is not None:
+                selected = self._batch_delisting_rows(selected, self._index_touched_ciks)
             pending_kept: dict[str, dict[str, tuple[UnstampedFiling, Quarter]]] = {}
             for filing in selected:
                 # Settle by the first-known filed_on's quarter, pending or not.
@@ -4186,6 +4198,45 @@ class EdgarFilingSource(FilingSource):
             )
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None
+
+    def _batch_delisting_rows(
+        self, selected: Sequence[UnstampedFiling], touched: frozenset[str]
+    ) -> list[UnstampedFiling]:
+        """The delisting rows a `touched_only` binding stamps (#4085): every row of
+        each accession whose result could name a touched CIK, or whose handling
+        moves the failure check. The caller keeps a result only when its `cik`
+        is touched, and that `cik` is the cached parse's, else the document's
+        issuer. An accession is kept when:
+
+        - a touched CIK lists it (every lister is kept, so the preferred-CIK
+          order and the one-CIK HTML rule see the same candidates);
+        - its delisting cache names a touched CIK;
+        - it is an exchange form listed only by its filer (an exchange-only
+          25-NSE, which `issuer_delistings` keeps): its issuer is known only from
+          the document;
+        - the failure store holds it, so its pre-floor and re-parse bookkeeping
+          (`_check_cross_day_pairs`) is what an unrestricted pass records.
+
+        Any other accession is uncached or cached under an untouched CIK, and is
+        listed by untouched issuers only: its result names no touched CIK."""
+        failing = self._failure_store().keys()
+        listers: dict[str, set[str]] = defaultdict(set)
+        forms: dict[str, set[str]] = defaultdict(set)
+        for filing in selected:
+            listers[filing.accession].add(filing.cik)
+            forms[filing.accession].add(filing.form)
+        keep: set[str] = set()
+        for accession, ciks in listers.items():
+            exchange_only = forms[accession] <= _EXCHANGE_FORMS and all(
+                int(cik) == int(accession[:10]) for cik in ciks
+            )
+            if ciks & touched or accession in failing or exchange_only:
+                keep.add(accession)
+                continue
+            cached = self._load_delisting_cache(accession)
+            if cached is not None and cached.cik in touched:
+                keep.add(accession)
+        return [filing for filing in selected if filing.accession in keep]
 
     def _delisting_cache_path(self, accession: str) -> Path:
         edgar_raw.validate_accession(accession)
