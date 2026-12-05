@@ -310,30 +310,78 @@ def insert_listings(
         key = (listing.cik, listing.accession)
         grouped.setdefault(key, []).append(listing)
     added = revised = changed = stale = 0
+    latest = _latest_rows(conn, list(grouped))  # #4011: one query, not one scan per key
+    inserts: list[tuple[object, ...]] = []
     with atomic(conn):
         for (cik, accession), candidates in grouped.items():
-            counts = _insert_accession(conn, cik, accession, candidates, clock)
+            counts = _insert_accession(latest.get((cik, accession)), candidates, clock, inserts)
             added += counts.added
             revised += counts.revised
             changed += counts.changed
             stale += counts.stale
+        _write_rows(conn, inserts)
     return InsertCounts(added, revised, changed, stale)
 
 
+def _latest_rows(
+    conn: duckdb.DuckDBPyConnection, keys: list[tuple[str, str]]
+) -> dict[tuple[str, str], FilingRow]:
+    """The latest stored row of each `(cik, accession)` key, in one scan (#4011).
+
+    A key with no stored row is absent. The same row `ORDER BY known_at DESC
+    LIMIT 1` returns for the key alone."""
+    if not keys:
+        return {}
+    sql = (
+        "WITH wanted AS (SELECT unnest(?::VARCHAR[]) AS cik, unnest(?::VARCHAR[]) AS accession), "
+        "ranked AS (SELECT f.*, row_number() OVER (PARTITION BY f.cik, f.accession "
+        "ORDER BY f.known_at DESC) AS rn FROM filing_index f "
+        "JOIN wanted w ON f.cik = w.cik AND f.accession = w.accession) "
+        f"SELECT {_SELECT} FROM ranked WHERE rn = 1"
+    )
+    rows = conn.execute(sql, [[k[0] for k in keys], [k[1] for k in keys]]).fetchall()
+    return {(row[0], row[1]): FilingRow(*row) for row in rows}
+
+
+def _write_rows(conn: duckdb.DuckDBPyConnection, rows: list[tuple[object, ...]]) -> None:
+    """Insert `rows` (the `_insert_accession` tuples, in order) in one statement."""
+    if not rows:
+        return
+    import pyarrow as pa
+
+    names = (
+        "cik",
+        "accession",
+        "form",
+        "company_name",
+        "filed_on",
+        "accepted_at",
+        "listed_on",
+        "known_at",
+        "ingested_at",
+        "list_position",
+    )
+    table = pa.Table.from_pylist([dict(zip(names, row, strict=True)) for row in rows])
+    conn.register("_filing_index_new_rows", table)
+    try:
+        conn.execute(
+            "INSERT INTO filing_index (cik, accession, form, company_name, filed_on, "
+            "accepted_at, listed_on, known_at, ingested_at, list_position, source, provenance) "
+            f"SELECT {', '.join(names)}, 'edgar', 'filing' FROM _filing_index_new_rows"
+        )
+    finally:
+        conn.unregister("_filing_index_new_rows")
+
+
 def _insert_accession(
-    conn: duckdb.DuckDBPyConnection,
-    cik: str,
-    accession: str,
+    old: FilingRow | None,
     candidates: list[Listing],
     clock: datetime,
+    inserts: list[tuple[object, ...]],
 ) -> InsertCounts:
+    """One key's outcome against its latest stored row `old`; the rows to write
+    are appended to `inserts`, nothing is read or written here."""
     added = revised = changed = stale = 0
-    latest = conn.execute(
-        f"SELECT {_SELECT} FROM filing_index WHERE cik = ? AND accession = ? "
-        "ORDER BY known_at DESC LIMIT 1",
-        [cik, accession],
-    ).fetchone()
-    old = FilingRow(*latest) if latest is not None else None
     if old is None:
         first = min(
             enumerate(candidates),
@@ -341,11 +389,8 @@ def _insert_accession(
         )[1]
         if first.accepted_at > clock:
             raise ValueError("acceptance is after ingestion clock")
-        conn.execute(
-            "INSERT INTO filing_index (cik, accession, form, company_name, filed_on, "
-            "accepted_at, listed_on, known_at, ingested_at, list_position, source, provenance) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'edgar', 'filing')",
-            [
+        inserts.append(
+            (
                 first.cik,
                 first.accession,
                 first.form,
@@ -356,7 +401,7 @@ def _insert_accession(
                 first.accepted_at,
                 clock,
                 first.list_position,
-            ],
+            )
         )
         added = 1
         old = FilingRow(
@@ -396,11 +441,8 @@ def _insert_accession(
             raise ValueError(
                 "revision clock must follow the previous known_at; collect one run first"
             )
-        conn.execute(
-            "INSERT INTO filing_index (cik, accession, form, company_name, filed_on, "
-            "accepted_at, listed_on, known_at, ingested_at, list_position, source, provenance) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'edgar', 'filing')",
-            [
+        inserts.append(
+            (
                 listing.cik,
                 listing.accession,
                 listing.form,
@@ -411,7 +453,7 @@ def _insert_accession(
                 clock,
                 clock,
                 old.list_position,
-            ],
+            )
         )
         revised = 1
     return InsertCounts(added, revised, changed, stale)
