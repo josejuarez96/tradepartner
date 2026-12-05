@@ -382,9 +382,11 @@ from tradepartner.store.delistings import (
     _DEFAULT_EFFECTIVE_DAYS,
     DELISTED,
     LISTED,
+    REREGISTRATION_FORMS,
     TRANSFERRED,
     build_delistings,
     listing_ends_as_of,
+    reregistrations_by_cik,
     resolved_filings,
     transfer_listing_rows,
 )
@@ -394,6 +396,7 @@ from tradepartner.store.master import (
     ChainCandidate,
     MasterBuild,
     RenameChange,
+    _filing_index_for_forms,
     build_chains,
     build_master,
     chain_candidates,
@@ -5838,7 +5841,15 @@ def _build_filings(
     if progress is not None:
         progress.phase("build delistings")
     form25 = filings.delistings()
-    delistings = build_delistings(form25, master, ingested_at=ingested_at)
+    delistings = build_delistings(
+        form25,
+        master,
+        ingested_at=ingested_at,
+        reregistrations=reregistrations_by_cik(
+            _filing_index_for_forms(filings, REREGISTRATION_FORMS)
+        ),
+        transfer_window_sessions=settings.master.transfer_window_sessions,
+    )
     registration_reader = getattr(filings, "transfer_registrations", None)
     if callable(registration_reader):
         # #4114: only a Form 25 that ended a class can move it to another exchange.

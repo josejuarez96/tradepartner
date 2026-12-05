@@ -37,7 +37,9 @@ from tradepartner.store.delisting_backfill import (
 )
 from tradepartner.store.delistings import (
     DELISTING_FORMS,
+    REREGISTRATION_FORMS,
     build_delistings,
+    reregistrations_by_cik,
     resolved_filings,
     transfer_listing_rows,
 )
@@ -100,6 +102,11 @@ def run_batch(
                 for filing in index_rows
             )
         ]
+        reregistrations = reregistrations_by_cik(
+            row
+            for form in REREGISTRATION_FORMS
+            for row in filing_index.first_known(conn, now, ciks=ciks, form=form)
+        )
         ids = security_ids_for_ciks(conn, ciks, now)
         master = MasterBuild(
             securities=tuple(securities_as_of(conn, now, ids).to_dicts()),
@@ -117,7 +124,13 @@ def run_batch(
     try:
         read = source.delistings(accessions=set(selected))
         filings = [row for row in read if row.cik not in successor_ciks]
-        build = build_delistings(filings, master, ingested_at=now)
+        build = build_delistings(
+            filings,
+            master,
+            ingested_at=now,
+            reregistrations=reregistrations,
+            transfer_window_sessions=window,
+        )
         resolved = resolved_filings(filings, build)
         registrations = source.transfer_registrations(resolved) if resolved else []
         failed = sorted(source.failed_filings_this_run())

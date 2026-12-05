@@ -133,7 +133,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from functools import cache
@@ -142,9 +142,14 @@ from typing import Any
 import duckdb
 import polars as pl
 
-from tradepartner.adapters.filings import DelistingFiling, ExchangeTransferRegistration
+from tradepartner.adapters.filings import (
+    DelistingFiling,
+    ExchangeTransferRegistration,
+    FilingIndexEntry,
+)
 from tradepartner.calendar import is_session, next_session, previous_session
 from tradepartner.config import Settings
+from tradepartner.store import filing_index
 from tradepartner.store.asof import (
     _EXCHANGE_TZ,
     _latest_as_of,
@@ -274,7 +279,11 @@ class _MasterRows:
 
 
 def _resolve(
-    filing: DelistingFiling, master: MasterBuild, rows: _MasterRows | None = None
+    filing: DelistingFiling,
+    master: MasterBuild,
+    rows: _MasterRows | None = None,
+    *,
+    sole_equity: bool = False,
 ) -> tuple[str, ...]:
     """The `security_id`s `filing` delists, or `()` if that is not certain."""
     if rows is None:
@@ -306,7 +315,7 @@ def _resolve(
             found.append((hits[0][0], security_id, [row["class_title"] for _, row in hits]))
     titles = {security_id: named for _, security_id, named in sorted(found)}
     resolved = _form25_classes(filing.class_title, titles)
-    if resolved:
+    if resolved or not sole_equity:
         return resolved
     # #4104: the one equity class on the exchange, for a title the rules above
     # cannot place ("Common Stock" against "United States Steel Corporation
@@ -320,6 +329,43 @@ def _resolve(
         for security_id in titles
     }
     return _sole_equity_class(filing.class_title, {k: v for k, v in known_titles.items() if v})
+
+
+#: Forms that register a line anew: a transfer's 8-A, a conversion's or
+#: reorganisation's 8-A/A or 8-K12B (#4104). One filed just before a Form 25
+#: means the line may keep trading, so the sole-equity rule does not guess.
+REREGISTRATION_FORMS = (
+    "8-A12B",
+    "8-A12B/A",
+    "8-A12G",
+    "8-A12G/A",
+    "8-K12B",
+    "8-K12B/A",
+    "8-K12G3",
+    "8-K12G3/A",
+)
+
+
+def reregistrations_by_cik(
+    entries: Iterable[FilingIndexEntry | filing_index.FilingRow],
+) -> dict[str, list[datetime]]:
+    """`build_delistings`' `reregistrations` from index entries of
+    `REREGISTRATION_FORMS`: each CIK's acceptance times."""
+    out: dict[str, list[datetime]] = defaultdict(list)
+    for entry in entries:
+        if entry.form in REREGISTRATION_FORMS:
+            out[entry.cik].append(entry.accepted_at)
+    return dict(out)
+
+
+def _reregistered(filing: DelistingFiling, accepted: Sequence[datetime], sessions: int) -> bool:
+    """True when one of `accepted` is at or before `filing`'s acceptance and
+    within `sessions` sessions before its filing session (known by then)."""
+    session = _filing_session(filing.accepted_at)
+    low = session
+    for _ in range(sessions):
+        low = previous_session(low)
+    return any(at <= filing.accepted_at and _filing_session(at) >= low for at in accepted)
 
 
 #: Words of a class that is not an issuer's equity line: debt, preferred,
@@ -383,10 +429,22 @@ def _sole_equity_class(title: str, classes: dict[str, list[str | None]]) -> tupl
 
 
 def build_delistings(
-    filings: Iterable[DelistingFiling], master: MasterBuild, *, ingested_at: datetime
+    filings: Iterable[DelistingFiling],
+    master: MasterBuild,
+    *,
+    ingested_at: datetime,
+    reregistrations: Mapping[str, Sequence[datetime]] | None = None,
+    transfer_window_sessions: int = 5,
 ) -> DelistingBuild:
     """`delistings` rows for every Form 25 and 25-NSE in `filings` that
     resolves to classes of `master`, one row per class.
+
+    `reregistrations` (#4104) maps a CIK to the acceptance times of its
+    `REREGISTRATION_FORMS` filings. Only when it is given does the sole-equity
+    rule (`_sole_equity_class`) run, and then not for a Form 25 whose CIK filed
+    one of those forms in the `transfer_window_sessions` sessions up to the
+    Form 25's acceptance (a reorganisation, conversion or transfer keeps the
+    line trading under a new registration).
 
     Raises `ValueError` for any other form, or if a filing's acceptance is
     later than `ingested_at` (spec: `known_at <= ingested_at`).
@@ -395,6 +453,7 @@ def build_delistings(
     rows: list[Row] = []
     unmatched: list[DelistingFiling] = []
     master_rows = _MasterRows.of(master)  # #2927: once per build, not once per filing
+    window = transfer_window_sessions
     for filing in sorted(filings, key=lambda f: (f.accepted_at, f.accession)):
         if filing.form not in DELISTING_FORMS:
             raise ValueError(f"not a delisting form: {filing.form!r} ({filing.accession})")
@@ -403,7 +462,13 @@ def build_delistings(
                 f"{filing.accession}: accepted_at {filing.accepted_at.isoformat()} is after "
                 f"ingested_at {ingested_at.isoformat()}"
             )
-        security_ids = _resolve(filing, master, master_rows)
+        security_ids = _resolve(
+            filing,
+            master,
+            master_rows,
+            sole_equity=reregistrations is not None
+            and not _reregistered(filing, reregistrations.get(filing.cik, ()), window),
+        )
         if not security_ids:
             unmatched.append(filing)
             continue

@@ -2,7 +2,7 @@
 issuer's one equity class on its exchange, and never common stock for a
 notes, preferred or other-class notice."""
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
@@ -41,9 +41,20 @@ def _master(*listings: dict[str, object]) -> MasterBuild:
     )
 
 
-def _ended(title: str, master: MasterBuild, *, exchange: str = "NYSE") -> list[str]:
+def _ended(
+    title: str,
+    master: MasterBuild,
+    *,
+    exchange: str = "NYSE",
+    reregistrations: dict[str, list[datetime]] | None = None,
+) -> list[str]:
     filing = DelistingFiling(CIK, "25-NSE", title, exchange, "0000876661-25-000453", FILED)
-    build = build_delistings((filing,), master, ingested_at=NOW)
+    build = build_delistings(
+        (filing,),
+        master,
+        ingested_at=NOW,
+        reregistrations={} if reregistrations is None else reregistrations,
+    )
     return sorted(str(row["security_id"]) for row in build.delistings)
 
 
@@ -111,3 +122,24 @@ def test_other_exchange_and_later_listing_titles_do_not_count() -> None:
     master = _master(_listing(CIK, "United States Steel Corporation Common Stock", known_at=late))
     assert _ended("Common Stock", master) == []
     assert late.date() > date(2025, 6, 18)
+
+
+def test_the_rule_waits_for_the_callers_reregistrations() -> None:
+    # A caller that passes no re-registration evidence gets rules 1-4 only.
+    master = _master(_listing(CIK, "United States Steel Corporation Common Stock"))
+    filing = DelistingFiling(CIK, "25-NSE", "Common Stock", "NYSE", "acc", FILED)
+    assert build_delistings((filing,), master, ingested_at=NOW).delistings == ()
+
+
+def test_a_reregistration_just_before_the_form_25_blocks_the_guess() -> None:
+    # TE Connectivity's 2024 redomicile: an 8-K12B the same day as the 25-NSE
+    # for "Registered Shares"; the line kept trading under the new registrant.
+    master = _master(_listing(CIK, "Common Shares, CHF 0.57 par value"))
+    same_day = {CIK: [FILED - timedelta(hours=1)]}
+    assert _ended("Registered Shares", master, reregistrations=same_day) == []
+    week_before = {CIK: [FILED - timedelta(days=7)]}
+    assert _ended("Registered Shares", master, reregistrations=week_before) == []
+    # No look-ahead: a registration accepted after the Form 25 (or long
+    # before it) does not change the row known at the Form 25's acceptance.
+    later = {CIK: [FILED + timedelta(minutes=1), FILED - timedelta(days=60)]}
+    assert _ended("Registered Shares", master, reregistrations=later) == [CIK]
