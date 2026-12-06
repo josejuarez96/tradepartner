@@ -50,6 +50,7 @@ from tradepartner.explore.engine import eligibility, event_flags, load
 from tradepartner.explore.spec import Question, QuestionError, parse_question
 from tradepartner.picks import record
 from tradepartner.picks.rules import Pick, PickList, PicksConfig, weight_cap
+from tradepartner.store.asof import securities_first_traded_since
 
 DIRNAME = "discovery"
 FILENAME = "screens.jsonl"
@@ -220,14 +221,17 @@ def _lookback_start(
     return None if row is None or row[0] is None else row[0]
 
 
-def _unsynced(ctx: Ctx, spec: ScreenSpec) -> bool:
+def _unsynced(ctx: Ctx, spec: ScreenSpec, only: set[str] | None) -> bool:
     """Whether any name's greedy crossing scan may depend on bars before the panel."""
     for c in spec.question.event:
         if c.name not in GREEDY_CONDITIONS:
             continue
         a = c.params
-        args = {**a, "n": a["crossing_n"]} if c.name == "had_event" else a
-        if unsynced_crossing_names(ctx, args):
+        if c.name == "had_event":
+            unsynced = unsynced_crossing_names(ctx, {**a, "n": a["crossing_n"]}, int(a["n"]), only)
+        else:
+            unsynced = unsynced_crossing_names(ctx, a, 0, only)
+        if unsynced:
             return True
     return False
 
@@ -253,11 +257,19 @@ def evaluate(
         start = _lookback_start(conn, spec, day, known_by(day, now), lookback)
         q = replace(spec.question, universe=replace(spec.question.universe, start=start))
         ld = load(conn, settings, q, known_by(day, now), day)
-        if start is None or lookback is None or not _unsynced(ld.ctx, spec):
+        if start is None or lookback is None:
+            break
+        # a name whose first stored bar is inside the window has no unseen history
+        seen_whole = securities_first_traded_since(conn, start, known_by(day, now))
+        only = {str(x) for x in ld.p["security_id"].unique()} - seen_whole
+        if ld.common_ids is not None:
+            only &= set(ld.common_ids)
+        if not _unsynced(ld.ctx, spec, only):
             break
         # a name's greedy crossing state may still depend on bars before the window:
         # read twice as far back, never trust a truncated scan
         lookback *= 2
+        del ld  # one panel in memory at a time
     ev, _ = event_flags(ld, q)
     rank = spec.rank
     value = (

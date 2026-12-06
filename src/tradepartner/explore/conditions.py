@@ -181,19 +181,39 @@ def _first_crossing_return(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
     return pl.Series("f", out, dtype=pl.Boolean)
 
 
-def unsynced_crossing_names(ctx: Ctx, a: Mapping[str, Any]) -> list[str]:
+def unsynced_crossing_names(
+    ctx: Ctx, a: Mapping[str, Any], horizon: int = 0, only: set[str] | None = None
+) -> list[str]:
     """Names whose greedy crossing scan may depend on bars before the panel's first session.
 
     A scan is independent of earlier history once a raw crossing follows more than
-    `spacing` sessions of none: that crossing is accepted whatever came before. A name
-    whose first raw crossing is within `spacing` of the panel start, and has no such gap
-    afterwards, is unsynced; a bounded read must widen its window for it."""
-    start = int(ctx.p["si"].min())  # type: ignore[arg-type]
+    `spacing` sessions of none: that crossing is accepted whatever came before. Each name's
+    first rows cannot show a crossing (the return window and the 20-bar liquidity window
+    are not yet full), yet a full read would see one there, so the name is anchored at its
+    row `max(n + 1, 19)`. A name whose first raw crossing is within `spacing` of that
+    anchor, with no such gap afterwards, is unsynced. It matters only when that unbroken
+    chain reaches a crossing within `horizon` sessions of the panel's last session (0 for
+    the event on the day itself, the memory length for `had_event`); `only` limits the check to the
+    names the screen can list. An earlier chain
+    ends before it can touch the day. A bounded read must widen for such a name."""
+    if ctx.p.is_empty():
+        return []
+    warm = max(int(a["n"]) + 1, 19)
+    anchors = {
+        str(sid): sorted(sis)[min(warm, len(sis) - 1)]
+        for sid, sis in ctx.p.group_by("security_id").agg(pl.col("si")).iter_rows()
+    }
+    last_si = int(ctx.p["si"].max())  # type: ignore[arg-type]
     raw = _raw_crossings(ctx, a).filter(pl.col("raw"))
     out: list[str] = []
     for sid, sis in raw.group_by("security_id", maintain_order=True).agg(pl.col("si")).iter_rows():
-        marks = [start, *sorted(sis)]  # an unseen crossing may sit just before the start
-        if all(b - x <= a["spacing"] for x, b in pairwise(marks)):
+        if only is not None and str(sid) not in only:
+            continue
+        marks = [anchors[str(sid)], *sorted(sis)]  # an unseen crossing may sit before it
+        if (
+            all(b - x <= a["spacing"] for x, b in pairwise(marks))
+            and marks[-1] >= last_si - horizon
+        ):
             out.append(str(sid))
     return out
 

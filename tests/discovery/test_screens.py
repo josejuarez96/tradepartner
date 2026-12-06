@@ -786,6 +786,27 @@ def test_bounded_crossing_read_is_one_pass_once_a_gap_syncs_the_state(
     assert _names(conn, S[100], 1) == _names(conn, S[100], 10**6) == ["A"]
 
 
+def test_bounded_read_counts_a_crossing_hidden_in_the_warm_up_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # n = 10: a name's first 11 rows cannot show a crossing, yet the full read sees S55
+    # and so drops S115 (60 on, not past the spacing); a window of 40 + 30 margin starts
+    # at S45 and would list S115 unless the warm-up rows count as unseen history.
+    closes = {"SEC_SPY": [100.0] * 120, "SEC_A": [10.0] * 120}
+    for k in (55, 115):
+        closes["SEC_A"][k : k + 5] = [8.0] * 5
+    monkeypatch.setattr(sys.modules[__name__], "CLOSES", closes)
+    conn = _store()
+    body = CROSSING.replace("n = 1\n", "n = 10\n").replace("-0.1", "-0.15")
+
+    def run(lookback: int) -> list[str]:
+        sp = spec(body=body.format(lookback=lookback))
+        return tickers(screens.evaluate(conn, SETTINGS, sp, S[115], at(S[115])))
+
+    assert run(10**6) == []
+    assert run(40) == []
+
+
 def test_greedy_screen_needs_a_pinned_lookback() -> None:
     body = CROSSING.format(lookback=5).replace("lookback_sessions = 5\n", "")
     with pytest.raises(screens.ScreenError, match="lookback_sessions"):
