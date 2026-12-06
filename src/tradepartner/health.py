@@ -544,49 +544,133 @@ from tradepartner.gap import survivorship_gap
 
 # Re-exports from health_reports.py (split per #3657)
 from tradepartner.health_reports import (
-    _DUPLICATE_DIVIDENDS_SCHEMA,  # noqa: F401
-    _ET,
-    _SPLICED_SCHEMA,
-    COVERAGE_REFERENCE_NAMES,  # noqa: F401
-    FIGI_IDENTITY_DISAGREEMENTS,  # noqa: F401
-    FIGI_TYPES_DISAGREEMENTS,  # noqa: F401
-    INDEX_MEMBERS_MISSING,  # noqa: F401
-    INGEST_TIME_ET,
-    STORE_STALE,  # noqa: F401
-    AcceptedSameDayPairs,
-    BarGaps,
-    BorrowHealth,
-    Coverage,
-    CoverageReference,
-    DelistedNames,
-    DelistingReasonsHealth,
-    DuplicateDividends,
-    FigiIdentity,
-    FigiTypes,
-    FilenameListings,
-    FilingEvents,
-    Form4Compare,
-    HealthReport,
-    IncrementalEdgar,
-    IndexMembersCheck,
-    IngestStatus,
-    IntegrityCheck,
-    ListedWithoutBars,
-    MergersHealth,
-    PriceJumps,
-    RateSeriesHealth,
-    RatesHealth,
-    SharesCapJumps,
-    SharesOutliers,
-    SourceFreshness,
-    SplicedSeries,
-    StatementCoverage,
-    StatementFacts,
-    StaticReliance,
-    SuccessorChains,
-    Unclassifiable,
-    stale_gap_expected,
-    stale_sessions,
+    _DUPLICATE_DIVIDENDS_SCHEMA as _DUPLICATE_DIVIDENDS_SCHEMA,
+)
+from tradepartner.health_reports import (
+    _ET as _ET,
+)
+from tradepartner.health_reports import (
+    _SPLICED_SCHEMA as _SPLICED_SCHEMA,
+)
+from tradepartner.health_reports import (
+    COVERAGE_REFERENCE_NAMES as COVERAGE_REFERENCE_NAMES,
+)
+from tradepartner.health_reports import (
+    FIGI_IDENTITY_DISAGREEMENTS as FIGI_IDENTITY_DISAGREEMENTS,
+)
+from tradepartner.health_reports import (
+    FIGI_TYPES_DISAGREEMENTS as FIGI_TYPES_DISAGREEMENTS,
+)
+from tradepartner.health_reports import (
+    INDEX_MEMBERS_MISSING as INDEX_MEMBERS_MISSING,
+)
+from tradepartner.health_reports import (
+    INGEST_TIME_ET as INGEST_TIME_ET,
+)
+from tradepartner.health_reports import (
+    STORE_STALE as STORE_STALE,
+)
+from tradepartner.health_reports import (
+    AcceptedSameDayPairs as AcceptedSameDayPairs,
+)
+from tradepartner.health_reports import (
+    BarGaps as BarGaps,
+)
+from tradepartner.health_reports import (
+    BorrowHealth as BorrowHealth,
+)
+from tradepartner.health_reports import (
+    Coverage as Coverage,
+)
+from tradepartner.health_reports import (
+    CoverageReference as CoverageReference,
+)
+from tradepartner.health_reports import (
+    DelistedNames as DelistedNames,
+)
+from tradepartner.health_reports import (
+    DelistingReasonsHealth as DelistingReasonsHealth,
+)
+from tradepartner.health_reports import (
+    DuplicateDividends as DuplicateDividends,
+)
+from tradepartner.health_reports import (
+    FigiIdentity as FigiIdentity,
+)
+from tradepartner.health_reports import (
+    FigiTypes as FigiTypes,
+)
+from tradepartner.health_reports import (
+    FilenameListings as FilenameListings,
+)
+from tradepartner.health_reports import (
+    FilingEvents as FilingEvents,
+)
+from tradepartner.health_reports import (
+    Form4Compare as Form4Compare,
+)
+from tradepartner.health_reports import (
+    HealthReport as HealthReport,
+)
+from tradepartner.health_reports import (
+    IncrementalEdgar as IncrementalEdgar,
+)
+from tradepartner.health_reports import (
+    IndexMembersCheck as IndexMembersCheck,
+)
+from tradepartner.health_reports import (
+    IngestStatus as IngestStatus,
+)
+from tradepartner.health_reports import (
+    IntegrityCheck as IntegrityCheck,
+)
+from tradepartner.health_reports import (
+    ListedWithoutBars as ListedWithoutBars,
+)
+from tradepartner.health_reports import (
+    MergersHealth as MergersHealth,
+)
+from tradepartner.health_reports import (
+    PriceJumps as PriceJumps,
+)
+from tradepartner.health_reports import (
+    RateSeriesHealth as RateSeriesHealth,
+)
+from tradepartner.health_reports import (
+    RatesHealth as RatesHealth,
+)
+from tradepartner.health_reports import (
+    SharesCapJumps as SharesCapJumps,
+)
+from tradepartner.health_reports import (
+    SharesOutliers as SharesOutliers,
+)
+from tradepartner.health_reports import (
+    SourceFreshness as SourceFreshness,
+)
+from tradepartner.health_reports import (
+    SplicedSeries as SplicedSeries,
+)
+from tradepartner.health_reports import (
+    StatementCoverage as StatementCoverage,
+)
+from tradepartner.health_reports import (
+    StatementFacts as StatementFacts,
+)
+from tradepartner.health_reports import (
+    StaticReliance as StaticReliance,
+)
+from tradepartner.health_reports import (
+    SuccessorChains as SuccessorChains,
+)
+from tradepartner.health_reports import (
+    Unclassifiable as Unclassifiable,
+)
+from tradepartner.health_reports import (
+    stale_gap_expected as stale_gap_expected,
+)
+from tradepartner.health_reports import (
+    stale_sessions as stale_sessions,
 )
 from tradepartner.ingest import (
     ASSETS_IMPORT_MODE,
@@ -979,6 +1063,9 @@ def spliced_series(
     return SplicedSeries(frame=pl.DataFrame(frame.rows(), schema=_SPLICED_SCHEMA, orient="row"))
 
 
+#: `incremental_drift: <N>` and `index_stamp_changed: <N>` (the incremental
+#: EDGAR ingest's run-message figures, #2629), and the drift check's named
+#: CIKs, `incremental_drift_ciks: a b c` (`store.drift_check.drift_message`).
 _INCREMENTAL_COUNT = re.compile(r"\b(incremental_drift|index_stamp_changed): (\d+)\b")
 _INCREMENTAL_CIKS = re.compile(r"\bincremental_drift_ciks: ([0-9 ]+)")
 

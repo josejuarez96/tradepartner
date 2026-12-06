@@ -1,5 +1,4 @@
-- Move 42 report types/constants from health.py to health_reports.py (split slice 1)
-### Added
-- tests/test_health_split.py verifies re-exports and no circular imports
+task: T444 (PR #4227)
+- Health report types moved to health_reports.py, re-exported from health.py (#3657, T444)
 ### Changed
-- health.py re-exports all 42 moved names from health_reports.py
+- The health report types and their constants live in health_reports.py; health.py re-exports them, no behaviour change (#3657)

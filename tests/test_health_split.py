@@ -1,6 +1,7 @@
 """Tests for the health_reports split (#3657)."""
 
 import ast
+from pathlib import Path
 
 import tradepartner.health as health
 import tradepartner.health_reports as health_reports
@@ -67,8 +68,8 @@ def test_health_re_exports_every_moved_name():
 
 def test_health_reports_does_not_import_health():
     """health_reports.py does not import tradepartner.health."""
-    with open("src/tradepartner/health_reports.py") as f:
-        source = f.read()
+    path = Path(health_reports.__file__)
+    source = path.read_text()
     tree = ast.parse(source)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
