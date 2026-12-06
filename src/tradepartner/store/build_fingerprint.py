@@ -99,6 +99,10 @@ STORED_STATEMENT_KEYS = ("edgar.statement_tags", "edgar.statement_fact_units")
 # Explicit decisions for the pin test. Transport, fetch policy, failure
 # reporting, and health thresholds do not change a builder's derived rows.
 EXCLUDED_SETTINGS_KEYS = (
+    "edgar.statement_scale_guard_enabled",  # #4124: read-time filter, stored rows unchanged
+    "edgar.statement_scale_factor",
+    "edgar.statement_scale_tolerance",
+    "edgar.statement_scale_recover_factor",
     "edgar.fence_failed_filings",  # #3550: failure policy; a fenced CIK keeps its stored rows
     "master.chain_max_price_ratio",
     "edgar.cache_dir",
@@ -254,6 +258,9 @@ STAGE_EXCLUDED_EVENTS_KEYS = (
     "events.form4_after_acceptance_days",  # read side only (asof, explore frame)
     "events.sec_forms_max_requests",  # fetch budget (spec: kept out of every digest)
     "events.form4_bulk_max_member_bytes",  # refusal cap on a member, not a derivation
+    "events.sec_forms_current_days",  # fetch scope of the current step (#4096), not a rule
+    "events.sec_forms_catchup_max_days",  # catch-up refusal bound (#4096), not a rule
+    "events.sec_forms_catchup_horizon_seconds",  # catch-up yield timing (#4096)
 )
 
 

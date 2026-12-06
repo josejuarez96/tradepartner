@@ -66,9 +66,10 @@ def test_every_listed_setting_changes_hash(key: str) -> None:
 # then #3325's `BUILD_RULES_VERSION` 12 (at 11 the hash is 0b36a3c6...b69452).
 # then #3792's added statement names and the default EPS units (at 12 with the eight
 # names the hash is 12d62e30...bb4437; a store seeded then backfills additively),
-# then #3808's two debt balance names (before them the hash is c7555f68...edaa99).
+# then #3808's two debt balance names (before them the hash is c7555f68...edaa99),
+# then #4122/#4123's parent-total fallbacks (before them d845bdde...a456972).
 PRE_3792_DEFAULT_HASH = "12d62e301d2eb3b01b74e30e447c6fd3d85d381a47a0939a61865f0b82bb4437"
-MAIN_DEFAULT_HASH = "d845bdde25b007919e9887d0f5eb03e4068a1b41e02a790865bdbb4cba456972"
+MAIN_DEFAULT_HASH = "81ecfc6d59700b820f694b8dfc77677410df3369af667deb9cc899146d8a9dfb"
 
 
 def test_hash_at_defaults_equals_the_hex_pinned_from_main() -> None:
@@ -446,7 +447,7 @@ MAIN_DEFAULT_STAGE_DIGESTS = {
     "index": "4de1464f61feccf4",
     "master": "902b9e34e74dd9d2",
     "facts": "444a47b10df73627",
-    "statements": "640341c6108d5795",
+    "statements": "2a5a32f9dd506b82",  # #4122/#4123 (before: 640341c6108d5795)
     "events": "84f5810d37f8b8ae",
     "sec_forms_13d": "be2d0c048c31d065",
     "form4": "2f633a6f31f56fbb",

@@ -486,6 +486,30 @@ def test_adjust_settings_and_split_eras_change_what_the_fingerprint_names(
     assert eras == {fm.ERA_OUTSIDE}
 
 
+def test_a_4a_with_no_original_date_is_not_a_second_buy(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    """The filing's form type says 4/A; `dateOfOriginalSubmission` may be missing (#4107)."""
+    before = _build(store).frame
+    d50 = before.filter((pl.col("security_id") == "SEC_A") & (pl.col("event_date") == S[50])).row(
+        0, named=True
+    )
+    _form4(store, "a1-amend", "F1", session_close(S[49]) - 30 * MIN, roles=(True, False, False))
+    known = session_close(S[49]) - 30 * MIN
+    store.execute(
+        "INSERT INTO sec_filing_events VALUES ('a1-amend', '4/A', ?, ?, 'CIK_A', 'F1', ?, ?, "
+        "'x', 'filing')",
+        [known, S[40], known, known],
+    )
+    after = _build(store).frame
+    d50_after = after.filter(
+        (pl.col("security_id") == "SEC_A") & (pl.col("event_date") == S[50])
+    ).row(0, named=True)
+    assert d50_after["ins_buy_filers"] == d50["ins_buy_filers"] == 1
+    assert d50_after["ins_buy_value"] == pytest.approx(d50["ins_buy_value"])
+    assert d50_after["ins_buy_days_since"] == pytest.approx(d50["ins_buy_days_since"])
+
+
 def test_the_form4_join_only_pairs_filings_inside_each_events_window(
     store: duckdb.DuckDBPyConnection,
 ) -> None:
@@ -564,3 +588,68 @@ def test_frame_code_hash_covers_the_statement_derivation(monkeypatch: pytest.Mon
         lambda m: real(m) + ("# edited" if m is statement_derivation else ""),
     )
     assert fm._code_sha256() != before
+
+
+def test_a_listed_name_month_is_dropped_and_logged(
+    store: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """#4169: SEC_C is listed for its April month, so its events there leave the frame, the
+    count is a note and the fingerprint moves; unlisted SEC_A keeps its events."""
+    listing = tmp_path / "list.csv"
+    listing.write_text(
+        "security_id,month,session,bucket,reason\n"
+        f"SEC_C,{S[64].replace(day=1).isoformat()},{S[64].isoformat()},a_missing_split,x\n",
+        encoding="utf-8",
+    )
+
+    def settings(**guard: object) -> Settings:
+        return Settings(
+            _env_file=None,
+            events={"sec_forms_read_enabled": True},
+            store={"path": "data/x.duckdb"},
+            jump_guard=guard,
+        )
+
+    base = fm.build_frame(store, settings(enabled=False), parse_question(SPEC), NOW)
+    guarded = fm.build_frame(
+        store, settings(exclusions_path=str(listing)), parse_question(SPEC), NOW
+    )
+    assert base.frame.filter(pl.col("security_id") == "SEC_C").height == 4
+    c = guarded.frame.filter(pl.col("security_id") == "SEC_C")
+    assert c.filter(pl.col("event_date") >= S[64].replace(day=1)).is_empty()  # own month gone
+    assert any(n.startswith("jump guard: 1 name-months") for n in guarded.manifest["notes"])
+    assert not any(n.startswith("jump guard: 1 ") for n in base.manifest["notes"])
+    assert guarded.frame.filter(pl.col("security_id") == "SEC_A").height == 4
+    assert guarded.fingerprint != base.fingerprint
+
+
+def test_a_screen_read_is_never_guarded_and_an_outcome_window_holding_a_jump_is_dropped(
+    store: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """#4169: `load` guards only when asked (explore run/frame), so the nightly screens and
+    the paper control list are unchanged; an event whose window holds a listed jump has no
+    outcome."""
+    from tradepartner.explore.engine import load
+
+    listing = tmp_path / "list.csv"
+    listing.write_text(
+        "security_id,month,session,bucket,reason\n"
+        f"SEC_C,{S[65].replace(day=1).isoformat()},{S[65].isoformat()},a_missing_split,x\n",
+        encoding="utf-8",
+    )
+    settings = Settings(
+        _env_file=None,
+        events={"sec_forms_read_enabled": True},
+        store={"path": "data/x.duckdb"},
+        jump_guard={"exclusions_path": str(listing)},
+    )
+    q = parse_question(SPEC)
+    off = load(store, settings, q, NOW, S[119])
+    assert not off.p["jbad"].any() and off.jump_months == 0
+    on = load(store, settings, q, NOW, S[119], jump_guard=True)
+    assert on.p["jbad"].any() and on.jump_months == 1
+    f = fm.build_frame(store, settings, q, NOW).frame.filter(pl.col("security_id") == "SEC_C")
+    before = f.filter(pl.col("event_date") < S[65].replace(day=1))
+    assert before.height == 1
+    near = before.filter(pl.col("event_date") == S[60])  # S[60] + 5 reaches S[65]
+    assert near["ret_h5"].null_count() == near.height

@@ -331,7 +331,10 @@ def test_scheduled_ingest_waits_for_network_before_sources(
 
     def wait(hosts: Sequence[str], **kwargs: Any) -> str | None:
         order.append("wait")
-        assert list(hosts) == secrets_set.ingest.network_wait_hosts
+        # #4153: EDGAR is the EDGAR job's, so the price job never waits on SEC's DNS.
+        assert list(hosts) == [
+            h for h in secrets_set.ingest.network_wait_hosts if not h.endswith("sec.gov")
+        ]
         assert kwargs["max_wait_seconds"] == secrets_set.ingest.network_wait_seconds
         return None
 
@@ -344,6 +347,22 @@ def test_scheduled_ingest_waits_for_network_before_sources(
     result = _invoke(secrets_set, ["ingest"])
     assert result.exit_code == 0, result.output
     assert order == ["wait", "ingest_session"]
+
+
+@pytest.mark.parametrize("session_edgar", [False, True])
+def test_scheduled_ingest_passes_the_session_edgar_switch(
+    monkeypatch: pytest.MonkeyPatch, secrets_set: Settings, session_edgar: bool
+) -> None:
+    """#4153: `ingest` runs EDGAR only under `ingest.session_edgar`; `--source edgar`
+    (the EDGAR job) always does, whatever `edgar` says (`ingest_session`)."""
+    s = secrets_set.model_copy(
+        update={"ingest": secrets_set.ingest.model_copy(update={"session_edgar": session_edgar})}
+    )
+    session = _patched(monkeypatch, "ingest_session", _ok("alpaca"))
+    assert _invoke(s, ["ingest"]).exit_code == 0
+    assert _invoke(s, ["ingest", "--source", "edgar"]).exit_code == 0
+    assert [call["source"] for call in session.calls] == ["all", "edgar"]
+    assert session.calls[0]["edgar"] is session_edgar
 
 
 def test_scheduled_ingest_runs_anyway_after_a_network_timeout(
@@ -3056,6 +3075,78 @@ def test_sec_forms_only_reads_no_index_quarter_before_the_backfill_start(
             ("sec_forms", "backfill")
         ]
         assert conn.execute("SELECT count(*) FROM securities").fetchone() == (0,)
+
+
+# --- ingest --sec-forms-since (#4096) and the stack dump (#4074) -------------------
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("ingest", "--sec-forms-since", "2026-11-01"),
+        ("ingest", "--source", "alpaca", "--sec-forms-since", "2026-11-01"),
+        ("ingest", "--source", "edgar", "--sec-forms-since", "2026-11-01", "--sec-forms-only"),
+        ("ingest", "--source", "edgar", "--sec-forms-since", "2026-11-01", "--dry-run"),
+        ("ingest", "--source", "edgar", "--sec-forms-since", "2026-11-01", "--backfill"),
+    ],
+)
+def test_sec_forms_since_needs_edgar_and_no_other_flag(
+    secrets_set: Settings, args: Sequence[str]
+) -> None:
+    result = _invoke(_forms_settings(secrets_set), args)
+    assert result.exit_code == cli.USAGE_ERROR
+    assert "--sec-forms-since needs --source edgar" in result.output
+    assert not Path(secrets_set.store.path).exists()
+
+
+def test_sec_forms_since_refuses_a_bad_date_and_the_switch_off(secrets_set: Settings) -> None:
+    bad = _invoke(
+        _forms_settings(secrets_set), ["ingest", "--source", "edgar", "--sec-forms-since", "11/01"]
+    )
+    assert bad.exit_code != 0 and "--sec-forms-since must be YYYY-MM-DD" in bad.output
+    off = _invoke(secrets_set, ["ingest", "--source", "edgar", "--sec-forms-since", "2026-11-01"])
+    assert off.exit_code == cli.USAGE_ERROR
+    assert "--sec-forms-since needs events.sec_forms_enabled" in off.output
+    assert not Path(secrets_set.store.path).exists()
+
+
+def test_sec_forms_since_runs_the_catchup_under_the_stack_dump(
+    secrets_set: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tradepartner.ingest import IngestResult, SourceRun
+
+    settings = _forms_settings(secrets_set)
+    seen: list[object] = []
+    dumps: list[str] = []
+
+    def catchup(s: Settings, _filings: object, *, since: date, clock: object) -> IngestResult:
+        seen.append(since)
+        dumps.append("registered" if cli_progress._STACK_FILE is not None else "none")
+        return IngestResult((SourceRun("sec_forms", "ok", 3, f"window={since}", "3 added"),))
+
+    from tradepartner import progress as cli_progress
+
+    monkeypatch.setattr(cli, "ingest_sec_forms_current", catchup)
+    result = _invoke(settings, ["ingest", "--source", "edgar", "--sec-forms-since", "2026-11-01"])
+    assert result.exit_code == 0, result.output
+    assert seen == [date(2026, 11, 1)] and "sec_forms: ok" in result.output
+    # #4074: SIGUSR1 dumps the stack while the command runs, and is released after.
+    assert dumps == ["registered"]
+    assert cli_progress._STACK_FILE is None
+
+
+def test_sec_forms_since_reports_a_refused_window(
+    secrets_set: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _forms_settings(secrets_set)
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise ValueError("over events.sec_forms_catchup_max_days")
+
+    monkeypatch.setattr(cli, "ingest_sec_forms_current", refuse)
+    result = _invoke(settings, ["ingest", "--source", "edgar", "--sec-forms-since", "2016-01-01"])
+    assert result.exit_code == cli.USAGE_ERROR
+    assert "sec_forms_catchup_max_days" in result.output
 
 
 # --- archive migrate-cache and restore (plan T362, #2743) ---------------------------

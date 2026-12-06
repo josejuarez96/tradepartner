@@ -59,12 +59,14 @@ from tradepartner.explore.engine import (
     classes_as_of_event,
     eligibility,
     event_flags,
+    jump_note,
     load,
     read_limit,
     valued_outcome,
 )
 from tradepartner.explore.spec import Question, QuestionError
-from tradepartner.store import registry
+from tradepartner.store import jump_guard, registry
+from tradepartner.store.asof import form4_original_expr
 
 FRAME_VERSION = "frame_v1"
 ERA_OUTSIDE = "outside_eras"
@@ -100,7 +102,11 @@ def spec_sha256(q: Question, settings: Settings) -> str:
     they are left out; the delisting policy changes the outcomes, so it is in.
     """
     bare = replace(q, comparison_kind=None, comparison=(), outcome="forward_return")
-    return bare.fingerprint(None, settings.explore.delisting_failure_return)
+    return bare.fingerprint(
+        None,
+        settings.explore.delisting_failure_return,
+        jump_guard.identity(settings.jump_guard),
+    )
 
 
 def _code_sha256() -> str:
@@ -111,6 +117,7 @@ def _code_sha256() -> str:
     from tradepartner.explore import conditions, engine
     from tradepartner.explore import stats as stats_mod
     from tradepartner.store import asof, classify, statement_derivation
+    from tradepartner.store import jump_guard as jump_guard_mod
 
     mods = (
         sys.modules[__name__],
@@ -120,6 +127,7 @@ def _code_sha256() -> str:
         asof,
         classify,
         statement_derivation,  # the fact features' quarters (#3914)
+        jump_guard_mod,  # the research exclusion list (#4169)
     )
     return hashlib.sha256("".join(inspect.getsource(m) for m in mods).encode()).hexdigest()
 
@@ -140,6 +148,7 @@ def _fingerprint(
             settings.events.form4_after_acceptance_days,
         ],
         "adjust": json.loads(settings.adjust.model_dump_json()),
+        "jump_guard": jump_guard.identity(settings.jump_guard),
         "frame_version": FRAME_VERSION,
         "spec": spec,
         "read_cut": cut.isoformat(),
@@ -224,10 +233,7 @@ def _form4_features(
         .alias("lo")
     )
     rows = (
-        f4.filter(
-            pl.col("transaction_code").is_in(["P", "S"])
-            & pl.col("date_of_original_submission").is_null()
-        )
+        f4.filter(pl.col("transaction_code").is_in(["P", "S"]) & form4_original_expr())
         .select(
             pl.col("issuer_cik").alias("cik"),
             pl.col("transaction_code").alias("side"),
@@ -420,6 +426,7 @@ def build_frame(
         outcomes=True,
         extra_needs=frozenset({"f4", "facts", "rel_volume"}),
         revise_classes=True,
+        jump_guard=True,
     )
     p, cal, spy_id, ctx = ld.p, ld.cal, ld.spy_id, ld.ctx
     assert ld.revisions is not None and ld.stop_reads is not None
@@ -466,10 +473,20 @@ def build_frame(
     session_of = dict(zip(cal["si"].to_list(), cal["session"].to_list(), strict=True))
     out = base
     for h in sorted(set(q.horizons)):
-        ret = valued_outcome(d, p, max_si, h, "forward_return", spy_id, stops, values, settings)
-        ex = valued_outcome(d, p, max_si, h, "excess_spy", spy_id, stops, values, settings)
-        vol = valued_outcome(d, p, max_si, h, "vol_change", spy_id, stops, values, settings)
-        dr = _drop_flags(d, p, h, max_si, cfg.frame_drop_fraction)
+        # #4169: an outcome window holding a listed bad price has no outcome at all
+        clean = d.filter(pl.col("jsi").is_null() | (pl.col("jsi") - pl.col("si") > h))[
+            "rid"
+        ].to_list()
+
+        def kept(frame: pl.DataFrame, clean: list[int] = clean) -> pl.DataFrame:
+            return frame.filter(pl.col("rid").is_in(clean))
+
+        ret = kept(
+            valued_outcome(d, p, max_si, h, "forward_return", spy_id, stops, values, settings)
+        )
+        ex = kept(valued_outcome(d, p, max_si, h, "excess_spy", spy_id, stops, values, settings))
+        vol = kept(valued_outcome(d, p, max_si, h, "vol_change", spy_id, stops, values, settings))
+        dr = kept(_drop_flags(d, p, h, max_si, cfg.frame_drop_fraction))
         got = (
             ret.rename({"y": f"ret_h{h}"})
             .join(ex.select("rid", pl.col("y").alias(f"excess_spy_h{h}")), on="rid", how="left")
@@ -587,7 +604,7 @@ def build_frame(
             f"block_h{h}",
         ]
     out = out.sort("event_date", "security_id").select(lead + feature_cols + label_cols)
-    notes = _notes(edge, cut, values, unclassified, cfg.delisting_failure_return)
+    notes = _notes(edge, cut, values, unclassified, cfg.delisting_failure_return, ld.jump_months)
     manifest = _manifest(q, out, fp, spec, cut, edge, vintage, notes, horizons, settings)
     return Frame(q.name, out, fp, manifest)
 
@@ -598,8 +615,10 @@ def _notes(
     values: _ExitValues,
     unclassified: int,
     policy: str,
+    jump_months: int,
 ) -> list[str]:
     notes = [f"{edge[1]} {edge[0]} sets the limit; reads stop at the close of {cut}"]
+    notes.append(jump_note(jump_months))
     if unclassified:
         notes.append(
             f"{unclassified} events had no classification known at their close and are not "

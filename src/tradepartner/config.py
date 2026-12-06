@@ -174,6 +174,12 @@ class AlpacaConfig(BaseModel):
     gaps between one company's share-count filings are 91 days at the median, 124 at the
     90th and 168 at the 99th percentile, so 180 marks a missed filing.
 
+    `successor_count_tolerance`: #4102, how far apart (as a fraction of the holder's
+    count) a claimant's first share count and a holder's last may be for the claimant to
+    take a live holder's ticker as a successor once the holder has stopped reporting:
+    a holding-company reorganisation exchanges the float one for one (Navient Holdings'
+    92.7M against Navient's 93.8M, 1.1%).
+
     `max_catchup_sessions`: how many XNYS sessions a daily ingest run may fetch that the
     store lacks before its expected session (#1572, from #1550), so a day a failed run
     left out is caught up by the next one instead of leaving a hole that empties the
@@ -203,6 +209,7 @@ class AlpacaConfig(BaseModel):
     #: (the store's bars start 2016-01-04).
     name_change_backfill_floor: date = date(2016, 1, 1)
     registrant_quiet_days: int = Field(default=180, ge=1)
+    successor_count_tolerance: float = Field(default=0.05, ge=0, le=1)
     # #843: how far before a rename's first cover-page row the new ticker may fill the
     # renamed company's bar hole (`ListingResolver.lead`). The 2016-2026 store's longest
     # liquid hole is GSX -> GOTU's 356 days; 0 turns the lead off.
@@ -238,6 +245,15 @@ class AlpacaConfig(BaseModel):
     #: not cash, and is skipped and counted. The 2016-2026 near echoes (CRESY, IRS, SBS)
     #: differ by at most 5e-6; #1617's 1.0062 vs 1.0063 stays cash.
     stock_dividend_echo_tolerance: float = Field(default=1e-5, ge=0)
+    #: #4099: `repair-dividends` retracts a stored cash dividend that equals (within this
+    #: absolute amount) the sum of two or more other live dividends of the same security
+    #: and ex-date: Alpaca sometimes sends a payment as a combined record plus its legs,
+    #: and the store keeps every id. Amounts have at most four decimals; the audit's ten
+    #: keys sum to within 1e-12.
+    combined_dividend_tolerance: float = Field(default=1e-6, ge=0)
+    #: #4099: the most legs one combined dividend may be summed from (a key holding more
+    #: live rows than this plus the combined row is not searched and is listed stale).
+    combined_dividend_max_legs: int = Field(default=4, ge=2, le=8)
     #: #1627: a stock dividend's whole-share growth and its `CIL` (cash in lieu of
     #: stock) activity can post on different sessions (Alpaca typically pays cash
     #: in lieu on the payable date), so reconciliation accepts a `CIL` dated from
@@ -1448,6 +1464,26 @@ class ExploreConfig(_ClosedConfig):
         return self
 
 
+class JumpGuardConfig(_ClosedConfig):
+    """The research exclusion list (#4169, from the #4119 adjusted-returns investigation).
+
+    About 145 missing and 75 wrong stored splits make fake +100% / -60% days; research
+    excludes exactly the name-months the audit marked suspect (`a_*` and `b_*` buckets),
+    read from `exclusions_path` (a CSV of `security_id`, `month`, `session`, `bucket`,
+    `reason`; empty means the packaged `store/research_exclusions.csv`). A listed name-month
+    and the `trailing_sessions` sessions after it (the trailing features that read it) leave
+    the explore frame and runs; the backtest signal reads drop a name with a listed jump in
+    its formation window. The list is a data-quality exclusion, not a signal. Paper
+    planning's signal and screen reads never apply it (only opening a trial reads the
+    list's hash). `enabled` off restores the unguarded reads. Not frozen into any
+    hypothesis.
+    """
+
+    enabled: bool = True
+    exclusions_path: str = ""
+    trailing_sessions: int = Field(default=252, ge=1)
+
+
 class RawArchiveConfig(_ClosedConfig):
     """The local raw archive's disk floor (plan T345, #2744; ADR 0028, Upload and
     Disk; data-foundation spec amendment #2714 item 3).
@@ -1607,6 +1643,8 @@ class Settings(BaseSettings):
     raw_archive: RawArchiveConfig = Field(default_factory=RawArchiveConfig)
     # #3784 (engine PR 1): the explore looks' fence, eras and pass rule; last of the sections.
     explore: ExploreConfig = Field(default_factory=ExploreConfig)
+    # #4169: the research jump guard; not frozen, after `explore`.
+    jump_guard: JumpGuardConfig = Field(default_factory=JumpGuardConfig)
     progress: ProgressConfig = Field(default_factory=ProgressConfig)
     # DP5 (#4065): data processing v2's batch, memory and disk budgets; transport and
     # budget settings in no digest. Last of the sections, so none shifts.

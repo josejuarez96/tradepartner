@@ -11,7 +11,7 @@ tested for look-ahead.
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 from tradepartner.adapters.filings import (
     CompanySnapshotEntry,
@@ -177,11 +177,22 @@ class FixtureFilingSource(FilingSource):
     def filing_events(self, cik: str) -> list[FilingEvent]:
         return [e for e in self._filing_events if e.cik == cik]
 
-    def sec_forms_13d(self, subjects: frozenset[str] | None = None) -> list[SecFormFiling]:
+    def sec_forms_13d(
+        self,
+        subjects: frozenset[str] | None = None,
+        window: tuple[date, date | None] | None = None,
+    ) -> list[SecFormFiling]:
         return [
             filing
             for filing in self._sec_forms_13d
-            if subjects is None or any(cik in subjects for cik in filing.subject_ciks)
+            if (subjects is None or any(cik in subjects for cik in filing.subject_ciks))
+            and (
+                window is None
+                or (
+                    filing.filed_date >= window[0]
+                    and (window[1] is None or filing.filed_date <= window[1])
+                )
+            )
         ]
 
     def filename_listings(self, cik: str) -> list[FilenameListing]:

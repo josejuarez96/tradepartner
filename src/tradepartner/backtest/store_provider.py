@@ -112,6 +112,7 @@ so the static count agrees with the universe.
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -165,6 +166,7 @@ from tradepartner.store.db import StoreLockedError
 from tradepartner.store.delisting_reasons import delisting_reasons_as_of
 from tradepartner.store.delistings import DELISTED, listing_ends_as_of
 from tradepartner.store.dividend_reviews import reviewed_groups
+from tradepartner.store.jump_guard import listed_months
 from tradepartner.universe import Universe, _split_factors, shares_as_of, universe_as_of
 
 Connect = Callable[[], AbstractContextManager[duckdb.DuckDBPyConnection]]
@@ -325,6 +327,9 @@ def resolve_tickers_as_of(
     return {ticker: next(iter(ids)) for ticker, ids in matches.items() if len(ids) == 1}
 
 
+_log = logging.getLogger(__name__)
+
+
 class StoreProvider:
     """A `DataProvider` over the store; see the module docstring."""
 
@@ -336,6 +341,7 @@ class StoreProvider:
         registry_connect: Connect | None = None,
         *,
         refuse_forked_chains: bool = False,
+        jump_guard: bool = False,
     ) -> None:
         if not isinstance(handle, registry.TrialHandle):
             raise TypeError(
@@ -352,6 +358,9 @@ class StoreProvider:
         #: A backtest run refuses a read through a forked chain (#3323); paper
         #: planning keeps its own per-name handling and leaves this off.
         self._refuse_forks = refuse_forked_chains
+        #: Research runs only (#4169): the backtest entry points pass True; paper planning
+        #: and live reads leave it off, so a running book's reads are unchanged.
+        self._jump_guard = jump_guard
         self.handle = handle
         self.settings = frozen_settings
         self._dividend_reviews = reviewed_groups()
@@ -362,6 +371,7 @@ class StoreProvider:
         self._step_t: datetime | None = None
         self._conn: duckdb.DuckDBPyConnection | None = None
         self._universe: Universe | None = None
+        self._jump_seen: set[tuple[str, date]] = set()
 
     # --- connections ---------------------------------------------------------
 
@@ -395,8 +405,34 @@ class StoreProvider:
         if step is not None:
             step.close()
 
+    def jump_months(
+        self, t: datetime, ids: Sequence[str], sessions_from: date | None = None
+    ) -> pl.DataFrame:
+        """The audited exclusion list's name-months (#4169) for `ids` up to `t`'s month:
+        `security_id`, `month`, `session` (the jump day, so a shared read bounds it like a
+        price frame and a read at `t` never sees a jump after `t`). Empty for a provider built
+        without `jump_guard` (paper
+        planning and live reads, never guarded) and when `jump_guard.enabled` is off. Each
+        distinct name-month met is counted for the run (`jump_months_seen`, logged at
+        close). `sessions_from` bounds nothing here: the caller drops by its own window."""
+        t, wanted = check_t(t), _ids(ids)
+        if not self._jump_guard:
+            return pl.DataFrame(
+                schema={"security_id": pl.Utf8, "month": pl.Date, "session": pl.Date}
+            )
+        months = listed_months(self.settings.jump_guard, list(wanted), t.date())
+        self._jump_seen.update(months.select("security_id", "month").iter_rows())
+        return months
+
+    @property
+    def jump_months_seen(self) -> int:
+        """Distinct flagged name-months this run's signal reads met so far."""
+        return len(self._jump_seen)
+
     def close(self) -> None:
         """Release the store: the same as `end_step`."""
+        if self._jump_seen:
+            _log.info("jump guard: %d name-months met by the signal reads", len(self._jump_seen))
         self.end_step()
 
     def __enter__(self) -> Self:

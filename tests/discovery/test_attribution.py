@@ -17,6 +17,7 @@ from tradepartner.adapters.broker import OrderRequest, Side
 from tradepartner.adapters.fake_broker import FakeBroker
 from tradepartner.config import Settings
 from tradepartner.discovery import attribution as at
+from tradepartner.discovery import attribution_cmd
 from tradepartner.discovery.attribution_cmd import read_rows
 from tradepartner.picks import ledger as lg
 from tradepartner.picks import reconcile
@@ -180,6 +181,36 @@ def test_an_all_market_loss_attributes_to_the_market(
     assert "falsifier fired: n/a" in out
     assert "decision quality" in out and "forecast quality" in out
     assert "screen vs sector" in out  # the three names share a screen on the same list
+
+
+def test_the_attribution_read_is_utc_under_a_new_york_shell(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4159: `discovery attribution` opens the store itself. A New York-time shell must not
+    change which bars are known by the read time: the connection is pinned to UTC."""
+    import time
+
+    down = {E: (50.0, 50.0), D2: (50.0, 45.0), D3: (45.0, 45.0)}
+    _store(settings, {t: down for t in TICKERS})
+    _book(tmp_path, [_pred()])
+    _resolve(settings)
+    seen: list[datetime] = []
+    real = attribution_cmd.load_series
+
+    def spy(conn: duckdb.DuckDBPyConnection, *args: object, **kwargs: object) -> object:
+        seen.append(conn.execute("SELECT max(known_at) FROM prices_daily").fetchone()[0])  # type: ignore[index]
+        return real(conn, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(attribution_cmd, "load_series", spy)
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    try:
+        out = _attribute(settings, LATER, monkeypatch)
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    assert seen and all(v.utcoffset() == timedelta(0) for v in seen), seen
+    assert "1 attributed" in out
 
 
 def test_nothing_resolved_after_the_read_time_is_read(

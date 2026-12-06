@@ -23,6 +23,7 @@ from tradepartner.picks.reconcile import fills_file_problem, recorded_fills
 from tradepartner.picks.record import RecordError
 from tradepartner.picks.rules import PicksConfig, Refused
 from tradepartner.picks.score import Market
+from tradepartner.store.db import StoreLockedError, open_read_only
 
 SPY = "SPY"
 
@@ -233,10 +234,12 @@ def attribution_report(
             raise Refused("no predictions yet")
         if not Path(s.store.path).exists():
             raise Refused(f"no store at {s.store.path}")
-        with duckdb.connect(s.store.path, read_only=True) as conn:
+        with open_read_only(s) as conn:
             rows, left = read_rows(conn, directory, cfg, acfg, now)
     except RecordError as err:
         raise Refused(f"refused: {err}") from None
+    except StoreLockedError as err:
+        raise Refused(f"store busy: {err}") from None
     for line in render(rows, left, acfg, book, now):
         out(line)
     problem = fills_file_problem(directory, book)

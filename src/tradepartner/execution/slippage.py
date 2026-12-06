@@ -56,7 +56,7 @@ total, its statistics and the figure to freeze are unchanged by the split.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
@@ -64,11 +64,13 @@ from zoneinfo import ZoneInfo
 import duckdb
 import polars as pl
 
+from tradepartner.adapters.alpaca_prices import repair_successor_cuts
 from tradepartner.backtest.frozen import frozen_values
 from tradepartner.calendar import is_session, next_session, session_close, session_open
 from tradepartner.store import journal as store_journal
 from tradepartner.store import registry
-from tradepartner.store.asof import prices_as_of
+from tradepartner.store.asof import listings_as_of, prices_as_of
+from tradepartner.store.db import utc_now
 from tradepartner.store.journal import OrderedFill
 
 _NEW_YORK = ZoneInfo("America/New_York")
@@ -277,21 +279,58 @@ def summarise(
     )
 
 
+def repair_successors(
+    conn: duckdb.DuckDBPyConnection, at: datetime | None = None
+) -> Callable[[str, date], str | None]:
+    """`(security_id, session)` to the repair successor (`<cik>@<date>`,
+    #3474) that owns `security_id`'s bars on `session`, else `None` (#4155).
+    `repair-resolution` moves an old id's bars from the successor's first
+    listing day to it, while the paper journal keeps the old id; a reader of
+    that bar follows the move. Read from the listings known at `at` (default
+    now), the ones the repair judged by; the bar itself is still read as of
+    its own session close, so no price is seen earlier than before."""
+    cuts: dict[str, tuple[date, str]] | None = None
+
+    def successor(security_id: str, session: date) -> str | None:
+        nonlocal cuts
+        if cuts is None:
+            rows = listings_as_of(conn, at or utc_now()).iter_rows(named=True)
+            cuts = repair_successor_cuts(rows)
+        cut = cuts.get(security_id)
+        return cut[1] if cut is not None and session >= cut[0] else None
+
+    return successor
+
+
 def read_opens(
     conn: duckdb.DuckDBPyConnection, fills: Sequence[OrderedFill]
 ) -> dict[tuple[str, date], float]:
     """Raw open per `(security_id, session)` of `fills`' orders, each as of its
-    session close."""
+    session close; a key with no bar of its own reads its repair successor's
+    bar of that session (`repair_successors`, #4155), still keyed by the
+    journal's id."""
     wanted: dict[date, set[str]] = {}
     for item in fills:
         wanted.setdefault(_session_of(item), set()).add(item.security_id)
     opens: dict[tuple[str, date], float] = {}
+    successor_of = repair_successors(conn)
     for session, securities in wanted.items():
+        lacking = set(securities)
         frame = prices_as_of(
             conn, session_close(session), sorted(securities), sessions_from=session
         ).filter(pl.col("session") == session)
         for row in frame.iter_rows(named=True):
             opens[(row["security_id"], session)] = float(row["open"])
+            lacking.discard(row["security_id"])
+        moved = {s: o for s in sorted(lacking) if (o := successor_of(s, session)) is not None}
+        if moved:
+            frame = prices_as_of(
+                conn, session_close(session), sorted(set(moved.values())), sessions_from=session
+            ).filter(pl.col("session") == session)
+            by_id = {row["security_id"]: float(row["open"]) for row in frame.iter_rows(named=True)}
+            for old, owner in moved.items():
+                if owner in by_id:
+                    opens[(old, session)] = by_id[owner]
     return opens
 
 
