@@ -333,7 +333,7 @@ from tradepartner.adapters.form4_route import (
     rows_agree,
 )
 from tradepartner.adapters.openfigi import FigiType, parse_mapping
-from tradepartner.adapters.openfigi_raw import map_tickers
+from tradepartner.adapters.openfigi_raw import OpenfigiPartialError, map_tickers
 from tradepartner.adapters.prices import (
     ActionsReport,
     ActionType,
@@ -497,6 +497,7 @@ def ingest_openfigi(
     first_bar = session - relativedelta(months=settings.universe.min_history_months)
     prepared: list[tuple[str, str, str]] = []
     responses: list[tuple[list[Any], datetime, datetime]] = []
+    unasked = [0]
     class_symbols = settings.alpaca.class_symbols
 
     def prepare() -> None:
@@ -531,18 +532,26 @@ def ingest_openfigi(
                     # `BF/B`.
                     undotted = class_symbols.get(ticker, ticker).replace(".", "/")
                     prepared.append((sid, ticker, undotted))
-        responses.extend(
-            mapping(
-                [job[2] for job in prepared],
-                settings.openfigi,
-                api_key=settings.openfigi_api_key,
-                clock=clock,
+        try:
+            responses.extend(
+                mapping(
+                    [job[2] for job in prepared],
+                    settings.openfigi,
+                    api_key=settings.openfigi_api_key,
+                    clock=clock,
+                )
             )
-        )
+        except OpenfigiPartialError as err:
+            # Keep the batches that finished; the names never asked get no row.
+            if not err.completed:
+                raise
+            responses.extend(err.completed)
+            unasked[0] = len(prepared) - sum(len(batch) for batch, _, _ in err.completed)
 
     def write(conn: duckdb.DuckDBPyConnection, _run_id: str) -> tuple[int, str]:
         count = unmapped = errors = 0
         offset = 0
+        asked = len(prepared) - unasked[0]
         for payload, sent, received in responses:
             if (
                 sent.tzinfo is None
@@ -595,15 +604,21 @@ def ingest_openfigi(
                     },
                 )
                 count += 1
-        if offset != len(prepared):
+        if offset != asked:
             raise ValueError("OpenFIGI mapping response count does not match jobs")
-        return (
-            count,
-            f"mapped={len(prepared) - unmapped - errors}; unmapped={unmapped}; errors={errors}",
-        )
+        message = f"mapped={asked - unmapped - errors}; unmapped={unmapped}; errors={errors}"
+        return (count, f"{message}; unasked={unasked[0]}" if unasked[0] else message)
 
     run = _run_source(
-        OPENFIGI_SOURCE, write, settings, now, clock, session.isoformat(), dry_run, prepare=prepare
+        OPENFIGI_SOURCE,
+        write,
+        settings,
+        now,
+        clock,
+        session.isoformat(),
+        dry_run,
+        prepare=prepare,
+        success_status=lambda: "partial" if unasked[0] else OK,
     )
     return IngestResult((run,))
 
@@ -1465,7 +1480,7 @@ def _run_source(
     mode: str = MODE,
     prepare: Callable[[], object] | None = None,
     after_commit: Callable[[], None] | None = None,
-    success_status: str = OK,
+    success_status: str | Callable[[], str] = OK,
     recover: Callable[[Exception], SourceRun | None] | None = None,
 ) -> SourceRun:
     """One chunk: `prepare` (fetching, no store connection open), then
@@ -1475,6 +1490,10 @@ def _run_source(
     called outside the write transaction; an exception from it is appended
     to the returned message only, the committed run row never rewritten."""
     run_id = uuid.uuid4().hex
+
+    def done() -> str:
+        # A callable is read after `prepare`, so a run can end `partial` (#3543).
+        return success_status() if callable(success_status) else success_status
 
     def outcome(status: str, rows: int, message: str) -> SourceRun:
         return SourceRun(
@@ -1495,10 +1514,10 @@ def _run_source(
                 _FORM4_BACKFILL.reset(token)
             if dry_run:
                 raise _DryRun(rows, message)
-            run = outcome(success_status, rows, message)
+            run = outcome(done(), rows, message)
             _write_run(conn, run_id, now, clock(), run, mode)
     except _DryRun as dry:
-        return outcome(success_status, dry.rows, f"dry run: {dry}")
+        return outcome(done(), dry.rows, f"dry run: {dry}")
     except StoreLockedError as exc:
         return outcome(LOCKED, 0, str(exc))
     except _IndexConflict as exc:
