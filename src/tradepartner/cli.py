@@ -59,7 +59,7 @@ Phase 3 plan T42, backtest spec reqs 10-12 and 16).
   on any session off by more than `index_check.max_close_gap`; read-only.
 - `tradepartner identity-check [--history ID]` (#3275, ADR 0029, plan T396) runs the
   identity answer key (`store.identity_answer_key`) against `store.path` through the
-  resolver and the listing ends (`store.identity_check`): one line per miss with the
+  resolver and the listing ends (`health_identity_check`): one line per miss with the
   fact's citation. Exit 0 when every expectation is met, 1 on any miss, 2 when it cannot
   run (no store, unknown history, store busy). Read-only and check only; no option
   names a store path (`tests/test_cli_sweep.py`), so a copy is chosen through settings.
@@ -8087,7 +8087,7 @@ def make_app(
         listing ends, prints a miss per fact with its citation, and exits 1 on any
         miss (2 when it cannot run). Check only: it writes nothing, and no universe,
         signal, backtest or research path reads the key."""
-        from tradepartner.store import identity_check as ic_
+        from tradepartner import health_identity_check as ic_
 
         s = settings()
         if not Path(s.store.path).exists():

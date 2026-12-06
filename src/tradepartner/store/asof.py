@@ -3024,3 +3024,25 @@ def securities_first_traded_since(
     ).fetchall()
     successors = {succ for _pred, succ in live_chains(conn, known_by)}
     return {str(r[0]) for r in rows} - successors
+
+
+def traded_bar_sessions(
+    conn: duckdb.DuckDBPyConnection,
+    at: datetime,
+    security_ids: Sequence[str],
+    sources: Iterable[str],
+) -> list[date]:
+    """Sessions with a traded bar (volume above zero, from one of `sources`, latest
+    revision known at `at`) for any of `security_ids`, ascending."""
+    if not security_ids:
+        return []
+    rows = conn.execute(
+        "SELECT DISTINCT session FROM ("
+        "  SELECT security_id, session, volume, source FROM prices_daily"
+        "  WHERE known_at <= ? AND security_id IN (SELECT unnest(?))"
+        "  QUALIFY row_number() OVER"
+        "    (PARTITION BY security_id, session ORDER BY known_at DESC) = 1"
+        ") WHERE volume > 0 AND source IN (SELECT unnest(?)) ORDER BY session",
+        [at, list(security_ids), sorted(sources)],
+    ).fetchall()
+    return [r[0] for r in rows]
