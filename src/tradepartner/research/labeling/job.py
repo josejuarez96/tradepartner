@@ -129,6 +129,7 @@ from tradepartner.research.models import (
     claude_call_cost_usd,
     claude_estimate_usd,
 )
+from tradepartner.store.hashing import file_sha256
 from tradepartner.store.research import (
     close_run,
     get_dataset,
@@ -1019,7 +1020,8 @@ def _run_lock(settings: Settings) -> Iterator[None]:
 
 
 def _file_sha256(path: Path) -> str:
-    return sha256(path.read_bytes()).hexdigest()
+    """Alias for `tradepartner.store.hashing.file_sha256`."""
+    return file_sha256(path)
 
 
 def _open_durable_run(

@@ -58,6 +58,7 @@ from tradepartner.research import RunHandle, datafiles, load_dataset
 from tradepartner.research.labeling import crosswalk
 from tradepartner.research.labeling.gold import EDGAR_INDEX_URL, EightKView
 from tradepartner.research.labeling.scoring import clopper_pearson_lower_bound
+from tradepartner.store.hashing import file_sha256
 from tradepartner.store.research import (
     RunAlreadyClosed,
     attach_run,
@@ -231,7 +232,8 @@ class FinishResult:
 
 
 def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    """Alias for `tradepartner.store.hashing.file_sha256`."""
+    return file_sha256(path)
 
 
 def a_side(run_id: int, listing_end_id: str) -> Side:

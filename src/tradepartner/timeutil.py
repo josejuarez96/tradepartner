@@ -8,11 +8,18 @@ from `tradepartner` itself, so both `tradepartner.store.db` and
 this module existed, `store.db.ensure_tz_aware` and
 `adapters.broker._ensure_tz_aware_utc` each implemented their own copy,
 which could drift out of sync (issue #30).
+
+`NEW_YORK` and `ny_date` provide a shared New York timezone and date
+extraction for point-in-time correctness across modules (issue #3596).
 """
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from zoneinfo import ZoneInfo
+
+NEW_YORK: ZoneInfo = ZoneInfo("America/New_York")
+"""The IANA America/New_York timezone, shared by all callers."""
 
 
 def ensure_tz_aware_utc(value: datetime, *, field_name: str) -> datetime:
@@ -38,3 +45,12 @@ def ensure_tz_aware_utc(value: datetime, *, field_name: str) -> datetime:
         raise ValueError(
             f"{field_name}={value!r} is out of the range representable in UTC"
         ) from exc
+
+
+def ny_date(instant: datetime) -> date:
+    """Return the New York calendar date of a tz-aware UTC instant.
+
+    Requires a tz-aware instant (validated via `ensure_tz_aware_utc`).
+    """
+    ensure_tz_aware_utc(instant, field_name="instant")
+    return instant.astimezone(NEW_YORK).date()

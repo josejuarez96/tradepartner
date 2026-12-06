@@ -73,6 +73,7 @@ from typing import Any
 
 from tradepartner import diskfloor
 from tradepartner.config import TOMBSTONE_DIR, Settings
+from tradepartner.store.hashing import file_sha256
 from tradepartner.store.raw_archive import (
     EvictionReport,
     ICloudItems,
@@ -154,11 +155,8 @@ def _utcnow() -> datetime:
 
 
 def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(_CHUNK):
-            digest.update(chunk)
-    return digest.hexdigest()
+    """Alias for `tradepartner.store.hashing.file_sha256`."""
+    return file_sha256(path)
 
 
 def _fsync_dir(directory: Path) -> None:

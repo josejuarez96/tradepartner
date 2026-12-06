@@ -16,7 +16,6 @@ an account.
 
 from __future__ import annotations
 
-import hashlib
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -29,6 +28,7 @@ from tradepartner.config import Settings
 from tradepartner.store import raw_archive_migrate as migrate
 from tradepartner.store import raw_rederive
 from tradepartner.store.db import StoreLockedError, open_read_only
+from tradepartner.store.hashing import file_sha256
 from tradepartner.store.raw_archive import (
     ICloudItems,
     MacICloud,
@@ -91,11 +91,8 @@ def _folder(path: str) -> str:
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(1 << 20):
-            digest.update(chunk)
-    return digest.hexdigest()
+    """Alias for `tradepartner.store.hashing.file_sha256`."""
+    return file_sha256(path)
 
 
 def _pending_paths(cache_dir: Path) -> set[str]:
