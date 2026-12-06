@@ -485,6 +485,54 @@ def test_q_symbol_move_ends_exchange_listing_only_when_known(
     )
 
 
+def test_q_symbol_end_leaves_a_relisting_of_the_same_ticker_live(
+    synthetic: duckdb.DuckDBPyConnection,
+) -> None:
+    """#4149's NINE: Alpaca moved NINE to NINEQ on 2026-02-03, a 25-NSE
+    followed, and NINE relisted on the NYSE (8-A12B) from 2026-03-04. The Q
+    move ends only the listing it left; the relisting stays live once a bar
+    after the move is stored, as Form 25 ends do (#1163)."""
+    sid = "0001532286"
+    insert_row(synthetic, "listings", _row(sid, "NINE", "NYSE", date(2020, 8, 6)))
+    insert_row(
+        synthetic,
+        "listings",
+        {**_row(sid, "NINE", "NYSE", date(2026, 3, 4)), "ingested_at": _at(2026, 12, 5)},
+    )
+    known = datetime(2026, 2, 4, 21, tzinfo=UTC)
+    insert_row(
+        synthetic,
+        "symbol_changes",
+        {
+            "security_id": sid,
+            "old_symbol": "NINE",
+            "new_symbol": "NINEQ",
+            "old_cusip": "",
+            "new_cusip": "",
+            "process_date": date(2026, 2, 3),
+            "source_action_id": "nine-q",
+            "known_at": known,
+            "ingested_at": known,
+            "source": "alpaca",
+            "provenance": "action",
+        },
+    )
+    # Without a bar after the move, the relisting reads as closed (#1163).
+    rows = listing_ends_as_of(synthetic, _at(2026, 12, 5), _settings())
+    mine = rows.filter(pl.col("security_id") == sid).sort("valid_from")
+    assert mine["status"].to_list() == ["delisted", "delisted"]
+    # #4149 resumed NINE's bars: a bar after the move keeps the relisting live.
+    insert_row(
+        synthetic,
+        "prices_daily",
+        {**_bar(sid, date(2026, 12, 4)), "ingested_at": _at(2026, 12, 5)},
+    )
+    rows = listing_ends_as_of(synthetic, _at(2026, 12, 5), _settings())
+    mine = rows.filter(pl.col("security_id") == sid).sort("valid_from")
+    assert mine["status"].to_list() == ["delisted", "listed"]
+    assert mine["delisting_form"].to_list() == ["Q-SYMBOL", None]
+
+
 def test_later_form25_does_not_end_earlier_same_ticker_filing_line(
     synthetic: duckdb.DuckDBPyConnection,
 ) -> None:
