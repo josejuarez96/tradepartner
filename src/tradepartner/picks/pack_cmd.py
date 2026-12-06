@@ -60,6 +60,7 @@ from tradepartner.store.asof import (
     live_actions_as_of,
     rates_as_of,
     sec_filing_events_as_of,
+    sec_filing_events_newest_known_at,
     sec_form4_newest_known_at,
     sec_form4_transactions_as_of,
     statement_facts_as_of,
@@ -741,20 +742,13 @@ def _source_states(
     if not s.events.sec_forms_read_enabled:
         off = "SOURCE OFF: events.sec_forms_read_enabled is false"
         return out | {"form4": off, "13d": off}
-
-    def newest_form4() -> datetime | None:
-        # through the as-of reader, so a clock-suspect Form 4 reads at its later time (#3864)
-        rows = sec_form4_transactions_as_of(conn, t, settings=s)
-        return max(rows["known_at"].to_list(), default=None)
-
-    def newest_13d() -> datetime | None:
-        # through the as-of reader, so a clock-suspect 13D reads at its later time (#3864)
-        rows = sec_filing_events_as_of(conn, t, _13d_forms(s), settings=s)
-        return max(rows["known_at"].to_list(), default=None)
-
     readers: tuple[tuple[str, Callable[[], datetime | None], int], ...] = (
-        ("form4", newest_form4, pc.form4_stale_days),
-        ("13d", newest_13d, pc.filings_stale_days),
+        ("form4", lambda: sec_form4_newest_known_at(conn, t), pc.form4_stale_days),
+        (
+            "13d",
+            lambda: sec_filing_events_newest_known_at(conn, t, _13d_forms(s)),
+            pc.filings_stale_days,
+        ),
     )
     for key, read, days in readers:
         try:
