@@ -1,4 +1,3 @@
-- Add broker contract suite running against FakeBroker and AlpacaBroker (10 cases x 2 brokers + both-brokers check)
+- #3627 (PR #4207): one broker contract suite (10 cases) runs on FakeBroker and AlpacaBroker over the recorded paper payloads; tests only.
 ### Added
-- tests/adapters/broker_contract.py: harness protocol and FakeHarness/AlpacaHarness implementations
-- tests/adapters/test_broker_contract.py: 10 contract cases + meta-test ensuring every case takes the harness fixture
+- A broker contract suite (`tests/adapters/test_broker_contract.py`) runs ten `Broker` ABC cases on both `FakeBroker` and `AlpacaBroker` (recorded payloads, no network) so the fake cannot drift from the adapter (#3627).
