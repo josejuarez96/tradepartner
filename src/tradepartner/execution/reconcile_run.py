@@ -250,7 +250,7 @@ from tradepartner.store.delistings import DELISTED, listing_ends_as_of
 from tradepartner.store.dividend_reviews import (
     DUPLICATE,
     ReviewedGroup,
-    equal_amount_groups,
+    dividend_groups,
     reviewed_groups,
 )
 from tradepartner.store.journal import (
@@ -839,7 +839,8 @@ def _dividends(
     does not explain (#1625, #1613), each with its detail.
 
     Each `(security_id, ex_date, amount)` held by more than one live identity
-    is classed by `store.dividend_reviews.equal_amount_groups`: a listed
+    is classed by `store.dividend_reviews.dividend_groups` (equal-amount keys, and a
+    combined row beside its legs, #4115): a listed
     `duplicate` not yet repaired (`pending`) counts once (its retract id's row
     is skipped); a listed `distinct` or `unresolved` pair counts as stored; any
     other group (`violation`) is never summed and, on a held name, is a
@@ -866,7 +867,7 @@ def _dividends(
     )
     skipped: set[tuple[str, str]] = set()
     unexplained: dict[tuple[str, date, float], str] = {}
-    for group in equal_amount_groups(rows, reviewed):
+    for group in dividend_groups(rows, reviewed):
         if group.group_class == "pending" and group.reviewed is not None:
             skipped.add((group.security_id, group.reviewed.retract_source_action_id))
         elif group.group_class == "violation":

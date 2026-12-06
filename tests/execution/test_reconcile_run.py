@@ -5711,6 +5711,84 @@ def test_a_shifted_date_reviewed_retract_does_not_count_twice(
     assert SPY in found.dividend_findings
 
 
+def _combined_listed(verdict: str, amount: float, retract: str) -> ReviewedGroup:
+    return ReviewedGroup(
+        security_id=SPY,
+        ex_date=S,
+        amount=amount,
+        verdict=verdict,  # type: ignore[arg-type]
+        retract_source_action_id=retract if verdict == "duplicate" else "",
+        ticker="",
+        evidence="test",
+    )
+
+
+def _combined_day(settings: Settings, legs: tuple[float, float], combined: float) -> None:
+    ex_day = CUT - timedelta(days=1)
+    _dividend(settings, SPY, legs[0], ex_day, source_action_id="leg-a")
+    _dividend(settings, SPY, legs[1], ex_day, source_action_id="leg-b")
+    _dividend(settings, SPY, combined, ex_day, source_action_id="comb")
+
+
+@pytest.mark.parametrize(
+    ("legs", "combined"),
+    [((3.00, 0.18), 3.18), ((0.075, 0.075), 0.15)],  # the RLI and FCX shapes (#4115)
+)
+def test_a_combined_row_beside_its_legs_is_a_finding_when_unlisted(
+    journal_settings: Settings,
+    fake: BookedFake,
+    open_window: PaperWindowRow,
+    monkeypatch: pytest.MonkeyPatch,
+    legs: tuple[float, float],
+    combined: float,
+) -> None:
+    """#4115: the combined row is a group like the reviewed-list gate treats it;
+    it is never summed beside its legs, and a held name is a finding."""
+    monkeypatch.setattr(
+        reconcile_run,
+        "reviewed_groups",
+        lambda: [_combined_listed("distinct", legs[0], "")] if legs[0] == legs[1] else [],
+    )
+    _hold(journal_settings, fake, open_window, {(SPY, "SPY"): 10.0})
+    _combined_day(journal_settings, legs, combined)
+    found = _explain_at_cut(journal_settings, open_window)
+    assert found.dividends == pytest.approx(
+        {SPY: 10.0 * sum(legs)}
+    )  # the combined row is not summed
+    [(name, detail)] = found.dividend_findings.items()
+    assert name == SPY and "comb" in detail
+
+
+def test_a_pending_combined_row_is_paid_on_its_legs_only(
+    journal_settings: Settings,
+    fake: BookedFake,
+    open_window: PaperWindowRow,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        reconcile_run, "reviewed_groups", lambda: [_combined_listed("duplicate", 3.18, "comb")]
+    )
+    _hold(journal_settings, fake, open_window, {(SPY, "SPY"): 10.0})
+    _combined_day(journal_settings, (3.00, 0.18), 3.18)
+    found = _explain_at_cut(journal_settings, open_window)
+    assert found.dividend_findings == {}
+    assert found.dividends == pytest.approx({SPY: 31.8})  # not 63.6
+
+
+def test_an_unlisted_combined_row_on_a_name_not_held_yields_nothing(
+    journal_settings: Settings,
+    fake: BookedFake,
+    open_window: PaperWindowRow,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(reconcile_run, "reviewed_groups", lambda: [])
+    _hold(journal_settings, fake, open_window, {(MTUM, "MTUM"): 4.0})
+    _combined_day(journal_settings, (3.00, 0.18), 3.18)  # SPY, not held
+    found = _explain_at_cut(journal_settings, open_window)
+    assert found.dividends == {}
+    assert found.dividend_findings == {}
+
+
 def test_an_unlisted_pair_on_a_name_not_held_is_no_finding(
     journal_settings: Settings,
     fake: BookedFake,

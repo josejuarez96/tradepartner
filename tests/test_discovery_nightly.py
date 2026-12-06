@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -438,6 +438,35 @@ def test_the_screens_step_runs_every_configured_screen_for_the_latest_session(
     # a rerun records nothing new and still counts as ok
     assert names["screens"]() == f"1 screen(s) ok for {SNIGHT}"
     assert len(screens.recorded(screens.screens_path(s.store.path), SNIGHT)) == 1
+
+
+def test_the_screens_step_reads_utc_under_a_new_york_shell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4159: the screens step opens the store itself to count the night's coverage. A New
+    York-time shell must not move that TIMESTAMPTZ read off UTC, or the coverage gate reads
+    the wrong night's bars."""
+    import time
+
+    s = _screen_settings(tmp_path)
+    _priced_store(s)
+    seen: list[datetime] = []
+    real = screens.bar_coverage
+
+    def spy(conn: duckdb.DuckDBPyConnection, *args: object, **kwargs: object) -> object:
+        seen.append(conn.execute("SELECT max(known_at) FROM prices_daily").fetchone()[0])  # type: ignore[index]
+        return real(conn, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(nt.screens, "bar_coverage", spy)
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    try:
+        detail = nt._screens_step(s, lambda: SNOW, [str(_screen_file(tmp_path))])
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    assert seen and all(v.utcoffset() == timedelta(0) for v in seen), seen
+    assert "ok for" in detail
 
 
 def test_a_night_with_no_prices_landed_is_skipped_not_failed(tmp_path: Path) -> None:

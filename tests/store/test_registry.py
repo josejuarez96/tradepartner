@@ -26,7 +26,7 @@ from typing import Any
 import duckdb
 import pytest
 
-from tradepartner.config import Cadence, Settings
+from tradepartner.config import Cadence, JumpGuardConfig, Settings
 from tradepartner.config_edgar import PRE_2826_STATEMENT_FACTS
 from tradepartner.store import journal, registry, schema
 from tradepartner.store.benchmarks import CHECK_ONLY_IDS
@@ -2910,3 +2910,17 @@ def test_the_coverage_helpers_read_only(conn: duckdb.DuckDBPyConnection) -> None
     assert registry.release_retractions(conn, "repair-a") == []
     _price(conn, "A", _T0, _T0.replace(hour=13))
     assert registry.ownerless_rows(conn) == {"prices_daily": ["A"]}
+
+
+def test_a_non_default_jump_guard_is_recorded_on_the_trial_note(
+    conn: duckdb.DuckDBPyConnection, settings: Settings, tmp_path: Path
+) -> None:
+    """#4169: the default guard leaves the note alone; an off guard is named in it."""
+    (tmp_path / ".git").write_text("gitdir: /nonexistent\n")
+    _register(conn, settings)
+    plain = _open(conn, settings, tmp_path, note="n", holdout_reason=None)
+    off = settings.model_copy(update={"jump_guard": JumpGuardConfig(enabled=False)})
+    other = _open(conn, off, tmp_path, note="n", holdout_reason=None)
+    notes = dict(conn.execute("SELECT trial_id, note FROM trials").fetchall())
+    assert notes[plain.trial_id] == "n"
+    assert notes[other.trial_id].startswith("n; jump_guard=False:")

@@ -295,6 +295,7 @@ from tradepartner.store.dividend_reviews import (
 )
 from tradepartner.store.schema import RETRACTABLE_TABLES, has_retracted
 from tradepartner.store.sec_clock import effective_known_at
+from tradepartner.store.statement_scale_guard import drop_scale_flagged
 from tradepartner.timeutil import ensure_tz_aware_utc
 
 #: Natural key (excluding `known_at`) each table's rows are keyed by for
@@ -1545,9 +1546,12 @@ def statement_facts_as_of(
             WHERE f.known_at <= ?
             ORDER BY {", ".join(_STATEMENT_FACT_KEY)}
         """
-        return conn.execute(sql, [t]).pl()
+        frame = conn.execute(sql, [t]).pl()
     finally:
         conn.unregister(_STATEMENT_SECURITIES_VIEW)
+    # filer scale errors (~1,000x off the prior figure) never reach research (#4124);
+    # the stored rows stay as filed
+    return drop_scale_flagged(frame, get_settings().edgar)
 
 
 def _string_list(value: Sequence[str] | None, *, name: str) -> list[str] | None:
@@ -2984,3 +2988,11 @@ def unvalued_spin_offs_as_of(
         with _sessions_registered(conn, include_dividends=True):
             _raise_on_invalid_factor(conn, common_ctes, params, spin_offs=True)
             return conn.execute(sql, params).pl()
+
+
+def last_bar_session(conn: duckdb.DuckDBPyConnection, t: datetime) -> date | None:
+    """#4102: the latest `prices_daily` session with a bar known at `t`
+    (any security); `None` with no such bar."""
+    t = _validate_t(t)
+    row = conn.execute("SELECT max(session) FROM prices_daily WHERE known_at <= ?", [t]).fetchone()
+    return None if row is None else row[0]
