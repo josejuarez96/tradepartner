@@ -1,275 +1,186 @@
-"""Package layering checks.
+"""Package layering ratchet (issue #3597).
 
-This test enforces a one-way dependency graph across top-level packages under
-``src/tradepartner/``. The layer map (lowest first) defines the allowed direction:
-a package may only import from strictly lower layers.
+Every ``src/tradepartner`` module is parsed with ``ast``; imports (top-level and
+function-level, ``TYPE_CHECKING`` blocks skipped) are resolved to the module they
+name. The layer map below (lowest first) says which top-level packages may import
+which: an import is a *violation* when it points to the same or a higher layer of a
+*different* top-level package. Top-level names not in the map (``picks``,
+``discovery`` ...) are ignored.
 
-Layer map
----------
-| Layer | Modules |
-|-------|---------|
-| 0     | ``config*``, ``calendar``, ``timeutil``, ``errors``, ``ingest_status`` |
-| 1     | ``adapters`` |
-| 2     | ``store``, ``universe``, ``gap`` |
-| 3     | ``backtest`` |
-| 4     | ``research``, ``corpus`` |
-| 5     | ``execution`` |
-| 6     | ``dashboard`` |
-| 7     | orchestrators: ``cli``, ``cli_record``, ``ingest``, ``backfill``,
-|       | ``health``, ``repair*``, ``retract``, ``action_retract``,
-|       | ``close_gap``, ``heartbeat``, ``diskfloor`` |
+``tests/layering_baseline.txt`` holds today's violations, one sorted
+``importer -> imported`` pair of dotted module names per line. New violations fail
+``test_no_new_layering_violation``; fixing one fails
+``test_baseline_has_no_stale_entry`` until the baseline shrinks.
 
-An import is a **violation** when it points to the same or a higher layer of a
-*different* package. Imports within the same package are allowed. Imports from
-unlisted packages (e.g. ``discovery``, ``picks``) are ignored.
+Regenerate the baseline (on the final main, after fixes land)::
 
-Baseline
---------
-``tests/layering_baseline.txt`` holds the known violations as of the PR that
-introduced this check. Each line is ``importer -> imported`` (package names),
-sorted, one pair per line.
-
-Regenerating the baseline
--------------------------
-Run the test with the environment variable ``REGEN_LAYERING_BASELINE=1`` to
-overwrite ``tests/layering_baseline.txt`` with the current violations:
-
-    REGEN_LAYERING_BASELINE=1 uv run pytest tests/test_layering.py -q
-
-This is intended for the *initial* PR and for subsequent PRs that deliberately
-remove violations (the baseline must shrink when a violation is fixed).
+    uv run python tests/test_layering.py --regen
 """
 
 from __future__ import annotations
 
 import ast
-import os
+import sys
 from pathlib import Path
-from typing import Final
 
-SRC_ROOT: Final = Path("src/tradepartner")
-BASELINE_PATH: Final = Path("tests/layering_baseline.txt")
+_ROOT = Path(__file__).resolve().parent.parent
+SRC = _ROOT / "src"
+PKG = SRC / "tradepartner"
+BASELINE = Path(__file__).resolve().parent / "layering_baseline.txt"
 
-# Layer map from the issue (lowest first)
-_LAYER_MAP: Final[dict[int, set[str]]] = {
-    0: {"config", "calendar", "timeutil", "errors", "ingest_status"},
-    1: {"adapters"},
-    2: {"store", "universe", "gap"},
-    3: {"backtest"},
-    4: {"research", "corpus"},
-    5: {"execution"},
-    6: {"dashboard"},
-    7: {
+LAYERS: dict[int, tuple[str, ...]] = {
+    0: ("config*", "calendar", "timeutil", "errors", "ingest_status"),
+    1: ("adapters",),
+    2: ("store", "universe", "gap"),
+    3: ("backtest",),
+    4: ("research", "corpus"),
+    5: ("execution",),
+    6: ("dashboard",),
+    7: (
         "cli",
         "cli_record",
         "ingest",
         "backfill",
         "health",
-        "repair",
+        "repair*",
         "retract",
         "action_retract",
         "close_gap",
         "heartbeat",
         "diskfloor",
-    },
+    ),
 }
 
-# Build module -> layer mapping
-_MODULE_TO_LAYER: Final[dict[str, int]] = {}
-for _layer, _modules in _LAYER_MAP.items():
-    for _mod in _modules:
-        _MODULE_TO_LAYER[_mod] = _layer
 
-# config* prefix -> layer 0
-for _f in SRC_ROOT.glob("config*.py"):
-    _MODULE_TO_LAYER[_f.stem] = 0
-
-# repair* prefix -> layer 7
-for _f in SRC_ROOT.glob("repair*.py"):
-    _MODULE_TO_LAYER[_f.stem] = 7
+def layer_of(top: str) -> int | None:
+    """Layer of a top-level package or module name, or None when unmapped."""
+    for layer, names in LAYERS.items():
+        for name in names:
+            if name == top or (name.endswith("*") and top.startswith(name[:-1])):
+                return layer
+    return None
 
 
-def _get_module_name(filepath: Path) -> str:
-    """Return the fully qualified module name under tradepartner."""
-    rel = filepath.relative_to(SRC_ROOT.parent)
-    parts = rel.with_suffix("").parts
-    return ".".join(parts)
+def _module_name(path: Path) -> tuple[str, bool]:
+    parts = list(path.relative_to(SRC).with_suffix("").parts)
+    is_package = parts[-1] == "__init__"
+    if is_package:
+        parts.pop()
+    return ".".join(parts), is_package
 
 
-def _get_top_level_package(module: str) -> str:
-    """Return the top-level package under tradepartner (e.g. 'store', 'adapters')."""
-    if module.startswith("tradepartner."):
-        parts = module.split(".")
-        if len(parts) >= 2:
-            return parts[1]
-    return module.split(".")[0]
-
-
-def _resolve_import(importer_module: str, node: ast.Import | ast.ImportFrom) -> list[str]:
-    """Resolve an import node to a list of fully qualified module names."""
-    results: list[str] = []
-    if isinstance(node, ast.Import):
-        for alias in node.names:
-            results.append(alias.name)
-    elif isinstance(node, ast.ImportFrom):
-        if node.level > 0:
-            # Relative import
-            importer_parts = importer_module.split(".")
-            base_parts = importer_parts[: -node.level]
-            if node.module:
-                base_parts.append(node.module)
-            module_prefix = ".".join(base_parts)
-            for alias in node.names:
-                results.append(f"{module_prefix}.{alias.name}")
-        else:
-            # Absolute import
-            for alias in node.names:
-                if node.module:
-                    results.append(f"{node.module}.{alias.name}")
-                else:
-                    results.append(alias.name)
-    return results
-
-
-def _in_type_checking_block(tree: ast.AST, target_node: ast.AST) -> bool:
-    """Check if target_node is inside an 'if TYPE_CHECKING:' block."""
+def _type_checking_lines(tree: ast.AST) -> set[int]:
+    lines: set[int] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.If):
             test = node.test
-            if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
-                # Check if target_node is in this if block
-                for child in ast.walk(node):
-                    if child is target_node:
-                        return True
-    return False
+            name = test.id if isinstance(test, ast.Name) else getattr(test, "attr", "")
+            if name == "TYPE_CHECKING":
+                for child in node.body:
+                    lines.update(range(child.lineno, (child.end_lineno or child.lineno) + 1))
+    return lines
 
 
-def _scan_violations() -> set[str]:
-    """Scan all Python files and return violating package pairs as 'importer -> imported'."""
-    violations: set[str] = set()
-
-    py_files = list(SRC_ROOT.rglob("*.py"))
-
-    for py_file in py_files:
-        if py_file.name == "__init__.py":
-            continue
-        try:
-            content = py_file.read_text(encoding="utf-8")
-            tree = ast.parse(content)
-        except Exception:
-            continue
-
-        importer_module = _get_module_name(py_file)
-        importer_pkg = _get_top_level_package(importer_module)
-        importer_layer = _MODULE_TO_LAYER.get(importer_pkg)
-
-        if importer_layer is None:
-            # Importer not in layer map -> skip
-            continue
-
-        for node in ast.walk(tree):
-            if not isinstance(node, (ast.Import, ast.ImportFrom)):
-                continue
-
-            # Skip TYPE_CHECKING blocks
-            if _in_type_checking_block(tree, node):
-                continue
-
-            imported_modules = _resolve_import(importer_module, node)
-            for imported in imported_modules:
-                imported_pkg = _get_top_level_package(imported)
-                imported_layer = _MODULE_TO_LAYER.get(imported_pkg)
-
-                if imported_layer is None:
-                    # Imported package not in layer map -> skip
-                    continue
-
-                if imported_pkg == importer_pkg:
-                    # Same package -> allowed
-                    continue
-
-                # Violation: imported layer >= importer layer (same or higher)
-                if imported_layer >= importer_layer:
-                    violations.add(f"{importer_pkg} -> {imported_pkg}")
-
-    return violations
+def _exists(module: str) -> bool:
+    base = SRC.joinpath(*module.split("."))
+    return base.with_suffix(".py").is_file() or (base / "__init__.py").is_file()
 
 
-def _load_baseline() -> set[str]:
-    """Load the baseline violations from the baseline file."""
-    if not BASELINE_PATH.exists():
+def scan_source(module: str, source: str, *, is_package: bool = False) -> set[str]:
+    """Violating ``importer -> imported`` pairs found in one module's source."""
+    tree = ast.parse(source)
+    skip = _type_checking_lines(tree)
+    importer_top = module.split(".")[1] if module.count(".") else module
+    importer_layer = layer_of(importer_top)
+    if importer_layer is None:
         return set()
-    content = BASELINE_PATH.read_text(encoding="utf-8").strip()
-    if not content:
-        return set()
-    return set(line.strip() for line in content.splitlines() if line.strip())
+    package = module if is_package else module.rpartition(".")[0]
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Import | ast.ImportFrom) or node.lineno in skip:
+            continue
+        targets: list[str] = []
+        if isinstance(node, ast.Import):
+            targets = [a.name for a in node.names]
+        else:
+            if node.level:
+                anchor = package.split(".")
+                anchor = anchor[: len(anchor) - (node.level - 1)]
+                base = ".".join([*anchor, *([node.module] if node.module else [])])
+            else:
+                base = node.module or ""
+            for alias in node.names:
+                sub = f"{base}.{alias.name}"
+                targets.append(sub if _exists(sub) else base)
+        for target in targets:
+            parts = target.split(".")
+            if parts[0] != "tradepartner" or len(parts) < 2:
+                continue
+            top = parts[1]
+            layer = layer_of(top)
+            if layer is None or top == importer_top:
+                continue
+            if layer >= importer_layer:
+                found.add(f"{module} -> {target}")
+    return found
 
 
-def _save_baseline(violations: set[str]) -> None:
-    """Save violations as the new baseline (sorted, one per line)."""
-    lines = sorted(violations)
-    BASELINE_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+def scan_violations() -> set[str]:
+    """Every layering violation under ``src/tradepartner``."""
+    found: set[str] = set()
+    for path in sorted(PKG.rglob("*.py")):
+        module, is_package = _module_name(path)
+        if module == "tradepartner":
+            continue
+        found |= scan_source(module, path.read_text(encoding="utf-8"), is_package=is_package)
+    return found
 
 
-# ---- Tests ----
+def load_baseline() -> set[str]:
+    """The committed baseline pairs."""
+    return {ln.strip() for ln in BASELINE.read_text(encoding="utf-8").splitlines() if ln.strip()}
+
+
+def regen_baseline() -> int:
+    """Rewrite the baseline from the current tree; returns the line count."""
+    found = sorted(scan_violations())
+    BASELINE.write_text("".join(f"{p}\n" for p in found), encoding="utf-8")
+    return len(found)
 
 
 def test_no_new_layering_violation() -> None:
-    """No violations beyond the committed baseline."""
-    found = _scan_violations()
-    baseline = _load_baseline()
-    new_violations = found - baseline
-    assert not new_violations, "New layering violations detected:\n" + "\n".join(
-        f"  {v}" for v in sorted(new_violations)
+    """The found set minus the baseline is empty."""
+    new = scan_violations() - load_baseline()
+    assert not new, "new layering violations (fix the import, do not grow the baseline):\n" + (
+        "\n".join(sorted(new))
     )
 
 
 def test_baseline_has_no_stale_entry() -> None:
-    """Baseline contains no entries that are no longer violations (forces shrink on fix)."""
-    found = _scan_violations()
-    baseline = _load_baseline()
-    stale = baseline - found
-    assert not stale, "Baseline has stale entries (violations that no longer exist):\n" + "\n".join(
-        f"  {v}" for v in sorted(stale)
-    )
+    """Fixing an edge forces the baseline to shrink."""
+    stale = load_baseline() - scan_violations()
+    assert not stale, "baseline lists fixed edges; regenerate it:\n" + "\n".join(sorted(stale))
 
 
 def test_scanner_catches_a_planted_upward_import() -> None:
-    """Meta-test: the scanner detects an upward import in an in-memory source string."""
-    # Construct a fake module at layer 2 (store) importing layer 3 (backtest)
-    source = """
-# fake store module
-import tradepartner.backtest.run
-from tradepartner.backtest import metrics
-"""
-    tree = ast.parse(source)
-    # We simulate the importer as 'store' (layer 2)
-    importer_module = "tradepartner.store.fake"
-    importer_pkg = "store"
-    importer_layer = _MODULE_TO_LAYER[importer_pkg]
-
-    violations: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            imported_modules = _resolve_import(importer_module, node)
-            for imported in imported_modules:
-                imported_pkg = _get_top_level_package(imported)
-                imported_layer = _MODULE_TO_LAYER.get(imported_pkg)
-                if (
-                    imported_layer is not None
-                    and imported_pkg != importer_pkg
-                    and imported_layer >= importer_layer
-                ):
-                    violations.add(f"{importer_pkg} -> {imported_pkg}")
-
-    assert "store -> backtest" in violations
+    """The real scanner flags an upward import in an in-memory source string."""
+    source = (
+        "import tradepartner.execution\n"
+        "from tradepartner.backtest import metrics\n"
+        "from tradepartner import adapters\n"
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    from tradepartner.dashboard import header\n"
+        "def f():\n"
+        "    from .registry import x\n"
+    )
+    assert scan_source("tradepartner.store.fake", source) == {
+        "tradepartner.store.fake -> tradepartner.execution",
+        "tradepartner.store.fake -> tradepartner.backtest.metrics",
+    }
 
 
-# ---- Baseline regeneration helper ----
-
-if __name__ == "__main__" and os.environ.get("REGEN_LAYERING_BASELINE") == "1":
-    violations = _scan_violations()
-    _save_baseline(violations)
-    print(f"Regenerated baseline with {len(violations)} violations:")
-    for v in sorted(violations):
-        print(f"  {v}")
+if __name__ == "__main__":
+    if "--regen" not in sys.argv:
+        raise SystemExit("usage: uv run python tests/test_layering.py --regen")
+    print(f"{regen_baseline()} violations written to {BASELINE}")
