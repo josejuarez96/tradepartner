@@ -1,150 +1,43 @@
-"""Broker contract harnesses: a small protocol both `FakeBroker` and
-`AlpacaBroker` test fixtures implement so the same contract cases run on
-both (issue #3627).
+"""Harnesses for the broker contract suite (#3627): the two things
+`tests/adapters/test_broker_contract.py` needs to run one test body against
+`FakeBroker` and against `AlpacaBroker`.
+
+A harness owns a `Broker` and knows how to put it in the few states the
+contract cases need. It says nothing about what the broker should then answer:
+every expectation lives in the test body, which is the same for both.
+
+**No network, no new recording.** `AlpacaHarness` builds the real adapter over
+the real raw client exactly as `_broker()` in `test_alpaca_broker.py` does, with
+that module's `Recorded` HTTP adapter mounted on the session. `_PaperAccount`
+answers it with the payloads recorded in `tests/fixtures/alpaca/paper/` and
+nothing else: it chooses *which* recorded payload answers a request (an order by
+its `client_order_id`, the fills of the orders submitted so far, the positions
+recording that belongs to that set of orders) and refuses, loudly, a request the
+recordings cannot answer. It never builds or edits an order, fill or position
+payload, so a request must be one the recording session sent.
 """
 
 from __future__ import annotations
 
 import json
-import re
-import uuid
-from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from datetime import datetime, timedelta
 from typing import Any, Protocol
 from urllib.parse import parse_qs, urlsplit
 
 import requests
-from requests.adapters import HTTPAdapter
+from test_alpaca_broker import NOW, Recorded, _broker, _by_client_id, _by_id, _load
 
-from tradepartner.adapters.alpaca_broker import AlpacaBroker
-from tradepartner.adapters.alpaca_trading_raw import AlpacaTradingRaw
 from tradepartner.adapters.broker import Broker, OrderRequest, Side
-from tradepartner.adapters.fake_broker import Accept, FakeBroker
-from tradepartner.config import Settings
+from tradepartner.adapters.fake_broker import FakeBroker, FillAt
 
-Responder = Callable[[requests.PreparedRequest], tuple[int, Any]]
-
-PAPER = Path(__file__).resolve().parents[1] / "fixtures" / "alpaca" / "paper"
-PAPER_URL = "https://paper-api.alpaca.markets/v2/"
-PAPER_KEY = "PKPAPERFAKE1234567890"
-PAPER_SECRET = "paperSecretFake1234567890abcdefghij"
-DATA_KEY = "AKDATAFAKE1234567890"
-DATA_SECRET = "dataSecretFake1234567890abcdef"
-NOW = datetime(2026, 10, 8, 15, 11, tzinfo=UTC)
-
-
-def _load(name: str) -> Any:
-    return json.loads((PAPER / f"{name}.json").read_text())
-
-
-def _settings(**alpaca: Any) -> Settings:
-    values: dict[str, Any] = {
-        "alpaca_paper_api_key": PAPER_KEY,
-        "alpaca_paper_api_secret": PAPER_SECRET,
-        "alpaca_api_key": DATA_KEY,
-        "alpaca_api_secret": DATA_SECRET,
-    }
-    values.update(alpaca)
-    return Settings(_env_file=None, **values)
-
-
-class FakeClock:
-    """Pacing clock: nothing sleeps for real."""
-
-    def __init__(self) -> None:
-        self.now = 1000.0
-        self.sleeps: list[float] = []
-
-    def monotonic(self) -> float:
-        return self.now
-
-    def sleep(self, seconds: float) -> None:
-        self.sleeps.append(seconds)
-        self.now += seconds
-
-    def __call__(self) -> datetime:
-        return NOW + timedelta(seconds=len(self.sleeps))
-
-
-class Recorded(HTTPAdapter):
-    """Serves routed responses and records every request sent."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.sent: list[requests.PreparedRequest] = []
-        self.routes: list[tuple[str, re.Pattern[str], Responder]] = []
-
-    def route(self, method: str, path: str, responder: Responder) -> None:
-        self.routes.insert(0, (method, re.compile(path), responder))
-
-    def send(self, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
-        self.sent.append(request)
-        path = urlsplit(request.url or "").path
-        for method, pattern, fn in self.routes:
-            if request.method == method and pattern.fullmatch(path):
-                status, body = fn(request)
-                break
-        else:
-            status, body = 404, {"code": 40410000, "message": "not routed"}
-        response = requests.Response()
-        response.status_code = status
-        response._content = b"" if body is None else json.dumps(body).encode()
-        response.headers["Content-Type"] = "application/json"
-        response.url = request.url or ""
-        response.request = request
-        return response
-
-
-def _by_client_id(orders: dict[str, Any]) -> Callable[[requests.PreparedRequest], tuple[int, Any]]:
-    """`GET /v2/orders:by_client_order_id` over `orders` (404 when absent)."""
-
-    def respond(request: requests.PreparedRequest) -> tuple[int, Any]:
-        coid = parse_qs(urlsplit(request.url or "").query)["client_order_id"][0]
-        if coid in orders:
-            return 200, orders[coid]
-        return 404, {"code": 40410000, "message": "order not found"}
-
-    return respond
-
-
-def _by_id(orders: dict[str, Any]) -> Callable[[requests.PreparedRequest], tuple[int, Any]]:
-    def respond(request: requests.PreparedRequest) -> tuple[int, Any]:
-        order_id = urlsplit(request.url or "").path.rsplit("/", 1)[1]
-        if order_id in orders:
-            return 200, orders[order_id]
-        return 404, {"code": 40410000, "message": "order not found"}
-
-    return respond
-
-
-def _recorded_orders() -> list[dict[str, Any]]:
-    """Every order payload in the recordings, in file order."""
-    found: list[dict[str, Any]] = []
-
-    def walk(node: Any) -> None:
-        if isinstance(node, dict):
-            if "client_order_id" in node and "status" in node:
-                found.append(node)
-                return
-            for value in node.values():
-                walk(value)
-        elif isinstance(node, list):
-            for value in node:
-                walk(value)
-
-    for path in sorted(PAPER.glob("*.json")):
-        walk(json.loads(path.read_text()))
-    return found
-
-
-def _final_orders() -> dict[str, dict[str, Any]]:
-    """The last recorded payload of each broker order id."""
-    return {order["id"]: order for order in _recorded_orders()}
+#: An id neither broker has ever been sent, and a broker order id neither issued
+#: (the fake numbers its own; Alpaca's are UUIDs).
+UNKNOWN_CLIENT_ORDER_ID = "never-sent"
+UNKNOWN_BROKER_ORDER_ID = "00000000-0000-0000-0000-000000000000"
 
 
 class Harness(Protocol):
-    """A minimal protocol both harnesses implement."""
+    """What a contract case may ask of the broker under test."""
 
     broker: Broker
 
@@ -155,239 +48,223 @@ class Harness(Protocol):
         """A request the broker will have filled when read back."""
 
     def two_fills(self) -> tuple[str, str]:
-        """Arranges two fills; returns their client_order_ids, oldest first."""
+        """Arrange two fills at different instants on a fresh book; return
+        their `client_order_id`s, oldest first."""
+
+    def hold_a_position(self) -> None:
+        """Arrange, on a fresh book, buys and a smaller sell of one symbol, so
+        its net quantity is positive."""
+
+    def flatten(self) -> None:
+        """After `hold_a_position`: arrange the fills that take every symbol
+        with a fill to a net of zero."""
+
+
+# --- FakeBroker ---------------------------------------------------------------
+
+
+class _SteppedClock:
+    """The fake's clock: a fixed instant the harness moves by hand, so two
+    fills can be given two different times."""
+
+    def __init__(self) -> None:
+        self.now = NOW
+
+    def __call__(self) -> datetime:
+        return self.now
 
 
 class FakeHarness:
-    """`FakeBroker` harness using `simulate_fill` / `script`."""
+    """`FakeBroker` as `tests/test_cli_paper.py` builds it (`auto_fill=False`,
+    so an unscripted order rests), filled through `script(FillAt())`."""
 
     def __init__(self) -> None:
-        self._clock = FakeClock()
-        self.broker = FakeBroker(
+        self._clock = _SteppedClock()
+        self._fake = FakeBroker(
             assets=FakeBroker.active_assets("KO"),
             clock=self._clock,
             price_of=lambda _s: 100.0,
             auto_fill=False,
             account_id="PA1",
         )
-        # Script an open resting order and a filled order
-        self.broker.script(Accept(), client_order_id="co-open")  # stays ACCEPTED
-        self.broker.script(Accept(), client_order_id="co-filled")  # will fill via simulate_fill
+        self.broker: Broker = self._fake
 
     def open_order(self) -> OrderRequest:
         return OrderRequest(
-            client_order_id="co-open",
-            symbol="KO",
-            side=Side.BUY,
-            quantity=1,
-            position_intent="buy_to_open",
+            client_order_id="contract-open", symbol="KO", side=Side.BUY, quantity=1.0
         )
 
     def filled_order(self) -> OrderRequest:
-        return OrderRequest(
-            client_order_id="co-filled",
-            symbol="KO",
-            side=Side.BUY,
-            quantity=1,
-            position_intent="buy_to_open",
-        )
+        return self._filling("contract-filled", Side.BUY, 1.0)
 
     def two_fills(self) -> tuple[str, str]:
-        # Submit first order, fill it
-        self.broker.submit(self.filled_order())
-        self.broker.simulate_fill("co-filled")
-        first_id = "co-filled"
-        # Submit second order, fill it
-        self.broker.script(Accept(), client_order_id="co-filled-2")
-        second_request = OrderRequest(
-            client_order_id="co-filled-2",
-            symbol="KO",
-            side=Side.BUY,
-            quantity=1,
-            position_intent="buy_to_open",
+        self.broker.submit(self._filling("contract-fill-1", Side.BUY, 1.0))
+        self._clock.now += timedelta(seconds=1)
+        self.broker.submit(self._filling("contract-fill-2", Side.BUY, 1.0))
+        return "contract-fill-1", "contract-fill-2"
+
+    def hold_a_position(self) -> None:
+        self.broker.submit(self._filling("contract-buy-1", Side.BUY, 1.0))
+        self.broker.submit(self._filling("contract-buy-2", Side.BUY, 0.75))
+        self.broker.submit(self._filling("contract-sell-1", Side.SELL, 0.5))
+
+    def flatten(self) -> None:
+        self.broker.submit(self._filling("contract-sell-2", Side.SELL, 1.25))
+
+    def _filling(self, client_order_id: str, side: Side, quantity: float) -> OrderRequest:
+        """A request scripted to fill in full when it is submitted."""
+        self._fake.script(FillAt(), client_order_id=client_order_id)
+        return OrderRequest(
+            client_order_id=client_order_id, symbol="KO", side=side, quantity=quantity
         )
-        self.broker.submit(second_request)
-        self.broker.simulate_fill("co-filled-2")
-        return (first_id, "co-filled-2")
+
+
+# --- AlpacaBroker ---------------------------------------------------------------
+
+#: Alpaca's order statuses that end an order (`STATUS_TABLE`'s terminal rows).
+_ALPACA_TERMINAL = frozenset({"filled", "canceled", "expired", "rejected"})
+#: The positions recording taken after each set of filled orders, by the last
+#: digit of their ids: `positions_held` after the first three fills
+#: (0.057436865 + 1 - 0.5 KO), `positions_after` after all six (KO and OCGN flat).
+_POSITIONS = {"123": "positions_held", "123689": "positions_after"}
+
+
+def _recorded_session() -> dict[str, dict[str, Any]]:
+    """Every order the recording session placed, by `client_order_id`: its
+    `submit` response and its `polls`."""
+    names = ("buy_fractional", "buy_whole", "sell_fractional", "resting", "non_fractionable_buy")
+    orders = [_load(name) for name in names] + _load("flatten")
+    return {order["submit"]["client_order_id"]: order for order in orders}
+
+
+def _same_size(sent: Any, recorded: Any) -> bool:
+    if sent is None or recorded is None:
+        return sent is None and recorded is None
+    return float(sent) == float(recorded)
+
+
+class _PaperAccount:
+    """The recorded paper account, as far as the recordings go (module
+    docstring). `orders` is the book: the current recorded payload of every
+    order submitted so far, by `client_order_id`."""
+
+    def __init__(self, http: Recorded) -> None:
+        self.session = _recorded_session()
+        self.orders: dict[str, dict[str, Any]] = {}
+        self._by_broker_id: dict[str, dict[str, Any]] = {}
+        http.route("POST", "/v2/orders", self._submit)
+        http.route("GET", "/v2/orders:by_client_order_id", _by_client_id(self.orders))
+        http.route("GET", "/v2/orders/[^/]+", _by_id(self._by_broker_id))
+        http.route("DELETE", "/v2/orders/[^/]+", self._cancel)
+        http.route("GET", "/v2/orders", self._list_orders)
+        http.route("GET", "/v2/account/activities/FILL", self._fill_activities)
+        http.route("GET", "/v2/positions", self._positions)
+
+    def request_for(self, digit: str) -> OrderRequest:
+        """The `OrderRequest` the recording session sent for the order whose
+        `client_order_id` ends in `-<digit>`."""
+        (payload,) = (o["submit"] for cid, o in self.session.items() if cid.endswith(f"-{digit}"))
+        return OrderRequest(
+            client_order_id=payload["client_order_id"],
+            symbol=payload["symbol"],
+            side=Side(payload["side"]),
+            notional=None if payload["notional"] is None else float(payload["notional"]),
+            quantity=None if payload["qty"] is None else float(payload["qty"]),
+            position_intent=payload["position_intent"],
+        )
+
+    def _store(self, payload: dict[str, Any]) -> None:
+        self.orders[payload["client_order_id"]] = payload
+        self._by_broker_id[payload["id"]] = payload
+
+    def _filled(self) -> list[dict[str, Any]]:
+        return [o for o in self.orders.values() if o["status"] == "filled"]
+
+    def _submit(self, request: requests.PreparedRequest) -> tuple[int, Any]:
+        """Answer the recorded `submit` response and book the order's last
+        recorded poll; a repeated id gets the recorded duplicate refusal."""
+        body = json.loads(request.body or b"{}")
+        if body["client_order_id"] in self.orders:
+            refusal = _load("duplicate_client_order_id")["error"]
+            return refusal["status_code"], json.loads(refusal["body"])
+        recorded = self.session.get(body["client_order_id"], {}).get("submit")
+        if recorded is None or not (
+            body["symbol"] == recorded["symbol"]
+            and body["side"] == recorded["side"]
+            and _same_size(body.get("qty"), recorded["qty"])
+            and _same_size(body.get("notional"), recorded["notional"])
+        ):
+            return 500, {"message": f"no recording answers this order: {body!r}"}
+        self._store(self.session[body["client_order_id"]]["polls"][-1])
+        return 200, recorded
+
+    def _cancel(self, request: requests.PreparedRequest) -> tuple[int, Any]:
+        """Swap in the one recorded cancelled payload (`resting_cancelled`)."""
+        broker_order_id = urlsplit(request.url or "").path.rsplit("/", 1)[1]
+        (cancelled,) = _load("resting_cancelled")
+        current = self._by_broker_id.get(broker_order_id)
+        if current is None or current["status"] in _ALPACA_TERMINAL:
+            return 404, {"code": 40410000, "message": "order not found"}
+        if cancelled["id"] != broker_order_id:
+            return 500, {"message": f"no recorded cancel of order {broker_order_id!r}"}
+        self._store(cancelled)
+        return 204, None
+
+    def _list_orders(self, request: requests.PreparedRequest) -> tuple[int, Any]:
+        query = parse_qs(urlsplit(request.url or "").query)
+        if query.get("status") != ["open"]:
+            return 500, {"message": f"no recording answers this order list: {query!r}"}
+        return 200, [o for o in self.orders.values() if o["status"] not in _ALPACA_TERMINAL]
+
+    def _fill_activities(self, request: requests.PreparedRequest) -> tuple[int, Any]:
+        """The recorded fills of the filled orders on the book, strictly after
+        the request's `after`, as Alpaca's own `after` is."""
+        after = datetime.fromisoformat(parse_qs(urlsplit(request.url or "").query)["after"][0])
+        filled = {order["id"] for order in self._filled()}
+        return 200, [
+            row
+            for row in _load("fill_activities")
+            if row["order_id"] in filled and datetime.fromisoformat(row["transaction_time"]) > after
+        ]
+
+    def _positions(self, _request: requests.PreparedRequest) -> tuple[int, Any]:
+        digits = "".join(sorted(order["client_order_id"][-1] for order in self._filled()))
+        if digits not in _POSITIONS:
+            return 500, {"message": f"no positions recording for filled orders {digits!r}"}
+        return 200, _load(_POSITIONS[digits])
 
 
 class AlpacaHarness:
-    """`AlpacaBroker` harness driven only by recorded payloads."""
+    """`AlpacaBroker` over `AlpacaTradingRaw`, answered by `_PaperAccount`."""
 
     def __init__(self) -> None:
-        self._clock = FakeClock()
-        raw = AlpacaTradingRaw(_settings(), clock=self._clock)
-        self._http = Recorded()
-        raw._client._session.mount("https://", self._http)
-        self.broker = AlpacaBroker(_settings(), self._clock, client=raw, book_id="main")
-        self._setup_routes()
-
-    def _setup_routes(self) -> None:
-        # Order lookup by client_order_id - return 404 for test IDs, recorded
-        # data for fixture IDs
-        recorded_orders = {o["client_order_id"]: o for o in _recorded_orders()}
-        self._http.route(
-            "GET",
-            "/v2/orders:by_client_order_id",
-            self._handle_get_by_client_id(recorded_orders),
-        )
-
-        # Order lookup by broker order id
-        self._http.route("GET", "/v2/orders/[^/]+", self._handle_get_by_id())
-
-        # POST /v2/orders for submit - we need to handle duplicate detection
-        self._http.route("POST", "/v2/orders", self._handle_submit)
-
-        # DELETE /v2/orders/<id> for cancel
-        self._http.route("DELETE", "/v2/orders/[^/]+", self._handle_cancel)
-
-        # GET /v2/orders for open_orders
-        self._http.route("GET", "/v2/orders", self._handle_open_orders)
-
-        # GET /v2/account/activities/FILL for fills
-        self._http.route(
-            "GET",
-            "/v2/account/activities/FILL",
-            lambda _r: (200, _load("fill_activities")),
-        )
-
-        # GET /v2/account/activities for cash_activities
-        self._http.route(
-            "GET",
-            "/v2/account/activities",
-            lambda _r: (200, _load("cash_activities")),
-        )
-
-        # GET /v2/positions for positions
-        self._http.route("GET", "/v2/positions", (200, _load("positions_after")))
-
-        # GET /v2/account for account
-        self._http.route("GET", "/v2/account", (200, _load("account_after")))
-
-        # GET /v2/assets/KO for assets
-        self._http.route("GET", "/v2/assets/KO", (200, _load("assets")[0]))
-
-        # Track submitted orders for duplicate detection
-        self._submitted_orders: dict[str, dict[str, Any]] = {}
-        self._order_counter = 0
-
-    def _handle_get_by_client_id(self, recorded_orders: dict[str, Any]) -> Responder:
-        def respond(request: requests.PreparedRequest) -> tuple[int, Any]:
-            coid = parse_qs(urlsplit(request.url or "").query)["client_order_id"][0]
-            # Return submitted test orders first
-            if coid in self._submitted_orders:
-                return 200, self._submitted_orders[coid]
-            # Return 404 for other test client_order_ids (not in recordings)
-            if coid in {"pos-buy", "pos-sell"}:
-                return 404, {"code": 40410000, "message": "order not found"}
-            # Otherwise return recorded data
-            if coid in recorded_orders:
-                return 200, recorded_orders[coid]
-            return 404, {"code": 40410000, "message": "order not found"}
-
-        return respond
-
-    def _handle_get_by_id(self) -> Callable[[requests.PreparedRequest], tuple[int, Any]]:
-        def respond(request: requests.PreparedRequest) -> tuple[int, Any]:
-            order_id = urlsplit(request.url or "").path.rsplit("/", 1)[1]
-            # Check submitted orders
-            for order in self._submitted_orders.values():
-                if order.get("id") == order_id:
-                    return 200, order
-            # Check recorded orders
-            finals = _final_orders()
-            if order_id in finals:
-                return 200, finals[order_id]
-            return 404, {"code": 40410000, "message": "order not found"}
-
-        return respond
-
-    def _handle_submit(self, request: requests.PreparedRequest) -> tuple[int, Any]:
-        import json as json_lib
-
-        body = json_lib.loads(request.body or b"{}")
-        coid = body.get("client_order_id")
-        if coid in self._submitted_orders:
-            return 422, {"code": 40010001, "message": "client_order_id must be unique"}
-        # Return the submit payload from buy_whole.json
-        submit_payload = _load("buy_whole")["submit"]
-        # Update with the submitted order's details
-        submit_payload = dict(submit_payload)
-        submit_payload["client_order_id"] = coid
-        submit_payload["symbol"] = body.get("symbol", "KO")
-        submit_payload["side"] = body.get("side", "buy")
-        self._order_counter += 1
-        submit_payload["id"] = str(uuid.uuid4())
-        if body.get("notional") is not None:
-            submit_payload["notional"] = body["notional"]
-            submit_payload["qty"] = "0"
-        else:
-            submit_payload["qty"] = str(body.get("qty", "1"))
-            submit_payload["notional"] = None
-        # Status should be accepted initially (pending_new)
-        submit_payload["status"] = "pending_new"
-        submit_payload["filled_at"] = None
-        submit_payload["filled_avg_price"] = None
-        submit_payload["filled_qty"] = "0"
-        self._submitted_orders[coid] = submit_payload
-        return 200, submit_payload
-
-    def _handle_cancel(self, request: requests.PreparedRequest) -> tuple[int, Any]:
-        order_id = urlsplit(request.url or "").path.rsplit("/", 1)[1]
-        # Find the order by broker_order_id and mark as cancelled
-        for order in self._submitted_orders.values():
-            if order.get("id") == order_id:
-                order["status"] = "canceled"
-                order["canceled_at"] = datetime.now(UTC).isoformat()
-                break
-        # Return the cancelled order payload for the subsequent get_order call
-        cancelled_payload = _load("resting_cancelled")[0]
-        cancelled_payload = dict(cancelled_payload)
-        cancelled_payload["id"] = order_id
-        return 204, None
-
-    def _handle_open_orders(self, request: requests.PreparedRequest) -> tuple[int, Any]:
-        # Return open orders based on what we've submitted and not cancelled/filled
-        open_orders = [
-            order
-            for order in self._submitted_orders.values()
-            if order.get("status") not in {"filled", "canceled", "expired", "rejected"}
-        ]
-        return 200, open_orders
+        self.broker, self.http = _broker()
+        self._account = _PaperAccount(self.http)
 
     def open_order(self) -> OrderRequest:
-        # Use a fresh client_order_id not in recordings
-        return OrderRequest(
-            client_order_id="test-open-1",
-            symbol="KO",
-            side=Side.BUY,
-            quantity=1,
-            position_intent="buy_to_open",
-        )
+        return self._account.request_for("5")  # resting.json
 
     def filled_order(self) -> OrderRequest:
-        # Use a fresh client_order_id not in recordings
-        return OrderRequest(
-            client_order_id="test-filled-1",
-            symbol="KO",
-            side=Side.BUY,
-            quantity=1,
-            position_intent="buy_to_open",
-        )
+        return self._account.request_for("2")  # buy_whole.json
 
     def two_fills(self) -> tuple[str, str]:
-        # The fill_activities fixture has multiple fills; return the first two client_order_ids
-        activities = _load("fill_activities")
-        finals = _final_orders()
-        first_coid = finals[activities[0]["order_id"]]["client_order_id"]
-        second_coid = finals[activities[1]["order_id"]]["client_order_id"]
-        return (first_coid, second_coid)
+        first, second = self._account.request_for("1"), self._account.request_for("2")
+        self.broker.submit(first)
+        self.broker.submit(second)
+        return first.client_order_id, second.client_order_id
+
+    def hold_a_position(self) -> None:
+        # buy_fractional, buy_whole, sell_fractional: the book `positions_held` shows.
+        for digit in ("1", "2", "3"):
+            self.broker.submit(self._account.request_for(digit))
+
+    def flatten(self) -> None:
+        # non_fractionable_buy, then both orders of flatten.json: `positions_after`.
+        for digit in ("6", "8", "9"):
+            self.broker.submit(self._account.request_for(digit))
 
 
-def make_harness(kind: str) -> Harness:
-    """Factory for test parametrization."""
-    if kind == "fake":
-        return FakeHarness()
-    if kind == "alpaca":
-        return AlpacaHarness()
-    raise ValueError(f"unknown harness kind: {kind!r}")
+HARNESSES: dict[str, type[FakeHarness] | type[AlpacaHarness]] = {
+    "fake": FakeHarness,
+    "alpaca": AlpacaHarness,
+}
