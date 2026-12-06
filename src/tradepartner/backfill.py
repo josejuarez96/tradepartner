@@ -1119,7 +1119,7 @@ def _retracted_holes(
         times = []
         for finished, cursor, message in answers:
             span = _SPAN_MARK.search(message)
-            month = cursor.endswith(f";through={last.isoformat()}")
+            month = (cursor or "").endswith(f";through={last.isoformat()}")
             if month or (span and span[1] <= session.isoformat() <= span[2]):
                 times.append(finished)
         return max(times, default=None)
