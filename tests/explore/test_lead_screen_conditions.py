@@ -8,9 +8,13 @@ from unittest.mock import Mock
 import polars as pl
 
 from tradepartner.discovery.screens import ScreenError, _lookback_start, load_screen, parse_screen
-from tradepartner.explore.conditions import Ctx, _first_crossing_return, _had_event, _spy_return
+from tradepartner.explore.conditions import CONDITIONS, Ctx
 from tradepartner.explore.engine import _EventPrices, eligibility
 from tradepartner.explore.spec import Question, Universe
+
+_first_crossing_return = CONDITIONS["first_crossing_return"].build
+_had_event = CONDITIONS["had_event"].build
+_spy_return = CONDITIONS["spy_return"].build
 
 
 def _ctx(stock: list[float]) -> Ctx:
