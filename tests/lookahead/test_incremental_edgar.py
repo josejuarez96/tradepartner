@@ -626,6 +626,7 @@ def _settings(root: Path, name: str, first_year: int, **edgar: Any) -> Settings:
             "cache_dir": str(root / name / "edgar-cache"),
             "stamp_sgml_check": False,
             "incremental_index": True,
+            "filename_listings": False,  # on by default since T184h; not under test
             **edgar,
         },
     )
