@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import duckdb
+import pytest
 
 from tradepartner import ingest_units
 from tradepartner.config import Settings
@@ -229,3 +230,51 @@ def test_the_zip_build_time_is_sec_s_not_the_download_time(tmp_path: Path) -> No
     assert built < accepted < datetime.fromtimestamp(stat.st_mtime, UTC)
     found = work_units.zip_carriers(path, ["0000000001"], [CAPEX], {"0000000001": accepted})
     assert found == {"0000000001"}
+
+
+def test_closing_several_chunks_survives_its_own_run_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each chunk writes a run row, which moves the store version; the next chunk must
+    take that as its baseline, not stop as if another writer had moved the store."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from tradepartner import ingest_maintain as maintain
+    from tradepartner.store.db import open_for_write, open_read_only
+
+    settings = Settings()
+    store = settings.store.model_copy(update={"path": str(tmp_path / "s.duckdb")})
+    settings = settings.model_copy(update={"store": store})
+    with open_for_write(settings) as conn:
+        schema.init_schema(conn)
+        version = maintain.store_version(conn)
+    monkeypatch.setattr(maintain, "CLOSE_CHUNK_UNITS", 2)
+    keys = [f"{n:010d}" for n in range(1, 6)]
+    found = maintain.Scan(
+        ScanClock(NOW, None),
+        frozenset(keys),
+        {"statements": {k: "d" * 16 for k in keys}},
+        {},
+        {},
+        frozenset(keys),
+    )
+    run = SimpleNamespace(
+        probe=SimpleNamespace(hold=lambda _name: nullcontext()),
+        progress=SimpleNamespace(phase=lambda *a, **k: None, tick=lambda *a, **k: None),
+        wait_turn=lambda resume="": None,
+        echo=lambda _text: None,
+    )
+    result = maintain.MaintainResult("ok")
+    stop = maintain._apply_scoped(
+        settings,
+        SimpleNamespace(),
+        lambda: NOW,
+        run,
+        found,
+        version,
+        result,  # type: ignore[arg-type]
+    )
+    assert stop is None
+    with open_read_only(settings) as conn:
+        assert set(work_units.read_units(conn, "statements")) == set(keys)

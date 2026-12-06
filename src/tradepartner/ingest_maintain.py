@@ -817,6 +817,9 @@ def _apply_scoped(
                 _ingest.SourceRun(units.SOURCE, OK, 0, "", message),
                 MODE,
             )
+        # Our own run row moved the version: the next chunk's baseline is the committed one.
+        with open_for_write(settings) as conn:
+            version = store_version(conn)
         run.progress.tick(start + len(chunk), len(keys))
     if keys:
         run.echo(f"maintain: statements: closed {len(keys)} units with no companyfacts member")
