@@ -51,6 +51,46 @@ def test_copy_is_named_for_utc_minute_verified_and_manifested(store: Path) -> No
     assert not list(store.parent.glob("*.partial"))
 
 
+def test_the_verification_open_is_utc_under_a_new_york_shell(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4159: the backup's verification copy opens its own read-only connection. A New
+    York-time shell must not leave that connection on the shell's zone: the test-open pins
+    the session to UTC like every other store connection."""
+    import time
+
+    zones: list[str] = []
+    real = duckdb.connect
+
+    class _Spy:
+        """The test-open's verification query records the session zone it runs under."""
+
+        def __init__(self, conn: duckdb.DuckDBPyConnection) -> None:
+            self._conn = conn
+
+        def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+            if "duckdb_tables()" in sql:
+                zones.append(self._conn.execute("SELECT current_setting('TimeZone')").fetchone()[0])
+            return self._conn.execute(sql, *args, **kwargs)
+
+        def close(self) -> None:
+            self._conn.close()
+
+    def spy(*args: Any, **kwargs: Any) -> _Spy:
+        return _Spy(real(*args, **kwargs))
+
+    monkeypatch.setattr(backup.duckdb, "connect", spy)
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    try:
+        backup_store(Settings(), now=NOW, git_commit="abc123")
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    verify = [z for z in zones if z == "UTC"]
+    assert zones and verify, zones  # the test-open's own connection is UTC, not EST
+
+
 def test_the_wal_is_copied_too(store: Path) -> None:
     wal = Path(f"{store}.wal")
     wal.write_bytes(b"log bytes")

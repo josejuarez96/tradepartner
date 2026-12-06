@@ -85,7 +85,12 @@ _STATEMENT_TAGS: dict[str, tuple[str, ...]] = {
     "current_assets": ("us-gaap:AssetsCurrent",),
     "current_liabilities": ("us-gaap:LiabilitiesCurrent",),
     "cash": ("us-gaap:CashAndCashEquivalentsAtCarryingValue",),
-    "capex": ("us-gaap:PaymentsToAcquirePropertyPlantAndEquipment",),
+    # #4123: a filer without the PP&E line reports its capex as productive-asset
+    # purchases, the parent total of the PP&E concept; never a component.
+    "capex": (
+        "us-gaap:PaymentsToAcquirePropertyPlantAndEquipment",
+        "us-gaap:PaymentsToAcquireProductiveAssets",
+    ),
     "depreciation": ("us-gaap:DepreciationDepletionAndAmortization",),
     "income_tax": ("us-gaap:IncomeTaxExpenseBenefit",),
     "buybacks": ("us-gaap:PaymentsForRepurchaseOfCommonStock",),
@@ -108,10 +113,17 @@ _STATEMENT_TAGS: dict[str, tuple[str, ...]] = {
         "us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
     ),
     "depreciation_nonproduction": ("us-gaap:DepreciationAndAmortization",),
-    # #3808 (owner's word on #3797, 2026-12-03): the two debt balances, one tag
-    # each. The mixed `LongTermDebt` (current maturities included) is never
-    # stored; total debt is their sum at read time (`store.total_debt`).
-    "long_term_debt": ("us-gaap:LongTermDebtNoncurrent",),
+    # #3808 (owner's word on #3797, 2026-12-03): the two debt balances. The mixed
+    # `LongTermDebt` (current maturities included) is never stored; total debt is
+    # their sum at read time (`store.total_debt`). #4122: a filer without
+    # `LongTermDebtNoncurrent` reports its noncurrent debt in the parent total
+    # `LongTermDebtAndCapitalLeaseObligations` (noncurrent debt plus finance-lease
+    # obligations, current part excluded), the fallback; never a component, a
+    # lease line alone or a total that includes current maturities.
+    "long_term_debt": (
+        "us-gaap:LongTermDebtNoncurrent",
+        "us-gaap:LongTermDebtAndCapitalLeaseObligations",
+    ),
     "long_term_debt_current": ("us-gaap:LongTermDebtCurrent",),
 }
 
@@ -199,6 +211,15 @@ class EdgarConfig(BaseModel):
     retry_backoff_seconds: float = Field(default=1.0, gt=0)
     request_timeout_seconds: float = Field(default=30.0, gt=0)
     header_bytes: int = Field(default=4096, gt=0)
+    #: Statement scale guard (#4124): a stored value is flagged, and research never
+    #: reads it, when its ratio to the same filer's prior figure of the same field and
+    #: period length is within `statement_scale_tolerance` (a fraction) of
+    #: `statement_scale_factor` or of its inverse, and only when the two figures before it
+    #: agree within `statement_scale_recover_factor` (a stable baseline).
+    statement_scale_guard_enabled: bool = True
+    statement_scale_factor: float = Field(default=1000.0, gt=1)
+    statement_scale_tolerance: float = Field(default=0.10, gt=0, lt=1)
+    statement_scale_recover_factor: float = Field(default=10.0, gt=1)
     max_retry_after_seconds: float = Field(default=120.0, gt=0)
     retry_max_attempts: int = Field(default=5, gt=0)
     retry_backoff_cap_seconds: float = Field(default=60.0, gt=0)

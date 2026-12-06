@@ -206,6 +206,12 @@ class IngestConfig(_ClosedConfig):
     # initial delay) for these hosts to resolve before its sources start; on a timeout
     # it prints one line and runs anyway, so the sources fail with their own rows.
     # 0 turns the wait off.
+    # #4153: the scheduled `ingest` (source all) runs prices, rates and the borrow
+    # snapshot only. EDGAR (master, statements, SEC forms) runs as its own launchd job
+    # after it (`scripts/launchd/com.tradepartner.edgar.plist`), so an EDGAR failure
+    # or a slow night never holds or fails the price run. True restores the old
+    # single job: EDGAR first, then prices.
+    session_edgar: bool = False
     network_wait_seconds: float = Field(default=900, ge=0)
     network_wait_initial_delay_seconds: float = Field(default=5, gt=0)
     network_wait_hosts: list[str] = Field(

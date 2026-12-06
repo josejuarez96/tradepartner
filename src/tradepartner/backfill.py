@@ -90,7 +90,11 @@ each bar keeps its session-close `known_at`. A gap with no lead (a session
 after the cover page) is no hole, as before. `securities` limits the holes
 to the named ids (a targeted refetch, the cursor, status and halt rules
 unchanged); a named id with no hole to fetch is listed with why
-(`NamedSecurity`), never an error.
+(`NamedSecurity`), never an error. A named fill also reads the months past
+the backfill cursor up to the store's last bar known at the clock, as
+whole months by the same hole rules (#4102: a live name the resolver gave
+to no one has no bar since, and the daily runs leave per-name holes to the
+backfill); an unnamed fill reads only their retracted sessions (#3431).
 
 **First-span lead months** (#974). Every month (a backfill or a fill)
 reads the store's resolver (`repair.store_resolver`) and fetches, besides
@@ -182,7 +186,7 @@ from tradepartner.ingest import (
     expected_session,
 )
 from tradepartner.repair import _held_tickers, bar_owners, store_resolver
-from tradepartner.store.asof import listings_as_of
+from tradepartner.store.asof import last_bar_session, listings_as_of
 from tradepartner.store.benchmarks import (
     BenchmarkIdentityError,
     benchmark_candidates,
@@ -196,7 +200,7 @@ from tradepartner.store.master import first_session, securities_as_of
 from tradepartner.store.registry import open_release
 from tradepartner.store.schema import init_schema
 from tradepartner.timeutil import ensure_tz_aware_utc
-from tradepartner.universe import on_list_ids
+from tradepartner.universe import alpaca_listed_symbols, listed_on_alpaca, on_list_ids
 
 BACKFILL = "backfill"
 #: `fill_holes`' run mode, and the status of a month it committed (never `ok`).
@@ -566,9 +570,15 @@ def fill_holes(
     windows = month_windows(since, end - timedelta(days=1)) if end > since else []
     try:
         tail = _tail_windows(_retracted_at(settings, clock), since, end)
+        frontier = None if only is None else _frontier(settings, clock)
     except StoreLockedError as exc:
         run = SourceRun("alpaca", LOCKED, 0, cursor, _clean(str(exc), settings))
         return HoleFill((), (run,), dry_run)
+    if frontier is not None and frontier >= max(since, end):
+        # #4102: named ids are also filled past the backfill cursor, up to the
+        # store's last bar, as whole months (their retracted sessions included).
+        windows += month_windows(max(since, end), frontier)
+        tail = []
     windows += tail
     tally = _Tally()
     if dry_run:
@@ -618,6 +628,16 @@ def fill_holes(
             break
     named = _named(only, known, tally, halted=halted)
     return HoleFill((), tuple(runs), dry_run, tally.totals(), named)
+
+
+def _frontier(settings: Settings, clock: Callable[[], datetime]) -> date | None:
+    """The last session with a bar known at the clock (#4102: how far a named
+    fill reaches past the backfill cursor); `None` with no store or no bar."""
+    if not Path(settings.store.path).exists():
+        return None
+    t = ensure_tz_aware_utc(clock(), field_name="clock()")
+    with _read(settings) as conn:
+        return last_bar_session(conn, t)
 
 
 def _retracted_at(settings: Settings, clock: Callable[[], datetime]) -> list[tuple[str, date]]:
@@ -1260,7 +1280,19 @@ def _window_names(
         return row["status"] in (LISTED, DELISTED, TRANSFERRED) and not gone
 
     on_list = on_list_ids(listed_rows, settings.universe.exchanges, last, live=in_window)
-    rows = [{**row, "on_listed_exchange": row["security_id"] in on_list} for row in listed_rows]
+    alpaca = (
+        alpaca_listed_symbols(conn, t, settings.universe.exchanges)
+        if any(not (row["exchange"] or "") or row["exchange"] == "NONE" for row in listed_rows)
+        else frozenset()
+    )  # #4103
+    rows = [
+        {
+            **row,
+            "on_listed_exchange": row["security_id"] in on_list,
+            "alpaca_listed": listed_on_alpaca(row, alpaca, settings.alpaca.class_symbols),
+        }
+        for row in listed_rows
+    ]
     starts: dict[str, set[date]] = defaultdict(set)
     for row in rows:
         starts[row["security_id"]].add(row["valid_from"])

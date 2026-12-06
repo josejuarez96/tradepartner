@@ -481,9 +481,17 @@ def test_statement_tags_hold_the_frozen_and_debt_concepts() -> None:
     tags = edgar.statement_tags
     assert tags["operating_income"] == ["us-gaap:OperatingIncomeLoss"]
     assert tags["cash"] == ["us-gaap:CashAndCashEquivalentsAtCarryingValue"]
-    assert tags["capex"] == ["us-gaap:PaymentsToAcquirePropertyPlantAndEquipment"]
-    # debt balances (#3808, owner 2026-12-03): the two named tags, never the mixed one
-    assert tags["long_term_debt"] == ["us-gaap:LongTermDebtNoncurrent"]
+    # #4123: capex falls back to its parent total, never to a component
+    assert tags["capex"] == [
+        "us-gaap:PaymentsToAcquirePropertyPlantAndEquipment",
+        "us-gaap:PaymentsToAcquireProductiveAssets",
+    ]
+    # debt balances (#3808, owner 2026-12-03): the noncurrent tag, then (#4122) its
+    # noncurrent parent total with finance leases; never the mixed one
+    assert tags["long_term_debt"] == [
+        "us-gaap:LongTermDebtNoncurrent",
+        "us-gaap:LongTermDebtAndCapitalLeaseObligations",
+    ]
     assert tags["long_term_debt_current"] == ["us-gaap:LongTermDebtCurrent"]
     assert "us-gaap:LongTermDebt" not in [t for ts in tags.values() for t in ts]
     assert not {"debt_current", "short_term_borrowings", "long_term_debt_noncurrent"} & set(tags)
