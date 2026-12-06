@@ -712,6 +712,8 @@ def _named_spans(
                 tally.add((), {sid: NOT_ALPACA if held else UNASSIGNED})
                 continue
             if sid not in fetched:
+                if not stored:
+                    tally.add((), {sid: UNASSIGNED})  # a hole no fetch could fill
                 continue
             lo, hi = (traded[0], traded[-1]) if traded else (None, None)
             holes: set[date] = set(retracted.get(sid, ()))
@@ -752,7 +754,11 @@ def _named_spans(
                 # A month between its first and last bar with no bar and no session
                 # the resolver gives it: not fetched, counted as before (`_assignable`).
                 first = date(*month, 1)
-                if stored[0] < first < stored[-1] and month not in months_with | assigned_months:
+                if (
+                    stored
+                    and stored[0] < first < stored[-1]
+                    and month not in months_with | assigned_months
+                ):
                     tally.add((), _assignable(resolver, [sid], (first, _month_end(first)))[1])
             spans.extend((sid, span) for span in _session_runs(sorted(holes), sessions))
     return spans, known
@@ -1322,7 +1328,7 @@ def _price_chunk(
                     conn, resolver, started, window, ids, only, _retracted_sessions(conn, started)
                 )
                 if span_of is not None:
-                    retr = set()
+                    retr &= {span_of}  # its retracted sessions answer on this run's row
                     stored = _with_bars(conn, started, window)
                     handed = _handed_over(resolver, [span_of], window)
                     holes = [span_of] if span_of in ids else []

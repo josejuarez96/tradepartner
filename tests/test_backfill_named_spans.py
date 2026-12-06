@@ -160,3 +160,40 @@ def test_holes_are_judged_with_the_listings_known_at_the_run(settings: Settings)
         securities=[ACME],
     )
     assert _holes(late) == [(ACME, (DAY, DAY))]
+
+
+def test_a_bar_known_after_the_run_still_counts_as_missing(settings: Settings) -> None:
+    from test_ingest import ACME
+
+    assert _backfill(settings, _History()).ok
+    with duckdb.connect(settings.store.path) as conn:
+        conn.execute(
+            "UPDATE prices_daily SET known_at = ?, ingested_at = ? "
+            "WHERE security_id = ? AND session = ?",
+            [LATER + timedelta(days=1)] * 2 + [ACME, DAY],
+        )
+    found = fill_holes(
+        settings,
+        prices=_History(),
+        since=SINCE,
+        clock=lambda: LATER,
+        dry_run=True,
+        securities=[ACME],
+    )
+    assert _holes(found) == [(ACME, (DAY, DAY))]
+
+
+def test_a_named_id_with_no_bars_does_not_crash(settings: Settings) -> None:
+    from test_ingest import ACME
+
+    assert _backfill(settings, _History()).ok
+    _drop_bars(settings, ACME, (SINCE, date(2019, 12, 31)))
+    found = fill_holes(
+        settings,
+        prices=_History(),
+        since=SINCE,
+        clock=lambda: LATER,
+        dry_run=True,
+        securities=[ACME],
+    )
+    assert found.spans >= 1
