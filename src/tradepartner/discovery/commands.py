@@ -7,14 +7,13 @@ from collections.abc import Callable
 from datetime import date, datetime
 from pathlib import Path
 
-import duckdb
-
 from tradepartner.calendar import last_completed_session
 from tradepartner.config import Settings
 from tradepartner.discovery import screens
 from tradepartner.explore.engine import read_limit
 from tradepartner.picks import record
 from tradepartner.picks.rules import PicksConfig, Refused
+from tradepartner.store.db import open_read_only
 
 
 def _show(spec: screens.ScreenSpec, day: date, found: list[screens.Candidate]) -> str:
@@ -44,7 +43,7 @@ def run_screen(
         day = as_of or last_completed_session(now)
         if save and day != last_completed_session(now):
             raise Refused("only the latest completed session is recorded; use no --as-of")
-        with duckdb.connect(settings.store.path, read_only=True) as conn:
+        with open_read_only(settings) as conn:
             if not save and day != last_completed_session(now):
                 # a preview of a past date stops at the same edge as `explore run`; only the
                 # forward night reads beyond it, and that one is recorded

@@ -1916,3 +1916,26 @@ def test_the_other_reads_ignore_reason_and_merger_rows(tmp_path: Path) -> None:
             assert_frame_equal(before, after)
         else:
             assert before == after
+
+
+def test_the_jump_guard_is_off_for_paper_planning_reads(store: Store) -> None:
+    """#4169: a provider built the way paper planning builds it (no `jump_guard`) reads
+    nothing from the list even with the guard configured on, so a running book's signal
+    reads are unchanged; the research entry points opt in."""
+    from tradepartner.backtest import store_provider as sp
+    from tradepartner.store.jump_guard import listed_months
+
+    ids = sorted(listed_months(store.settings.jump_guard)["security_id"].unique().to_list())[:3]
+    assert store.settings.jump_guard.enabled and ids
+    with StoreProvider(store.connect, store.handle, store.settings) as paper:
+        assert paper.jump_months(T_MAR, ids).is_empty()
+        assert paper.jump_months_seen == 0
+    with StoreProvider(store.connect, store.handle, store.settings, jump_guard=True) as research:
+        got = research.jump_months(datetime(2030, 1, 31, 21, tzinfo=UTC), ids)
+        assert set(got["security_id"].to_list()) == set(ids)
+        assert research.jump_months_seen == got.height
+    # the planning entry builds its provider without the research flag; research entries pass it
+    root = Path(sp.__file__).parents[1]
+    assert "jump_guard" not in (root / "execution" / "planning.py").read_text()
+    assert (root / "backtest" / "run.py").read_text().count("jump_guard=True") == 2
+    assert "jump_guard=True" in (root / "backtest" / "lab.py").read_text()

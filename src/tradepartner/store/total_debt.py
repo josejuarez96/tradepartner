@@ -1,7 +1,8 @@
 """Total debt, computed at read time (#3808; spec amendment 2026-12-03).
 
 Total debt is the sum of two stored balances, `long_term_debt`
-(`us-gaap:LongTermDebtNoncurrent`) and `long_term_debt_current`
+(`us-gaap:LongTermDebtNoncurrent`, else its noncurrent parent total
+`us-gaap:LongTermDebtAndCapitalLeaseObligations`, #4122) and `long_term_debt_current`
 (`us-gaap:LongTermDebtCurrent`), instants at one period end taken from **one
 filing**. It is never read from the mixed `us-gaap:LongTermDebt` tag, which
 carries current maturities for some filers and not others: a filing holding

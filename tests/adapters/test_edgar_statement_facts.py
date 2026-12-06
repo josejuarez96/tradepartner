@@ -1453,15 +1453,15 @@ def test_operating_income_cash_capex_and_debt_are_stored_at_acceptance() -> None
 
 
 def test_a_different_concept_alone_stores_no_row_in_the_name() -> None:
-    """`Cash` (excludes equivalents), `PaymentsToAcquireProductiveAssets` (broader)
-    and pre-tax income are not aliases: none writes `cash`, `capex` or
-    `operating_income`. `ProceedsFromIssuanceOfLongTermDebt` alone is a
+    """`Cash` (excludes equivalents) and pre-tax income are not aliases: neither
+    writes `cash` or `operating_income`, and a component of capex (other PP&E
+    purchases) writes no `capex`. `ProceedsFromIssuanceOfLongTermDebt` alone is a
     `debt_issued_long_term` row and no `debt_issued` row."""
     result = parse_defaults(
         payload(
             {
                 "Cash": [entry(K2020, "2020-12-31", 1)],
-                "PaymentsToAcquireProductiveAssets": [entry(K2020, FY2020, 2)],
+                "PaymentsToAcquireOtherPropertyPlantAndEquipment": [entry(K2020, FY2020, 2)],
                 "IncomeLossFromContinuingOperationsBeforeIncomeTaxes": [entry(K2020, FY2020, 3)],
                 "ProceedsFromIssuanceOfLongTermDebt": [entry(K2020, FY2020, 4)],
             }
@@ -1488,6 +1488,117 @@ def test_debt_balances_map_to_their_own_tags_and_the_mixed_tag_stores_nothing() 
     assert all(r.period_start is None for r in both.records)
     mixed = parse_defaults(payload({"LongTermDebt": [entry(K2020, "2020-12-31", 750)]}))
     assert mixed.records == ()
+
+
+# --- the parent-total fallbacks (#4122 long_term_debt, #4123 capex) ---------------
+
+#: The balance-sheet shape of a filer that tags its debt line "long-term debt and
+#: finance lease obligations, net of current portion" (seen across utilities,
+#: retailers and REITs): the noncurrent total sits under
+#: `LongTermDebtAndCapitalLeaseObligations`, the current part under its own
+#: current tag, the mixed total and operating leases beside them.
+LEASE_TOTAL_FILER = {
+    "LongTermDebtAndCapitalLeaseObligations": [entry(K2020, "2020-12-31", 800)],
+    "LongTermDebtAndCapitalLeaseObligationsCurrent": [entry(K2020, "2020-12-31", 60)],
+    "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities": [
+        entry(K2020, "2020-12-31", 860)
+    ],
+    "LongTermDebt": [entry(K2020, "2020-12-31", 860)],
+    "LongTermDebtCurrent": [entry(K2020, "2020-12-31", 50)],
+    "OperatingLeaseLiabilityNoncurrent": [entry(K2020, "2020-12-31", 300)],
+    "FinanceLeaseLiabilityNoncurrent": [entry(K2020, "2020-12-31", 40)],
+}
+
+
+def test_long_term_debt_falls_back_to_the_noncurrent_debt_and_lease_total() -> None:
+    """#4122: a filing without `LongTermDebtNoncurrent` stores its noncurrent total
+    `LongTermDebtAndCapitalLeaseObligations` as `long_term_debt`, recorded under that
+    tag. The mixed totals (current maturities included), the current parts and
+    operating or finance lease lines alone are never read into it."""
+    rows = {r.fact_name: r for r in parse_defaults(payload(LEASE_TOTAL_FILER)).records}
+    assert {n: (r.value, r.xbrl_tag) for n, r in rows.items()} == {
+        "long_term_debt": (800.0, "us-gaap:LongTermDebtAndCapitalLeaseObligations"),
+        "long_term_debt_current": (50.0, "us-gaap:LongTermDebtCurrent"),
+    }
+    leases_only = parse_defaults(
+        payload(
+            {
+                "OperatingLeaseLiabilityNoncurrent": [entry(K2020, "2020-12-31", 300)],
+                "FinanceLeaseLiabilityNoncurrent": [entry(K2020, "2020-12-31", 40)],
+                "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities": [
+                    entry(K2020, "2020-12-31", 860)
+                ],
+            }
+        )
+    )
+    assert leases_only.records == ()
+
+
+def test_long_term_debt_prefers_the_noncurrent_tag_per_filing() -> None:
+    """Precedence is per filing and period, never a sum: a filing carrying both
+    concepts stores `LongTermDebtNoncurrent`; a later filing that carries only the
+    parent total stores that, each under its own tag."""
+    data = payload(
+        {
+            "LongTermDebtNoncurrent": [entry(K2020, "2020-12-31", 700)],
+            "LongTermDebtAndCapitalLeaseObligations": [
+                entry(K2020, "2020-12-31", 760),
+                entry(K2022, "2022-12-31", 900, fy=2022, filed="2023-02-24"),
+            ],
+        }
+    )
+    got = {
+        (r.accession, r.period_end): (r.value, r.xbrl_tag)
+        for r in parse_defaults(data).records
+        if r.fact_name == "long_term_debt"
+    }
+    assert got == {
+        (K2020, date(2020, 12, 31)): (700.0, "us-gaap:LongTermDebtNoncurrent"),
+        (K2022, date(2022, 12, 31)): (900.0, "us-gaap:LongTermDebtAndCapitalLeaseObligations"),
+    }
+
+
+def test_capex_falls_back_to_productive_asset_purchases() -> None:
+    """#4123: a cash-flow statement whose capex line is "purchases of productive
+    assets" (energy and REIT filers) stores `PaymentsToAcquireProductiveAssets` as
+    `capex`; a filing carrying both keeps `PaymentsToAcquirePropertyPlantAndEquipment`."""
+    only = parse_defaults(
+        payload({"PaymentsToAcquireProductiveAssets": [entry(K2020, FY2020, 12)]})
+    ).records
+    assert [(r.fact_name, r.value, r.xbrl_tag) for r in only] == [
+        ("capex", 12.0, "us-gaap:PaymentsToAcquireProductiveAssets")
+    ]
+    both = parse_defaults(
+        payload(
+            {
+                "PaymentsToAcquirePropertyPlantAndEquipment": [entry(K2020, FY2020, 10)],
+                "PaymentsToAcquireProductiveAssets": [entry(K2020, FY2020, 12)],
+            }
+        )
+    ).records
+    assert [(r.fact_name, r.value, r.xbrl_tag) for r in both] == [
+        ("capex", 10.0, "us-gaap:PaymentsToAcquirePropertyPlantAndEquipment")
+    ]
+
+
+def test_a_fallback_row_is_known_at_its_filing_acceptance_only() -> None:
+    """No look-ahead: a fallback row's `known_at` is its own filing's acceptance,
+    and an unstamped filing carrying only the fallback writes no row."""
+    data = payload(
+        {
+            "LongTermDebtAndCapitalLeaseObligations": [
+                entry(K2020, "2020-12-31", 800, filed="2021-03-15"),
+                entry(NO_RECORD, "2021-12-31", 820, filed="2022-01-01"),
+            ],
+            "PaymentsToAcquireProductiveAssets": [entry(K2020, FY2020, 12, filed="2021-03-15")],
+        }
+    )
+    rows, _ = statement_fact_rows(parse_defaults(data).records, {}, set(), ingested_at=INGESTED)
+    accepted = ACCEPTANCE[K2020].accepted_at
+    assert sorted((r["fact_name"], r["period_end"], r["known_at"]) for r in rows) == [
+        ("capex", date(2020, 12, 31), accepted),
+        ("long_term_debt", date(2020, 12, 31), accepted),
+    ]
 
 
 def test_eps_reads_usd_per_share_in_precedence_order() -> None:

@@ -257,9 +257,13 @@ class _PausingProvider(StoreProvider):
         handle: TrialHandle,
         frozen_settings: Settings,
         timing: _Timing,
+        *,
+        jump_guard: bool = False,
     ) -> None:
         self._timing = timing
-        super().__init__(connect, handle, frozen_settings, refuse_forked_chains=True)
+        super().__init__(
+            connect, handle, frozen_settings, refuse_forked_chains=True, jump_guard=jump_guard
+        )
 
     def _at(self, t: datetime) -> duckdb.DuckDBPyConnection:
         if self._conn is None or self._step_t != t:
@@ -661,7 +665,9 @@ def _run_engine(
         levels = sorted({costs.per_side_bps, *costs.sensitivity_per_side_bps})
         variants = [(o.frozen_settings, o.handle) for o in running if o.frozen_settings is not None]
         connect: Connect = partial(open_read_only, store)
-        with _PausingProvider(connect, first.handle, first.frozen_settings, timing) as provider:
+        with _PausingProvider(
+            connect, first.handle, first.frozen_settings, timing, jump_guard=True
+        ) as provider:
             results = engine.run_many(
                 variants,
                 provider,

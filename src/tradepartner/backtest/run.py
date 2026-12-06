@@ -571,7 +571,11 @@ def run_hypothesis(
         return _close(store, handle, cast(Status, decision.outcome), decision.message)
     try:
         with StoreProvider(
-            partial(open_read_only, store), handle, params, refuse_forked_chains=True
+            partial(open_read_only, store),
+            handle,
+            params,
+            refuse_forked_chains=True,
+            jump_guard=True,
         ) as provider:
             if decision.outcome == "needs_gap":
                 series = {
@@ -726,6 +730,7 @@ def replay_trial(
             params,
             registry_connect=lambda: _borrowed(stub),
             refuse_forked_chains=True,
+            jump_guard=True,
         ) as provider,
     ):
         results = engine.run(

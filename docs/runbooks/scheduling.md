@@ -12,7 +12,9 @@ Once a day, `tradepartner ingest` brings the store up to the **expected session*
 - On a weekend or holiday it re-reads the last session and usually writes little beyond its run rows. EDGAR accepts filings on some market holidays, and late price revisions can land on any day.
 - A run the next morning (after a missed evening, see "Sleep versus power-off") still targets the previous session.
 
-Sources run in order, `edgar` then `alpaca`, and **every source runs even when an earlier one failed** (#2180): an EDGAR outage does not stop that evening's prices, and the run exits `1` if any source was not `ok`. Only a locked store ends the run early. Each source that runs writes one `ingestion_runs` row, with `mode = 'session'`, except when the store is locked: a locked source writes no row, and neither does a failed source whose row write is itself locked. So a failed evening can leave both rows, only an `edgar` row, or none. The command prints one line per source and exits with:
+**Prices only, since #4153.** The scheduled `tradepartner ingest` (`--source all`) runs prices, FRED rates and the borrow snapshot, and no EDGAR at all: EDGAR (master, listings, delistings, filing index, SEC forms and statements) is its own job at 19:00, [The EDGAR job](#the-edgar-job). From 11-07 to 12-04 the EDGAR chunk failed 28 of 29 nights, at a median 33 minutes, and held the prices (about 2 minutes alone) behind it every night. With it out, an EDGAR failure never holds the price run, fails its exit code or turns its heartbeat red, and the job never waits on `www.sec.gov`'s DNS. `INGEST__SESSION_EDGAR=true` restores the old single job; the rest of this paragraph and the next describe that shape. Prices read the master as the EDGAR job last committed it, as they did on every failed-EDGAR night: a name the EDGAR job lists after the price run gets its missed bars from the next evening's run (#2196's gap rule, now applied to every evening).
+
+With `ingest.session_edgar` on, sources run in order, `edgar` then `alpaca`, and **every source runs even when an earlier one failed** (#2180): an EDGAR outage does not stop that evening's prices, and the run exits `1` if any source was not `ok`. Only a locked store ends the run early. Each source that runs writes one `ingestion_runs` row, with `mode = 'session'`, except when the store is locked: a locked source writes no row, and neither does a failed source whose row write is itself locked. So a failed evening can leave both rows, only an `edgar` row, or none. The command prints one line per source and exits with:
 
 - `0`: every source is `ok`.
 - `1`: a source was stale or failed, or the store was locked.
@@ -20,7 +22,7 @@ Sources run in order, `edgar` then `alpaca`, and **every source runs even when a
 
 Because prices keep flowing after an EDGAR failure, paper can trade on an EDGAR master that has stopped refreshing. Once `ingest.edgar_max_age_sessions` (default 3, 1 to 20) sessions have closed since the last `ok` `edgar` `session` run, `paper status`, `paper status --all` and the operations page show `EDGAR data N sessions old` (#2197). It is a display line only: no alert, no waiting item, and paper keeps trading. Fix the EDGAR failure and let the next ingest finish `ok`; the line clears itself.
 
-After EDGAR recovers, ingest tries missing bars for eligible new names on recent EDGAR-failed sessions; a failed gap request retries, while an unavailable bar expires without blocking daily prices (#2196).
+Each evening, ingest tries missing bars for eligible names the master listed after a recent evening's price fetch (an EDGAR job that ran later, or an EDGAR chunk that failed); a failed gap request retries, while an unavailable bar expires without blocking daily prices (#2196, #4153).
 
 **When to run it.** The regular close is 16:00 ET, so the expected session is that day's from 17:00 ET on (13:00 closes are handled by the calendar). The plist below runs at **18:30 local time**, which leaves margin for late bars. If the Mac's time zone is not US Eastern, convert: for example, 18:30 ET is 15:30 PT. launchd uses the Mac's local clock and follows daylight saving time with it. The `health` verdict reads this time from `INGEST_TIME_ET` in `src/tradepartner/health.py`: change the two together.
 
@@ -182,6 +184,23 @@ A `kickstart` run is a manual run. It writes real rows but does not count toward
   launchctl enable gui/$(id -u)/com.tradepartner.ingest    # resume
   ```
 - **To remove it:** `launchctl bootout gui/$(id -u)/com.tradepartner.ingest`, then delete the plist file.
+
+## The EDGAR job
+
+`scripts/launchd/com.tradepartner.edgar.plist` (#4153) runs at **19:00**, after the 18:30 price job. It first runs `tradepartner ingest --source alpaca`: when the Mac sleeps through both 18:30 and 19:00, launchd fires both jobs together on wake, and this step makes sure that evening's prices are committed before any EDGAR step starts. On an ordinary night it rewrites nothing, takes about 1 to 2 minutes, sends no heartbeat and does not set the job's exit code. Then two steps, each run whatever the other did:
+
+1. `tradepartner ingest --source edgar`: the master, listings, delistings, filing index, filing events and, with `events.sec_forms_enabled`, the current SEC forms step (Form 4 and 13D filed in the last `events.sec_forms_current_days` New York days, #4096). The 18:30 price job runs none of these. It writes the `edgar` (and `sec_forms`) `session` rows that `EDGAR data N sessions old` and `health` read.
+2. `tradepartner maintain --stage statements --max-minutes 30`: statement facts, in small resumable batches that stop between batches after 30 minutes and pick up where they stopped the next night.
+
+The job exits `1` if either step failed; the price job's row, exit code and heartbeat are not affected. It sends no heartbeat. Its log is `~/Library/Logs/tradepartner/edgar.log` (and `edgar.err.log`). Install it like the ingest plist: copy it to `~/Library/LaunchAgents/`, replace `REPO` and `HOME_DIR`, then:
+
+```bash
+plutil -lint ~/Library/LaunchAgents/com.tradepartner.edgar.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.tradepartner.edgar.plist
+launchctl print gui/$(id -u)/com.tradepartner.edgar | grep -E "state|last exit code|runs"
+```
+
+Pause it with `launchctl disable gui/$(id -u)/com.tradepartner.edgar` (and `enable` to resume), for example while a seed or a long `maintain` holds the store. Without it the master stops refreshing and `paper status` shows `EDGAR data N sessions old` after three sessions; prices keep flowing.
 
 ## Sleep versus power-off
 
