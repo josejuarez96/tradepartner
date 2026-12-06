@@ -109,8 +109,9 @@ def delisting_exit_valuation(
     security's rows read at the cutoff, `final` its final session. The reason is the
     single reason row matching the listing's form, filing and exchange, else `unknown`;
     the merger row is the single row with `final <= effective_date <=` the window end.
-    The outcome is counted in `counts`. Raises for a shock on an exchange outside the
-    terms' map (a failed trial, never 0%)."""
+    A Q-symbol move with no reason row is a performance failure. The outcome is
+    counted in `counts`. Raises for a shock on an exchange outside the terms'
+    map (a failed trial, never 0%)."""
     key = (listing.get("delisting_form"), listing.get("delisting_filed_at"))
     matched = [
         row
@@ -119,7 +120,13 @@ def delisting_exit_valuation(
         and row["delisting_exchange"] == listing.get("exchange")
         and None not in key
     ]
-    reason = str(matched[0]["reason"]) if len(matched) == 1 else UNKNOWN_REASON
+    reason = (
+        str(matched[0]["reason"])
+        if len(matched) == 1
+        else "performance_failure"
+        if listing.get("delisting_form") == "Q-SYMBOL"
+        else UNKNOWN_REASON
+    )
     counts["n_reason_conflicts"] += len(matched) > 1
     counts["n_unknown_exits"] += reason == UNKNOWN_REASON
     candidates = (
