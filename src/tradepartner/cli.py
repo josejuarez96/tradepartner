@@ -523,6 +523,7 @@ from tradepartner.backtest.metrics import METRIC_KEYS
 from tradepartner.backtest.run import RunOutcome, run_hypothesis
 from tradepartner.calendar import is_session as _is_session
 from tradepartner.calendar import session_close as _session_close
+from tradepartner.cli_exit_codes import ExitCode, LotsReconcileExit
 from tradepartner.cli_record import SCRUBBED, _configured_secrets, scrub_text
 from tradepartner.close_gap import close_gaps
 from tradepartner.config import Cadence, Settings, clean_message, get_settings
@@ -563,7 +564,6 @@ from tradepartner.execution.reconcile import BREAKS as RECONCILE_BREAKS
 from tradepartner.execution.reconcile import FILLS_LAGGING as RECONCILE_FILLS_LAGGING
 from tradepartner.execution.reconcile import OK as RECONCILE_OK
 from tradepartner.execution.wrapper import CRASH_EXIT_CODE, WRITE_FAILED_EXIT_CODE
-from tradepartner.exit_codes import ExitCode, LotsReconcileExit
 from tradepartner.explore import runner as explore_runner
 from tradepartner.explore import spec as explore_spec
 from tradepartner.health import (

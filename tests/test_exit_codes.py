@@ -16,8 +16,8 @@ import typer
 from typer.testing import CliRunner
 
 from tradepartner import cli
+from tradepartner.cli_exit_codes import ExitCode, LotsReconcileExit
 from tradepartner.execution import wrapper
-from tradepartner.exit_codes import ExitCode, LotsReconcileExit
 
 _CLI = Path(__file__).resolve().parents[1] / "src" / "tradepartner" / "cli.py"
 
