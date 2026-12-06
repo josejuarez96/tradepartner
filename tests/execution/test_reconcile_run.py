@@ -5629,6 +5629,22 @@ def test_an_equal_amount_pair_is_counted_by_the_reviewed_list(
         assert "dup-a" in detail and "dup-b" in detail and str(S) in detail
 
 
+def test_an_unlisted_combined_dividend_finding_names_its_legs(
+    journal_settings: Settings,
+    fake: BookedFake,
+    open_window: PaperWindowRow,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A combined record beside its legs, unlisted, is a finding that states the sum."""
+    monkeypatch.setattr(reconcile_run, "reviewed_groups", lambda: [])
+    _hold(journal_settings, fake, open_window, {(SPY, "SPY"): 10.0})
+    _dividend(journal_settings, SPY, 0.15, CUT - timedelta(days=1), source_action_id="comb")
+    _dividend(journal_settings, SPY, 0.075, CUT - timedelta(days=1), source_action_id="leg-a")
+    _dividend(journal_settings, SPY, 0.075, CUT - timedelta(days=1), source_action_id="leg-b")
+    found = _explain_at_cut(journal_settings, open_window)
+    assert "combined 0.15 = 0.075 + 0.075" in found.dividend_findings[SPY]
+
+
 def test_an_unlisted_pair_on_a_held_name_is_a_data_mismatch_whatever_the_cash(
     journal_settings: Settings,
     fake: BookedFake,

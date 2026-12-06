@@ -25,18 +25,6 @@ SAFE = {
     "store/registry.py": "the --backup open calls configure_connection right after",
 }
 
-# open PR #4160 already switches these to open_read_only; allowed until it lands so this
-# guard (#4159) can run on its own. Drop each once #4160 merges.
-PENDING_4160 = frozenset(
-    {
-        "picks/journal_cmd.py",
-        "picks/journal_exec_cmd.py",
-        "picks/ledger_cmd.py",
-        "picks/pack_cmd.py",
-        "picks/shadow_cmd.py",
-    }
-)
-
 
 def _is_read_only_true(node: ast.expr) -> bool:
     return isinstance(node, ast.Constant) and node.value is True
@@ -82,7 +70,7 @@ def test_every_read_only_store_connection_pins_utc() -> None:
         lines = _read_only_connects(tree)
         if not lines:
             continue
-        if rel in SAFE or rel in PENDING_4160:
+        if rel in SAFE:
             continue
         if _calls_configure(tree):
             continue

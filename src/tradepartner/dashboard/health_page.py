@@ -46,7 +46,9 @@ bar session up to the last completed session, shown as a warning chip when
 positive.
 
 **Sources.** The "latest run" chip is green for `ok`, orange (a caution,
-not a failure) when the source has never run, and red for anything else. A
+not a failure) when the source has never run or its latest run was `skipped`,
+`paused_disk` or `paused_quiet` (a pause or a lock held by another runner),
+and red for anything else. A
 maintenance or repair run (`repair-resolution`'s `repaired`,
 `ingest --fill-holes`'s `filled`, a `master-retract` or an `action-retract`
 row) is not an ingest: `health.last_ingests` leaves it out, so it never shows
@@ -85,7 +87,8 @@ from tradepartner.health import (
     stale_gap_expected,
     stale_sessions,
 )
-from tradepartner.ingest import SEC_FORMS_BACKFILL_SOURCES
+from tradepartner.ingest import SEC_FORMS_BACKFILL_SOURCES, SKIPPED
+from tradepartner.ingest_maintain import PAUSED_DISK, PAUSED_QUIET
 from tradepartner.store.build_fingerprint import build_fingerprint
 from tradepartner.store.classify import COMMON, classifications_as_of
 from tradepartner.store.delistings import LISTED, TRANSFERRED, listing_ends_as_of
@@ -467,6 +470,23 @@ def index_badge(index: IndexMembersCheck) -> tuple[str, theme.Status]:
     return label, "good" if index.checked and index.misses.is_empty() else "warning"
 
 
+#: Latest-run statuses that are a pause, not a failure: a caution badge, never red.
+_CAUTION_RUN_STATUSES: Final[frozenset[str]] = frozenset({SKIPPED, PAUSED_DISK, PAUSED_QUIET})
+
+
+def latest_run_badge(latest_status: str | None) -> tuple[str, theme.Status]:
+    """The source's "latest run" chip: good for `ok`, a caution when it never
+    ran or paused (a skip or a disk/quiet pause is not a failure), else
+    critical."""
+    if latest_status is None:
+        return "never run", "warning"
+    if latest_status == "ok":
+        return "latest run: ok", "good"
+    if latest_status in _CAUTION_RUN_STATUSES:
+        return f"latest run: {latest_status}", "warning"
+    return f"latest run: {latest_status}", "critical"
+
+
 def _sources_card(report: HealthReport) -> None:
     with st.container(border=True):
         st.subheader("Sources")
@@ -475,12 +495,7 @@ def _sources_card(report: HealthReport) -> None:
                 f"**{ingest.source}**: last ok {header.when(ingest.last_ok_finished_at)}"
                 f" (cursor {ingest.last_ok_cursor or '-'})"
             )
-            if ingest.latest_status is None:
-                theme.status_badge("never run", "warning")
-            elif ingest.latest_status == "ok":
-                theme.status_badge("latest run: ok", "good")
-            else:
-                theme.status_badge(f"latest run: {ingest.latest_status}", "critical")
+            theme.status_badge(*latest_run_badge(ingest.latest_status))
             if ingest.latest_message:
                 # Stored text goes through `st.text`, never markdown (no link or image renders).
                 st.text(ingest.latest_message)

@@ -277,12 +277,69 @@ _LAB_TABLE_DDL: tuple[str, ...] = (
     _CREATE_STORE_MARKERS,
 )
 
-#: The two registry enumerations the lab widens: (table, column) -> the values
-#: it adds. Rebuilt by `widen_enum`, never altered in place (DuckDB cannot).
-_WIDENED_ENUMS: dict[tuple[str, str], tuple[str, ...]] = {
-    ("trial_results", "status"): LAB_TRIAL_STATUSES,
-    ("owner_decisions", "kind"): LAB_DECISION_KINDS,
+#: `owner_decisions.kind` as the migration path (`schema._migrate_release_kinds`
+#: and the versions after it, #3673) leaves it: the Phase 3 three, then
+#: `LAB_DECISION_KINDS`, which itself is the lab's two and the version 18, 20
+#: and 22 tails in that order. `apply_lab_schema` leaves exactly this list, so a
+#: store the lab widens after the migration prints the same CHECK text as one
+#: the migration widened on its own.
+_PHASE3_DECISION_KINDS: tuple[str, ...] = ("gap_signoff", "gap_override", "holdout_spend")
+MIGRATED_DECISION_KINDS: tuple[str, ...] = (*_PHASE3_DECISION_KINDS, *LAB_DECISION_KINDS)
+
+#: `trial_results.status` as the migration path leaves it: the pre-lab list, then
+#: `LAB_TRIAL_STATUSES`. `apply_lab_schema` leaves exactly this list, so the two
+#: paths print the same CHECK text.
+_PHASE3_STATUSES: tuple[str, ...] = (
+    "ok",
+    "failed",
+    "refused_window",
+    "refused_holdout",
+    "refused_gap",
+)
+MIGRATED_STATUSES: tuple[str, ...] = (*_PHASE3_STATUSES, *LAB_TRIAL_STATUSES)
+
+#: (table, column) -> the list the migration path leaves; `apply_lab_schema`
+#: leaves each one, in that order, whatever a store had before.
+_MIGRATED_ENUMS: dict[tuple[str, str], tuple[str, ...]] = {
+    ("trial_results", "status"): MIGRATED_STATUSES,
+    ("owner_decisions", "kind"): MIGRATED_DECISION_KINDS,
 }
+
+
+def _widen_to(
+    conn: duckdb.DuckDBPyConnection, table: str, column: str, target: tuple[str, ...]
+) -> None:
+    """Rebuild `table`'s `column IN (...)` `CHECK` as `target` by `widen_enum`'s
+    staging pattern (every row kept in insertion order, every column as the live
+    DDL has it), then, only if the list is not yet `target`, when it holds
+    exactly the values `target` does in another order (a fresh store widened
+    piecemeal by the migration, #3673). A list holding a value `target` lacks (a
+    later version's widening) is left alone, never narrowed. Runs inside the
+    caller's transaction."""
+    widen_enum(conn, table, column, target)
+    constraint_text, values = _current_enum(conn, table, column)
+    current = tuple(re.findall(r"'([^']*)'", values))
+    if current == target or set(current) != set(target):
+        return
+    (live_ddl,) = conn.execute(  # type: ignore[misc]
+        "SELECT sql FROM duckdb_tables() WHERE database_name = current_database() "
+        "AND schema_name = current_schema() AND table_name = ?",
+        [table],
+    ).fetchone()
+    staging = f"{table}_lab"
+    head = f"CREATE TABLE {table}("
+    if not live_ddl.startswith(head) or live_ddl.count(constraint_text) != 1:
+        raise SchemaVersionError(
+            f"{table}'s DDL is not in the shape the lab schema rebuilds: {live_ddl!r}"
+        )
+    listed = ", ".join(f"'{value}'" for value in target)
+    staging_ddl = f"CREATE TABLE {staging}(" + live_ddl[len(head) :].replace(
+        constraint_text, f"CHECK(({column} IN ({listed})))", 1
+    )
+    conn.execute(staging_ddl)
+    conn.execute(f"INSERT INTO {staging} BY NAME SELECT * FROM {table} ORDER BY rowid")
+    conn.execute(f"DROP TABLE {table}")
+    conn.execute(f"ALTER TABLE {staging} RENAME TO {table}")
 
 
 def _table_exists(conn: duckdb.DuckDBPyConnection, table: str) -> bool:
@@ -417,12 +474,15 @@ def widen_enum(
 
 
 def apply_lab_schema(conn: duckdb.DuckDBPyConnection) -> None:
-    """Create every `LAB_TABLE_NAMES` table and widen `trial_results.status`
-    (`refused_variant`) and `owner_decisions.kind` (`promotion`,
-    `sweep_retired`, version 18's `data_release` and `development_boundary` and
-    version 20's `shakedown_span` and `shakedown_note` and version 22's
-    `operations_book` where a store lacks them)
-    by the staging rebuild, every row kept byte-identical (module docstring).
+    """Create every `LAB_TABLE_NAMES` table and leave `trial_results.status`
+    and `owner_decisions.kind` as the migration path leaves them
+    (`MIGRATED_STATUSES`, `MIGRATED_DECISION_KINDS`: `refused_variant`, the
+    Phase 3 three, `promotion`, `sweep_retired`, then the version 18, 20 and 22
+    kinds), by the staging rebuild, every row kept byte-identical (module
+    docstring). A fresh store, whose CHECK has only the pre-lab kinds, is
+    widened *and reordered* to that list, so a fresh store with the lab schema
+    and a migrated store print the same CHECK text (#3673); a store already
+    allowing the lab's kinds in that order is not rebuilt.
     Needs a store `init_schema` has created (the registry tables must exist).
     Idempotent: a second call changes nothing. One transaction (the caller's if
     open). Writes no `schema_version` row and is
@@ -430,6 +490,6 @@ def apply_lab_schema(conn: duckdb.DuckDBPyConnection) -> None:
     with atomic(conn):
         for ddl in _LAB_TABLE_DDL:
             conn.execute(ddl)
-        for (table, column), added in _WIDENED_ENUMS.items():
-            widen_enum(conn, table, column, added)
+        for (table, column), target in _MIGRATED_ENUMS.items():
+            _widen_to(conn, table, column, target)
     forget_column_types(conn)

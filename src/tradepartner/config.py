@@ -252,7 +252,7 @@ class AlpacaConfig(BaseModel):
     #: keys sum to within 1e-12.
     combined_dividend_tolerance: float = Field(default=1e-6, ge=0)
     #: #4099: the most legs one combined dividend may be summed from (a key holding more
-    #: live rows than this plus the combined row is not searched and is listed stale).
+    #: live rows than this plus the combined row is not searched (listed "not searched" only).
     combined_dividend_max_legs: int = Field(default=4, ge=2, le=8)
     #: #1627: a stock dividend's whole-share growth and its `CIL` (cash in lieu of
     #: stock) activity can post on different sessions (Alpaca typically pays cash
