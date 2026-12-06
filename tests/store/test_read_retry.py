@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import subprocess
 import sys
-import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -45,13 +44,31 @@ def _settings(path: Path, retry_seconds: int) -> Settings:
     return Settings(_env_file=None, store={"path": str(path), "lock_retry_seconds": retry_seconds})
 
 
+class _FakeTime:
+    """A clock and sleep that record the requested waits and advance time by them,
+    so the backoff and deadline are asserted exactly, without wall-clock bounds."""
+
+    def __init__(self) -> None:
+        self.now: float = 0.0
+        self.sleeps: list[float] = []
+
+    def clock(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
 def test_a_plain_read_only_open_still_fails_at_once(fixture_store_path: Path) -> None:
-    settings = _settings(fixture_store_path, 30)
-    with writer_held(str(fixture_store_path), 1.0):
-        started = time.monotonic()
-        with pytest.raises(StoreLockedError), open_read_only(settings):
-            pass
-        assert time.monotonic() - started < 0.9
+    settings, fake = _settings(fixture_store_path, 30), _FakeTime()
+    with (
+        writer_held(str(fixture_store_path), 1.0),
+        pytest.raises(StoreLockedError),
+        open_read_only(settings, clock=fake.clock, sleep=fake.sleep),
+    ):
+        pass
+    assert fake.sleeps == []
 
 
 def test_a_retrying_open_waits_for_the_writer_to_let_go(fixture_store_path: Path) -> None:
@@ -61,15 +78,27 @@ def test_a_retrying_open_waits_for_the_writer_to_let_go(fixture_store_path: Path
 
 
 def test_a_retrying_open_gives_up_after_lock_retry_seconds(fixture_store_path: Path) -> None:
-    settings = _settings(fixture_store_path, 1)
-    with writer_held(str(fixture_store_path), 3.0):
-        started = time.monotonic()
-        with (
-            pytest.raises(StoreLockedError, match="within 1s"),
-            open_read_only(settings, retry=True),
-        ):
-            pass
-        assert 0.9 <= time.monotonic() - started < 2.5
+    settings, fake = _settings(fixture_store_path, 1), _FakeTime()
+    with (
+        writer_held(str(fixture_store_path), 3.0),
+        pytest.raises(StoreLockedError, match="within 1s"),
+        open_read_only(settings, retry=True, clock=fake.clock, sleep=fake.sleep),
+    ):
+        pass
+    store = settings.store
+    assert fake.sleeps[0] == store.lock_retry_initial_delay_seconds
+    assert all(
+        b == pytest.approx(min(2 * a, store.lock_retry_max_delay_seconds))
+        for a, b in zip(fake.sleeps, fake.sleeps[1:-1], strict=False)
+    )
+    # every sleep fits before the deadline, so their sum is the deadline
+    assert sum(fake.sleeps) == pytest.approx(store.lock_retry_seconds)
+
+
+def test_the_default_clock_is_the_real_one(fixture_store_path: Path) -> None:
+    settings = _settings(fixture_store_path, 30)
+    with open_read_only(settings) as conn:
+        assert conn.execute("SELECT 1").fetchone() == (1,)
 
 
 def test_on_wait_fires_once_on_the_first_retry_of_either_open(fixture_store_path: Path) -> None:
