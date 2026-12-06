@@ -81,6 +81,14 @@ def test_a_confirmed_failure_takes_the_exchange_shock(reason: str) -> None:
     assert counts["n_failure_shocks"] == 1
 
 
+def test_q_symbol_move_takes_the_failure_shock_without_a_reason_row() -> None:
+    listing = {**LISTING, "delisting_form": "Q-SYMBOL"}
+    valuation, counts = _value([], [], listing=listing)
+    assert valuation == dv.ExitValuation(multiplier=1 - 0.55)
+    assert counts["n_failure_shocks"] == 1
+    assert counts["n_unknown_exits"] == 0
+
+
 def test_each_exchange_takes_its_own_shock() -> None:
     nyse = {**LISTING, "exchange": "NYSE"}
     valuation, _ = _value([_reason("bankruptcy", "NYSE")], [], listing=nyse)
