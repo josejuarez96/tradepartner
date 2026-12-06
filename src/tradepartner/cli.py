@@ -813,13 +813,13 @@ def _assign_help_panels(app: typer.Typer) -> None:
     """Put every top-level command and sub-app under its help panel; names and behaviour stay."""
     for command in app.registered_commands:
         name = command.name or (command.callback.__name__ if command.callback else "")
-        command.rich_help_panel = HELP_PANEL_BY_NAME[name]
+        command.rich_help_panel = HELP_PANEL_BY_NAME.get(name)
     for group in app.registered_groups:
-        group.rich_help_panel = HELP_PANEL_BY_NAME[group.name or ""]
+        group.rich_help_panel = HELP_PANEL_BY_NAME.get(group.name or "")
     # Typer lists panels in first-seen order; a stable sort puts them in HELP_PANELS order.
     rank = {title: i for i, title in enumerate(HELP_PANELS)}
-    app.registered_commands.sort(key=lambda c: rank[c.rich_help_panel or ""])
-    app.registered_groups.sort(key=lambda g: rank[g.rich_help_panel or ""])
+    app.registered_commands.sort(key=lambda c: rank.get(c.rich_help_panel or "", len(rank)))
+    app.registered_groups.sort(key=lambda g: rank.get(g.rich_help_panel or "", len(rank)))
 
 
 Clock = Callable[[], datetime]
