@@ -285,7 +285,6 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import enum
-import fcntl
 import gzip
 import hashlib
 import itertools
@@ -342,6 +341,7 @@ from tradepartner.adapters.edgar import (
     duration_class,
     form25_exhibit_ticker,
     instance_prefix,
+    parse_8a_exchange_transfer,
     parse_company_facts,
     parse_company_tickers,
     parse_cover_page,
@@ -357,12 +357,14 @@ from tradepartner.adapters.edgar import (
     parse_statement_facts,
     sgml_acceptance,
 )
+from tradepartner.adapters.edgar_failure_store import FailedFilingsStore
 from tradepartner.adapters.edgar_validation import PARSE_ERRORS, ValidationFailures
 from tradepartner.adapters.filings import (
     CompanySnapshotEntry,
     CoverListing,
     CoverPage,
     DelistingFiling,
+    ExchangeTransferRegistration,
     FactRecord,
     FilenameListing,
     FilingEvent,
@@ -379,11 +381,11 @@ from tradepartner.adapters.form4_route import Quarter as IndexQuarter
 from tradepartner.adapters.index_reconcile import FileRow, StoredRow, reconcile_quarter
 from tradepartner.calendar import is_session, next_session
 from tradepartner.config import Settings, clean_message
-from tradepartner.health import EDGAR_FILING_DATE_CUTOFF, clock_suspect
 from tradepartner.store import filing_index as stored_index
 from tradepartner.store.db import StoreLockedError, _is_lock_error, configure_connection
 from tradepartner.store.filing_index import FilingRow
 from tradepartner.store.master import _is_plain_common
+from tradepartner.store.sec_clock import EDGAR_FILING_DATE_CUTOFF, clock_suspect
 from tradepartner.timeutil import ensure_tz_aware_utc
 
 #: The cache versions below each name a directory under `edgar.cache_dir`;
@@ -424,6 +426,11 @@ FSN_VERSION = 7
 COVER_VERSION = 7
 #: As `COVER_VERSION`, for per-document `parse_sgml_header` results (T11d).
 HEADER_VERSION = 1
+#: As `COVER_VERSION`, for per-pair `parse_8a_exchange_transfer` results (#4114),
+#: cached under the 8-A accession, keyed by the Form 25 accession and class.
+TRANSFER_8A_VERSION = 2
+#: The registration forms an exchange transfer pairs with its Form 25 (#4114).
+_TRANSFER_8A_FORMS = ("8-A12B", "8-A12G")
 #: As `COVER_VERSION`, for per-document `parse_delisting` results (T11f).
 #: #3106 (linear script/style strip, size cap) shipped without a bump: its
 #: output differs only for a document with an unclosed script or style tag or
@@ -929,7 +936,7 @@ class EdgarFilingSource(FilingSource):
         # always), since a failed check can now quarantine (#610 policy 2)
         # and quarantine must never excuse a failure nobody accepted.
         self._quarantined_this_run: set[str] = set()
-        self._failed_filings_cache: dict[str, dict[str, Any]] | None = None
+        self._failures = FailedFilingsStore(self._cache, version=lambda: FAILURES_VERSION)
         # FSN accessions newly recorded as failed by this run's own
         # `_extract_fsn_period` calls, folded into `.failed_filings`.
         self._fsn_extraction_failures_this_run = 0
@@ -1515,14 +1522,25 @@ class EdgarFilingSource(FilingSource):
         ]
 
     def _stored_form_rows(
-        self, forms: Collection[str], *, first: bool
+        self,
+        forms: Collection[str],
+        *,
+        first: bool,
+        accessions: Collection[str] | None = None,
     ) -> list[stored_index.FilingRow | stored_index.Listing]:
         """Visible table rows of selected forms, with uncommitted rows added."""
         assert self._index_conn is not None
         rows: list[stored_index.FilingRow | stored_index.Listing] = []
         for form in forms:
             if first:
-                rows.extend(stored_index.first_known(self._index_conn, self._now(), form=form))
+                rows.extend(
+                    stored_index.first_known(
+                        self._index_conn,
+                        self._now(),
+                        form=form,
+                        accessions=accessions,
+                    )
+                )
             else:
                 rows.extend(stored_index.by_form(self._index_conn, form, self._now()))
         first_day = date(self._settings.edgar.index_first_year, 1, 1)
@@ -1535,6 +1553,7 @@ class EdgarFilingSource(FilingSource):
                 row.form in forms
                 and self._new_index_row_visible(row)
                 and row.listed_on >= first_day
+                and (accessions is None or row.accession in accessions)
             ):
                 key = (row.cik, row.accession)
                 if first:
@@ -3888,11 +3907,17 @@ class EdgarFilingSource(FilingSource):
             self._header_cache_path(cik, accession), json.dumps(data).encode("utf-8")
         )
 
-    def delistings(self, since: datetime | None = None) -> list[DelistingFiling]:
+    def delistings(
+        self,
+        since: datetime | None = None,
+        *,
+        accessions: Collection[str] | None = None,
+    ) -> list[DelistingFiling]:
         """Every Form 25, 25/A, 25-NSE and 25-NSE/A over full history
         (`since` filters the result, never the scan), de-duplicated by
         accession as `filing_index` de-duplicates its own rows (the
-        exchange's own copy of a 25-NSE dropped). An issuer's own Form 25
+        exchange's own copy of a 25-NSE dropped). `accessions` (#4104, the
+        scoped backfill) reads only those documents. An issuer's own Form 25
         or 25/A filed as HTML, under one CIK, is read by
         `parse_delisting_html` (#3084; most issuer notices since 2019 are
         HTML, not XML); one naming no class or exchange is counted on
@@ -3922,8 +3947,10 @@ class EdgarFilingSource(FilingSource):
         kept: dict[str, dict[str, tuple[UnstampedFiling, Quarter]]] = {}
         preferred_cik: dict[str, str] = {}
         if self._index_conn is not None:
-            stored = self._stored_form_rows(_DELISTING_FORMS, first=True)
+            stored = self._stored_form_rows(_DELISTING_FORMS, first=True, accessions=accessions)
             pending = self._pending_rows(_DELISTING_FORMS)
+            if accessions is not None:
+                pending = [row for row in pending if row.accession in accessions]
             pending_keys = {(row.cik, row.accession) for row in pending}
             selected = issuer_delistings(
                 [
@@ -4001,6 +4028,8 @@ class EdgarFilingSource(FilingSource):
                 self.pre_floor_delistings += 1  # #3814: index row kept, document not read
                 self._pre_floor_accessions.add(accession)
                 continue
+            if accessions is not None and accession not in accessions:
+                continue
             cached = self._load_delisting_cache(accession)
             if cached is not None:
                 self._note_cache_hit(accession)  # #610 policy 1, #3259
@@ -4059,6 +4088,135 @@ class EdgarFilingSource(FilingSource):
         finally:
             path.unlink(missing_ok=True)  # the document is deleted after parsing
         self._save_delisting_cache(accession, parsed)
+        return parsed
+
+    def transfer_registrations(
+        self, filings: Sequence[DelistingFiling]
+    ) -> list[ExchangeTransferRegistration]:
+        """The 8-A12B/8-A12G documents that move a Form 25's class to another
+        exchange (#4114): an 8-A from the Form 25's CIK accepted within
+        `master.transfer_window_sessions` sessions of it whose document names
+        the same class and one other exchange (`parse_8a_exchange_transfer`).
+
+        The index pairs the filings (one read per 8-A form, not one per CIK);
+        only a paired 8-A's document is read, once, then cached per Form 25
+        class. A failed read is recorded like any document failure and fences
+        the Form 25's CIK (`item_failed_ciks`): it yields no transfer, and the
+        ingest commits nothing for that CIK this run."""
+        if self._index_conn is None or not filings:
+            return []
+        window = self._settings.master.transfer_window_sessions
+        by_cik: dict[str, list[stored_index.FilingRow | stored_index.Listing]] = {}
+        for row in self._stored_form_rows(_TRANSFER_8A_FORMS, first=True):
+            by_cik.setdefault(row.cik, []).append(row)
+        result: list[ExchangeTransferRegistration] = []
+        for filing in filings:
+            filed_day = filing.accepted_at.astimezone(_EASTERN).date()
+            for row in by_cik.get(filing.cik, ()):
+                registered_day = row.accepted_at.astimezone(_EASTERN).date()
+                if not _within_sessions(filed_day, registered_day, window):
+                    continue
+                record = self._read_stamps(row.cik).get(row.accession)
+                if record is None or not _is_html_document(record.primary_document):
+                    continue
+                parsed = self._transfer_8a(filing, row, record.primary_document, registered_day)
+                if parsed is not None:
+                    exchange, valid_from = parsed
+                    result.append(
+                        ExchangeTransferRegistration(
+                            filing.cik,
+                            filing.accession,
+                            row.accession,
+                            row.accepted_at,
+                            exchange,
+                            valid_from,
+                            filing.class_title,
+                            filing.exchange,
+                        )
+                    )
+        return result
+
+    def _transfer_8a(
+        self,
+        filing: DelistingFiling,
+        row: stored_index.FilingRow | stored_index.Listing,
+        primary_document: str,
+        registered_day: date,
+    ) -> tuple[str, date] | None:
+        """One paired 8-A's reading for `filing`'s class, from the cache or the
+        document (a failed read is recorded by `_guarded` and returns None)."""
+        edgar_raw.validate_accession(row.accession)
+        edgar_raw.validate_accession(filing.accession)
+        class_key = hashlib.sha256(f"{filing.class_title}\0{filing.exchange}".encode()).hexdigest()
+        cache_path = (
+            self._cache
+            / "transfer_8a"
+            / f"v{TRANSFER_8A_VERSION}"
+            / row.accession
+            / f"{filing.accession}-{class_key[:16]}.json"
+        )
+        try:
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            if (
+                data.get("version") == TRANSFER_8A_VERSION
+                and data.get("old_class") == filing.class_title
+                and data.get("old_exchange") == filing.exchange
+            ):
+                if data.get("exchange") and data.get("valid_from"):
+                    return str(data["exchange"]), date.fromisoformat(data["valid_from"])
+                return None
+        except (OSError, ValueError, TypeError):
+            pass
+
+        def read() -> tuple[str, date] | None:
+            path = edgar_raw.download_filing_file(
+                row.cik,
+                row.accession,
+                primary_document,
+                settings=self._settings,
+                client=self._client,
+                max_bytes=self._settings.edgar.form25_html_max_bytes,
+            )
+            try:
+                html_text = path.read_bytes().decode("utf-8", errors="replace")
+            finally:
+                path.unlink(missing_ok=True)
+            return parse_8a_exchange_transfer(
+                html_text,
+                old_class=filing.class_title,
+                old_exchange=filing.exchange,
+                accepted_day=registered_day,
+            )
+
+        failed: list[bool] = []
+
+        def guarded_read() -> tuple[str, date] | None:
+            try:
+                return read()
+            except BaseException:
+                failed.append(True)
+                raise
+
+        parsed = self._guarded(row.accession, row.form, guarded_read)
+        if failed:
+            # #4104: fence the CIK, so a Form 25 whose transfer pair could not
+            # be read never commits as a plain delisting this run.
+            self._item_failed.setdefault(
+                filing.cik, f"8-A {row.accession} for Form 25 {filing.accession} not read"
+            )
+            return None
+        edgar_raw.write_atomic(
+            cache_path,
+            json.dumps(
+                {
+                    "version": TRANSFER_8A_VERSION,
+                    "old_class": filing.class_title,
+                    "old_exchange": filing.exchange,
+                    "exchange": parsed[0] if parsed else None,
+                    "valid_from": parsed[1].isoformat() if parsed else None,
+                }
+            ).encode("utf-8"),
+        )
         return parsed
 
     def _fetch_html_delisting(
@@ -4745,20 +4903,6 @@ class EdgarFilingSource(FilingSource):
 
     # --- failure policy (T11h) -----------------------------------------------
 
-    def _is_quarantined(self, accession: str) -> bool:
-        """Whether `accession` failed identically on `edgar.max_filing_failures`
-        consecutive counted days: no further request until its
-        `failed_filings.json` entry is deleted by hand or `FAILURES_VERSION`
-        changes. `accepted` does not lift a quarantine (plan T11h: "accepted
-        per-document entries stay quarantined"), only `check_failures`'s
-        thresholds."""
-        entry = self._failure_store().get(accession)
-        if entry is None or entry.get("kind") in ("collision", "transient"):
-            # a collision counts toward the pair rule only; an SEC 5xx (#3814) is
-            # SEC's outage, not the document's fault: asked again each run
-            return False
-        return bool(entry["count"] >= self._settings.edgar.max_filing_failures)
-
     def _guarded(
         self,
         accession: str,
@@ -4887,44 +5031,54 @@ class EdgarFilingSource(FilingSource):
             self._transient_failures.add(accession)
         self._update_failed_filings_count()
 
+    def failed_filings_this_run(self) -> frozenset[str]:
+        """The accessions whose read failed in this adapter's run so far."""
+        return frozenset(self._pending_failures)
+
     def _update_failed_filings_count(self) -> None:
         self.failed_filings = len(self._pending_failures) + self._fsn_extraction_failures_this_run
 
     def _failure_store(self) -> dict[str, dict[str, Any]]:
-        if self._failed_filings_cache is None:
-            self._failed_filings_cache = self._load_failed_filings()
-        return self._failed_filings_cache
+        return self._failures.entries()
 
     def _failed_filings_path(self) -> Path:
-        return self._cache / "failed_filings.json"
+        return self._failures.path()
 
     def _load_failed_filings(self) -> dict[str, dict[str, Any]]:
-        """The failure store. Absent, or another `FAILURES_VERSION` (the
-        documented way to retry everything): empty. Anything else that does
-        not load raises, naming the file: the owner edits it by hand, and a
-        typo must never silently lift every quarantine and `accepted` flag,
-        nor be overwritten by the next commit (#275)."""
-        path = self._failed_filings_path()
-        if not path.exists():
-            return {}
-        try:
-            data = json.loads(path.read_bytes())
-        except (OSError, ValueError) as exc:
-            raise ValueError(
-                f"{path} does not load ({type(exc).__name__}); fix it by hand"
-            ) from exc
-        if not isinstance(data, dict):
-            raise ValueError(f"{path} is not a JSON object; fix it by hand")
-        if data.get("version") != FAILURES_VERSION:
-            return {}
-        entries = data.get("entries")
-        if not isinstance(entries, dict) or not all(isinstance(v, dict) for v in entries.values()):
-            raise ValueError(f"{path} has malformed entries; fix it by hand")
-        return entries
+        return self._failures.load()
 
     def _save_failed_filings(self, entries: Mapping[str, dict[str, Any]]) -> None:
-        data = {"version": FAILURES_VERSION, "entries": dict(entries)}
-        edgar_raw.write_atomic(self._failed_filings_path(), json.dumps(data).encode("utf-8"))
+        self._failures.save(entries)
+
+    @contextlib.contextmanager
+    def _failed_filings_lock(self) -> Iterator[None]:
+        with self._failures.lock():
+            yield
+
+    def _accepted(self, accession: str, error_class: str, message: str) -> bool:
+        return self._failures.accepted(
+            accession, error_class, _message_hash(message), self._failure_store()
+        )
+
+    def _is_quarantined(self, accession: str) -> bool:
+        return self._failures.quarantined(
+            accession, self._settings.edgar.max_filing_failures, self._failure_store()
+        )
+
+    @property
+    def _failed_filings_cache(self) -> dict[str, dict[str, Any]] | None:
+        return self._failures.cache
+
+    @_failed_filings_cache.setter
+    def _failed_filings_cache(self, value: dict[str, dict[str, Any]] | None) -> None:
+        self._failures.cache = value
+
+    def _stored_message(self, message: str) -> str:
+        """A failure message as written to disk (P4, #610): every configured
+        secret redacted, control characters replaced, cut to
+        `ingest.max_message_chars` (it is server- or filing-supplied text):
+        `config.clean_message`, the run row's own cleaning (#629)."""
+        return clean_message(message, self._settings)
 
     def record_failures(self) -> None:
         """The `after_commit` hook (T11h): advances `failed_filings.json`'s
@@ -4985,37 +5139,6 @@ class EdgarFilingSource(FilingSource):
             self._merge_pending_failures(store, today)
             self._save_failed_filings(store)
         self._failed_filings_cache = store
-
-    def _stored_message(self, message: str) -> str:
-        """A failure message as written to disk (P4, #610): every configured
-        secret redacted, control characters replaced, cut to
-        `ingest.max_message_chars` (it is server- or filing-supplied text):
-        `config.clean_message`, the run row's own cleaning (#629)."""
-        return clean_message(message, self._settings)
-
-    def _accepted(self, accession: str, error_class: str, message: str) -> bool:
-        """Whether this run's failure of `accession` is `accepted`: only when
-        its stored entry is accepted for this same error class and message
-        hash (fail closed: a different failure is judged again)."""
-        entry = self._failure_store().get(accession)
-        return (
-            entry is not None
-            and bool(entry.get("accepted", False))
-            and entry.get("error_class") == error_class
-            and entry.get("message_hash") == _message_hash(message)
-        )
-
-    @contextlib.contextmanager
-    def _failed_filings_lock(self) -> Iterator[None]:
-        """An advisory lock around `failed_filings.json`'s read-merge-write."""
-        lock_path = self._failed_filings_path().with_suffix(".lock")
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        with lock_path.open("a") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(handle, fcntl.LOCK_UN)
 
     def _merge_pending_failures(self, store: dict[str, dict[str, Any]], today: str) -> None:
         """This run's failures into `store`, by the counted-day rule."""
@@ -6388,6 +6511,17 @@ class _StoredReads:
     pending: tuple[UnstampedFiling, ...] | None = None
     accession_ciks: dict[str, frozenset[str]] | None = None
     new_by_cik: dict[str, list[stored_index.FilingRow | stored_index.Listing]] | None = None
+
+
+def _within_sessions(first: date, second: date, sessions: int) -> bool:
+    """True when `first` and `second` (Eastern days) are at most `sessions`
+    trading sessions apart, counted from the earlier day."""
+    low, high = sorted((first, second))
+    for _ in range(sessions):
+        if low >= high:
+            break
+        low = next_session(low)
+    return low >= high
 
 
 def _is_html_document(name: str) -> bool:

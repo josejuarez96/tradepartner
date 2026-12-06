@@ -4870,3 +4870,97 @@ def test_a_touched_binding_without_touched_only_reads_every_delisting_as_before(
     assert [getattr(nightly, c) for c in counters] == [getattr(full, c) for c in counters]
     with pytest.raises(ValueError):
         nightly.use_index(duckdb.connect(":memory:"), touched_only=True)
+
+
+def test_delisting_accession_scope_fetches_only_selected_document(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    source, loaded = _delisting_index(monkeypatch, tmp_path)
+    assert [row.accession for row in source.delistings(accessions={_OWN})] == [_OWN]
+    assert loaded == [_TOUCHED]
+
+
+def test_paired_8a_document_names_new_exchange_for_form25(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    source, _ = _delisting_index(monkeypatch, tmp_path)
+    assert source._index_conn is not None
+    registration = "0000000001-26-000002"
+    stored_index.insert_listings(
+        source._index_conn,
+        [
+            stored_index.Listing(
+                _TOUCHED,
+                registration,
+                "8-A12B",
+                "Issuer",
+                date(2026, 9, 24),
+                CLOCK - timedelta(days=1),
+                date(2026, 9, 24),
+                True,
+            )
+        ],
+        CLOCK,
+    )
+    filings = source.delistings(accessions={_OWN})
+    monkeypatch.setattr(
+        source,
+        "_read_stamps",
+        lambda _cik: {
+            registration: SubmissionRecord(
+                registration, "8-A12B", "registration.htm", False, CLOCK - timedelta(days=1)
+            )
+        },
+    )
+    document = tmp_path / "registration.htm"
+    document.write_text(
+        "<p>Securities to be registered pursuant to Section 12(b) of the Act:</p>"
+        "<table><tr><td>Common Stock</td><td>The Nasdaq Stock Market LLC</td></tr></table>"
+        "<p>If this form relates to the registration...</p>"
+        "<p>The issuer confirms the transfer of the listing from NYSE to Nasdaq.</p>"
+    )
+    monkeypatch.setattr(edgar_raw, "download_filing_file", lambda *args, **kwargs: document)
+    found = source.transfer_registrations(filings)
+    assert [(row.form25_accession, row.exchange) for row in found] == [(_OWN, "NASDAQ")]
+
+
+def test_a_failed_paired_8a_read_fences_the_form25_cik(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    source, _ = _delisting_index(monkeypatch, tmp_path)
+    assert source._index_conn is not None
+    registration = "0000000001-26-000002"
+    stored_index.insert_listings(
+        source._index_conn,
+        [
+            stored_index.Listing(
+                _TOUCHED,
+                registration,
+                "8-A12B",
+                "Issuer",
+                date(2026, 9, 24),
+                CLOCK - timedelta(days=1),
+                date(2026, 9, 24),
+                True,
+            )
+        ],
+        CLOCK,
+    )
+    filings = source.delistings(accessions={_OWN})
+    monkeypatch.setattr(
+        source,
+        "_read_stamps",
+        lambda _cik: {
+            registration: SubmissionRecord(
+                registration, "8-A12B", "registration.htm", False, CLOCK - timedelta(days=1)
+            )
+        },
+    )
+
+    def broken(*args: object, **kwargs: object) -> Path:
+        raise ValueError("unreadable 8-A")
+
+    monkeypatch.setattr(edgar_raw, "download_filing_file", broken)
+    assert source.transfer_registrations(filings) == []
+    assert {row.cik for row in filings} <= set(source.item_failed_ciks)
+    assert registration in source.failed_filings_this_run()

@@ -529,4 +529,48 @@ def test_no_universe_signal_backtest_or_research_module_names_the_identity_key()
 )
 def test_the_identity_key_scan_fails_on_a_planted_import(relative: str, text: str) -> None:
     assert _id_key_offences(relative, text)
-    assert _id_key_offences("store/identity_check.py", text) == []
+    assert _id_key_offences("health_identity_check.py", text) == []
+
+
+# The identity check (#3275, ADR 0029, T396): judges the resolver, is never
+# read by a universe, signal, backtest or research module.
+_ID_CHECK_NAMING = re.compile(r"health_identity_check\b")
+
+
+def _id_check_offences(relative: str, text: str) -> list[str]:
+    """Why the module at `relative` (under `src/tradepartner/`) names
+    `health_identity_check` on a path that must not read it."""
+    if not relative.startswith(("backtest/", "research/", "execution/", "universe.py")):
+        return []
+    return [f"{relative}: names the identity check" for p in [_ID_CHECK_NAMING] if p.search(text)][
+        :1
+    ]
+
+
+def test_no_trial_path_imports_the_identity_check() -> None:
+    _BARRED_PREFIXES = ("backtest/", "research/", "execution/", "universe.py")
+    scanned = [
+        path
+        for path in sorted(_SRC.rglob("*.py"))
+        if path.relative_to(_SRC).as_posix().startswith(_BARRED_PREFIXES)
+    ]
+    assert scanned  # the scan is not vacuous
+    offences = [
+        offence
+        for path in scanned
+        for offence in _id_check_offences(
+            path.relative_to(_SRC).as_posix(), path.read_text("utf-8")
+        )
+    ]
+    assert offences == []
+
+
+@pytest.mark.parametrize(
+    "relative",
+    ["universe.py", "backtest/run.py", "research/foo.py", "execution/check.py"],
+)
+def test_the_identity_check_scan_fails_on_a_planted_import(relative: str) -> None:
+    _IMPORT_STMT = "from tradepartner import health_identity_check\n"
+    assert _id_check_offences(relative, _IMPORT_STMT)
+    assert _id_check_offences(relative, "import tradepartner.health_identity_check\n")
+    assert _id_check_offences("health_identity_check.py", _IMPORT_STMT) == []
