@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import csv
+import fnmatch
 import io
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -63,6 +65,28 @@ def test_agents_json_from_real_agent_files(tmp_path: Path) -> None:
     assert a["prompt"].startswith("prompt_version: analyst-")
     assert "Write" not in data["desk-skeptic"]["tools"]
     assert "description" in a
+
+
+def test_desk_permissions_allow_pack_but_refuse_outside_reads(tmp_path: Path) -> None:
+    from tradepartner.picks.archive import read_rules
+
+    root = tmp_path / "repo"
+    records = root / "data" / "picks"
+    pack = records / "drafts" / "2026-12-04.desk-slow.pack.csv"
+    rules = read_rules(root, records, pack).split()
+    settings = SCRIPT.read_text()
+    deny_line = next(line for line in settings.splitlines() if line.startswith("DENY='"))
+    deny = json.loads(deny_line.removeprefix("DENY='").removesuffix("'"))["permissions"]["deny"]
+
+    assert f"Read(/{pack})" in rules
+    assert f"Read(/{root / 'docs'}/**)" in rules
+    outside = root / "src" / "secret.py"
+    assert not any(
+        fnmatch.fnmatch(f"Read(/{outside})", rule) for rule in rules if rule.startswith("Read(")
+    )
+    for command in ("cat", "head", "ls", "git"):
+        assert f"Bash({command}:*)" in deny
+    assert "Read(**/.env*)" in deny
 
 
 def test_prompt_follows_double_dash_after_variadic_flags() -> None:
