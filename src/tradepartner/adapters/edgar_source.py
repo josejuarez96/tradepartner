@@ -285,7 +285,6 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import enum
-import fcntl
 import gzip
 import hashlib
 import itertools
@@ -357,6 +356,7 @@ from tradepartner.adapters.edgar import (
     parse_statement_facts,
     sgml_acceptance,
 )
+from tradepartner.adapters.edgar_failure_store import FailedFilingsStore
 from tradepartner.adapters.edgar_validation import PARSE_ERRORS, ValidationFailures
 from tradepartner.adapters.filings import (
     CompanySnapshotEntry,
@@ -929,7 +929,7 @@ class EdgarFilingSource(FilingSource):
         # always), since a failed check can now quarantine (#610 policy 2)
         # and quarantine must never excuse a failure nobody accepted.
         self._quarantined_this_run: set[str] = set()
-        self._failed_filings_cache: dict[str, dict[str, Any]] | None = None
+        self._failures = FailedFilingsStore(self._cache, version=lambda: FAILURES_VERSION)
         # FSN accessions newly recorded as failed by this run's own
         # `_extract_fsn_period` calls, folded into `.failed_filings`.
         self._fsn_extraction_failures_this_run = 0
@@ -4745,20 +4745,6 @@ class EdgarFilingSource(FilingSource):
 
     # --- failure policy (T11h) -----------------------------------------------
 
-    def _is_quarantined(self, accession: str) -> bool:
-        """Whether `accession` failed identically on `edgar.max_filing_failures`
-        consecutive counted days: no further request until its
-        `failed_filings.json` entry is deleted by hand or `FAILURES_VERSION`
-        changes. `accepted` does not lift a quarantine (plan T11h: "accepted
-        per-document entries stay quarantined"), only `check_failures`'s
-        thresholds."""
-        entry = self._failure_store().get(accession)
-        if entry is None or entry.get("kind") in ("collision", "transient"):
-            # a collision counts toward the pair rule only; an SEC 5xx (#3814) is
-            # SEC's outage, not the document's fault: asked again each run
-            return False
-        return bool(entry["count"] >= self._settings.edgar.max_filing_failures)
-
     def _guarded(
         self,
         accession: str,
@@ -4891,40 +4877,42 @@ class EdgarFilingSource(FilingSource):
         self.failed_filings = len(self._pending_failures) + self._fsn_extraction_failures_this_run
 
     def _failure_store(self) -> dict[str, dict[str, Any]]:
-        if self._failed_filings_cache is None:
-            self._failed_filings_cache = self._load_failed_filings()
-        return self._failed_filings_cache
+        return self._failures.entries()
 
     def _failed_filings_path(self) -> Path:
-        return self._cache / "failed_filings.json"
+        return self._failures.path()
 
     def _load_failed_filings(self) -> dict[str, dict[str, Any]]:
-        """The failure store. Absent, or another `FAILURES_VERSION` (the
-        documented way to retry everything): empty. Anything else that does
-        not load raises, naming the file: the owner edits it by hand, and a
-        typo must never silently lift every quarantine and `accepted` flag,
-        nor be overwritten by the next commit (#275)."""
-        path = self._failed_filings_path()
-        if not path.exists():
-            return {}
-        try:
-            data = json.loads(path.read_bytes())
-        except (OSError, ValueError) as exc:
-            raise ValueError(
-                f"{path} does not load ({type(exc).__name__}); fix it by hand"
-            ) from exc
-        if not isinstance(data, dict):
-            raise ValueError(f"{path} is not a JSON object; fix it by hand")
-        if data.get("version") != FAILURES_VERSION:
-            return {}
-        entries = data.get("entries")
-        if not isinstance(entries, dict) or not all(isinstance(v, dict) for v in entries.values()):
-            raise ValueError(f"{path} has malformed entries; fix it by hand")
-        return entries
+        return self._failures.load()
 
     def _save_failed_filings(self, entries: Mapping[str, dict[str, Any]]) -> None:
-        data = {"version": FAILURES_VERSION, "entries": dict(entries)}
-        edgar_raw.write_atomic(self._failed_filings_path(), json.dumps(data).encode("utf-8"))
+        self._failures.save(entries)
+
+    @contextlib.contextmanager
+    def _failed_filings_lock(self) -> Iterator[None]:
+        with self._failures.lock():
+            yield
+
+    def _accepted(self, accession: str, error_class: str, message: str) -> bool:
+        return self._failures.accepted(accession, error_class, _message_hash(message))
+
+    def _is_quarantined(self, accession: str) -> bool:
+        return self._failures.quarantined(accession, self._settings.edgar.max_filing_failures)
+
+    @property
+    def _failed_filings_cache(self) -> dict[str, dict[str, Any]] | None:
+        return self._failures.cache
+
+    @_failed_filings_cache.setter
+    def _failed_filings_cache(self, value: dict[str, dict[str, Any]] | None) -> None:
+        self._failures.cache = value
+
+    def _stored_message(self, message: str) -> str:
+        """A failure message as written to disk (P4, #610): every configured
+        secret redacted, control characters replaced, cut to
+        `ingest.max_message_chars` (it is server- or filing-supplied text):
+        `config.clean_message`, the run row's own cleaning (#629)."""
+        return clean_message(message, self._settings)
 
     def record_failures(self) -> None:
         """The `after_commit` hook (T11h): advances `failed_filings.json`'s
@@ -4985,37 +4973,6 @@ class EdgarFilingSource(FilingSource):
             self._merge_pending_failures(store, today)
             self._save_failed_filings(store)
         self._failed_filings_cache = store
-
-    def _stored_message(self, message: str) -> str:
-        """A failure message as written to disk (P4, #610): every configured
-        secret redacted, control characters replaced, cut to
-        `ingest.max_message_chars` (it is server- or filing-supplied text):
-        `config.clean_message`, the run row's own cleaning (#629)."""
-        return clean_message(message, self._settings)
-
-    def _accepted(self, accession: str, error_class: str, message: str) -> bool:
-        """Whether this run's failure of `accession` is `accepted`: only when
-        its stored entry is accepted for this same error class and message
-        hash (fail closed: a different failure is judged again)."""
-        entry = self._failure_store().get(accession)
-        return (
-            entry is not None
-            and bool(entry.get("accepted", False))
-            and entry.get("error_class") == error_class
-            and entry.get("message_hash") == _message_hash(message)
-        )
-
-    @contextlib.contextmanager
-    def _failed_filings_lock(self) -> Iterator[None]:
-        """An advisory lock around `failed_filings.json`'s read-merge-write."""
-        lock_path = self._failed_filings_path().with_suffix(".lock")
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        with lock_path.open("a") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(handle, fcntl.LOCK_UN)
 
     def _merge_pending_failures(self, store: dict[str, dict[str, Any]], today: str) -> None:
         """This run's failures into `store`, by the counted-day rule."""
