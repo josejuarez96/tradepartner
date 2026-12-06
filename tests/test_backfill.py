@@ -1357,7 +1357,7 @@ def test_a_named_rename_gap_is_fetched_and_others_are_not(settings: Settings) ->
         dry_run=True,
         securities=[ACME],
     )
-    assert _holes(found) == [(ACME, JUNE_WINDOW)] and found.named == ()
+    assert _holes(found) == [(ACME, GAP)] and found.named == ()  # the span, not the month
 
 
 def test_a_month_only_the_rename_lead_can_fill_is_assignable(settings: Settings) -> None:

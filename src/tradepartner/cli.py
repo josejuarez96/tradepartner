@@ -906,6 +906,8 @@ def _print_holes(result: HoleFill) -> None:
             f"{run.source}: {run.status}, {run.rows_added} rows, "
             f"cursor {run.chunk_cursor}: {run.message}"
         )
+    if result.spans_line():
+        typer.echo(f"alpaca: {result.spans_line()}")
     if result.dry_run and result.exit_code == 0:
         typer.echo(f"alpaca: holes as of now: {result.summary()}")
         for line in result.lines():

@@ -335,7 +335,8 @@ def test_a_named_month_past_the_cursor_is_a_hole_for_the_named_id_only(
         dry_run=True,
         securities=[ACME],
     )
-    assert _holes(found) == [(ACME, JUNE_WINDOW)]
+    june = (date(2019, 6, 3), JUNE_WINDOW[1])  # the month's sessions: a span, not the month
+    assert _holes(found) == [(ACME, june)]
     prices = _History()
     result = fill_holes(
         settings, prices=prices, since=SINCE, clock=lambda: LATER, securities=[ACME]
