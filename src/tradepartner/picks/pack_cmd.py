@@ -398,7 +398,9 @@ def _screens_text(rows: list[dict[str, object]], day: date) -> str:
     if not rows:
         return f"no screen list was recorded for {day}; the candidates column is empty"
     return "\n".join(
-        f"{r['screen_id']}: {len(r['candidates'])} candidates, spec {str(r['spec_sha256'])[:12]}"  # type: ignore[arg-type]
+        f"{r['screen_id']}: {len(r['candidates'])} "  # type: ignore[arg-type]
+        f"{'AVOID names' if screens.is_avoid(r) else 'candidates'}, "
+        f"spec {str(r['spec_sha256'])[:12]}"
         for r in rows
     )
 

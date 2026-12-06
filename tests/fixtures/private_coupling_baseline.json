@@ -37,7 +37,7 @@
   },
   "tests/adapters/test_edgar_source.py": {
     "imports": 2,
-    "patches": 84
+    "patches": 86
   },
   "tests/adapters/test_edgar_stamp_check.py": {
     "imports": 2,
@@ -274,6 +274,10 @@
   "tests/explore/test_explore.py": {
     "imports": 2,
     "patches": 2
+  },
+  "tests/explore/test_lead_screen_conditions.py": {
+    "imports": 2,
+    "patches": 0
   },
   "tests/lookahead/test_backtest_plan_timing.py": {
     "imports": 0,
