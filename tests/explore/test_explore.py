@@ -1671,17 +1671,17 @@ def test_top_liquidity_rank_tracks_other_names_late_bars(
 def test_crossing_spacing_carries_late_bar_dependency_forward(
     store: duckdb.DuckDBPyConnection,
 ) -> None:
-    # A late correction erases the crossing at S50. The next one at S54 survives;
-    # its own one-bar price window cannot see S50, but its spacing state can.
+    # A late correction erases the crossing at S50. The next one at S80 survives, well
+    # past every price window (20-bar liquidity included); only its spacing state sees S50.
     store.execute(
         "UPDATE prices_daily SET open=10, high=10, low=10, close=10 "
         "WHERE security_id='SEC_A' AND session BETWEEN ? AND ?",
-        [S[51], S[53]],
+        [S[51], S[79]],
     )
     store.execute(
         "UPDATE prices_daily SET open=8, high=8, low=8, close=8 "
         "WHERE security_id='SEC_A' AND session=?",
-        [S[54]],
+        [S[80]],
     )
     late = session_close(S[60])
     store.execute(
