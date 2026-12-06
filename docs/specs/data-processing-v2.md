@@ -355,11 +355,11 @@ These hold on the copy and are pinned by `tests/test_ingest_delisting_backfill.p
 - **One transaction per batch.** Each batch commits its rows and one `ingestion_runs` row (`source = 'edgar_delisting_backfill'`, chunk cursor = the batch's last accession).
 - **Resume.** A kill redoes at most the batch in flight; `--after` resumes.
 - **Idempotent.** A second run adds 0 rows.
-- **Bounded.** Each pass takes about 30 s, with peak RSS ≤ 2 GB (measured 1.54 GB).
+- **Bounded.** Each batch takes about 30 s, its write-lock hold is ≤ 30 s, and its peak RSS is ≤ 2 GB (measured 1.54 GB).
 
-The backfill does not yet yield to waiter files or quiet intervals. The orchestrator runs it as one sitting outside the paper windows, finished before the next trial-registry confirmation. That sitting's `ingestion_runs` rows record when the store reached the #4104/#4114 rules.
+The backfill does not yet yield to waiter files or quiet intervals. The orchestrator runs it as one sitting while no scheduled job is due: outside `lab.quiet_intervals` (16:00-21:00 ET, which covers the 18:30 ingest) and the paper interval. The sitting finishes before the next trial-registry confirmation. That sitting's `ingestion_runs` rows record when the store reached the #4104/#4114 rules.
 
-After the production run, one query shows no Form 25/25-NSE accession without a `delistings` row, other than the listed unmatched, `left_out` and adapter-skipped ones.
+After the production run, one query shows no Form 25/25-NSE accession without a `delistings` row, other than those the batch output names under `unmatched`, `left_out` and `skipped` (the adapter's own skips).
 
 On the 2026-12-05 copy:
 - 15 `delistings` rows and 125 transfer listings were added.
