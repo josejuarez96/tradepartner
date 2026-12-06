@@ -316,13 +316,12 @@ def test_rebuild_keeps_a_value_another_version_added() -> None:
     conn.execute("INSERT INTO trial_results VALUES (2, ?, 'refused_variant')", [AT])
     conn.execute("INSERT INTO trial_results VALUES (3, ?, 'other_plan')", [AT])
     assert _rows_in_order(conn, "trial_results")[0] == (1, AT, "other_plan")
-    # Already widened: not rebuilt.
-    assert (
-        conn.execute(
-            "SELECT sql FROM duckdb_tables() WHERE table_name = 'owner_decisions'"
-        ).fetchone()
-        == owner_ddl
-    )
+    # The `kind` list holds exactly the lab's values in another order: rebuilt
+    # to the migrated order so a fresh and a migrated store agree (#3673); the
+    # `status` list, holding `other_plan`, is left alone, not narrowed.
+    _, kind_values = lab_schema._current_enum(conn, "owner_decisions", "kind")
+    assert re.findall(r"'([^']*)'", kind_values) == list(lab_schema.MIGRATED_DECISION_KINDS)
+    assert lab_schema._current_enum(conn, "owner_decisions", "kind")[0] != owner_ddl[0]
 
 
 def test_rebuild_leaves_another_columns_check_alone() -> None:
@@ -378,6 +377,25 @@ def test_lab_enumeration_checks() -> None:
             "DATE '2024-01-01', DATE '2026-09-30', ?, 'me')",
             [AT],
         )
+
+
+# --- #3673: the fresh and migrated CHECK text agree -------------------------
+
+
+def test_apply_leaves_the_enums_in_the_migrated_order() -> None:
+    """A fresh store's CHECKs are the pre-lab lists; `apply_lab_schema` leaves
+    them, from the pre-lab list rather than the migration's, as exactly the
+    migrated store's text (#3673): the kind list takes its final order, and the
+    status list is the pre-lab list plus `refused_variant`."""
+    conn = _fresh_store()
+    lab_schema.apply_lab_schema(conn)
+    _, kind_values = lab_schema._current_enum(conn, "owner_decisions", "kind")
+    assert re.findall(r"'([^']*)'", kind_values) == list(lab_schema.MIGRATED_DECISION_KINDS)
+    assert "promotion" in kind_values and kind_values.index("promotion") < kind_values.index(
+        "data_release"
+    )
+    _, status_values = lab_schema._current_enum(conn, "trial_results", "status")
+    assert re.findall(r"'([^']*)'", status_values) == list(lab_schema.MIGRATED_STATUSES)
 
 
 # --- version 20 (#1388, paper-trading plan T157; ADR 0017 part E) --------------------

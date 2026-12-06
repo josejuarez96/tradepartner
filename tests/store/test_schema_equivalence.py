@@ -10,7 +10,6 @@ that a real 2026-09 store file does."""
 
 from __future__ import annotations
 
-import re
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
@@ -238,29 +237,8 @@ _LAB_ENUM_CHECKS: list[Row] = [
     ),
 ]
 
-# With the lab schema applied to the fresh store, the `owner_decisions.kind` CHECK
-# lists the same values in a different order (#3673): same set, different text.
-
-_CHECK_ORDER_FRESH: list[Row] = [
-    (
-        "owner_decisions",
-        "CHECK",
-        "CHECK((kind IN ('gap_signoff', 'gap_override', 'holdout_spend', 'data_release', "
-        "'development_boundary', 'shakedown_span', 'shakedown_note', 'operations_book', "
-        "'promotion', 'sweep_retired')))",
-    ),
-]
-
-_CHECK_ORDER_MIGRATED: list[Row] = [
-    (
-        "owner_decisions",
-        "CHECK",
-        "CHECK((kind IN ('gap_signoff', 'gap_override', 'holdout_spend', 'promotion', "
-        "'sweep_retired', 'data_release', 'development_boundary', 'shakedown_span', "
-        "'shakedown_note', 'operations_book')))",
-    ),
-]
-
+# #3673: with the lab schema applied, the fresh store and a migrated store emit
+# the same `owner_decisions.kind` CHECK text, so nothing is left to pin here.
 
 KNOWN_DIFFERENCES: Diff = {
     "columns": {"fresh_only": [], "migrated_only": sorted(_LAB_TABLE_COLUMNS, key=repr)},
@@ -270,9 +248,7 @@ KNOWN_DIFFERENCES: Diff = {
     },
 }
 
-KNOWN_DIFFERENCES_WITH_LAB: Diff = {
-    "constraints": {"fresh_only": _CHECK_ORDER_FRESH, "migrated_only": _CHECK_ORDER_MIGRATED},
-}
+KNOWN_DIFFERENCES_WITH_LAB: Diff = {}
 
 
 def _shape(conn: duckdb.DuckDBPyConnection) -> Shape:
@@ -350,31 +326,16 @@ def test_a_fresh_store_has_the_shape_of_a_migrated_one(tmp_path: Path, builder: 
         migrated.close()
 
 
-def _in_list_values(constraint_text: object) -> set[str]:
-    """The quoted values of the `IN (...)` list in a CHECK's text."""
-    assert isinstance(constraint_text, str)
-    match = re.search(r"IN \((.*?)\)", constraint_text)
-    assert match is not None, constraint_text
-    return set(re.findall(r"'([^']*)'", match.group(1)))
-
-
 @pytest.mark.parametrize("builder", list(_BUILDERS))
-def test_with_the_lab_schema_applied_only_the_check_order_differs(
-    tmp_path: Path, builder: str
-) -> None:
+def test_with_the_lab_schema_applied_the_shapes_are_identical(tmp_path: Path, builder: str) -> None:
     fresh = _fresh()
     lab_schema.apply_lab_schema(fresh)
     migrated = _migrated(tmp_path, builder)
     try:
-        diff = _diff(_shape(fresh), _shape(migrated))
+        assert _diff(_shape(fresh), _shape(migrated)) == KNOWN_DIFFERENCES_WITH_LAB
     finally:
         fresh.close()
         migrated.close()
-    assert diff == KNOWN_DIFFERENCES_WITH_LAB
-    (fresh_row,) = diff["constraints"]["fresh_only"]
-    (migrated_row,) = diff["constraints"]["migrated_only"]
-    assert fresh_row[:2] == migrated_row[:2] == ("owner_decisions", "CHECK")
-    assert _in_list_values(fresh_row[2]) == _in_list_values(migrated_row[2])
 
 
 def test_the_comparison_sees_a_planted_difference(tmp_path: Path) -> None:
