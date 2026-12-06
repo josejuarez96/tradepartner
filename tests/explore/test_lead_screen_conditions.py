@@ -100,13 +100,19 @@ def test_spacing_and_ineligible_crossings() -> None:
     assert _first_crossing_return(low_price, price_args).to_list()[3:6] == [False, False, True]
 
 
-def test_crossing_screen_reads_full_history() -> None:
-    spec = load_screen(Path("docs/research/screens/f-14.toml"))
-    conn = Mock()
+def test_crossing_screens_pin_a_bounded_lookback() -> None:
+    from tradepartner.calendar import all_sessions
+
     day = datetime(2026, 12, 4, tzinfo=UTC).date()
     now = datetime(2026, 12, 5, tzinfo=UTC)
-    assert _lookback_start(conn, spec, day, now) is None
-    conn.execute.assert_not_called()
+    for name in ("f-14", "f-15"):
+        spec = load_screen(Path(f"docs/research/screens/{name}.toml"))
+        assert spec.lookback_sessions == 504
+        conn = Mock()
+        start = _lookback_start(conn, spec, day, now)
+        sessions = [d for d in all_sessions() if d <= day]
+        assert start == sessions[-(504 + 30)]
+        conn.execute.assert_not_called()
 
 
 def test_crossing_eligibility_must_match_universe() -> None:
@@ -181,6 +187,7 @@ def test_top_n_liquidity_ranks_only_eligible_common_stocks() -> None:
             "session": [datetime(2020, 1, 1, tzinfo=UTC).date()] * 5,
             "rclose": [10.0, 10.0, 10.0, 10.0, 4.0],
             "dv20": [5_000_000.0, 4_000_000.0, 3_000_000.0, 9_000_000.0, 8_000_000.0],
+            "jbad": [False] * 5,
         }
     )
     q = Question(
@@ -202,6 +209,7 @@ def test_top_n_liquidity_ranks_only_eligible_common_stocks() -> None:
             "session": [datetime(2020, 1, 2, tzinfo=UTC).date()],
             "rclose": [10.0],
             "dv20": [100_000_000.0],
+            "jbad": [False] * 1,
         }
     )
     with_future = pl.concat([p, future]).filter(eligibility(q, [], ["a", "b", "c", "cheap"]))
@@ -221,6 +229,7 @@ def test_top_n_liquidity_tie_breaks_by_security_id() -> None:
             "session": [day, day],
             "rclose": [10.0, 10.0],
             "dv20": [5_000_000.0, 5_000_000.0],
+            "jbad": [False] * 2,
         }
     )
     q = Question(

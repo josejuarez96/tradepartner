@@ -14,6 +14,9 @@ name = "avoid: first 63-session fall through 25% while SPY rises"
 [screen]
 id = "f-14"
 top_n = 20
+# Bounded read (#4175): 63-session return + spacing + 120-session memory + 20-bar
+# liquidity window, with margin; proven equal to a full-history read.
+lookback_sessions = 504
 
 [screen.rank]
 by = "dollar_volume"

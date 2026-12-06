@@ -980,6 +980,13 @@ def run_question(
         d, unclassified = _classified_as_of_event(d, revisions)
     if unknown_ranked is not None:
         unclassified = unknown_ranked
+        if u.end is not None:
+            unclassified = (
+                p.select("rid", "session")
+                .join(unclassified, on="rid", how="semi")
+                .filter(pl.col("session") <= u.end)
+                .select("rid")
+            )
     if q.comparison_kind == "same_date_fail":
         days = d.filter(pl.col("ev"))["si"].unique()
         d = d.filter(pl.col("ev") | pl.col("si").is_in(days.to_list()))

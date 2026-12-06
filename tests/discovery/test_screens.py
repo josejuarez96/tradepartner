@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import json
+import sys
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -722,3 +723,60 @@ def test_a_revision_to_zero_volume_drops_the_session_from_the_lookback(
     )
     after = screens._lookback_start(store, sp, day, at(day))
     assert before is not None and after is not None and after < before
+
+
+CROSSING = """
+[screen]
+id = "cross"
+top_n = 5
+lookback_sessions = {lookback}
+[screen.rank]
+by = "dollar_volume"
+order = "highest"
+
+[[event]]
+condition = "first_crossing_return"
+n = 1
+threshold = -0.1
+spacing = 60
+min_price = 0
+min_median_dollar_volume = 0
+
+[comparison]
+kind = "all_other"
+
+[outcome]
+horizons = [5]
+"""
+
+
+def test_bounded_crossing_read_matches_full_read_when_the_window_covers_the_spacing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # SEC_A crosses at S10 and again at S60: the full read suppresses S60 (spacing 60).
+    # A window that starts after S10 cannot see the first crossing and flags S60; a
+    # window that reaches back past it gives the full-history answer.
+    closes = {"SEC_SPY": [100.0] * 120, "SEC_A": [10.0] * 120}
+    closes["SEC_A"][10:12] = [8.0, 10.0]
+    closes["SEC_A"][60:62] = [8.0, 10.0]
+    monkeypatch.setattr(sys.modules[__name__], "CLOSES", closes)
+    conn = _store()
+    day = S[60]
+
+    def names(lookback: int) -> list[str]:
+        body = CROSSING.format(lookback=lookback)
+        found = screens.evaluate(conn, SETTINGS, spec(body=body), day, at(day))
+        return tickers(found)
+
+    assert names(200) == []  # full history: the S10 crossing suppresses S60
+    assert names(60) == []  # a window reaching past S10 agrees
+    assert names(1) == ["A"]  # too short: the window edge hides the earlier crossing
+    assert screens._lookback_start(conn, spec(body=CROSSING.format(lookback=1)), day, at(day))
+
+
+def test_greedy_screen_needs_a_pinned_lookback() -> None:
+    body = CROSSING.format(lookback=5).replace("lookback_sessions = 5\n", "")
+    with pytest.raises(screens.ScreenError, match="lookback_sessions"):
+        spec(body=body)
+    with pytest.raises(screens.ScreenError, match="applies only"):
+        spec(body=BODY.replace("top_n = 1", "top_n = 1\nlookback_sessions = 9"))

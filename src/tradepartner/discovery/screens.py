@@ -57,6 +57,8 @@ ORDERS = ("highest", "lowest")
 #: bars per name before the date the panel keeps beyond the longest condition window (the
 #: 20-bar median dollar volume needs 20; the margin covers a day a bar is missing)
 MARGIN_SESSIONS = 30
+#: event conditions whose greedy spacing state depends on all earlier bars
+GREEDY_CONDITIONS = frozenset({"first_crossing_return", "had_event"})
 #: the control book's `model` field: its picks come from code, never a model
 CONTROL_MODEL = "mechanical"
 
@@ -84,6 +86,9 @@ class ScreenSpec:
     rank: Rank
     question: Question
     sha256: str
+    #: sessions of each name's own bars read before the date, for a screen whose events
+    #: keep greedy state (crossings with spacing). None for every other screen.
+    lookback_sessions: int | None = None
 
     def params(self) -> dict[str, Any]:
         """The spec as plain JSON-able data, recorded beside every list."""
@@ -92,6 +97,11 @@ class ScreenSpec:
             "expected_sign": self.question.expected_sign,
             "top_n": self.top_n,
             "rank": {"by": self.rank.by, "order": self.rank.order, "n": self.rank.n},
+            **(
+                {"lookback_sessions": self.lookback_sessions}
+                if self.lookback_sessions is not None
+                else {}
+            ),
         }
 
 
@@ -115,7 +125,7 @@ def parse_screen(raw: bytes) -> ScreenSpec:
     tbl = d.get("screen")
     if not isinstance(tbl, dict):
         raise ScreenError("a screen file needs a [screen] table")
-    extra = set(tbl) - {"id", "top_n", "rank"}
+    extra = set(tbl) - {"id", "top_n", "rank", "lookback_sessions"}
     if extra:
         raise ScreenError(f"unknown [screen] keys: {sorted(extra)}")
     sid = tbl.get("id")
@@ -137,13 +147,25 @@ def parse_screen(raw: bytes) -> ScreenSpec:
     u = question.universe
     if u.start is not None or u.end is not None:
         raise ScreenError("a screen runs on one date: universe.start and universe.end are refused")
+    lookback = tbl.get("lookback_sessions")
+    greedy = any(c.name in GREEDY_CONDITIONS for c in question.event)
+    if lookback is not None and (
+        isinstance(lookback, bool) or not isinstance(lookback, int) or lookback < 1
+    ):
+        raise ScreenError("screen.lookback_sessions must be a positive whole number")
+    if greedy and lookback is None:
+        raise ScreenError("a screen with a greedy crossing needs screen.lookback_sessions")
+    if lookback is not None and not greedy:
+        raise ScreenError("screen.lookback_sessions applies only to a greedy crossing screen")
     for c in question.event:
-        if c.name in {"first_crossing_return", "had_event"} and (
+        if c.name in GREEDY_CONDITIONS and (
             c.params["min_price"] != u.min_price
             or c.params["min_median_dollar_volume"] != u.min_median_dollar_volume
         ):
             raise ScreenError(f"{c.name} eligibility must match [universe]")
-    return ScreenSpec(sid, top_n, Rank(by, order, n), question, hashlib.sha256(raw).hexdigest())
+    return ScreenSpec(
+        sid, top_n, Rank(by, order, n), question, hashlib.sha256(raw).hexdigest(), lookback
+    )
 
 
 def load_screen(path: Path) -> ScreenSpec:
@@ -165,10 +187,14 @@ def _lookback_start(
     halt needs its last `widest + MARGIN_SESSIONS` bars: the start is the earliest session
     of that many bars over every name with a bar on `day`. None (read all) when no name has
     that many bars."""
-    # A greedy crossing scan has unbounded state: a crossing before a finite lookback
-    # can suppress another crossing near its start, changing later spacing decisions.
-    if any(c.name in {"first_crossing_return", "had_event"} for c in spec.question.event):
-        return None
+    if spec.lookback_sessions is not None:
+        # A greedy crossing scan keeps state from earlier crossings, so its window is the
+        # file's pinned number of calendar sessions (plus the margin) before `day`. It is
+        # not the per-name bar count below: one sparsely traded name would push that start
+        # back to the first bar in the store and read the whole history.
+        sessions = [d for d in all_sessions() if d <= day]
+        cut = len(sessions) - (spec.lookback_sessions + MARGIN_SESSIONS)
+        return sessions[max(cut, 0)]
     widest = 1
     for c in (*spec.question.event, *spec.question.comparison):
         n = c.params.get("n")
