@@ -14,7 +14,10 @@ from tradepartner import backfill_delistings as runner
 from tradepartner.adapters.filings import DelistingFiling
 from tradepartner.config import Settings
 from tradepartner.store import filing_index, schema
-from tradepartner.store.db import configure_connection, insert_row
+from tradepartner.store.asof import listings_as_of
+from tradepartner.store.db import configure_connection, insert_row, open_read_only
+from tradepartner.store.delisting_backfill import security_ids_for_ciks
+from tradepartner.store.master import MasterBuild, Succession, securities_as_of
 
 NOW = datetime(2026, 12, 5, 23, tzinfo=UTC)
 CIK = "0001163302"
@@ -118,3 +121,92 @@ def test_a_failed_read_writes_nothing(settings: Settings, monkeypatch: pytest.Mo
     conn = duckdb.connect(settings.store.path, read_only=True)
     assert conn.execute("SELECT count(*) FROM delistings").fetchone() == (0,)
     conn.close()
+
+
+def test_a_successor_cik_resolves_against_its_own_master_build(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A CIK with a `<cik>@<date>` id (#820) resolves its Form 25 against the
+    successions of a master build scoped to it: the original Form 25 after the
+    succession ends the successor, never the retired predecessor."""
+    successor = f"{CIK}@2024-01-02"
+    known = datetime(2024, 1, 2, 21, tzinfo=UTC)
+    conn = duckdb.connect(settings.store.path)
+    common = {"known_at": known, "ingested_at": known, "source": "edgar", "provenance": "filing"}
+    insert_row(conn, "securities", {"security_id": successor, "cik": CIK, "name": "X", **common})
+    listing = {
+        "security_id": successor,
+        "ticker": "X",
+        "exchange": "NYSE",
+        "class_title": "United States Steel Corporation Common Stock",
+        "valid_from": date(2024, 1, 3),
+        **common,
+    }
+    insert_row(conn, "listings", listing)
+    conn.close()
+    seen: list[list[str]] = []
+
+    def built(settings: Settings, now: datetime, ciks: list[str]) -> MasterBuild:
+        seen.append(list(ciks))
+        with open_read_only(settings) as read:
+            ids = security_ids_for_ciks(read, ciks, now)
+            master = MasterBuild(
+                securities=tuple(securities_as_of(read, now, ids).to_dicts()),
+                listings=tuple(listings_as_of(read, now, ids).to_dicts()),
+                unmatched_snapshot=(),
+                missing_benchmarks=(),
+                # A build-only id is never carried into rows the store lacks.
+                successions=(
+                    Succession(CIK, successor, known),
+                    Succession(successor, f"{CIK}@2025-09-01", known),
+                ),
+            )
+        return master
+
+    monkeypatch.setattr(runner, "EdgarFilingSource", _FakeSource)
+    monkeypatch.setattr(runner, "successor_master", built)
+    out = runner.run_batch(settings, NOW, limit=10)
+    assert seen == [[CIK]]
+    assert out["successor_ciks"] == [ACCESSION]
+    assert (out["derived"], out["added"]) == (1, 1)
+    conn = duckdb.connect(settings.store.path, read_only=True)
+    rows = conn.execute("SELECT security_id FROM delistings").fetchall()
+    conn.close()
+    assert rows == [(successor,)]
+
+
+def test_a_build_that_disagrees_with_the_store_leaves_the_form25_out(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An id the scoped build derives that the store lacks, known before the
+    Form 25, could change its resolution: the Form 25 is left out, unwritten."""
+    extra = f"{CIK}@2023-05-01"
+
+    def built(settings: Settings, now: datetime, ciks: list[str]) -> MasterBuild:
+        known = datetime(2023, 5, 1, 21, tzinfo=UTC)
+        with open_read_only(settings) as read:
+            ids = security_ids_for_ciks(read, ciks, now)
+            securities = securities_as_of(read, now, ids).to_dicts()
+            listings = listings_as_of(read, now, ids).to_dicts()
+        securities.append({**securities[0], "security_id": extra, "known_at": known})
+        return MasterBuild(
+            securities=tuple(securities),
+            listings=tuple(listings),
+            unmatched_snapshot=(),
+            missing_benchmarks=(),
+            successions=(Succession(CIK, extra, known),),
+        )
+
+    conn = duckdb.connect(settings.store.path)
+    known = datetime(2024, 1, 2, 21, tzinfo=UTC)
+    common = {"known_at": known, "ingested_at": known, "source": "edgar", "provenance": "filing"}
+    insert_row(
+        conn, "securities", {"security_id": f"{CIK}@2024-01-02", "cik": CIK, "name": "X", **common}
+    )
+    conn.close()
+    monkeypatch.setattr(runner, "EdgarFilingSource", _FakeSource)
+    monkeypatch.setattr(runner, "successor_master", built)
+    out = runner.run_batch(settings, NOW, limit=10)
+    assert out["mismatched_ids"] == [extra]
+    assert out["left_out"] == [ACCESSION]
+    assert (out["derived"], out["added"]) == (0, 0)
