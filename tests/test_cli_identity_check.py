@@ -18,9 +18,9 @@ from store.test_form25_withdrawals import _bar, _load
 from typer.testing import CliRunner
 
 from tradepartner import cli
+from tradepartner import health_identity_check as identity_check
 from tradepartner.calendar import all_sessions, last_completed_session
 from tradepartner.config import Settings
-from tradepartner.store import identity_check
 from tradepartner.store.db import insert_row, open_for_write
 from tradepartner.store.identity_answer_key import parse_key
 from tradepartner.store.schema import init_schema
