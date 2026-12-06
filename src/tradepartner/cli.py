@@ -741,6 +741,87 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 #: The T11h count `ingest` appends to an EDGAR run message.
 _QUARANTINED = re.compile(r"\bquarantined: (\d+)\b")
 
+#: Help panel titles for the top-level help, in display order (#3592).
+HELP_PANELS = (
+    "Daily",
+    "Research and lab",
+    "Data checks (read-only)",
+    "Store and archive",
+    "Data repair (one-off; follow the runbook)",
+)
+
+
+def _panel_names(panel: str, *names: str) -> dict[str, str]:
+    return dict.fromkeys(names, panel)
+
+
+#: Top-level command or sub-app name -> help panel (#3592). Every name sits in one.
+HELP_PANEL_BY_NAME: dict[str, str] = {
+    **_panel_names(
+        HELP_PANELS[0], "ingest", "health", "dashboard", "paper", "jobs", "picks", "maintain"
+    ),
+    **_panel_names(
+        HELP_PANELS[1],
+        "backtest",
+        "trials",
+        "trial-reproduce",
+        "experiments",
+        "exposures",
+        "hypothesis",
+        "decision",
+        "sweep",
+        "lab",
+        "experiment",
+        "exposure",
+        "dataset",
+        "corpus",
+        "research",
+        "analyst",
+        "discovery",
+        "explore",
+    ),
+    **_panel_names(
+        HELP_PANELS[2], "index-check", "identity-check", "close-gap", "stale-keys", "export", "data"
+    ),
+    **_panel_names(HELP_PANELS[3], "store", "archive"),
+    **_panel_names(
+        HELP_PANELS[4],
+        "backfill-benchmark",
+        "repair-resolution",
+        "repair-bars",
+        "recheck-form4-multi-owner",
+        "repair-form4-multi-owner",
+        "repair-form4-roles",
+        "build-form4-roles-manifest",
+        "repair-form4-titles",
+        "build-form4-titles-manifest",
+        "repair-dividends",
+        "refetch-actions",
+        "repair-spinoff-splits",
+        "spinoff-backfill",
+        "repair-rename-listings",
+        "repair-restore",
+        "spinoff-allocation",
+        "action-retract",
+        "delete-master-rows",
+        "master-retract",
+    ),
+}
+
+
+def _assign_help_panels(app: typer.Typer) -> None:
+    """Put every top-level command and sub-app under its help panel; names and behaviour stay."""
+    for command in app.registered_commands:
+        name = command.name or (command.callback.__name__ if command.callback else "")
+        command.rich_help_panel = HELP_PANEL_BY_NAME.get(name)
+    for group in app.registered_groups:
+        group.rich_help_panel = HELP_PANEL_BY_NAME.get(group.name or "")
+    # Typer lists panels in first-seen order; a stable sort puts them in HELP_PANELS order.
+    rank = {title: i for i, title in enumerate(HELP_PANELS)}
+    app.registered_commands.sort(key=lambda c: rank.get(c.rich_help_panel or "", len(rank)))
+    app.registered_groups.sort(key=lambda g: rank.get(g.rich_help_panel or "", len(rank)))
+
+
 Clock = Callable[[], datetime]
 Launcher = Callable[[list[str]], int]
 
@@ -8505,6 +8586,7 @@ def make_app(
         except (PicksRefused, ValueError, OSError) as exc:
             raise _fail(_scrubbed(f"weekly-note: {exc}", s), ExitCode.FAILED) from None
 
+    _assign_help_panels(app)
     return app
 
 
