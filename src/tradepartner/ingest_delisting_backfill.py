@@ -73,13 +73,16 @@ def _near(day: date, other: date, sessions: int) -> bool:
     return low >= high
 
 
-def successor_master(settings: Settings, now: datetime, ciks: Collection[str]) -> MasterBuild:
+def successor_master(
+    settings: Settings, now: datetime, ciks: Collection[str]
+) -> tuple[MasterBuild, frozenset[str]]:
     """The master build of `ciks` alone, as maintain's batch builds it (#4035
     req 5): `build_master` unedited over a source limited to those CIKs (the
     benchmark tickers kept) after its fetch pass, its store reads on short
     read-only connections.
     A CIK with a succession (`<cik>@<date>`, #820) resolves its Form 25s only
-    against `MasterBuild.successions`, which no stored table holds."""
+    against `MasterBuild.successions`, which no stored table holds. Also
+    returns the CIKs the fetch pass fenced (#3550): their build is incomplete."""
     wanted = frozenset(ciks)
     holds: list[float] = []
     connect = partial(open_read_only, settings, retry=True)
@@ -101,9 +104,10 @@ def successor_master(settings: Settings, now: datetime, ciks: Collection[str]) -
             history = stored_snapshot_history(conn, now, wanted)
             earlier = tuple(e for e in history if e.cik in wanted)
             renames = stored_rename_changes(conn, now, wanted)
-        return build_master(
+        master = build_master(
             recorded, settings, ingested_at=now, earlier_fetches=earlier, renames=renames
         )
+        return master, frozenset(recorded.fenced) & wanted
     finally:
         source.close()
 
@@ -215,8 +219,9 @@ def run_batch(
     try:
         read = source.delistings(accessions=set(selected))
         mismatched: dict[str, datetime] = {}
+        fenced: frozenset[str] = frozenset()
         if successor_ciks:
-            built = successor_master(settings, now, successor_ciks)
+            built, fenced = successor_master(settings, now, successor_ciks)
             stored_known = _own_known(master, successor_ciks)
             built_known = _own_known(built, successor_ciks)
             # An id on one side only: the build disagrees with the stored
@@ -227,11 +232,13 @@ def run_batch(
             }
             master = _with_successors(master, built, successor_ciks)
         # #820's `_resolve` reads only ids and successions known at the Form
-        # 25's acceptance: one a disagreeing id could change is left out.
+        # 25's acceptance: one a disagreeing id could change is left out, as
+        # is every Form 25 of a CIK the fetch pass fenced (incomplete build).
         left_out = [
             row
             for row in read
-            if any(
+            if row.cik in fenced
+            or any(
                 security_cik(sid) == row.cik and known <= row.accepted_at
                 for sid, known in mismatched.items()
             )

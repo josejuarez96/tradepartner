@@ -146,7 +146,9 @@ def test_a_successor_cik_resolves_against_its_own_master_build(
     conn.close()
     seen: list[list[str]] = []
 
-    def built(settings: Settings, now: datetime, ciks: list[str]) -> MasterBuild:
+    def built(
+        settings: Settings, now: datetime, ciks: list[str]
+    ) -> tuple[MasterBuild, frozenset[str]]:
         seen.append(list(ciks))
         with open_read_only(settings) as read:
             ids = security_ids_for_ciks(read, ciks, now)
@@ -161,7 +163,7 @@ def test_a_successor_cik_resolves_against_its_own_master_build(
                     Succession(successor, f"{CIK}@2025-09-01", known),
                 ),
             )
-        return master
+        return master, frozenset()
 
     monkeypatch.setattr(runner, "EdgarFilingSource", _FakeSource)
     monkeypatch.setattr(runner, "successor_master", built)
@@ -182,7 +184,9 @@ def test_a_build_that_disagrees_with_the_store_leaves_the_form25_out(
     Form 25, could change its resolution: the Form 25 is left out, unwritten."""
     extra = f"{CIK}@2023-05-01"
 
-    def built(settings: Settings, now: datetime, ciks: list[str]) -> MasterBuild:
+    def built(
+        settings: Settings, now: datetime, ciks: list[str]
+    ) -> tuple[MasterBuild, frozenset[str]]:
         known = datetime(2023, 5, 1, 21, tzinfo=UTC)
         with open_read_only(settings) as read:
             ids = security_ids_for_ciks(read, ciks, now)
@@ -195,7 +199,7 @@ def test_a_build_that_disagrees_with_the_store_leaves_the_form25_out(
             unmatched_snapshot=(),
             missing_benchmarks=(),
             successions=(Succession(CIK, extra, known),),
-        )
+        ), frozenset()
 
     conn = duckdb.connect(settings.store.path)
     known = datetime(2024, 1, 2, 21, tzinfo=UTC)
@@ -219,7 +223,9 @@ def test_a_disagreeing_id_known_after_the_form25_leaves_it_in(
     one side only, known later, cannot change it, so the Form 25 stays in."""
     later = f"{CIK}@2026-01-05"
 
-    def built(settings: Settings, now: datetime, ciks: list[str]) -> MasterBuild:
+    def built(
+        settings: Settings, now: datetime, ciks: list[str]
+    ) -> tuple[MasterBuild, frozenset[str]]:
         known = datetime(2026, 1, 5, 21, tzinfo=UTC)
         with open_read_only(settings) as read:
             ids = security_ids_for_ciks(read, ciks, now)
@@ -231,7 +237,7 @@ def test_a_disagreeing_id_known_after_the_form25_leaves_it_in(
             listings=tuple(listings),
             unmatched_snapshot=(),
             missing_benchmarks=(),
-        )
+        ), frozenset()
 
     conn = duckdb.connect(settings.store.path)
     known = datetime(2024, 1, 2, 21, tzinfo=UTC)
@@ -246,3 +252,36 @@ def test_a_disagreeing_id_known_after_the_form25_leaves_it_in(
     assert out["mismatched_ids"] == [later]
     assert out["left_out"] == []
     assert (out["derived"], out["added"]) == (1, 1)
+
+
+def test_a_fenced_successor_cik_leaves_its_form25s_out(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A CIK the fetch pass fenced (#3550) has an incomplete scoped build: its
+    Form 25s are left out, never resolved against it."""
+    conn = duckdb.connect(settings.store.path)
+    known = datetime(2024, 1, 2, 21, tzinfo=UTC)
+    common = {"known_at": known, "ingested_at": known, "source": "edgar", "provenance": "filing"}
+    insert_row(
+        conn, "securities", {"security_id": f"{CIK}@2024-01-02", "cik": CIK, "name": "X", **common}
+    )
+    conn.close()
+
+    def built(
+        settings: Settings, now: datetime, ciks: list[str]
+    ) -> tuple[MasterBuild, frozenset[str]]:
+        with open_read_only(settings) as read:
+            ids = security_ids_for_ciks(read, ciks, now)
+            master = MasterBuild(
+                securities=tuple(securities_as_of(read, now, ids).to_dicts()),
+                listings=tuple(listings_as_of(read, now, ids).to_dicts()),
+                unmatched_snapshot=(),
+                missing_benchmarks=(),
+            )
+        return master, frozenset({CIK})
+
+    monkeypatch.setattr(runner, "EdgarFilingSource", _FakeSource)
+    monkeypatch.setattr(runner, "successor_master", built)
+    out = runner.run_batch(settings, NOW, limit=10)
+    assert out["left_out"] == [ACCESSION]
+    assert (out["derived"], out["added"]) == (0, 0)
