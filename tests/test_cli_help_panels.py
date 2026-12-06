@@ -1,21 +1,11 @@
-"""Tests for CLI help panel grouping (issue #3592)."""
+"""Tests for the grouped top-level CLI help (#3592)."""
 
 from typer.testing import CliRunner
 
 from tradepartner import cli
 
-# Module-level tuple of panel titles shared between code and test.
-HELP_PANELS = (
-    "Daily",
-    "Research and lab",
-    "Data checks (read-only)",
-    "Store and archive",
-    "Data repair (one-off; follow the runbook)",
-)
-
-# Pinned set of all top-level command and sub-app names as of this change.
-# This set must equal the names in `make_app`; update when commands are added/removed.
-ALL_TOP_LEVEL_NAMES = {
+#: Today's top-level command and sub-app names, pinned so none is lost or renamed.
+PINNED_NAMES = {
     # Daily
     "ingest",
     "health",
@@ -75,100 +65,48 @@ ALL_TOP_LEVEL_NAMES = {
 }
 
 
+def _registered() -> dict[str, str | None]:
+    app = cli.make_app()
+    out: dict[str, str | None] = {}
+    for command in app.registered_commands:
+        assert command.name or command.callback
+        name = command.name or (command.callback.__name__ if command.callback else "")
+        out[name] = command.rich_help_panel
+    for group in app.registered_groups:
+        assert group.name
+        out[group.name] = group.rich_help_panel
+    return out
+
+
 def test_top_level_help_is_grouped() -> None:
-    """`tradepartner --help` shows five panels with the expected titles."""
-    app = cli.make_app()
-    result = CliRunner().invoke(app, ["--help"])
+    """`--help` prints every panel title, with Daily first."""
+    result = CliRunner().invoke(cli.make_app(), ["--help"])
     assert result.exit_code == 0, result.output
-
-    # Every panel title appears in the help output.
-    for panel in HELP_PANELS:
-        assert panel in result.output, f"panel {panel!r} not found in help output"
-
-    # "Daily" panel appears first (acceptance criteria).
-    daily_idx = result.output.index("Daily")
-    for panel in HELP_PANELS:
-        if panel != "Daily":
-            panel_idx = result.output.index(panel)
-            assert daily_idx < panel_idx, f"Daily must be first, but {panel!r} appears before it"
+    assert len(cli.HELP_PANELS) == 5
+    positions = {title: result.output.index(title) for title in cli.HELP_PANELS}
+    assert cli.HELP_PANELS[0] == "Daily"
+    assert min(positions, key=lambda title: positions[title]) == "Daily"
 
 
-def test_all_top_level_names_present_and_unique() -> None:
-    """The set of top-level command/sub-app names equals the pinned set; none lost or duplicated."""
-    app = cli.make_app()
-    result = CliRunner().invoke(app, ["--help"])
+def test_top_level_names_are_unchanged() -> None:
+    """The set of top-level names equals the pinned list: nothing lost, renamed or added."""
+    assert set(_registered()) == PINNED_NAMES
+
+
+def test_every_name_sits_under_exactly_one_panel() -> None:
+    """Each name has one panel from HELP_PANELS, and each panel holds at least one name."""
+    panels = _registered()
+    assert set(panels.values()) == set(cli.HELP_PANELS)
+    assert set(cli.HELP_PANEL_BY_NAME) == PINNED_NAMES
+    for name, panel in panels.items():
+        assert panel == cli.HELP_PANEL_BY_NAME[name], name
+
+
+def test_paper_help_has_no_panels() -> None:
+    """`paper --help` stays a flat list: the top-level panel titles do not leak into it."""
+    result = CliRunner().invoke(cli.make_app(), ["paper", "--help"])
     assert result.exit_code == 0, result.output
-
-    # Collect all command/sub-app names from the help output.
-    # With panels, the format is:
-    # ╭─ Panel Name ────────────────────────────────────────╮
-    # │ command-name   Description...                       │
-    # │                              wrapped description...  │
-    names_found = set()
-    for line in result.output.splitlines():
-        stripped = line.strip()
-        is_panel_line = (
-            stripped.startswith("│ ")
-            and not stripped.startswith("╭")
-            and not stripped.startswith("╰")
-        )
-        if is_panel_line:
-            content = stripped[2:]
-            parts = content.split()
-            if parts:
-                name = parts[0]
-                # Only count names that are in our expected set (skip wrapped description lines)
-                if name in ALL_TOP_LEVEL_NAMES:
-                    names_found.add(name)
-
-    assert names_found == ALL_TOP_LEVEL_NAMES, (
-        f"Mismatch: missing={ALL_TOP_LEVEL_NAMES - names_found}, "
-        f"extra={names_found - ALL_TOP_LEVEL_NAMES}"
-    )
-
-
-def test_every_name_under_exactly_one_panel() -> None:
-    """Each top-level name appears under exactly one panel (no duplicates across panels)."""
-    app = cli.make_app()
-    result = CliRunner().invoke(app, ["--help"])
-    assert result.exit_code == 0, result.output
-
-    # Parse panel -> names mapping from the rich help output.
-    # With panels, the format is:
-    # ╭─ Panel Name ────────────────────────────────────────╮
-    # │ command-name   Description...                       │
-    # │                              wrapped description...  │
-    name_counts: dict[str, int] = {}
-    for line in result.output.splitlines():
-        stripped = line.strip()
-        if (
-            stripped.startswith("│ ")
-            and not stripped.startswith("╭")
-            and not stripped.startswith("╰")
-        ):
-            content = stripped[2:]
-            parts = content.split()
-            if parts:
-                name = parts[0]
-                # Only count names that are in our expected set (skip wrapped description lines)
-                if name in ALL_TOP_LEVEL_NAMES:
-                    name_counts[name] = name_counts.get(name, 0) + 1
-
-    for name, count in name_counts.items():
-        assert count == 1, f"command {name!r} appears {count} times in help output"
-
-
-def test_paper_help_unchanged() -> None:
-    """`paper --help` output is unchanged (no panel grouping at sub-app level)."""
-    app = cli.make_app()
-    result = CliRunner().invoke(app, ["paper", "--help"])
-    assert result.exit_code == 0, result.output
-
-    # The paper sub-app should not have panels; it should be a flat list.
-    # Check that no panel titles from HELP_PANELS appear in paper --help.
-    for panel in HELP_PANELS:
-        assert panel not in result.output, f"panel {panel!r} leaked into paper --help"
-
-    # Basic sanity: paper has its expected subcommands.
+    for title in cli.HELP_PANELS:
+        assert title not in result.output
     for sub in ("start", "stop", "run", "reconcile", "kill", "resume"):
         assert sub in result.output

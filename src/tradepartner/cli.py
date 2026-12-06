@@ -741,7 +741,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 #: The T11h count `ingest` appends to an EDGAR run message.
 _QUARANTINED = re.compile(r"\bquarantined: (\d+)\b")
 
-#: Help panel titles for the top-level command groups (issue #3592).
+#: Help panel titles for the top-level help, in display order (#3592).
 HELP_PANELS = (
     "Daily",
     "Research and lab",
@@ -750,65 +750,77 @@ HELP_PANELS = (
     "Data repair (one-off; follow the runbook)",
 )
 
-#: Mapping from top-level command/sub-app name to its panel.
-_PANEL_BY_COMMAND = {
-    # Daily
-    "ingest": "Daily",
-    "health": "Daily",
-    "dashboard": "Daily",
-    "paper": "Daily",
-    "jobs": "Daily",
-    "picks": "Daily",
-    # Research and lab
-    "backtest": "Research and lab",
-    "trials": "Research and lab",
-    "trial-reproduce": "Research and lab",
-    "experiments": "Research and lab",
-    "exposures": "Research and lab",
-    "hypothesis": "Research and lab",
-    "decision": "Research and lab",
-    "sweep": "Research and lab",
-    "lab": "Research and lab",
-    "experiment": "Research and lab",
-    "exposure": "Research and lab",
-    "dataset": "Research and lab",
-    "corpus": "Research and lab",
-    "research": "Research and lab",
-    "analyst": "Research and lab",
-    "discovery": "Research and lab",
-    "explore": "Research and lab",
-    # Data checks (read-only)
-    "index-check": "Data checks (read-only)",
-    "identity-check": "Data checks (read-only)",
-    "close-gap": "Data checks (read-only)",
-    "stale-keys": "Data checks (read-only)",
-    "export": "Data checks (read-only)",
-    "data": "Data checks (read-only)",
-    # Store and archive
-    "store": "Store and archive",
-    "archive": "Store and archive",
-    # Data repair (one-off; follow the runbook)
-    "backfill-benchmark": "Data repair (one-off; follow the runbook)",
-    "maintain": "Data repair (one-off; follow the runbook)",
-    "repair-resolution": "Data repair (one-off; follow the runbook)",
-    "repair-bars": "Data repair (one-off; follow the runbook)",
-    "recheck-form4-multi-owner": "Data repair (one-off; follow the runbook)",
-    "repair-form4-multi-owner": "Data repair (one-off; follow the runbook)",
-    "repair-form4-roles": "Data repair (one-off; follow the runbook)",
-    "build-form4-roles-manifest": "Data repair (one-off; follow the runbook)",
-    "repair-form4-titles": "Data repair (one-off; follow the runbook)",
-    "build-form4-titles-manifest": "Data repair (one-off; follow the runbook)",
-    "repair-dividends": "Data repair (one-off; follow the runbook)",
-    "refetch-actions": "Data repair (one-off; follow the runbook)",
-    "repair-spinoff-splits": "Data repair (one-off; follow the runbook)",
-    "spinoff-backfill": "Data repair (one-off; follow the runbook)",
-    "repair-rename-listings": "Data repair (one-off; follow the runbook)",
-    "repair-restore": "Data repair (one-off; follow the runbook)",
-    "spinoff-allocation": "Data repair (one-off; follow the runbook)",
-    "action-retract": "Data repair (one-off; follow the runbook)",
-    "delete-master-rows": "Data repair (one-off; follow the runbook)",
-    "master-retract": "Data repair (one-off; follow the runbook)",
+
+def _panel_names(panel: str, *names: str) -> dict[str, str]:
+    return dict.fromkeys(names, panel)
+
+
+#: Top-level command or sub-app name -> help panel (#3592). Every name sits in one.
+HELP_PANEL_BY_NAME: dict[str, str] = {
+    **_panel_names(
+        HELP_PANELS[0], "ingest", "health", "dashboard", "paper", "jobs", "picks", "maintain"
+    ),
+    **_panel_names(
+        HELP_PANELS[1],
+        "backtest",
+        "trials",
+        "trial-reproduce",
+        "experiments",
+        "exposures",
+        "hypothesis",
+        "decision",
+        "sweep",
+        "lab",
+        "experiment",
+        "exposure",
+        "dataset",
+        "corpus",
+        "research",
+        "analyst",
+        "discovery",
+        "explore",
+    ),
+    **_panel_names(
+        HELP_PANELS[2], "index-check", "identity-check", "close-gap", "stale-keys", "export", "data"
+    ),
+    **_panel_names(HELP_PANELS[3], "store", "archive"),
+    **_panel_names(
+        HELP_PANELS[4],
+        "backfill-benchmark",
+        "repair-resolution",
+        "repair-bars",
+        "recheck-form4-multi-owner",
+        "repair-form4-multi-owner",
+        "repair-form4-roles",
+        "build-form4-roles-manifest",
+        "repair-form4-titles",
+        "build-form4-titles-manifest",
+        "repair-dividends",
+        "refetch-actions",
+        "repair-spinoff-splits",
+        "spinoff-backfill",
+        "repair-rename-listings",
+        "repair-restore",
+        "spinoff-allocation",
+        "action-retract",
+        "delete-master-rows",
+        "master-retract",
+    ),
 }
+
+
+def _assign_help_panels(app: typer.Typer) -> None:
+    """Put every top-level command and sub-app under its help panel; names and behaviour stay."""
+    for command in app.registered_commands:
+        name = command.name or (command.callback.__name__ if command.callback else "")
+        command.rich_help_panel = HELP_PANEL_BY_NAME[name]
+    for group in app.registered_groups:
+        group.rich_help_panel = HELP_PANEL_BY_NAME[group.name or ""]
+    # Typer lists panels in first-seen order; a stable sort puts them in HELP_PANELS order.
+    rank = {title: i for i, title in enumerate(HELP_PANELS)}
+    app.registered_commands.sort(key=lambda c: rank[c.rich_help_panel or ""])
+    app.registered_groups.sort(key=lambda g: rank[g.rich_help_panel or ""])
+
 
 Clock = Callable[[], datetime]
 Launcher = Callable[[list[str]], int]
@@ -2957,7 +2969,7 @@ def make_app(
     """The `tradepartner` Typer app over the given edges (module docstring)."""
     app = typer.Typer(no_args_is_help=True, add_completion=False, pretty_exceptions_enable=False)
 
-    @app.command("jobs", rich_help_panel=_PANEL_BY_COMMAND["jobs"])
+    @app.command("jobs")
     def jobs(
         stack: Annotated[
             int | None, typer.Option("--stack", help="dump a running job's stack")
@@ -2989,7 +3001,7 @@ def make_app(
                 f"{'stale' if stale else row.get('status', 'running')}"
             )
 
-    @app.command(rich_help_panel=_PANEL_BY_COMMAND["ingest"])
+    @app.command()
     def ingest(
         source: Annotated[
             str,
@@ -3653,7 +3665,7 @@ def make_app(
                 client.close()
         raise typer.Exit(result.exit_code)
 
-    @app.command("maintain", rich_help_panel=_PANEL_BY_COMMAND["maintain"])
+    @app.command("maintain")
     def maintain_(
         stage: Annotated[
             list[str] | None,
@@ -3725,9 +3737,9 @@ def make_app(
         for line in lines:
             typer.echo(line)
 
-    app.add_typer(data_app, name="data", rich_help_panel=_PANEL_BY_COMMAND["data"])
+    app.add_typer(data_app, name="data")
 
-    @app.command("backfill-benchmark", rich_help_panel=_PANEL_BY_COMMAND["backfill-benchmark"])
+    @app.command("backfill-benchmark")
     def backfill_benchmark_(
         symbol: Annotated[str, typer.Argument(help="a configured benchmark, e.g. MTUM")],
         since: Annotated[str, typer.Option(help="first day to fetch, YYYY-MM-DD")],
@@ -3774,7 +3786,7 @@ def make_app(
         _print_result(IngestResult(result.runs))
         raise typer.Exit(result.exit_code)
 
-    @app.command("repair-resolution", rich_help_panel=_PANEL_BY_COMMAND["repair-resolution"])
+    @app.command("repair-resolution")
     def repair_resolution_(
         dry_run: Annotated[
             bool, typer.Option(help="count what would be deleted and change nothing")
@@ -3834,7 +3846,7 @@ def make_app(
         for line in result.lines():
             typer.echo(line)
 
-    @app.command("repair-bars", rich_help_panel=_PANEL_BY_COMMAND["repair-bars"])
+    @app.command("repair-bars")
     def repair_bars(
         security: Annotated[str, typer.Option(help="the security id whose bars to delete")],
         from_: Annotated[str, typer.Option("--from", help="the first session to delete")],
@@ -3879,9 +3891,7 @@ def make_app(
         for line in result.lines():
             typer.echo(line)
 
-    panel = _PANEL_BY_COMMAND["recheck-form4-multi-owner"]
-
-    @app.command("recheck-form4-multi-owner", rich_help_panel=panel)
+    @app.command("recheck-form4-multi-owner")
     def recheck_form4_multi_owner_command(
         output: Annotated[Path | None, typer.Option(help="JSON manifest path")] = None,
         max_requests: Annotated[
@@ -3938,9 +3948,7 @@ def make_app(
         typer.echo(f"summary: {output.with_suffix('.summary.json')}; {summary['counts']}")
         typer.echo(f"XML cache: {summary['cache_dir']}/form4_multi_owner")
 
-    panel = _PANEL_BY_COMMAND["repair-form4-multi-owner"]
-
-    @app.command("repair-form4-multi-owner", rich_help_panel=panel)
+    @app.command("repair-form4-multi-owner")
     def repair_form4_multi_owner_command(
         manifest: Annotated[Path, typer.Option(help="reviewed XML recheck manifest")],
         release: Annotated[str, typer.Option(help="the open data release")],
@@ -3961,7 +3969,7 @@ def make_app(
             raise _fail(_scrubbed(f"repair refused: {exc}", s), ExitCode.FAILED) from None
         typer.echo(f"form4 multi-owner: {count} rows {'would change' if dry_run else 'changed'}")
 
-    @app.command("repair-form4-roles", rich_help_panel=_PANEL_BY_COMMAND["repair-form4-roles"])
+    @app.command("repair-form4-roles")
     def repair_form4_roles_command(
         manifest: Annotated[Path, typer.Option(help="reviewed JSON manifest")],
         release: Annotated[str, typer.Option(help="the open data release")],
@@ -3982,9 +3990,7 @@ def make_app(
             raise _fail(_scrubbed(f"repair refused: {exc}", s), ExitCode.FAILED) from None
         typer.echo(f"form4 roles: {count} rows {'would change' if dry_run else 'changed'}")
 
-    panel = _PANEL_BY_COMMAND["build-form4-roles-manifest"]
-
-    @app.command("build-form4-roles-manifest", rich_help_panel=panel)
+    @app.command("build-form4-roles-manifest")
     def build_form4_roles_manifest_command(
         zip_dir: Annotated[Path, typer.Option(help="directory of cached *_form345.zip files")],
         output: Annotated[Path, typer.Option(help="reviewable JSON manifest path")],
@@ -3999,7 +4005,7 @@ def make_app(
             raise _fail(_scrubbed(f"manifest refused: {exc}", s), ExitCode.FAILED) from None
         typer.echo(f"form4 roles manifest: {count} rows")
 
-    @app.command("repair-form4-titles", rich_help_panel=_PANEL_BY_COMMAND["repair-form4-titles"])
+    @app.command("repair-form4-titles")
     def repair_form4_titles_command(
         manifest: Annotated[Path, typer.Option(help="reviewed JSON manifest")],
         release: Annotated[str, typer.Option(help="the open data release")],
@@ -4020,9 +4026,7 @@ def make_app(
             raise _fail(_scrubbed(f"repair refused: {exc}", s), ExitCode.FAILED) from None
         typer.echo(f"form4 titles: {count} rows {'would change' if dry_run else 'changed'}")
 
-    panel = _PANEL_BY_COMMAND["build-form4-titles-manifest"]
-
-    @app.command("build-form4-titles-manifest", rich_help_panel=panel)
+    @app.command("build-form4-titles-manifest")
     def build_form4_titles_manifest_command(
         output: Annotated[Path, typer.Option(help="reviewable JSON manifest path")],
         zip_dir: Annotated[
@@ -4041,7 +4045,7 @@ def make_app(
         digest = form4_titles_manifest_sha256(output)
         typer.echo(f"form4 titles manifest: {count} rows; sha256 {digest}")
 
-    @app.command("repair-dividends", rich_help_panel=_PANEL_BY_COMMAND["repair-dividends"])
+    @app.command("repair-dividends")
     def repair_dividends(
         release: Annotated[str, typer.Option(help="the open data release (checked on a real run)")],
         to: Annotated[
@@ -4094,7 +4098,7 @@ def make_app(
                 ExitCode.FAILED,
             )
 
-    @app.command("refetch-actions", rich_help_panel=_PANEL_BY_COMMAND["refetch-actions"])
+    @app.command("refetch-actions")
     def refetch_actions_cmd(
         since: Annotated[str, typer.Option(help="first month's first day, YYYY-MM-DD")],
         through: Annotated[str, typer.Option(help="last ex-date to cover, YYYY-MM-DD")],
@@ -4200,9 +4204,7 @@ def make_app(
         typer.echo(result.summary())
         raise typer.Exit(ExitCode.OK if result.ok else ExitCode.FAILED)
 
-    panel = _PANEL_BY_COMMAND["repair-spinoff-splits"]
-
-    @app.command("repair-spinoff-splits", rich_help_panel=panel)
+    @app.command("repair-spinoff-splits")
     def repair_spinoff_splits(
         release: Annotated[str, typer.Option(help="the open data release (checked on a real run)")],
         dry_run: Annotated[
@@ -4250,7 +4252,7 @@ def make_app(
                 ExitCode.FAILED,
             )
 
-    @app.command("spinoff-backfill", rich_help_panel=_PANEL_BY_COMMAND["spinoff-backfill"])
+    @app.command("spinoff-backfill")
     def spinoff_backfill(
         since: Annotated[str, typer.Option(help="first month's day, YYYY-MM-DD")],
         release: Annotated[
@@ -4295,9 +4297,7 @@ def make_app(
         _print_result(result)
         raise typer.Exit(result.exit_code)
 
-    panel = _PANEL_BY_COMMAND["repair-rename-listings"]
-
-    @app.command("repair-rename-listings", rich_help_panel=panel)
+    @app.command("repair-rename-listings")
     def repair_rename_listings_cmd(
         release: Annotated[str, typer.Option(help="the open data release (checked on a real run)")],
         dry_run: Annotated[bool, typer.Option(help="list the rows and change nothing")] = False,
@@ -4333,7 +4333,7 @@ def make_app(
         for line in result.lines():
             typer.echo(line)
 
-    @app.command("repair-restore", rich_help_panel=_PANEL_BY_COMMAND["repair-restore"])
+    @app.command("repair-restore")
     def repair_restore_cmd(
         release: Annotated[str, typer.Option(help="the open data release (its own, a new one)")],
         from_release: Annotated[
@@ -4386,7 +4386,7 @@ def make_app(
         if not dry_run:
             typer.echo(f"now close the release: {result.close_command()}")
 
-    @app.command("spinoff-allocation", rich_help_panel=_PANEL_BY_COMMAND["spinoff-allocation"])
+    @app.command("spinoff-allocation")
     def spinoff_allocation(
         parent: Annotated[str, typer.Option(help="parent security_id")],
         child: Annotated[str, typer.Option(help="child security_id")],
@@ -4439,7 +4439,7 @@ def make_app(
             f"spinoff allocation {parent} -> {child} {ex_date}: {value:g} at {stamp.isoformat()}"
         )
 
-    @app.command("action-retract", rich_help_panel=_PANEL_BY_COMMAND["action-retract"])
+    @app.command("action-retract")
     def action_retract_(
         security: Annotated[str, typer.Option(help="the action's security_id")],
         action_id: Annotated[
@@ -4508,7 +4508,7 @@ def make_app(
                 f"{flag} --reason ... --expect-known-at {result.latest_known_at.isoformat()}"
             )
 
-    @app.command("delete-master-rows", rich_help_panel=_PANEL_BY_COMMAND["delete-master-rows"])
+    @app.command("delete-master-rows")
     def delete_master_rows_(
         manifest: Annotated[
             Path, typer.Option(help="the reviewed manifest CSV (repair.MASTER_MANIFEST_COLUMNS)")
@@ -4574,7 +4574,7 @@ def make_app(
                 f"{len(result.refused)} manifest rows refused: fix the manifest", ExitCode.FAILED
             )
 
-    @app.command("master-retract", rich_help_panel=_PANEL_BY_COMMAND["master-retract"])
+    @app.command("master-retract")
     def master_retract_(
         apply: Annotated[
             bool, typer.Option("--apply", help="retract the rows (default: dry run)")
@@ -4643,7 +4643,7 @@ def make_app(
         for line in result.lines():
             typer.echo(line)
 
-    @app.command(rich_help_panel=_PANEL_BY_COMMAND["health"])
+    @app.command()
     def health(
         check: Annotated[
             bool, typer.Option(help="exit non-zero if any integrity or operations rule fails")
@@ -4772,7 +4772,7 @@ def make_app(
             if failures:
                 raise typer.Exit(ExitCode.FAILED)
 
-    @app.command(rich_help_panel=_PANEL_BY_COMMAND["dashboard"])
+    @app.command()
     def dashboard() -> None:
         """Run the Streamlit dashboard on localhost."""
         argv = [
@@ -4791,7 +4791,7 @@ def make_app(
         ]
         raise typer.Exit(launcher(argv))
 
-    @app.command("stale-keys", rich_help_panel=_PANEL_BY_COMMAND["stale-keys"])
+    @app.command("stale-keys")
     def stale_keys_command() -> None:
         """List reviewed and config entries whose security id left the store (#3387).
 
@@ -4825,7 +4825,7 @@ def make_app(
             ExitCode.FAILED,
         )
 
-    @app.command(rich_help_panel=_PANEL_BY_COMMAND["export"])
+    @app.command()
     def export(
         out_dir: Annotated[Path, typer.Argument(help="directory for <table>.parquet files")],
     ) -> None:
@@ -4840,7 +4840,7 @@ def make_app(
             raise _fail(_scrubbed(f"store busy: {exc}", s), ExitCode.FAILED) from None
         typer.echo(f"exported {len(tables)} tables to {out_dir}")
 
-    @app.command(rich_help_panel=_PANEL_BY_COMMAND["backtest"])
+    @app.command()
     def backtest(
         hypothesis: Annotated[str, typer.Argument(help="the registered hypothesis slug")],
         start: Annotated[str | None, typer.Option(help="first session, YYYY-MM-DD")] = None,
@@ -4914,9 +4914,8 @@ def make_app(
             typer.echo(_scrubbed(outcome.error, s), err=True)
         raise typer.Exit(STATUS_EXIT[outcome.status])
 
-    panel = _PANEL_BY_COMMAND["hypothesis"]
     hypothesis_app = typer.Typer(no_args_is_help=True, help="Pre-register hypotheses.")
-    app.add_typer(hypothesis_app, name="hypothesis", rich_help_panel=panel)
+    app.add_typer(hypothesis_app, name="hypothesis")
 
     @hypothesis_app.command("register")
     def hypothesis_register(
@@ -4988,7 +4987,7 @@ def make_app(
         for key in sorted(values):
             typer.echo(f"  {key} = {json.dumps(values[key], default=str)}")
 
-    @app.command(rich_help_panel=_PANEL_BY_COMMAND["trials"])
+    @app.command()
     def trials(
         hypothesis: Annotated[str | None, typer.Option(help="only this slug")] = None,
         include_synthetic: Annotated[bool, typer.Option(help="list synthetic trials too")] = False,
@@ -5022,7 +5021,7 @@ def make_app(
                 f"{t.status}  {','.join(flags) or '-'}  {message}"
             )
 
-    @app.command("trial-reproduce", rich_help_panel=_PANEL_BY_COMMAND["trial-reproduce"])
+    @app.command("trial-reproduce")
     def trial_reproduce(
         trial_id: Annotated[int, typer.Argument(help="the trial to reproduce")],
         holdout_repeat: Annotated[
@@ -5064,7 +5063,7 @@ def make_app(
         typer.echo(f"reproduced: all {result.compared} base-level strategy metrics are equal")
 
     decision_app = typer.Typer(no_args_is_help=True, help="Record an owner decision.")
-    app.add_typer(decision_app, name="decision", rich_help_panel=_PANEL_BY_COMMAND["decision"])
+    app.add_typer(decision_app, name="decision")
 
     @decision_app.command("gap-signoff")
     def gap_signoff(
@@ -5508,7 +5507,7 @@ def make_app(
         typer.echo(f"decision {decision_id}: shakedown_note for alert {alert}")
 
     sweep_app = typer.Typer(no_args_is_help=True, help="Register, run and judge sweeps.")
-    app.add_typer(sweep_app, name="sweep", rich_help_panel=_PANEL_BY_COMMAND["sweep"])
+    app.add_typer(sweep_app, name="sweep")
 
     @sweep_app.command("register")
     def sweep_register(
@@ -5703,7 +5702,7 @@ def make_app(
         _echo_scrubbed(f"decision {decision_id}: sweep_retired for {slug}", s)
 
     lab_app = typer.Typer(no_args_is_help=True, help="The strategy lab's registry.")
-    app.add_typer(lab_app, name="lab", rich_help_panel=_PANEL_BY_COMMAND["lab"])
+    app.add_typer(lab_app, name="lab")
 
     @lab_app.command("status")
     def lab_status_() -> None:
@@ -5730,9 +5729,8 @@ def make_app(
             raise _lab_fail(exc, s) from None
         _echo_scrubbed(sweep_report.format_lab_status(status), s)
 
-    panel = _PANEL_BY_COMMAND["experiment"]
     experiment_app = typer.Typer(no_args_is_help=True, help="Pre-register and run experiments.")
-    app.add_typer(experiment_app, name="experiment", rich_help_panel=panel)
+    app.add_typer(experiment_app, name="experiment")
 
     @experiment_app.command("register")
     def experiment_register(
@@ -5872,7 +5870,7 @@ def make_app(
         """Run the event-study runner on an open run and record its result."""
         _experiment_study(settings(), run)
 
-    @app.command(rich_help_panel=_PANEL_BY_COMMAND["experiments"])
+    @app.command()
     def experiments(
         registration: Annotated[str | None, typer.Option(help="only this slug")] = None,
         family: Annotated[str | None, typer.Option(help="only this family")] = None,
@@ -5906,7 +5904,7 @@ def make_app(
         no_args_is_help=True,
         help="Record desk-read exposure. There is no edit, delete or withdraw command.",
     )
-    app.add_typer(exposure_app, name="exposure", rich_help_panel=_PANEL_BY_COMMAND["exposure"])
+    app.add_typer(exposure_app, name="exposure")
 
     @exposure_app.command("record")
     def exposure_record(
@@ -5984,7 +5982,7 @@ def make_app(
             raise _refusal(exc, s) from None
         _echo_scrubbed(f"exposure {record.exposure_id}", s)
 
-    @app.command(rich_help_panel=_PANEL_BY_COMMAND["exposures"])
+    @app.command()
     def exposures(
         family: Annotated[str | None, typer.Option(help="only this family")] = None,
         candidate: Annotated[str | None, typer.Option(help="only this candidate")] = None,
@@ -6047,7 +6045,7 @@ def make_app(
             _echo_scrubbed(_exposure_line(r), s)
 
     store_app = typer.Typer(no_args_is_help=True, help="Look after the store file.")
-    app.add_typer(store_app, name="store", rich_help_panel=_PANEL_BY_COMMAND["store"])
+    app.add_typer(store_app, name="store")
 
     @store_app.command("backup")
     def store_backup() -> None:
@@ -6124,7 +6122,7 @@ def make_app(
     archive_app = typer.Typer(
         no_args_is_help=True, help="Move the old EDGAR cache into the archive."
     )
-    app.add_typer(archive_app, name="archive", rich_help_panel=_PANEL_BY_COMMAND["archive"])
+    app.add_typer(archive_app, name="archive")
 
     @archive_app.command("migrate-cache")
     def archive_migrate_cache(
@@ -6217,7 +6215,7 @@ def make_app(
             _echo_scrubbed(line, s)
 
     dataset_app = typer.Typer(no_args_is_help=True, help="Register research datasets.")
-    app.add_typer(dataset_app, name="dataset", rich_help_panel=_PANEL_BY_COMMAND["dataset"])
+    app.add_typer(dataset_app, name="dataset")
 
     @dataset_app.command(
         "register",
@@ -6349,7 +6347,7 @@ def make_app(
     # --- Research labeling (research-labeling spec C12, #1330; plan T124) -------------
 
     corpus_app = typer.Typer(no_args_is_help=True, help="Fetch research corpora from EDGAR.")
-    app.add_typer(corpus_app, name="corpus", rich_help_panel=_PANEL_BY_COMMAND["corpus"])
+    app.add_typer(corpus_app, name="corpus")
     corpus_fetch_app = typer.Typer(no_args_is_help=True, help="Fetch one corpus.")
     corpus_app.add_typer(corpus_fetch_app, name="fetch")
 
@@ -6419,7 +6417,7 @@ def make_app(
     explore_app = typer.Typer(
         no_args_is_help=True, help="Exploratory event questions (reads only, registers nothing)."
     )
-    app.add_typer(explore_app, name="explore", rich_help_panel=_PANEL_BY_COMMAND["explore"])
+    app.add_typer(explore_app, name="explore")
 
     @explore_app.command("run")
     def explore_run(
@@ -6471,7 +6469,7 @@ def make_app(
         no_args_is_help=True,
         help="The discovery engine: records (findings; reads no store) and scheduled jobs (#3784).",
     )
-    app.add_typer(discovery_app, name="discovery", rich_help_panel=_PANEL_BY_COMMAND["discovery"])
+    app.add_typer(discovery_app, name="discovery")
 
     @discovery_app.command("nightly")
     def discovery_nightly_cmd() -> None:
@@ -6680,13 +6678,13 @@ def make_app(
     research_app = typer.Typer(
         no_args_is_help=True, help="Research labeling under ADR 0013 (run by the owner)."
     )
-    app.add_typer(research_app, name="research", rich_help_panel=_PANEL_BY_COMMAND["research"])
+    app.add_typer(research_app, name="research")
 
     analyst_app = typer.Typer(
         no_args_is_help=True,
         help="Read-only primary-source lookups for an analyst agent (data keys only).",
     )
-    app.add_typer(analyst_app, name="analyst", rich_help_panel=_PANEL_BY_COMMAND["analyst"])
+    app.add_typer(analyst_app, name="analyst")
 
     def _research_tool(
         command: str,
@@ -7233,7 +7231,7 @@ def make_app(
         raise typer.Exit(ExitCode.FAILED if result.outcome == "failed" else USAGE_ERROR)
 
     paper_app = typer.Typer(no_args_is_help=True, help="Paper trading (Phase 4).")
-    app.add_typer(paper_app, name="paper", rich_help_panel=_PANEL_BY_COMMAND["paper"])
+    app.add_typer(paper_app, name="paper")
 
     def paper_settings(reason: str | None = None) -> Settings:
         """Settings for a `paper` command, after its usage checks: a blank
@@ -8151,7 +8149,7 @@ def make_app(
         if not report.clean:
             raise typer.Exit(LOTS_RECONCILE_DIFFERENCE_EXIT)
 
-    @app.command("index-check", rich_help_panel=_PANEL_BY_COMMAND["index-check"])
+    @app.command("index-check")
     def index_check_(
         start: Annotated[
             str | None, typer.Option(help="first month, YYYY-MM (default: index_check.start_month)")
@@ -8191,7 +8189,7 @@ def make_app(
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
-    @app.command("identity-check", rich_help_panel=_PANEL_BY_COMMAND["identity-check"])
+    @app.command("identity-check")
     def identity_check_(
         history: Annotated[
             list[str] | None, typer.Option(help="check only this history id (repeatable)")
@@ -8236,7 +8234,7 @@ def make_app(
         if report.misses:
             raise typer.Exit(ExitCode.FAILED)
 
-    @app.command("close-gap", rich_help_panel=_PANEL_BY_COMMAND["close-gap"])
+    @app.command("close-gap")
     def close_gap_(
         reference: Annotated[
             Path, typer.Option(help="CSV of the official closes: columns session,close")
@@ -8274,7 +8272,7 @@ def make_app(
             raise typer.Exit(ExitCode.FAILED)
 
     picks_app = typer.Typer(no_args_is_help=True, help="The weekly pick-list paper book.")
-    app.add_typer(picks_app, name="picks", rich_help_panel=_PANEL_BY_COMMAND["picks"])
+    app.add_typer(picks_app, name="picks")
 
     def picks_refusal(err: PicksRefused) -> typer.Exit:
         for line in err.lines:
@@ -8588,6 +8586,7 @@ def make_app(
         except (PicksRefused, ValueError, OSError) as exc:
             raise _fail(_scrubbed(f"weekly-note: {exc}", s), ExitCode.FAILED) from None
 
+    _assign_help_panels(app)
     return app
 
 
