@@ -1443,8 +1443,8 @@ def _price_chunk(
                 message += f"; {resolution}"
             for key, value in sorted(action_counts.items()):
                 message += f"; {key}={value}"
-            if span_of is not None:
-                message += f"; span={first.isoformat()}..{last.isoformat()}"
+            if span_of is not None:  # at the front: a long message is cut at its end
+                message = f"span={first.isoformat()}..{last.isoformat()}; {message}"
             run = outcome(done, added, message)
             _write_run(conn, run_id, started, clock(), run, mode)
         if fill and tally is not None:
