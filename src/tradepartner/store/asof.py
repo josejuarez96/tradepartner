@@ -3006,3 +3006,43 @@ def last_bar_session(conn: duckdb.DuckDBPyConnection, t: datetime) -> date | Non
     t = _validate_t(t)
     row = conn.execute("SELECT max(session) FROM prices_daily WHERE known_at <= ?", [t]).fetchone()
     return None if row is None else row[0]
+
+
+def securities_first_traded_since(
+    conn: duckdb.DuckDBPyConnection, since: date, known_by: datetime
+) -> set[str]:
+    """Securities whose first stored bar (known by `known_by`) is on or after `since`.
+
+    A panel that starts at `since` holds their whole history. Any earlier bar, traded or
+    not, keeps a security out, so the answer errs towards "has unseen history". A chained
+    successor is always out: the panel gives it its predecessor's bars, which this read
+    of its own stored rows does not see."""
+    rows = conn.execute(
+        "SELECT security_id FROM prices_daily WHERE known_at <= ? "
+        "GROUP BY security_id HAVING MIN(session) >= ?",
+        [known_by, since],
+    ).fetchall()
+    successors = {succ for _pred, succ in live_chains(conn, known_by)}
+    return {str(r[0]) for r in rows} - successors
+
+
+def traded_bar_sessions(
+    conn: duckdb.DuckDBPyConnection,
+    at: datetime,
+    security_ids: Sequence[str],
+    sources: Iterable[str],
+) -> list[date]:
+    """Sessions with a traded bar (volume above zero, from one of `sources`, latest
+    revision known at `at`) for any of `security_ids`, ascending."""
+    if not security_ids:
+        return []
+    rows = conn.execute(
+        "SELECT DISTINCT session FROM ("
+        "  SELECT security_id, session, volume, source FROM prices_daily"
+        "  WHERE known_at <= ? AND security_id IN (SELECT unnest(?))"
+        "  QUALIFY row_number() OVER"
+        "    (PARTITION BY security_id, session ORDER BY known_at DESC) = 1"
+        ") WHERE volume > 0 AND source IN (SELECT unnest(?)) ORDER BY session",
+        [at, list(security_ids), sorted(sources)],
+    ).fetchall()
+    return [r[0] for r in rows]
