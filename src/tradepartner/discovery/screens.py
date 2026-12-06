@@ -89,6 +89,7 @@ class ScreenSpec:
         """The spec as plain JSON-able data, recorded beside every list."""
         return {
             "question": self.question.params(),
+            "expected_sign": self.question.expected_sign,
             "top_n": self.top_n,
             "rank": {"by": self.rank.by, "order": self.rank.order, "n": self.rank.n},
         }
@@ -136,6 +137,12 @@ def parse_screen(raw: bytes) -> ScreenSpec:
     u = question.universe
     if u.start is not None or u.end is not None:
         raise ScreenError("a screen runs on one date: universe.start and universe.end are refused")
+    for c in question.event:
+        if c.name in {"first_crossing_return", "had_event"} and (
+            c.params["min_price"] != u.min_price
+            or c.params["min_median_dollar_volume"] != u.min_median_dollar_volume
+        ):
+            raise ScreenError(f"{c.name} eligibility must match [universe]")
     return ScreenSpec(sid, top_n, Rank(by, order, n), question, hashlib.sha256(raw).hexdigest())
 
 
@@ -158,6 +165,10 @@ def _lookback_start(
     halt needs its last `widest + MARGIN_SESSIONS` bars: the start is the earliest session
     of that many bars over every name with a bar on `day`. None (read all) when no name has
     that many bars."""
+    # A greedy crossing scan has unbounded state: a crossing before a finite lookback
+    # can suppress another crossing near its start, changing later spacing decisions.
+    if any(c.name in {"first_crossing_return", "had_event"} for c in spec.question.event):
+        return None
     widest = 1
     for c in (*spec.question.event, *spec.question.comparison):
         n = c.params.get("n")
@@ -306,12 +317,19 @@ def recorded(path: Path, day: date, screen_id: str | None = None) -> list[dict[s
     ]
 
 
+def is_avoid(row: dict[str, object]) -> bool:
+    """Whether a recorded screen is an avoid list (old unsigned records remain neutral)."""
+    spec = row.get("spec")
+    return isinstance(spec, dict) and spec.get("expected_sign") == -1
+
+
 def candidates_by_security(rows: list[dict[str, object]]) -> dict[str, list[str]]:
-    """security id -> the ids of the recorded screens that listed it (the pack column)."""
+    """Security id -> signed screen labels for the analyst pack column."""
     out: dict[str, list[str]] = {}
     for r in rows:
+        label = f"AVOID {r['screen_id']}" if is_avoid(r) else str(r["screen_id"])
         for _tick, sid, _value, _pos in r["candidates"]:  # type: ignore[attr-defined]
-            out.setdefault(str(sid), []).append(str(r["screen_id"]))
+            out.setdefault(str(sid), []).append(label)
     return out
 
 
@@ -325,6 +343,8 @@ def control_list(row: dict[str, object], cfg: PicksConfig, risk: RiskConfig) -> 
     """The control book's list from one recorded screen row: the top `top_n` candidates in
     the recorded rank order, equal weight (never over the book's cap). Mechanical: no model.
     Raises `ScreenError` when the book cannot hold `top_n` names."""
+    if is_avoid(row):
+        raise ScreenError(f"screen {row['screen_id']} is an avoid list, not a long control list")
     top_n = int(row["spec"]["top_n"])  # type: ignore[index]
     if top_n > cfg.profile.max_names:
         raise ScreenError(f"top_n {top_n} exceeds the book's max_names {cfg.profile.max_names}")

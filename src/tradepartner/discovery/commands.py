@@ -18,15 +18,18 @@ from tradepartner.picks.rules import PicksConfig, Refused
 
 
 def _show(spec: screens.ScreenSpec, day: date, found: list[screens.Candidate]) -> str:
+    avoid = spec.question.expected_sign == -1
+    label = "avoid names" if avoid else "candidates"
     lines = [
-        f"screen {spec.screen_id} on {day}: {len(found)} candidates "
+        f"screen {spec.screen_id} on {day}: {len(found)} {label} "
         f"(spec {spec.sha256[:12]}, rank {spec.rank.by} {spec.rank.order}, top_n {spec.top_n})"
     ]
     for c in found:
         v = "n/a" if c.rank_value is None else f"{c.rank_value:.4g}"
-        mark = "*" if c.position <= spec.top_n else " "
+        mark = "*" if not avoid and c.position <= spec.top_n else " "
         lines.append(f" {mark}{c.position:>3} {c.ticker:<8} {v}")
-    lines.append("(* = the control book's names)")
+    if not avoid:
+        lines.append("(* = the control book's names)")
     return "\n".join(lines)
 
 

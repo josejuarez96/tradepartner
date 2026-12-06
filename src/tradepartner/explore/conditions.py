@@ -123,6 +123,84 @@ def _spy_vs_sma(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
     return out
 
 
+def _spy_return(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    """SPY's event-vintage return, aligned with every stock on that session."""
+    if ctx.spy_id is None:
+        raise ValueError("the market filter needs the SPY benchmark in the store")
+    flags = _ret(ctx, a)
+    spy = ctx.p.with_columns(flags.alias("f")).filter(pl.col("security_id") == ctx.spy_id)
+    return ctx.p.select("si").join(spy.select("si", "f"), on="si", how="left")["f"]
+
+
+def _first_crossing_return(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    """First downward threshold crossing, with greedy spacing after event-day eligibility.
+
+    Price windows use only each event's price vintage. The scan sees each name in
+    session order and remembers only earlier eligible crossings.
+    """
+    above = _ret(ctx, {"n": a["n"], "threshold": a["threshold"], "side": "above"})
+    p = ctx.p.select("security_id", "si", "rclose", "dv20").with_columns(above.alias("above"))
+    p = p.with_columns(
+        pl.col("above").shift(1).over("security_id").alias("prior_above"),
+        (pl.col("si") - pl.col("si").shift(a["n"]).over("security_id") == a["n"]).alias(
+            "exact_window"
+        ),
+    ).with_columns(pl.col("exact_window").shift(1).over("security_id").alias("prior_exact"))
+    out: list[bool | None] = []
+    last_sid: str | None = None
+    last_si = -(10**9)
+    for sid, si, price, dv, is_above, prior_above, exact, prior_exact in p.iter_rows():
+        if sid != last_sid:
+            last_sid, last_si = sid, -(10**9)
+        if is_above is None or prior_above is None:
+            out.append(None)
+            continue
+        crossing = not is_above and prior_above and exact and prior_exact
+        eligible = (
+            price is not None
+            and price >= a["min_price"]
+            and dv is not None
+            and dv >= a["min_median_dollar_volume"]
+        )
+        hit = bool(crossing and eligible and si - last_si > a["spacing"])
+        out.append(hit)
+        if hit:
+            last_si = si
+    return pl.Series("f", out, dtype=pl.Boolean)
+
+
+def _had_event(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    """Whether this name had the configured f-14 event in the last `n` SPY sessions.
+
+    The current session is included. Crossing and market flags reuse the same
+    event-vintage functions as f-14; the latest event session is carried forward
+    only within its own security.
+    """
+    crossing = _first_crossing_return(
+        ctx,
+        {
+            "n": a["crossing_n"],
+            "threshold": a["threshold"],
+            "spacing": a["spacing"],
+            "min_price": a["min_price"],
+            "min_median_dollar_volume": a["min_median_dollar_volume"],
+        },
+    )
+    market = _spy_return(
+        ctx, {"n": a["crossing_n"], "threshold": a["market_threshold"], "side": "above"}
+    )
+    hit = crossing.fill_null(False) & market.fill_null(False)
+    p = ctx.p.select("security_id", "si").with_columns(hit.alias("hit"))
+    last = (
+        pl.when(pl.col("hit")).then(pl.col("si")).otherwise(None).forward_fill().over("security_id")
+    )
+    within = (pl.col("si") - last) <= a["n"]
+    known = crossing.is_not_null() & market.is_not_null()
+    return p.select(pl.when(within).then(True).when(known).then(False).otherwise(None).alias("f"))[
+        "f"
+    ]
+
+
 def _aligned(ctx: Ctx, found: pl.DataFrame, col: str) -> pl.Series:
     """`found` (rid, <col>) back in `ctx.p` row order."""
     out: pl.Series = ctx.p.select("rid").join(found, on="rid", how="left")[col]
@@ -336,6 +414,30 @@ CONDITIONS: dict[str, Cond] = {
     "new_extreme": Cond({"n": _REQ, "side": ("high", "low")}, _extreme),
     "rel_volume": Cond({"n": 20, "multiple": _REQ}, _rel_volume),
     "spy_vs_sma": Cond({"n": _REQ, "side": _SIDE}, _spy_vs_sma),
+    "spy_return": Cond({"n": _REQ, "threshold": _REQ, "side": _SIDE}, _spy_return),
+    "first_crossing_return": Cond(
+        {
+            "n": _REQ,
+            "threshold": _REQ,
+            "spacing": _REQ,
+            "min_price": _REQ,
+            "min_median_dollar_volume": _REQ,
+        },
+        _first_crossing_return,
+    ),
+    "had_event": Cond(
+        {
+            "source": ("f-14",),
+            "n": _REQ,
+            "crossing_n": _REQ,
+            "threshold": _REQ,
+            "spacing": _REQ,
+            "market_threshold": _REQ,
+            "min_price": _REQ,
+            "min_median_dollar_volume": _REQ,
+        },
+        _had_event,
+    ),
     "insider_net": Cond(
         {"n": _REQ, "side": ("buy", "sell"), "min_shares": 0.0}, _insider, needs=("f4",)
     ),
@@ -375,7 +477,9 @@ def validate_condition(name: Any, given: dict[str, Any], where: str) -> dict[str
         v = given[key]
         if isinstance(default, tuple) and v not in default:
             raise ValueError(f"{where}/{name}: `{key}` must be one of {list(default)}")
-        if key in ("n", "max_age_days") and (not isinstance(v, int) or v < 1):
+        if key in ("n", "crossing_n", "spacing", "max_age_days") and (
+            not isinstance(v, int) or v < 1
+        ):
             raise ValueError(f"{where}/{name}: `{key}` must be a positive whole number")
         out[key] = v
     return out

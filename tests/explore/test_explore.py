@@ -150,6 +150,41 @@ def test_and_combination_narrows_events(store: duckdb.DuckDBPyConnection) -> Non
     assert r.events == 2  # only the day each name fell 20%
 
 
+def test_historical_top_liquidity_rank_uses_event_date_stock_type(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    store.execute("UPDATE prices_daily SET volume = 2000000 WHERE security_id = 'SEC_A'")
+    later = session_close(S[80])
+    store.execute(
+        "INSERT INTO classifications VALUES (?,?,?,?,?,?,?,?,?)",
+        ["SEC_A", 7372, "etf", "type_revision", later, later, "edgar", "filing", None],
+    )
+    q = _q(
+        BIG_DROP,
+        extra="[universe]\ncommon_only = true\ntop_n_by_liquidity = 1\nmin_price = 5\n",
+    )
+    assert _run(store, q).rows[0].events == 1
+    earlier = session_close(S[20])
+    store.execute(
+        "INSERT INTO classifications VALUES (?,?,?,?,?,?,?,?,?)",
+        ["SEC_A", 7372, "etf", "type_revision", earlier, earlier, "edgar", "filing", None],
+    )
+    assert _run(store, q).rows[0].events == 0
+
+
+def test_historical_top_liquidity_reports_missing_event_date_type(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    store.execute("DELETE FROM classifications WHERE security_id = 'SEC_A'")
+    q = _q(
+        BIG_DROP,
+        extra="[universe]\ncommon_only = true\ntop_n_by_liquidity = 1\nmin_price = 5\n",
+    )
+    result = _run(store, q)
+    assert result.rows[0].events == 0
+    assert any("no classification known at the event: h5 1" in note for note in result.notes)
+
+
 def test_comparison_same_date_fail_only_uses_event_dates(
     store: duckdb.DuckDBPyConnection,
 ) -> None:
@@ -1177,6 +1212,22 @@ def test_fingerprint_ignores_order_of_conditions_horizons_and_zero_cost() -> Non
     assert a.fingerprint(None) != a.fingerprint(5.0)
 
 
+def test_legacy_question_fingerprint_is_stable_with_optional_liquidity_rank() -> None:
+    source = (
+        'name = "legacy fingerprint pin"\n'
+        '[[event]]\ncondition = "return"\nn = 5\nthreshold = -0.1\nside = "below"\n'
+        '[comparison]\nkind = "all_other"\n'
+        "[outcome]\nhorizons = [20]\n"
+        "[universe]\nmin_price = 5\ncommon_only = true\n"
+    )
+    q = parse_question(source)
+    assert q.fingerprint(None) == "c8aa29ac98f893252e79dbb8d70e55b9cf6df0431430c261cd087fb313ee9e8c"
+    assert "top_n_by_liquidity" not in q.params()["universe"]
+    assert parse_question(source + "top_n_by_liquidity = 500\n").fingerprint(None) != q.fingerprint(
+        None
+    )
+
+
 def test_fingerprint_ignores_int_float_spelling_and_repeated_horizons() -> None:
     ret = '[[event]]\ncondition = "return"\nn = 1\nthreshold = {}\nside = "below"\n'
     a = parse_question(_q(ret.format("0"), ALL_OTHER, horizons="5, 20, 20"))
@@ -1596,7 +1647,53 @@ def test_late_bar_revision_is_counted_in_look_notes(store: duckdb.DuckDBPyConnec
         ["SEC_A", S[50], 7.0, 7.0, 7.0, 7.0, 1_000_000, late, late, "alpaca", "bar"],
     )
     result = _run(store, _q(BIG_DROP))
-    assert any("late bar corrections" in note and "1" in note for note in result.notes)
+    assert any("1 event flags use late bar corrections" in note for note in result.notes)
+
+
+def test_top_liquidity_rank_tracks_other_names_late_bars(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    store.execute("UPDATE prices_daily SET volume = 2000000 WHERE security_id = 'SEC_A'")
+    late = session_close(S[60])
+    store.execute(
+        "INSERT INTO prices_daily VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ["SEC_B", S[45], 10.0, 10.0, 10.0, 10.0, 1_100_000, late, late, "alpaca", "bar"],
+    )
+    q = _q(
+        BIG_DROP,
+        extra="[universe]\ncommon_only = true\ntop_n_by_liquidity = 1\nmin_price = 5\n",
+    )
+    result = _run(store, q)
+    assert result.rows[0].events == 1
+    assert any("1 event flags use late bar corrections" in note for note in result.notes)
+
+
+def test_crossing_spacing_carries_late_bar_dependency_forward(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    # A late correction erases the crossing at S50. The next one at S54 survives;
+    # its own one-bar price window cannot see S50, but its spacing state can.
+    store.execute(
+        "UPDATE prices_daily SET open=10, high=10, low=10, close=10 "
+        "WHERE security_id='SEC_A' AND session BETWEEN ? AND ?",
+        [S[51], S[53]],
+    )
+    store.execute(
+        "UPDATE prices_daily SET open=8, high=8, low=8, close=8 "
+        "WHERE security_id='SEC_A' AND session=?",
+        [S[54]],
+    )
+    late = session_close(S[60])
+    store.execute(
+        "INSERT INTO prices_daily VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ["SEC_A", S[50], 10.0, 10.0, 10.0, 10.0, 1_000_000, late, late, "alpaca", "bar"],
+    )
+    crossing = (
+        '[[event]]\ncondition = "first_crossing_return"\nn = 1\nthreshold = -0.1\n'
+        "spacing = 3\nmin_price = 0\nmin_median_dollar_volume = 0\n"
+    )
+    result = _run(store, _q(crossing, ALL_OTHER))
+    assert any("1 event flags use late bar corrections" in note for note in result.notes)
 
 
 def test_bulk_loaded_bar_is_not_counted_as_a_correction(

@@ -795,9 +795,20 @@ def load(
     price_conditions = [
         c
         for c in (*q.event, *q.comparison)
-        if c.name in {"price_vs_sma", "return", "new_extreme", "spy_vs_sma"}
+        if c.name
+        in {
+            "price_vs_sma",
+            "return",
+            "new_extreme",
+            "spy_vs_sma",
+            "spy_return",
+            "first_crossing_return",
+            "had_event",
+        }
     ]
-    width = max((int(c.params["n"]) for c in price_conditions), default=0)
+    width = max(
+        (int(c.params.get("crossing_n", c.params["n"])) for c in price_conditions), default=0
+    )
     volume_needed = "rel_volume" in extra_needs or any(
         c.name == "rel_volume" for c in (*q.event, *q.comparison)
     )
@@ -852,6 +863,20 @@ def eligibility(q: Question, bench: list[str], common_ids: list[str] | None) -> 
     elig = elig & ~pl.col("security_id").is_in(bench)
     if common_ids is not None:
         elig = elig & pl.col("security_id").is_in(common_ids)
+    if u.top_n_by_liquidity is not None:
+        rank = (
+            pl.when(elig)
+            .then(
+                pl.struct(
+                    (-pl.col("dv20")).alias("liquidity_desc"),
+                    pl.col("security_id"),
+                )
+            )
+            .otherwise(None)
+            .rank("ordinal")
+            .over("session")
+        )
+        elig = elig & (rank <= u.top_n_by_liquidity)
     return elig
 
 
@@ -897,16 +922,36 @@ def run_question(
         cmp_ = pl.Series([False] * p.height)
 
     u = q.universe
-    elig = eligibility(q, ld.bench, ld.common_ids)
+    ranked_ids: pl.DataFrame | None = None
+    unknown_ranked: pl.DataFrame | None = None
+    if u.common_only and u.top_n_by_liquidity is not None:
+        assert revisions is not None
+        # A historical rank must form its denominator from the stock types known
+        # at each session's close, before selecting the day's top liquid names.
+        typed = classes_as_of_event(p.with_columns(ev.alias("ev")), revisions)
+        unranked_q = replace(q, universe=replace(u, top_n_by_liquidity=None))
+        elig = eligibility(unranked_q, ld.bench, None)
+        unknown_ranked = typed.filter(elig & pl.col("ev") & pl.col("stype").is_null()).select("rid")
+        ranked_ids = (
+            typed.filter(pl.col("stype") == "common")
+            .filter(eligibility(q, ld.bench, None))
+            .select("rid")
+        )
+    else:
+        elig = eligibility(q, ld.bench, ld.common_ids)
     d = p.with_columns(ev.alias("ev"), cmp_.alias("cmp")).filter(
         elig & (pl.col("ev") | pl.col("cmp"))
     )
+    if ranked_ids is not None:
+        d = d.join(ranked_ids, on="rid", how="semi")
     if u.end is not None:
         d = d.filter(pl.col("session") <= u.end)
     unclassified = d.clear().select("rid")
     if revisions is not None:
         # each row's type is the revision known by ITS event close, never a later one
         d, unclassified = _classified_as_of_event(d, revisions)
+    if unknown_ranked is not None:
+        unclassified = unknown_ranked
     if q.comparison_kind == "same_date_fail":
         days = d.filter(pl.col("ev"))["si"].unique()
         d = d.filter(pl.col("ev") | pl.col("si").is_in(days.to_list()))
@@ -915,9 +960,11 @@ def run_question(
         [
             19,  # median dollar volume always reads 20 bars
             *(
-                int(c.params["n"]) - (c.name in {"price_vs_sma", "new_extreme"})
+                int(c.params["n"])
+                + (c.name in {"first_crossing_return", "had_event"})
+                - (c.name in {"price_vs_sma", "new_extreme"})
                 for c in q.event
-                if "n" in c.params and c.name != "spy_vs_sma"
+                if "n" in c.params and c.name not in {"spy_vs_sma", "spy_return"}
             ),
         ]
     )
@@ -935,7 +982,22 @@ def run_question(
         .over("security_id")
         .alias("late"),
     )
-    spy_width = max((int(c.params["n"]) for c in q.event if c.name == "spy_vs_sma"), default=0)
+    if any(c.name in {"first_crossing_return", "had_event"} for c in q.event):
+        # Greedy spacing has unbounded history: changing an old crossing can change
+        # which later crossings survive, even beyond one spacing interval.
+        dependencies = dependencies.with_columns(
+            pl.col("late").cum_max().over("security_id").alias("late")
+        )
+    spy_width = max(
+        (
+            int(c.params["crossing_n"]) + int(c.params["n"]) + 1
+            if c.name == "had_event"
+            else int(c.params["n"]) + (c.name == "spy_return")
+            for c in q.event
+            if c.name in {"spy_vs_sma", "spy_return", "had_event"}
+        ),
+        default=0,
+    )
     spy_days: list[int] = []
     if spy_width and spy_id is not None:
         spy_days = (
@@ -948,10 +1010,33 @@ def run_question(
             .filter(pl.col("late") == 1)["si"]
             .to_list()
         )
+    rank_late_days: list[int] = []
+    if u.top_n_by_liquidity is not None:
+        # A corrected volume or close for any member can move another name across
+        # the daily liquidity cutoff, even if that other name has no late bar.
+        rank_late_days = (
+            p.with_columns(late)
+            .select(
+                "si",
+                pl.col("late")
+                .cast(pl.Int8)
+                .rolling_max(20, min_samples=1)
+                .over("security_id")
+                .alias("late"),
+            )
+            .group_by("si")
+            .agg(pl.col("late").max())
+            .filter(pl.col("late") == 1)["si"]
+            .to_list()
+        )
     late_count = (
         d.filter(pl.col("ev"))
         .join(dependencies.select("rid", "si", "late"), on="rid", suffix="_dep")
-        .filter((pl.col("late") == 1) | pl.col("si_dep").is_in(spy_days))
+        .filter(
+            (pl.col("late") == 1)
+            | pl.col("si_dep").is_in(spy_days)
+            | pl.col("si_dep").is_in(rank_late_days)
+        )
         .height
     )
 
@@ -1041,6 +1126,11 @@ def run_question(
         "and known by each event close; outcomes use prices known by the read limit. "
         f"{late_count} event flags use late bar corrections "
         f"(more than {settings.explore.late_bar_grace_sessions} sessions after the bar)."
+        + (
+            " For greedy crossings, this dependency count is a conservative upper bound."
+            if any(c.name in {"first_crossing_return", "had_event"} for c in q.event)
+            else ""
+        )
     )
     notes += _exit_notes(rows, primary, dict(values.counts))
     notes += other_notes  # the other policy's caveat lines (and any exit it could not value)

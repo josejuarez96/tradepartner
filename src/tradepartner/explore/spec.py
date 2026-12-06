@@ -36,6 +36,7 @@ class Universe:
     min_price: float = 0.0
     min_median_dollar_volume: float = 0.0
     common_only: bool = False
+    top_n_by_liquidity: int | None = None
     start: date | None = None
     end: date | None = None
 
@@ -111,6 +112,7 @@ class Question:
             "universe": {
                 k: (v.isoformat() if isinstance(v, date) else v)
                 for k, v in vars(self.universe).items()
+                if k != "top_n_by_liquidity" or v is not None
             },
         }
 
@@ -202,12 +204,22 @@ def parse_question(text: str) -> Question:
     ):
         raise QuestionError("outcome.horizons must be positive whole sessions")
     u = _table(d, "universe")
-    bad = set(u) - {"min_price", "min_median_dollar_volume", "common_only", "start", "end"}
+    bad = set(u) - {
+        "min_price",
+        "min_median_dollar_volume",
+        "common_only",
+        "top_n_by_liquidity",
+        "start",
+        "end",
+    }
     if bad:
         raise QuestionError(f"unknown universe keys: {sorted(bad)}")
     common_only = u.get("common_only", False)
     if not isinstance(common_only, bool):
         raise QuestionError("universe.common_only must be true or false")
+    top_n = u.get("top_n_by_liquidity")
+    if top_n is not None and (isinstance(top_n, bool) or not isinstance(top_n, int) or top_n < 1):
+        raise QuestionError("universe.top_n_by_liquidity must be a positive whole number")
     sign = d.get("expected_sign")
     if sign is not None and sign not in ("+", "-"):
         raise QuestionError('expected_sign must be "+" or "-"')
@@ -228,6 +240,7 @@ def parse_question(text: str) -> Question:
             min_price=_number(u, "min_price"),
             min_median_dollar_volume=_number(u, "min_median_dollar_volume"),
             common_only=common_only,
+            top_n_by_liquidity=top_n,
             start=_day(u, "start"),
             end=_day(u, "end"),
         ),

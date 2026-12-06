@@ -45,6 +45,7 @@ NEW_YORK = ZoneInfo("America/New_York")
 STATE_NAME = "discovery_nightly.json"
 STREAK_NAME = "shadow_streak.json"
 DEFAULT_SCREEN = "docs/research/screens/decline-63-seed.toml"
+LEAD_SCREENS = ["docs/research/screens/f-14.toml", "docs/research/screens/f-15.toml"]
 
 
 class DiscoveryConfig(BaseSettings):
@@ -67,7 +68,7 @@ class DiscoveryConfig(BaseSettings):
     alert_store_wait_seconds: int = Field(default=30, ge=0, le=600)
     #: the screen files the nightly runs for the latest session (`discovery screen <file>`),
     #: relative to the working directory or absolute; empty runs none
-    screens: list[str] = Field(default_factory=lambda: [DEFAULT_SCREEN])
+    screens: list[str] = Field(default_factory=lambda: [DEFAULT_SCREEN, *LEAD_SCREENS])
 
 
 class StepAttention(Exception):

@@ -141,6 +141,18 @@ def test_rank_orders_candidates_and_breaks_ties_by_security_id(
     assert got[0].rank_value == pytest.approx(-0.2)
 
 
+def test_top_liquidity_universe_ranks_all_eligible_names_before_event_hits(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    store.execute("UPDATE prices_daily SET volume = 100000 WHERE security_id = 'SEC_C'")
+    store.execute("UPDATE prices_daily SET volume = 1200000 WHERE security_id = 'SEC_B'")
+    two = spec(extra="[universe]\ncommon_only = true\ntop_n_by_liquidity = 2\n")
+    three = spec(extra="[universe]\ncommon_only = true\ntop_n_by_liquidity = 3\n")
+    # On S50, D is the most liquid, B is second but has no event, and A is third.
+    assert tickers(screens.evaluate(store, SETTINGS, two, S[50], at(S[50]))) == ["D"]
+    assert tickers(screens.evaluate(store, SETTINGS, three, S[50], at(S[50]))) == ["D", "A"]
+
+
 def test_data_known_after_the_date_changes_nothing() -> None:
     k = 52
     full, cut = _store(), _store()
@@ -299,6 +311,21 @@ def test_control_list_is_the_top_n_of_the_recorded_rank(tmp_path: Path) -> None:
     assert parse_pick_file(text).picks[0].ticker == "T0"  # `picks run --file` reads it
 
 
+def test_avoid_screen_cannot_become_a_long_control_list(tmp_path: Path) -> None:
+    from tradepartner.discovery import commands
+
+    sp = spec(extra='expected_sign = "-"\n')
+    path = tmp_path / "screens.jsonl"
+    cands = [screens.Candidate("SEC_A", "A", 1.0, 1)]
+    screens.record_screen(path, sp, FRI, cands, NIGHT)
+    row = screens.recorded(path, FRI)[0]
+    assert screens.candidates_by_security([row]) == {"SEC_A": ["AVOID below-5"]}
+    shown = commands._show(sp, FRI, cands)
+    assert "avoid names" in shown and "control book" not in shown
+    with pytest.raises(screens.ScreenError, match="avoid list"):
+        screens.control_list(row, PicksConfig().select("control"), RiskConfig())
+
+
 def test_control_list_takes_n_names_at_equal_weight(tmp_path: Path) -> None:
     sp = spec(body=BODY.replace("top_n = 1", "top_n = 3"))
     path = tmp_path / "screens.jsonl"
@@ -399,6 +426,27 @@ def test_pack_has_a_candidates_column_from_the_record(settings: Settings) -> Non
     assert header[-1] == "candidates"
     assert rows["BBB"].endswith(",below-5") and not rows["AAA"].endswith("below-5")
     assert "below-5: 1 candidates" in md
+
+
+def test_pack_labels_avoid_names(settings: Settings) -> None:
+    from test_picks import _store_with_bars
+
+    _store_with_bars(settings, ["AAA", "BBB"], days=36)
+    path = screens.screens_path(settings.store.path)
+    day = date(2026, 12, 10)
+    screens.record_screen(
+        path,
+        spec(extra='expected_sign = "-"\n'),
+        day,
+        [screens.Candidate("BBB", "BBB", 1.0, 1)],
+        datetime(2026, 12, 10, 22, 0, tzinfo=UTC),
+    )
+    csv_text, md = _pack(settings, "2026-12-10")
+    assert any(
+        line.startswith("BBB,") and line.endswith(",AVOID below-5")
+        for line in csv_text.splitlines()
+    )
+    assert "below-5: 1 AVOID names" in md
 
 
 def test_pack_says_when_no_list_was_recorded_and_refuses_a_broken_chain(
