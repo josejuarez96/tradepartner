@@ -28,6 +28,7 @@ from lookahead.harness import PROBE_EPSILON, TruncatedStore, probe_timestamps
 from tradepartner.adapters.filings import DelistingFiling
 from tradepartner.calendar import session_close
 from tradepartner.config import Settings
+from tradepartner.repair import store_resolver
 from tradepartner.store import schema
 from tradepartner.store.db import configure_connection, insert_row
 from tradepartner.store.delistings import (
@@ -434,6 +435,149 @@ def _row(
 
 def _form_25(sid: str, exchange: str, filed_at: datetime, class_title: str) -> dict[str, Any]:
     return {**_delisting(sid, exchange, filed_at), "form": "25-NSE", "class_title": class_title}
+
+
+def test_q_symbol_move_ends_exchange_listing_only_when_known(
+    synthetic: duckdb.DuckDBPyConnection,
+) -> None:
+    sid = "0000799850"
+    insert_row(
+        synthetic, "listings", _row(sid, "CRMT", "NASDAQ", date(2019, 1, 2), class_title=None)
+    )
+    insert_row(synthetic, "listings", _row(sid, "CRMT", "NASDAQ", date(2020, 1, 2)))
+    insert_row(
+        synthetic,
+        "prices_daily",
+        {**_bar(sid, date(2026, 12, 1)), "ingested_at": datetime(2026, 12, 5, tzinfo=UTC)},
+    )
+    insert_row(
+        synthetic,
+        "prices_daily",
+        {**_bar(sid, date(2026, 12, 4)), "ingested_at": datetime(2026, 12, 5, tzinfo=UTC)},
+    )
+    known = datetime(2026, 12, 3, 21, tzinfo=UTC)
+    insert_row(
+        synthetic,
+        "symbol_changes",
+        {
+            "security_id": sid,
+            "old_symbol": "CRMT",
+            "new_symbol": "CRMTQ",
+            "old_cusip": "",
+            "new_cusip": "",
+            "process_date": date(2026, 12, 2),
+            "source_action_id": "q-move",
+            "known_at": known,
+            "ingested_at": known,
+            "source": "alpaca",
+            "provenance": "action",
+        },
+    )
+    before = listing_ends_as_of(synthetic, known - timedelta(microseconds=1), _settings())
+    after = listing_ends_as_of(synthetic, known, _settings())
+    assert before["status"].to_list() == ["listed", "listed"]
+    assert after["end_session"].to_list() == [date(2019, 12, 31), date(2026, 12, 1)]
+    rows = listing_ends_as_of(synthetic, known, _settings()).filter(pl.col("security_id") == sid)
+    assert rows["status"].to_list() == ["transferred", "delisted"]
+    assert (
+        store_resolver(synthetic, _at(2026, 12, 5), _settings()).resolve("CRMTQ", date(2026, 12, 4))
+        == sid
+    )
+
+
+def test_q_symbol_end_leaves_a_relisting_of_the_same_ticker_live(
+    synthetic: duckdb.DuckDBPyConnection,
+) -> None:
+    """#4149's NINE: Alpaca moved NINE to NINEQ on 2026-02-03, a 25-NSE
+    followed, and NINE relisted on the NYSE (8-A12B) from 2026-03-04. The Q
+    move ends only the listing it left; the relisting stays live once a bar
+    after the move is stored, as Form 25 ends do (#1163)."""
+    sid = "0001532286"
+    insert_row(synthetic, "listings", _row(sid, "NINE", "NYSE", date(2020, 8, 6)))
+    insert_row(
+        synthetic,
+        "listings",
+        {**_row(sid, "NINE", "NYSE", date(2026, 3, 4)), "ingested_at": _at(2026, 12, 5)},
+    )
+    known = datetime(2026, 2, 4, 21, tzinfo=UTC)
+    insert_row(
+        synthetic,
+        "symbol_changes",
+        {
+            "security_id": sid,
+            "old_symbol": "NINE",
+            "new_symbol": "NINEQ",
+            "old_cusip": "",
+            "new_cusip": "",
+            "process_date": date(2026, 2, 3),
+            "source_action_id": "nine-q",
+            "known_at": known,
+            "ingested_at": known,
+            "source": "alpaca",
+            "provenance": "action",
+        },
+    )
+    # Without a bar after the move, the relisting reads as closed (#1163).
+    rows = listing_ends_as_of(synthetic, _at(2026, 12, 5), _settings())
+    mine = rows.filter(pl.col("security_id") == sid).sort("valid_from")
+    assert mine["status"].to_list() == ["delisted", "delisted"]
+    # #4149 resumed NINE's bars: a bar after the move keeps the relisting live.
+    insert_row(
+        synthetic,
+        "prices_daily",
+        {**_bar(sid, date(2026, 12, 4)), "ingested_at": _at(2026, 12, 5)},
+    )
+    rows = listing_ends_as_of(synthetic, _at(2026, 12, 5), _settings())
+    mine = rows.filter(pl.col("security_id") == sid).sort("valid_from")
+    assert mine["status"].to_list() == ["delisted", "listed"]
+    assert mine["delisting_form"].to_list() == ["Q-SYMBOL", None]
+
+
+def test_later_form25_does_not_end_earlier_same_ticker_filing_line(
+    synthetic: duckdb.DuckDBPyConnection,
+) -> None:
+    sid = "0000000410"
+    insert_row(synthetic, "listings", _row(sid, "SAME", "NASDAQ", date(2019, 1, 2)))
+    insert_row(synthetic, "listings", _row(sid, "SAME", "NASDAQ", date(2024, 1, 2)))
+    insert_row(
+        synthetic,
+        "delistings",
+        {
+            **_form_25(sid, "NASDAQ", _ny(2026, 11, 2, 12, 0), "Common Stock"),
+            "ingested_at": _at(2026, 12, 5),
+        },
+    )
+    rows = listing_ends_as_of(synthetic, _at(2026, 12, 5), _settings()).sort("valid_from")
+    assert rows["status"].to_list() == ["listed", "delisted"]
+
+
+def test_q_suffix_action_keeps_an_observed_exchange_destination_live(
+    synthetic: duckdb.DuckDBPyConnection,
+) -> None:
+    sid = "0000000411"
+    insert_row(synthetic, "listings", _row(sid, "X", "NYSE", date(2020, 1, 2)))
+    destination = _row(sid, "XQ", "NYSE", date(2026, 12, 2))
+    insert_row(synthetic, "listings", {**destination, "ingested_at": _at(2026, 12, 3)})
+    known = datetime(2026, 12, 3, 21, tzinfo=UTC)
+    insert_row(
+        synthetic,
+        "symbol_changes",
+        {
+            "security_id": sid,
+            "old_symbol": "X",
+            "new_symbol": "XQ",
+            "old_cusip": "",
+            "new_cusip": "",
+            "process_date": date(2026, 12, 2),
+            "source_action_id": "q-suffix-listed",
+            "known_at": known,
+            "ingested_at": known,
+            "source": "alpaca",
+            "provenance": "action",
+        },
+    )
+    rows = listing_ends_as_of(synthetic, known, _settings()).sort("valid_from")
+    assert rows["status"].to_list() == ["listed", "listed"]
 
 
 class TestExchangeTagFlip:
@@ -1146,7 +1290,9 @@ class TestCompoundTitles:
         assert before["status"].to_list() == ["listed"]
         after = listing_ends_as_of(synthetic, filed, _settings(), ids)
         assert after["status"].to_list() == ["delisted"]
-        truncated = TruncatedStore(synthetic, tables=("listings", "delistings", "prices_daily"))
+        truncated = TruncatedStore(
+            synthetic, tables=("listings", "delistings", "prices_daily", "symbol_changes")
+        )
         try:
             for t in probe_timestamps(synthetic, ("listings", "delistings")):
                 full = listing_ends_as_of(synthetic, t, _settings())
@@ -1235,7 +1381,9 @@ class TestFormTwentyFiveCloseOverRelisting:
 
     def test_no_look_ahead(self, synthetic: duckdb.DuckDBPyConnection) -> None:
         self._store(synthetic, date(2021, 9, 8), date(2021, 9, 9))
-        truncated = TruncatedStore(synthetic, tables=("listings", "delistings", "prices_daily"))
+        truncated = TruncatedStore(
+            synthetic, tables=("listings", "delistings", "prices_daily", "symbol_changes")
+        )
         probes = set(probe_timestamps(synthetic, ("listings", "delistings", "prices_daily")))
         settings = _settings()
         try:
@@ -1253,7 +1401,7 @@ class TestNoLookAhead:
     def test_listing_ends_invariant_on_fixture_store(
         self, fixture_store: duckdb.DuckDBPyConnection
     ) -> None:
-        tables = ("listings", "delistings", "prices_daily")
+        tables = ("listings", "delistings", "prices_daily", "symbol_changes")
         truncated = TruncatedStore(fixture_store, tables=tables)
         # Probes around every listing and delisting known_at, plus every
         # session close in the week or so around each filing (bars decide ends).

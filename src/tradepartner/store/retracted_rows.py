@@ -180,6 +180,25 @@ def retract(
     return int(moved)
 
 
+def unrestored_action_keys(
+    conn: duckdb.DuckDBPyConnection, security_ids: Sequence[str]
+) -> frozenset[tuple[str, str, str, str]]:
+    """The logical keys of `corporate_actions` rows retracted and not restored, for
+    `security_ids` (#4215): `(security_id, source_action_id, action_type, ex_date)` with
+    the last two empty for an id-bearing action and the id empty otherwise, the shape
+    of `KEY_COLUMNS` / `_key_expr`. The ingest skips a vendor row with such a key, so a
+    retraction holds until `restore`. Reads no `known_at`: a retraction is a fact of
+    the store now, as `retract` itself is."""
+    if not security_ids:
+        return frozenset()
+    rows = conn.execute(
+        "SELECT DISTINCT row_key FROM retracted_rows WHERE table_name = 'corporate_actions' "
+        "AND restored_at IS NULL AND row_key[1] IN (SELECT unnest(?))",
+        [sorted(set(security_ids))],
+    ).fetchall()
+    return frozenset((str(k[0]), str(k[1]), str(k[2]), str(k[3])) for (k,) in rows)
+
+
 def _key_text(conn: duckdb.DuckDBPyConnection, table: str, key: Sequence[Any]) -> list[str]:
     """`key` as the `row_key` text the table's own column types give it."""
     names = KEY_COLUMNS[table]

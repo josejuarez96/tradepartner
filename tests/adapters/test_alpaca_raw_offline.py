@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 import requests
+from alpaca.common.exceptions import APIError
 from alpaca.data.enums import CorporateActionsType, DataFeed
 from alpaca.data.historical.corporate_actions import CorporateActionsClient
 from alpaca.data.historical.stock import StockHistoricalDataClient
@@ -587,3 +588,163 @@ def test_data_timeout_adapter_keeps_a_caller_timeout(monkeypatch: pytest.MonkeyP
     adapter.send(request, timeout=None)
     adapter.send(request, timeout=2.0)
     assert seen == [5, 5, 2.0]
+
+
+# --- #3542: retry transient errors per batch ---------------------------------------
+
+
+class _FakeHttpError:
+    def __init__(self, status: int) -> None:
+        self.response = type("R", (), {"status_code": status})()
+
+
+def _api_error(status: int) -> APIError:
+    return APIError('{"code": 0, "message": "x"}', _FakeHttpError(status))
+
+
+@pytest.fixture
+def _alpaca_sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    sleeps: list[float] = []
+    monkeypatch.setattr(alpaca_raw, "retry_sleep", sleeps.append)
+    return sleeps
+
+
+def _retry_settings(**alpaca: Any) -> Settings:
+    return Settings(
+        _env_file=None,
+        alpaca_api_key="PKFAKE1234567890ABCD",
+        alpaca_api_secret="SKFAKE1234567890ABCD",
+        alpaca={"symbols_per_request": 1, **alpaca},
+    )
+
+
+def test_daily_bars_retries_connection_error(
+    monkeypatch: pytest.MonkeyPatch, _alpaca_sleeps: list[float]
+) -> None:
+    calls = 0
+
+    def fake(self: StockHistoricalDataClient, request_params: StockBarsRequest) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise requests.ConnectionError("reset")
+        return {s: [{"c": 1.0}] for s in request_params.symbol_or_symbols}
+
+    monkeypatch.setattr(StockHistoricalDataClient, "get_stock_bars", fake)
+    out = alpaca_raw.daily_bars(
+        ["A"],
+        date(2026, 9, 30),
+        date(2026, 9, 30),
+        settings=_retry_settings(fetch_backoff_seconds=1.5),
+    )
+    assert out["bars"] == {"A": [{"c": 1.0}]}
+    assert calls == 2
+    assert _alpaca_sleeps == [1.5]
+
+
+def test_retry_resends_only_the_failing_batch(
+    monkeypatch: pytest.MonkeyPatch, _alpaca_sleeps: list[float]
+) -> None:
+    per_symbol: dict[str, int] = {}
+
+    def fake(self: StockHistoricalDataClient, request_params: StockBarsRequest) -> dict[str, Any]:
+        (symbol,) = request_params.symbol_or_symbols
+        per_symbol[symbol] = per_symbol.get(symbol, 0) + 1
+        if symbol == "B" and per_symbol[symbol] == 1:
+            raise requests.Timeout("slow")
+        return {symbol: [{"c": 1.0}]}
+
+    monkeypatch.setattr(StockHistoricalDataClient, "get_stock_bars", fake)
+    alpaca_raw.daily_bars(
+        ["A", "B", "C"], date(2026, 9, 30), date(2026, 9, 30), settings=_retry_settings()
+    )
+    assert per_symbol == {"A": 1, "B": 2, "C": 1}
+
+
+@pytest.mark.parametrize("status", [429, 500, 503])
+def test_retry_covers_429_and_5xx_api_errors(
+    monkeypatch: pytest.MonkeyPatch, _alpaca_sleeps: list[float], status: int
+) -> None:
+    calls = 0
+
+    def fake(
+        self: CorporateActionsClient, request_params: CorporateActionsRequest
+    ) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise _api_error(status)
+        return {"cash_dividends": []}
+
+    monkeypatch.setattr(CorporateActionsClient, "get_corporate_actions", fake)
+    out = alpaca_raw.corporate_actions(
+        ["A"], date(2026, 1, 1), date(2026, 3, 31), settings=_retry_settings()
+    )
+    assert out == {"cash_dividends": []}
+    assert calls == 2
+
+
+def test_scan_retries_a_transient_error(
+    monkeypatch: pytest.MonkeyPatch, _alpaca_sleeps: list[float]
+) -> None:
+    calls = 0
+
+    def fake(
+        self: CorporateActionsClient, request_params: CorporateActionsRequest
+    ) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise requests.ConnectionError("reset")
+        return {"spin_offs": []}
+
+    monkeypatch.setattr(CorporateActionsClient, "get_corporate_actions", fake)
+    out = alpaca_raw.corporate_actions_scan(
+        [CorporateActionsType.SPIN_OFF],
+        date(2020, 6, 1),
+        date(2020, 6, 30),
+        settings=_retry_settings(),
+    )
+    assert out == {"spin_offs": []}
+    assert calls == 2
+
+
+def test_a_404_api_error_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch, _alpaca_sleeps: list[float]
+) -> None:
+    calls = 0
+
+    def fake(self: StockHistoricalDataClient, request_params: StockBarsRequest) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        raise _api_error(404)
+
+    monkeypatch.setattr(StockHistoricalDataClient, "get_stock_bars", fake)
+    with pytest.raises(APIError):
+        alpaca_raw.daily_bars(
+            ["A"], date(2026, 9, 30), date(2026, 9, 30), settings=_retry_settings()
+        )
+    assert calls == 1
+    assert _alpaca_sleeps == []
+
+
+def test_retries_stop_at_the_configured_attempts_and_reraise_the_last(
+    monkeypatch: pytest.MonkeyPatch, _alpaca_sleeps: list[float]
+) -> None:
+    calls = 0
+
+    def fake(self: StockHistoricalDataClient, request_params: StockBarsRequest) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        raise requests.ConnectionError(f"reset {calls}")
+
+    monkeypatch.setattr(StockHistoricalDataClient, "get_stock_bars", fake)
+    with pytest.raises(requests.ConnectionError, match="reset 3"):
+        alpaca_raw.daily_bars(
+            ["A"],
+            date(2026, 9, 30),
+            date(2026, 9, 30),
+            settings=_retry_settings(fetch_max_attempts=3, fetch_backoff_seconds=2.0),
+        )
+    assert calls == 3
+    assert _alpaca_sleeps == [2.0, 4.0]

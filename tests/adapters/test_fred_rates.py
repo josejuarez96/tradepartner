@@ -256,6 +256,33 @@ def test_transient_failure_then_success_is_retried_with_backoff(
     assert _no_sleep == [1.5, 3.0]
 
 
+def test_observations_retries_429(_no_sleep: list[float]) -> None:
+    calls = 0
+
+    def respond(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429)
+        return _ok([_row("2020-01-02")])
+
+    payload = _fetch(respond)
+    assert payload["count"] == 1
+    assert calls == 2
+    assert len(_no_sleep) == 1
+
+
+def test_429_on_every_attempt_raises_without_url_or_key(_no_sleep: list[float]) -> None:
+    def respond(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(429)
+
+    with pytest.raises(FredRequestError, match="HTTP 429") as exc:
+        _fetch(respond, fred_max_attempts=3)
+    assert len(_no_sleep) == 2
+    text = "".join(traceback.format_exception(exc.value))
+    assert "api_key" not in text
+
+
 def test_client_error_is_not_retried(_no_sleep: list[float]) -> None:
     calls = 0
 

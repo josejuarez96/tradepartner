@@ -1,0 +1,626 @@
+{
+  "tests/adapters/test_alpaca_prices.py": {
+    "imports": 3,
+    "patches": 1
+  },
+  "tests/adapters/test_alpaca_raw_offline.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/adapters/test_edgar.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/adapters/test_edgar_cache_key_sidecar.py": {
+    "imports": 0,
+    "patches": 4
+  },
+  "tests/adapters/test_edgar_failure_policy.py": {
+    "imports": 1,
+    "patches": 1
+  },
+  "tests/adapters/test_edgar_failures.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/adapters/test_edgar_fsn.py": {
+    "imports": 2,
+    "patches": 0
+  },
+  "tests/adapters/test_edgar_fsn_record.py": {
+    "imports": 0,
+    "patches": 2
+  },
+  "tests/adapters/test_edgar_item_isolation.py": {
+    "imports": 3,
+    "patches": 0
+  },
+  "tests/adapters/test_edgar_source.py": {
+    "imports": 2,
+    "patches": 86
+  },
+  "tests/adapters/test_edgar_stamp_check.py": {
+    "imports": 2,
+    "patches": 0
+  },
+  "tests/adapters/test_edgar_stamp_workers.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/adapters/test_edgar_statement_backfill_mode.py": {
+    "imports": 0,
+    "patches": 3
+  },
+  "tests/adapters/test_edgar_statement_facts.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/adapters/test_edgar_validation_bulk.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/adapters/test_fred_rates.py": {
+    "imports": 0,
+    "patches": 4
+  },
+  "tests/backtest/conftest.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/backtest/fake_provider.py": {
+    "imports": 2,
+    "patches": 0
+  },
+  "tests/backtest/test_engine.py": {
+    "imports": 0,
+    "patches": 7
+  },
+  "tests/backtest/test_engine_many.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/backtest/test_engine_short.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/backtest/test_lab.py": {
+    "imports": 0,
+    "patches": 7
+  },
+  "tests/backtest/test_portfolio.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/backtest/test_signals.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/backtest/test_strategies.py": {
+    "imports": 3,
+    "patches": 0
+  },
+  "tests/conftest.py": {
+    "imports": 0,
+    "patches": 2
+  },
+  "tests/dashboard/test_app.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/dashboard/test_book_page.py": {
+    "imports": 0,
+    "patches": 4
+  },
+  "tests/dashboard/test_health_page.py": {
+    "imports": 0,
+    "patches": 4
+  },
+  "tests/dashboard/test_lab_child.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/dashboard/test_lab_page.py": {
+    "imports": 0,
+    "patches": 11
+  },
+  "tests/dashboard/test_lab_register.py": {
+    "imports": 0,
+    "patches": 2
+  },
+  "tests/dashboard/test_ops_page.py": {
+    "imports": 0,
+    "patches": 2
+  },
+  "tests/discovery/test_attribution.py": {
+    "imports": 1,
+    "patches": 2
+  },
+  "tests/discovery/test_screens.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/execution/test_book_actions.py": {
+    "imports": 0,
+    "patches": 4
+  },
+  "tests/execution/test_book_isolation_failing_run.py": {
+    "imports": 2,
+    "patches": 0
+  },
+  "tests/execution/test_check.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/execution/test_collect_skew.py": {
+    "imports": 0,
+    "patches": 2
+  },
+  "tests/execution/test_crash_resume.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/execution/test_drills.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/execution/test_lock.py": {
+    "imports": 1,
+    "patches": 4
+  },
+  "tests/execution/test_outcomes.py": {
+    "imports": 2,
+    "patches": 0
+  },
+  "tests/execution/test_phases.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/execution/test_plan_intersection.py": {
+    "imports": 0,
+    "patches": 3
+  },
+  "tests/execution/test_planning.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/execution/test_reconcile_action_retraction.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/execution/test_reconcile_delisting_cash.py": {
+    "imports": 2,
+    "patches": 1
+  },
+  "tests/execution/test_reconcile_merger.py": {
+    "imports": 0,
+    "patches": 2
+  },
+  "tests/execution/test_reconcile_run.py": {
+    "imports": 6,
+    "patches": 8
+  },
+  "tests/execution/test_report_fidelity.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/execution/test_resume.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/execution/test_risk.py": {
+    "imports": 1,
+    "patches": 2
+  },
+  "tests/execution/test_run_core.py": {
+    "imports": 0,
+    "patches": 4
+  },
+  "tests/execution/test_run_exits.py": {
+    "imports": 0,
+    "patches": 4
+  },
+  "tests/execution/test_run_fill_band.py": {
+    "imports": 2,
+    "patches": 0
+  },
+  "tests/execution/test_run_marks.py": {
+    "imports": 0,
+    "patches": 3
+  },
+  "tests/execution/test_run_stop.py": {
+    "imports": 0,
+    "patches": 2
+  },
+  "tests/execution/test_run_trade.py": {
+    "imports": 0,
+    "patches": 8
+  },
+  "tests/execution/test_sandbox_book.py": {
+    "imports": 0,
+    "patches": 7
+  },
+  "tests/execution/test_slippage.py": {
+    "imports": 1,
+    "patches": 1
+  },
+  "tests/execution/test_true_up.py": {
+    "imports": 2,
+    "patches": 1
+  },
+  "tests/execution/test_window_settle_gate.py": {
+    "imports": 0,
+    "patches": 2
+  },
+  "tests/execution/test_window_start.py": {
+    "imports": 1,
+    "patches": 3
+  },
+  "tests/execution/test_window_stop.py": {
+    "imports": 3,
+    "patches": 3
+  },
+  "tests/execution/test_wrapper_buys.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/execution/test_wrapper_midphase_kill.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/execution/test_wrapper_phases.py": {
+    "imports": 0,
+    "patches": 6
+  },
+  "tests/explore/test_explore.py": {
+    "imports": 2,
+    "patches": 2
+  },
+  "tests/explore/test_lead_screen_conditions.py": {
+    "imports": 2,
+    "patches": 0
+  },
+  "tests/lookahead/test_backtest_plan_timing.py": {
+    "imports": 0,
+    "patches": 2
+  },
+  "tests/lookahead/test_dividend_gate.py": {
+    "imports": 2,
+    "patches": 0
+  },
+  "tests/lookahead/test_explore_event_vintage.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/lookahead/test_filename_listings.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/lookahead/test_form4_bulk_route.py": {
+    "imports": 0,
+    "patches": 4
+  },
+  "tests/lookahead/test_incremental_edgar.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/lookahead/test_marking_cache.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/lookahead/test_restamp.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/lookahead/test_shares_facts.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/lookahead/test_spinoff_splits.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/lookahead/test_statement_backfill.py": {
+    "imports": 0,
+    "patches": 5
+  },
+  "tests/lookahead/test_statement_names_boundary.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/lookahead/test_symbol_changes.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/research/event_study/test_run.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/research/labeling/test_models.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/research/labeling/test_review_page.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/store/test_asof_action_identity.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/store/test_asof_prefilter.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/store/test_backup.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/store/test_classify.py": {
+    "imports": 2,
+    "patches": 0
+  },
+  "tests/store/test_classify_equivalence.py": {
+    "imports": 3,
+    "patches": 0
+  },
+  "tests/store/test_cover_page_shapes.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/store/test_db_waiters.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/store/test_delistings.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/store/test_form25_titles.py": {
+    "imports": 2,
+    "patches": 0
+  },
+  "tests/store/test_form25_transfers.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/store/test_form25_withdrawals.py": {
+    "imports": 5,
+    "patches": 0
+  },
+  "tests/store/test_journal_schema.py": {
+    "imports": 1,
+    "patches": 1
+  },
+  "tests/store/test_master.py": {
+    "imports": 7,
+    "patches": 0
+  },
+  "tests/store/test_migrate.py": {
+    "imports": 0,
+    "patches": 5
+  },
+  "tests/store/test_raw_archive.py": {
+    "imports": 0,
+    "patches": 2
+  },
+  "tests/store/test_raw_archive_migrate.py": {
+    "imports": 0,
+    "patches": 19
+  },
+  "tests/store/test_research.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/store/test_research_schema.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/store/test_retraction.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/store/test_schema.py": {
+    "imports": 1,
+    "patches": 2
+  },
+  "tests/store/test_schema_period.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/store/test_split_off.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/store/test_universe_exchange_tie.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/store/test_universe_secondary_venue.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/store/test_work_units.py": {
+    "imports": 0,
+    "patches": 2
+  },
+  "tests/test_action_retract.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/test_backfill.py": {
+    "imports": 2,
+    "patches": 2
+  },
+  "tests/test_backfill_fetch_set.py": {
+    "imports": 3,
+    "patches": 0
+  },
+  "tests/test_backfill_fill_cost.py": {
+    "imports": 2,
+    "patches": 0
+  },
+  "tests/test_backfill_lost_id_rename.py": {
+    "imports": 2,
+    "patches": 0
+  },
+  "tests/test_backfill_refetch_actions.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/test_backfill_refetch_actions_cik.py": {
+    "imports": 0,
+    "patches": 2
+  },
+  "tests/test_backfill_refetch_actions_span.py": {
+    "imports": 0,
+    "patches": 2
+  },
+  "tests/test_cli.py": {
+    "imports": 0,
+    "patches": 6
+  },
+  "tests/test_cli_paper.py": {
+    "imports": 0,
+    "patches": 9
+  },
+  "tests/test_cli_paper_heartbeat_halted.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/test_cli_record.py": {
+    "imports": 0,
+    "patches": 2
+  },
+  "tests/test_cli_research.py": {
+    "imports": 1,
+    "patches": 1
+  },
+  "tests/test_cli_research_labeling.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/test_cli_sweep.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/test_config.py": {
+    "imports": 3,
+    "patches": 0
+  },
+  "tests/test_discovery_nightly.py": {
+    "imports": 0,
+    "patches": 2
+  },
+  "tests/test_disk_floor.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/test_gap.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/test_health.py": {
+    "imports": 2,
+    "patches": 1
+  },
+  "tests/test_heartbeat.py": {
+    "imports": 1,
+    "patches": 2
+  },
+  "tests/test_ingest.py": {
+    "imports": 11,
+    "patches": 79
+  },
+  "tests/test_ingest_actions.py": {
+    "imports": 7,
+    "patches": 0
+  },
+  "tests/test_ingest_add_rows_batches.py": {
+    "imports": 6,
+    "patches": 4
+  },
+  "tests/test_ingest_secondary_venue.py": {
+    "imports": 2,
+    "patches": 0
+  },
+  "tests/test_ingest_session_order.py": {
+    "imports": 0,
+    "patches": 6
+  },
+  "tests/test_ingest_unnamed_venue.py": {
+    "imports": 3,
+    "patches": 0
+  },
+  "tests/test_llm_boundary.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/test_maintain.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/test_merge_train.py": {
+    "imports": 0,
+    "patches": 13
+  },
+  "tests/test_ops_health.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/test_picks_forecast_score.py": {
+    "imports": 0,
+    "patches": 7
+  },
+  "tests/test_picks_gates.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/test_picks_guard.py": {
+    "imports": 2,
+    "patches": 1
+  },
+  "tests/test_picks_pack_columns.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/test_picks_shadow.py": {
+    "imports": 0,
+    "patches": 4
+  },
+  "tests/test_picks_stated_exit.py": {
+    "imports": 0,
+    "patches": 1
+  },
+  "tests/test_repair.py": {
+    "imports": 2,
+    "patches": 5
+  },
+  "tests/test_repair_resolution_scope.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/test_repair_sibling_rename_row.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/test_repair_spinoff_splits.py": {
+    "imports": 1,
+    "patches": 2
+  },
+  "tests/test_repair_stamps_script.py": {
+    "imports": 0,
+    "patches": 2
+  },
+  "tests/test_repair_successor_old_id.py": {
+    "imports": 1,
+    "patches": 0
+  },
+  "tests/test_sec_forms_current.py": {
+    "imports": 0,
+    "patches": 3
+  },
+  "tests/test_secret_scrub.py": {
+    "imports": 0,
+    "patches": 2
+  }
+}

@@ -135,7 +135,7 @@ def _error_message(response: httpx.Response, secret: str) -> str:
 
 
 def _get_page(client: httpx.Client, params: dict[str, str | int], retry: tuple[int, float]) -> Any:
-    """GET one page, retrying timeouts and 5xx with exponential backoff; never 4xx."""
+    """GET one page, retrying timeouts, 429 and 5xx with exponential backoff; never 4xx."""
     attempts, backoff = retry
     for attempt in range(1, attempts + 1):
         failure = "FRED observations endpoint request failed"
@@ -151,7 +151,7 @@ def _get_page(client: httpx.Client, params: dict[str, str | int], retry: tuple[i
                 detail = _error_message(exc.response, str(params.get("api_key", "")))
                 if detail:
                     failure += f": {detail}"
-                retryable = code >= 500
+                retryable = code >= 500 or code == 429
             except httpx.TimeoutException:
                 retryable = True
             except (httpx.HTTPError, httpx.InvalidURL, ValueError):

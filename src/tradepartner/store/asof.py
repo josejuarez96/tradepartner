@@ -1136,7 +1136,7 @@ def price_jumps_as_of(
     t: datetime,
     security_ids: Sequence[str] | None = None,
     *,
-    settings: Settings | None = None,
+    settings: Settings,
 ) -> pl.DataFrame:
     """Unexplained one-day price jumps known at `t` (#787), sorted by
     `(security_id, session)`.
@@ -1153,7 +1153,6 @@ def price_jumps_as_of(
     (the latest bar before the ex-date, traded or not), while the jump
     check uses the previous traded close. `accepted` is true when
     `universe.accepted_price_jumps` names `<security_id>@<session>`.
-    `settings` defaults to `get_settings()`.
 
     Raises `ValueError` naming the security when a jump candidate carries
     an action `adjusted_prices_as_of` refuses (a negative dividend amount,
@@ -1167,7 +1166,6 @@ def price_jumps_as_of(
     its jump on the list at `t`.
     """
     t = _validate_t(t)
-    settings = settings if settings is not None else get_settings()
     cfg = settings.universe
     with _chains_registered(conn, t) as chains:
         params: list[Any] = [t]
@@ -1704,9 +1702,9 @@ def _apply_clock_overrides(
     return joined.drop("_effective").sort(list(order))
 
 
-def _require_sec_forms_read(settings: Settings | None) -> None:
+def _require_sec_forms_read(settings: Settings) -> None:
     """Keep ownership events outside existing research reads until enabled."""
-    if not (settings if settings is not None else get_settings()).events.sec_forms_read_enabled:
+    if not settings.events.sec_forms_read_enabled:
         raise PermissionError("events.sec_forms_read_enabled is false")
 
 
@@ -1716,7 +1714,7 @@ def sec_filing_events_as_of(
     forms: Sequence[str],
     subject_cik: str | None = None,
     *,
-    settings: Settings | None = None,
+    settings: Settings,
 ) -> pl.DataFrame:
     """Read ownership filings by subject CIK at their UTC acceptance instant.
 
@@ -1775,7 +1773,7 @@ def sec_form4_transactions_as_of(
     t: datetime,
     subject_cik: str | None = None,
     *,
-    settings: Settings | None = None,
+    settings: Settings,
     include_implausible: bool = False,
     with_excluded_count: Literal[False] = False,
 ) -> pl.DataFrame: ...
@@ -1787,7 +1785,7 @@ def sec_form4_transactions_as_of(
     t: datetime,
     subject_cik: str | None = None,
     *,
-    settings: Settings | None = None,
+    settings: Settings,
     include_implausible: bool = False,
     with_excluded_count: Literal[True],
 ) -> tuple[pl.DataFrame, int]: ...
@@ -1798,7 +1796,7 @@ def sec_form4_transactions_as_of(
     t: datetime,
     subject_cik: str | None = None,
     *,
-    settings: Settings | None = None,
+    settings: Settings,
     include_implausible: bool = False,
     with_excluded_count: bool = False,
 ) -> pl.DataFrame | tuple[pl.DataFrame, int]:
@@ -1818,8 +1816,7 @@ def sec_form4_transactions_as_of(
     (`sec_clock.clock_suspect`, read from its `sec_filing_events` row) reads at the later
     of `accepted_at` and the close of its filing date, and `known_at` is that time (#3864).
     """
-    active_settings = settings if settings is not None else get_settings()
-    _require_sec_forms_read(active_settings)
+    _require_sec_forms_read(settings)
     t = _validate_t(t)
     params: list[Any] = [t]
     subject_filter = ""
@@ -1827,8 +1824,8 @@ def sec_form4_transactions_as_of(
         subject_filter = " AND issuer_cik = ?"
         params.append(subject_cik)
     predicate = form4_date_plausibility_sql(
-        active_settings.events.form4_min_transaction_date,
-        active_settings.events.form4_after_acceptance_days,
+        settings.events.form4_min_transaction_date,
+        settings.events.form4_after_acceptance_days,
     )
     overrides = _clock_suspect_overrides(conn)
     hidden = sorted({a for (a, _), effective in overrides.items() if effective > t})
@@ -1882,27 +1879,58 @@ def form4_original_expr(form_column: str = "form") -> pl.Expr:
     )
 
 
+def _newest_ownership_known_at(
+    conn: duckdb.DuckDBPyConnection,
+    t: datetime,
+    table: str,
+    subject_column: str,
+    extra_where: str,
+    extra_params: list[Any],
+) -> datetime | None:
+    """The newest `known_at` of `table` at or before `t`, with the clock-suspect rule
+    (#3864) applied as the as-of readers apply it: a suspect row counts at its later
+    effective time, and not at all while that time is after `t`. One `max()` in SQL plus
+    the few suspect accessions, never the table read into memory."""
+    overrides = _clock_suspect_overrides(conn)
+    suspect = sorted({a for a, _ in overrides})
+    where = f"known_at <= ?{extra_where}"
+    params: list[Any] = [t, *extra_params]
+    if suspect:
+        where += " AND NOT list_contains(?::VARCHAR[], accession)"
+        params.append(suspect)
+    row = conn.execute(f"SELECT max(known_at) FROM {table} WHERE {where}", params).fetchone()
+    newest: datetime | None = row[0] if row else None
+    if suspect:
+        kept = conn.execute(
+            f"SELECT DISTINCT accession, {subject_column} FROM {table} "
+            f"WHERE known_at <= ?{extra_where} AND list_contains(?::VARCHAR[], accession)",
+            [t, *extra_params, suspect],
+        ).fetchall()
+        for key in kept:
+            effective = overrides.get((key[0], key[1]))
+            if effective is not None and effective <= t and (newest is None or effective > newest):
+                newest = effective
+    return newest
+
+
 def sec_form4_newest_known_at(conn: duckdb.DuckDBPyConnection, t: datetime) -> datetime | None:
-    """The newest stored `known_at` among `sec_form4_transactions` rows at or before `t`,
-    or None when there is none: the freshness stamp the desk pack reports beside its
-    Form 4 columns (#3977, moved here by #4137)."""
-    row = conn.execute(
-        "SELECT max(known_at) FROM sec_form4_transactions WHERE known_at <= ?", [t]
-    ).fetchone()
-    return row[0] if row else None
+    """The newest `known_at` among `sec_form4_transactions` rows at or before `t`, or None
+    when there is none: the freshness stamp the desk pack reports beside its Form 4
+    columns (#3977, moved here by #4137). A clock-suspect filing reads at its later
+    time, like `sec_form4_transactions_as_of` (#3864, #4143)."""
+    return _newest_ownership_known_at(conn, t, "sec_form4_transactions", "issuer_cik", "", [])
 
 
 def sec_filing_events_newest_known_at(
     conn: duckdb.DuckDBPyConnection, t: datetime, forms: list[str]
 ) -> datetime | None:
-    """The newest stored `known_at` among `sec_filing_events` rows of `forms` at or
-    before `t`, or None when there is none: the 13D freshness stamp the desk pack
-    reports (#4165)."""
-    row = conn.execute(
-        "SELECT max(known_at) FROM sec_filing_events WHERE known_at <= ? AND form = ANY(?)",
-        [t, forms],
-    ).fetchone()
-    return row[0] if row else None
+    """The newest `known_at` among `sec_filing_events` rows of `forms` at or before `t`,
+    or None when there is none: the 13D freshness stamp the desk pack reports (#4165). A
+    clock-suspect filing reads at its later time, like `sec_filing_events_as_of`
+    (#3864, #4143)."""
+    return _newest_ownership_known_at(
+        conn, t, "sec_filing_events", "subject_cik", " AND form = ANY(?)", [forms]
+    )
 
 
 def _latest_assets_observation(conn: duckdb.DuckDBPyConnection, t: datetime) -> datetime | None:
@@ -2959,7 +2987,7 @@ def unvalued_spin_offs_as_of(
     t: datetime,
     security_ids: Sequence[str] | None = None,
     *,
-    settings: Settings | None = None,
+    settings: Settings,
 ) -> pl.DataFrame:
     """Spin-offs of the parents in `security_ids` (`None`: all) known by `t`
     with `ex_date <= t` that `adjusted_prices_as_of(..., include_dividends=
@@ -2969,7 +2997,7 @@ def unvalued_spin_offs_as_of(
     child on the ex-date is known at `t`) or the dividend's four, applied to
     the parent's prior bar and to D = ratio x the child's close:
     `"no_prior_bar"`, `"outside_calendar_range"`, `"stale_prior_bar"`,
-    `"implausible_amount"`. `settings` defaults to `get_settings()`.
+    `"implausible_amount"`.
     Raises `ValueError` on the same corrupt data `adjusted_prices_as_of`
     does (a non-positive or non-finite ratio or child close).
     """
@@ -3006,3 +3034,43 @@ def last_bar_session(conn: duckdb.DuckDBPyConnection, t: datetime) -> date | Non
     t = _validate_t(t)
     row = conn.execute("SELECT max(session) FROM prices_daily WHERE known_at <= ?", [t]).fetchone()
     return None if row is None else row[0]
+
+
+def securities_first_traded_since(
+    conn: duckdb.DuckDBPyConnection, since: date, known_by: datetime
+) -> set[str]:
+    """Securities whose first stored bar (known by `known_by`) is on or after `since`.
+
+    A panel that starts at `since` holds their whole history. Any earlier bar, traded or
+    not, keeps a security out, so the answer errs towards "has unseen history". A chained
+    successor is always out: the panel gives it its predecessor's bars, which this read
+    of its own stored rows does not see."""
+    rows = conn.execute(
+        "SELECT security_id FROM prices_daily WHERE known_at <= ? "
+        "GROUP BY security_id HAVING MIN(session) >= ?",
+        [known_by, since],
+    ).fetchall()
+    successors = {succ for _pred, succ in live_chains(conn, known_by)}
+    return {str(r[0]) for r in rows} - successors
+
+
+def traded_bar_sessions(
+    conn: duckdb.DuckDBPyConnection,
+    at: datetime,
+    security_ids: Sequence[str],
+    sources: Iterable[str],
+) -> list[date]:
+    """Sessions with a traded bar (volume above zero, from one of `sources`, latest
+    revision known at `at`) for any of `security_ids`, ascending."""
+    if not security_ids:
+        return []
+    rows = conn.execute(
+        "SELECT DISTINCT session FROM ("
+        "  SELECT security_id, session, volume, source FROM prices_daily"
+        "  WHERE known_at <= ? AND security_id IN (SELECT unnest(?))"
+        "  QUALIFY row_number() OVER"
+        "    (PARTITION BY security_id, session ORDER BY known_at DESC) = 1"
+        ") WHERE volume > 0 AND source IN (SELECT unnest(?)) ORDER BY session",
+        [at, list(security_ids), sorted(sources)],
+    ).fetchall()
+    return [r[0] for r in rows]

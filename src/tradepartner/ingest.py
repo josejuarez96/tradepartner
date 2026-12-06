@@ -277,6 +277,7 @@ from tradepartner.adapters.filings import (
     CompanySnapshotEntry,
     CoverPage,
     DelistingFiling,
+    ExchangeTransferRegistration,
     FactRecord,
     FilenameListing,
     FilingEvent,
@@ -332,7 +333,7 @@ from tradepartner.adapters.form4_route import (
     rows_agree,
 )
 from tradepartner.adapters.openfigi import FigiType, parse_mapping
-from tradepartner.adapters.openfigi_raw import map_tickers
+from tradepartner.adapters.openfigi_raw import OpenfigiPartialError, map_tickers
 from tradepartner.adapters.prices import (
     ActionsReport,
     ActionType,
@@ -383,9 +384,13 @@ from tradepartner.store.delistings import (
     _DEFAULT_EFFECTIVE_DAYS,
     DELISTED,
     LISTED,
+    REREGISTRATION_FORMS,
     TRANSFERRED,
     build_delistings,
     listing_ends_as_of,
+    reregistrations_by_cik,
+    resolved_filings,
+    transfer_listing_rows,
 )
 from tradepartner.store.filing_index import snapshot_id as index_snapshot_id
 from tradepartner.store.listing_selection import prefer_current_listing
@@ -393,6 +398,7 @@ from tradepartner.store.master import (
     ChainCandidate,
     MasterBuild,
     RenameChange,
+    _filing_index_for_forms,
     build_chains,
     build_master,
     chain_candidates,
@@ -419,6 +425,7 @@ from tradepartner.store.restamp_precheck import (
     read_instants,
     window_first_session,
 )
+from tradepartner.store.retracted_rows import unrestored_action_keys
 from tradepartner.store.retraction import (
     carry_forward_underived,
     record_underived,
@@ -491,6 +498,7 @@ def ingest_openfigi(
     first_bar = session - relativedelta(months=settings.universe.min_history_months)
     prepared: list[tuple[str, str, str]] = []
     responses: list[tuple[list[Any], datetime, datetime]] = []
+    unasked = [0]
     class_symbols = settings.alpaca.class_symbols
 
     def prepare() -> None:
@@ -525,18 +533,26 @@ def ingest_openfigi(
                     # `BF/B`.
                     undotted = class_symbols.get(ticker, ticker).replace(".", "/")
                     prepared.append((sid, ticker, undotted))
-        responses.extend(
-            mapping(
-                [job[2] for job in prepared],
-                settings.openfigi,
-                api_key=settings.openfigi_api_key,
-                clock=clock,
+        try:
+            responses.extend(
+                mapping(
+                    [job[2] for job in prepared],
+                    settings.openfigi,
+                    api_key=settings.openfigi_api_key,
+                    clock=clock,
+                )
             )
-        )
+        except OpenfigiPartialError as err:
+            # Keep the batches that finished; the names never asked get no row.
+            if not err.completed:
+                raise
+            responses.extend(err.completed)
+            unasked[0] = len(prepared) - sum(len(batch) for batch, _, _ in err.completed)
 
     def write(conn: duckdb.DuckDBPyConnection, _run_id: str) -> tuple[int, str]:
         count = unmapped = errors = 0
         offset = 0
+        asked = len(prepared) - unasked[0]
         for payload, sent, received in responses:
             if (
                 sent.tzinfo is None
@@ -589,15 +605,21 @@ def ingest_openfigi(
                     },
                 )
                 count += 1
-        if offset != len(prepared):
+        if offset != asked:
             raise ValueError("OpenFIGI mapping response count does not match jobs")
-        return (
-            count,
-            f"mapped={len(prepared) - unmapped - errors}; unmapped={unmapped}; errors={errors}",
-        )
+        message = f"mapped={asked - unmapped - errors}; unmapped={unmapped}; errors={errors}"
+        return (count, f"{message}; unasked={unasked[0]}" if unasked[0] else message)
 
     run = _run_source(
-        OPENFIGI_SOURCE, write, settings, now, clock, session.isoformat(), dry_run, prepare=prepare
+        OPENFIGI_SOURCE,
+        write,
+        settings,
+        now,
+        clock,
+        session.isoformat(),
+        dry_run,
+        prepare=prepare,
+        success_status=lambda: "partial" if unasked[0] else OK,
     )
     return IngestResult((run,))
 
@@ -1459,7 +1481,7 @@ def _run_source(
     mode: str = MODE,
     prepare: Callable[[], object] | None = None,
     after_commit: Callable[[], None] | None = None,
-    success_status: str = OK,
+    success_status: str | Callable[[], str] = OK,
     recover: Callable[[Exception], SourceRun | None] | None = None,
 ) -> SourceRun:
     """One chunk: `prepare` (fetching, no store connection open), then
@@ -1469,6 +1491,10 @@ def _run_source(
     called outside the write transaction; an exception from it is appended
     to the returned message only, the committed run row never rewritten."""
     run_id = uuid.uuid4().hex
+
+    def done() -> str:
+        # A callable is read after `prepare`, so a run can end `partial` (#3543).
+        return success_status() if callable(success_status) else success_status
 
     def outcome(status: str, rows: int, message: str) -> SourceRun:
         return SourceRun(
@@ -1489,10 +1515,10 @@ def _run_source(
                 _FORM4_BACKFILL.reset(token)
             if dry_run:
                 raise _DryRun(rows, message)
-            run = outcome(success_status, rows, message)
+            run = outcome(done(), rows, message)
             _write_run(conn, run_id, now, clock(), run, mode)
     except _DryRun as dry:
-        return outcome(success_status, dry.rows, f"dry run: {dry}")
+        return outcome(done(), dry.rows, f"dry run: {dry}")
     except StoreLockedError as exc:
         return outcome(LOCKED, 0, str(exc))
     except _IndexConflict as exc:
@@ -1729,6 +1755,14 @@ class _Recorded(FilingSource):
             if self.limited_ciks is not None
             else rows
         )
+
+    def transfer_registrations(
+        self, filings: Sequence[DelistingFiling]
+    ) -> list[ExchangeTransferRegistration]:
+        """Record a bounded 8-A read alongside the Form 25 fetch pass."""
+        if not callable(getattr(self._source, "transfer_registrations", None)):
+            return []
+        return list(self._ask("transfer_registrations", tuple(filings)))
 
     def filename_listings(self, cik: str) -> list[FilenameListing]:
         """Record the CIK's filename evidence in the fetch pass, before the lock."""
@@ -5844,7 +5878,29 @@ def _build_filings(
     )
     if progress is not None:
         progress.phase("build delistings")
-    delistings = build_delistings(filings.delistings(), master, ingested_at=ingested_at)
+    form25 = filings.delistings()
+    delistings = build_delistings(
+        form25,
+        master,
+        ingested_at=ingested_at,
+        reregistrations=reregistrations_by_cik(
+            _filing_index_for_forms(filings, REREGISTRATION_FORMS)
+        ),
+        transfer_window_sessions=settings.master.transfer_window_sessions,
+    )
+    registration_reader = getattr(filings, "transfer_registrations", None)
+    if callable(registration_reader):
+        # #4114: only a Form 25 that ended a class can move it to another exchange.
+        resolved = resolved_filings(form25, delistings)
+        transfer_rows = transfer_listing_rows(
+            master,
+            delistings,
+            resolved,
+            registration_reader(resolved) if resolved else [],
+            ingested_at=ingested_at,
+        )
+        if transfer_rows:
+            master = replace(master, listings=(*master.listings, *transfer_rows))
     if progress is not None:
         progress.phase("build classifications")
     classes = build_classifications(filings, master, settings, ingested_at=ingested_at)
@@ -8374,6 +8430,14 @@ def _identity(row: Mapping[str, Any]) -> _Identity:
     return (row["security_id"], row["action_type"], row["ex_date"])
 
 
+def _retracted_key(row: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    """`row`'s logical key as `store.retracted_rows` keys it (an id-bearing action is
+    one event across re-dated revisions)."""
+    if row["source_action_id"]:
+        return (str(row["security_id"]), str(row["source_action_id"]), "", "")
+    return (str(row["security_id"]), "", str(row["action_type"]), str(row["ex_date"]))
+
+
 def _same_action(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
     return all(a[c] == b[c] for c in _ACTION_VALUES)
 
@@ -8517,14 +8581,23 @@ def _add_actions(
     contract requires. A stored key that is only absent stays live: absence
     is not a withdrawal. An id-less key re-dated out of `window` is not
     seen, so both keys stay live; sources with ids (Alpaca) avoid that.
+    A row whose logical key is retracted and unrestored (`retracted_rows`) is not
+    written and is counted `actions_retracted_skipped` (#4215); `restore` lifts it.
     A live record of an identity whose latest stored revision is a cancel
     an `action-retract` run wrote, with that cancel's type, ex-date and
     ratio, is not written and is counted `actions_retracted_kept` (#2092):
     the owner's withdrawal stands until the source changes the event.
     """
     groups: dict[_Identity, list[tuple[datetime, Row]]] = defaultdict(list)
+    held = unrestored_action_keys(conn, [a.security_id for a in actions])
     for action in actions:
         row = _action_row(action, ingested_at)
+        if _retracted_key(row) in held:
+            # A repair moved this key out (`retracted_rows`, ADR 0029); the source still
+            # serving it must not bring it back until `restore` (#4215).
+            if stats is not None:
+                stats["actions_retracted_skipped"] = stats.get("actions_retracted_skipped", 0) + 1
+            continue
         if action.action_type.value == "spinoff":
             # A spin-off is stamped no earlier than health's floor (#1712):
             # max(source stamp, session_close(previous_session(ex_date))), the

@@ -39,7 +39,7 @@ from tradepartner.adapters.alpaca_prices import BAR_SOURCES, ListingResolver
 from tradepartner.calendar import is_session, last_completed_session, next_session, previous_session
 from tradepartner.config import Settings
 from tradepartner.repair import store_resolver
-from tradepartner.store.asof import _validate_t
+from tradepartner.store.asof import _validate_t, traded_bar_sessions
 from tradepartner.store.delistings import LISTED, listing_ends_as_of
 from tradepartner.store.identity_answer_key import (
     AnswerKeyError,
@@ -128,23 +128,6 @@ def _holds(
     return spans
 
 
-def _bar_sessions(
-    conn: duckdb.DuckDBPyConnection, at: datetime, security_ids: Sequence[str]
-) -> list[date]:
-    if not security_ids:
-        return []
-    rows = conn.execute(
-        "SELECT DISTINCT session FROM ("
-        "  SELECT security_id, session, volume, source FROM prices_daily"
-        "  WHERE known_at <= ? AND security_id IN (SELECT unnest(?))"
-        "  QUALIFY row_number() OVER"
-        "    (PARTITION BY security_id, session ORDER BY known_at DESC) = 1"
-        ") WHERE volume > 0 AND source IN (SELECT unnest(?)) ORDER BY session",
-        [at, list(security_ids), sorted(BAR_SOURCES)],
-    ).fetchall()
-    return [r[0] for r in rows]
-
-
 def _bar_spans(cik: str, ticker: str, sessions: Sequence[date], latest: date) -> list[Span]:
     """Runs of consecutive trading sessions; a run reaching the last completed
     session is open."""
@@ -218,7 +201,7 @@ def observe(
         by_cik[cik].append(sid)
     bars: list[Span] = []
     for cik, ticker in sorted(pairs):
-        sessions = _bar_sessions(conn, at, by_cik.get(cik, []))
+        sessions = traded_bar_sessions(conn, at, by_cik.get(cik, []), BAR_SOURCES)
         bars.extend(_bar_spans(cik, ticker, sessions, latest))
     named = {(e.cik, e.exchange) for e in history.expected if e.exchange is not None}
     observed_ends: dict[tuple[str, str], date | None] = {}

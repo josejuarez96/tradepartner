@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import json
+import sys
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -140,6 +141,18 @@ def test_rank_orders_candidates_and_breaks_ties_by_security_id(
     got = screens.evaluate(store, SETTINGS, tie, S[50], at(S[50]))
     assert tickers(got) == ["A", "D"]  # equal returns: the lower security id first
     assert got[0].rank_value == pytest.approx(-0.2)
+
+
+def test_top_liquidity_universe_ranks_all_eligible_names_before_event_hits(
+    store: duckdb.DuckDBPyConnection,
+) -> None:
+    store.execute("UPDATE prices_daily SET volume = 100000 WHERE security_id = 'SEC_C'")
+    store.execute("UPDATE prices_daily SET volume = 1200000 WHERE security_id = 'SEC_B'")
+    two = spec(extra="[universe]\ncommon_only = true\ntop_n_by_liquidity = 2\n")
+    three = spec(extra="[universe]\ncommon_only = true\ntop_n_by_liquidity = 3\n")
+    # On S50, D is the most liquid, B is second but has no event, and A is third.
+    assert tickers(screens.evaluate(store, SETTINGS, two, S[50], at(S[50]))) == ["D"]
+    assert tickers(screens.evaluate(store, SETTINGS, three, S[50], at(S[50]))) == ["D", "A"]
 
 
 def test_data_known_after_the_date_changes_nothing() -> None:
@@ -300,6 +313,21 @@ def test_control_list_is_the_top_n_of_the_recorded_rank(tmp_path: Path) -> None:
     assert parse_pick_file(text).picks[0].ticker == "T0"  # `picks run --file` reads it
 
 
+def test_avoid_screen_cannot_become_a_long_control_list(tmp_path: Path) -> None:
+    from tradepartner.discovery import commands
+
+    sp = spec(extra='expected_sign = "-"\n')
+    path = tmp_path / "screens.jsonl"
+    cands = [screens.Candidate("SEC_A", "A", 1.0, 1)]
+    screens.record_screen(path, sp, FRI, cands, NIGHT)
+    row = screens.recorded(path, FRI)[0]
+    assert screens.candidates_by_security([row]) == {"SEC_A": ["AVOID below-5"]}
+    shown = commands._show(sp, FRI, cands)
+    assert "avoid names" in shown and "control book" not in shown
+    with pytest.raises(screens.ScreenError, match="avoid list"):
+        screens.control_list(row, PicksConfig().select("control"), RiskConfig())
+
+
 def test_control_list_takes_n_names_at_equal_weight(tmp_path: Path) -> None:
     sp = spec(body=BODY.replace("top_n = 1", "top_n = 3"))
     path = tmp_path / "screens.jsonl"
@@ -429,6 +457,27 @@ def test_pack_has_a_candidates_column_from_the_record(settings: Settings) -> Non
     assert header[-1] == "candidates"
     assert rows["BBB"].endswith(",below-5") and not rows["AAA"].endswith("below-5")
     assert "below-5: 1 candidates" in md
+
+
+def test_pack_labels_avoid_names(settings: Settings) -> None:
+    from test_picks import _store_with_bars
+
+    _store_with_bars(settings, ["AAA", "BBB"], days=36)
+    path = screens.screens_path(settings.store.path)
+    day = date(2026, 12, 10)
+    screens.record_screen(
+        path,
+        spec(extra='expected_sign = "-"\n'),
+        day,
+        [screens.Candidate("BBB", "BBB", 1.0, 1)],
+        datetime(2026, 12, 10, 22, 0, tzinfo=UTC),
+    )
+    csv_text, md = _pack(settings, "2026-12-10")
+    assert any(
+        line.startswith("BBB,") and line.endswith(",AVOID below-5")
+        for line in csv_text.splitlines()
+    )
+    assert "below-5: 1 AVOID names" in md
 
 
 def test_pack_says_when_no_list_was_recorded_and_refuses_a_broken_chain(
@@ -674,3 +723,105 @@ def test_a_revision_to_zero_volume_drops_the_session_from_the_lookback(
     )
     after = screens._lookback_start(store, sp, day, at(day))
     assert before is not None and after is not None and after < before
+
+
+CROSSING = """
+[screen]
+id = "cross"
+top_n = 5
+lookback_sessions = {lookback}
+[screen.rank]
+by = "dollar_volume"
+order = "highest"
+
+[[event]]
+condition = "first_crossing_return"
+n = 1
+threshold = -0.1
+spacing = 60
+min_price = 0
+min_median_dollar_volume = 0
+
+[comparison]
+kind = "all_other"
+
+[outcome]
+horizons = [5]
+"""
+
+
+def _names(conn: duckdb.DuckDBPyConnection, day: date, lookback: int) -> list[str]:
+    body = CROSSING.format(lookback=lookback)
+    return tickers(screens.evaluate(conn, SETTINGS, spec(body=body), day, at(day)))
+
+
+def test_bounded_crossing_read_widens_until_the_greedy_state_is_synced(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # SEC_A crosses at S10, S60 and S110 with spacing 60: the full read accepts S10, drops
+    # S60 (50 sessions on) and accepts S110. A window starting after S10 would accept S60
+    # and drop S110; the read must widen until it reaches back far enough to agree.
+    closes = {"SEC_SPY": [100.0] * 120, "SEC_A": [10.0] * 120}
+    for k in (10, 60, 110):
+        closes["SEC_A"][k : k + 2] = [8.0, 10.0]
+    monkeypatch.setattr(sys.modules[__name__], "CLOSES", closes)
+    conn = _store()
+    full = _names(conn, S[110], 10**6)
+    assert full == ["A"]
+    assert _names(conn, S[110], 60) == full  # first window (90 sessions) widens
+    assert _names(conn, S[110], 200) == full
+    assert _names(conn, S[60], 1) == _names(conn, S[60], 10**6) == []
+
+
+def test_bounded_crossing_read_is_one_pass_once_a_gap_syncs_the_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # crossings at S10 and S100 are more than the spacing apart: a window holding both
+    # (or only the second, with a quiet start) needs no widening
+    closes = {"SEC_SPY": [100.0] * 120, "SEC_A": [10.0] * 120}
+    for k in (10, 100):
+        closes["SEC_A"][k : k + 2] = [8.0, 10.0]
+    monkeypatch.setattr(sys.modules[__name__], "CLOSES", closes)
+    conn = _store()
+    assert _names(conn, S[100], 1) == _names(conn, S[100], 10**6) == ["A"]
+
+
+def test_bounded_read_counts_a_crossing_hidden_in_the_warm_up_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # n = 10: a name's first 11 rows cannot show a crossing, yet the full read sees S55
+    # and so drops S115 (60 on, not past the spacing); a window of 40 + 30 margin starts
+    # at S45 and would list S115 unless the warm-up rows count as unseen history.
+    closes = {"SEC_SPY": [100.0] * 120, "SEC_A": [10.0] * 120}
+    for k in (55, 115):
+        closes["SEC_A"][k : k + 5] = [8.0] * 5
+    monkeypatch.setattr(sys.modules[__name__], "CLOSES", closes)
+    conn = _store()
+    body = CROSSING.replace("n = 1\n", "n = 10\n").replace("-0.1", "-0.15")
+
+    def run(lookback: int) -> list[str]:
+        sp = spec(body=body.format(lookback=lookback))
+        return tickers(screens.evaluate(conn, SETTINGS, sp, S[115], at(S[115])))
+
+    assert run(10**6) == []
+    assert run(40) == []
+
+
+def test_greedy_screen_needs_a_pinned_lookback() -> None:
+    body = CROSSING.format(lookback=5).replace("lookback_sessions = 5\n", "")
+    with pytest.raises(screens.ScreenError, match="lookback_sessions"):
+        spec(body=body)
+    with pytest.raises(screens.ScreenError, match="applies only"):
+        spec(body=BODY.replace("top_n = 1", "top_n = 1\nlookback_sessions = 9"))
+
+
+def test_a_chained_successor_is_never_born_inside_the_window(
+    store: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tradepartner.store import asof
+
+    since = date(2018, 1, 1)
+    assert asof.securities_first_traded_since(store, since, NOW) >= {"SEC_A", "SEC_B"}
+    monkeypatch.setattr(asof, "live_chains", lambda _c, _t: (("SEC_OLD", "SEC_A"),))
+    born = asof.securities_first_traded_since(store, since, NOW)
+    assert "SEC_A" not in born and "SEC_B" in born

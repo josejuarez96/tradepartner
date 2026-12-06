@@ -282,13 +282,16 @@ def _write_pack(
             if basis in FACT_BASES.get(n, ()):
                 p = f"{n}_{basis}"
                 row[p], row[f"{p}_period_end"] = f.value, f.period_end
-                row[f"{p}_period_days"], row[f"{p}_known_at"] = f.period_days, f.known_at.date()
+                row[f"{p}_period_days"], row[f"{p}_known_at"] = (
+                    f.period_days,
+                    f.known_at.astimezone(UTC).date(),
+                )
                 row[f"{p}_reason"] = f.reason
         seen_facts |= {n for n, _ in derived}
         fl = filings.get(cik)
         if fl:
             row["last_filing_form"], row["last_filing_date"] = fl[0], fl[1]
-            row["last_filing_known_at"] = fl[2].date()
+            row["last_filing_known_at"] = fl[2].astimezone(UTC).date()
         row["recent_actions"] = recent_actions(acts.get(sid, []), day)
         row.update(other.get(sid, {}))
         row["filings_latest_known_at"], row["filings_stale"] = (
@@ -398,7 +401,9 @@ def _screens_text(rows: list[dict[str, object]], day: date) -> str:
     if not rows:
         return f"no screen list was recorded for {day}; the candidates column is empty"
     return "\n".join(
-        f"{r['screen_id']}: {len(r['candidates'])} candidates, spec {str(r['spec_sha256'])[:12]}"  # type: ignore[arg-type]
+        f"{r['screen_id']}: {len(r['candidates'])} "  # type: ignore[arg-type]
+        f"{'AVOID names' if screens.is_avoid(r) else 'candidates'}, "
+        f"spec {str(r['spec_sha256'])[:12]}"
         for r in rows
     )
 

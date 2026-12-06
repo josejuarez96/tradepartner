@@ -296,7 +296,9 @@ def settings_for(root: Path, spec: Spec) -> Any:
             "stamp_sgml_check": False,
         },
     )
-    fast = settings.edgar.model_copy(update={"requests_per_second": 1e6})
+    fast = settings.edgar.model_copy(
+        update={"requests_per_second": 1e6, "shared_rate_limit": False}
+    )
     settings = settings.model_copy(update={"edgar": fast})
     Path(settings.store.path).parent.mkdir(parents=True, exist_ok=True)
     with open_for_write(settings) as conn:
