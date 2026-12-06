@@ -1882,27 +1882,58 @@ def form4_original_expr(form_column: str = "form") -> pl.Expr:
     )
 
 
+def _newest_ownership_known_at(
+    conn: duckdb.DuckDBPyConnection,
+    t: datetime,
+    table: str,
+    subject_column: str,
+    extra_where: str,
+    extra_params: list[Any],
+) -> datetime | None:
+    """The newest `known_at` of `table` at or before `t`, with the clock-suspect rule
+    (#3864) applied as the as-of readers apply it: a suspect row counts at its later
+    effective time, and not at all while that time is after `t`. One `max()` in SQL plus
+    the few suspect accessions, never the table read into memory."""
+    overrides = _clock_suspect_overrides(conn)
+    suspect = sorted({a for a, _ in overrides})
+    where = f"known_at <= ?{extra_where}"
+    params: list[Any] = [t, *extra_params]
+    if suspect:
+        where += " AND NOT list_contains(?::VARCHAR[], accession)"
+        params.append(suspect)
+    row = conn.execute(f"SELECT max(known_at) FROM {table} WHERE {where}", params).fetchone()
+    newest: datetime | None = row[0] if row else None
+    if suspect:
+        kept = conn.execute(
+            f"SELECT DISTINCT accession, {subject_column} FROM {table} "
+            f"WHERE known_at <= ?{extra_where} AND list_contains(?::VARCHAR[], accession)",
+            [t, *extra_params, suspect],
+        ).fetchall()
+        for key in kept:
+            effective = overrides.get((key[0], key[1]))
+            if effective is not None and effective <= t and (newest is None or effective > newest):
+                newest = effective
+    return newest
+
+
 def sec_form4_newest_known_at(conn: duckdb.DuckDBPyConnection, t: datetime) -> datetime | None:
-    """The newest stored `known_at` among `sec_form4_transactions` rows at or before `t`,
-    or None when there is none: the freshness stamp the desk pack reports beside its
-    Form 4 columns (#3977, moved here by #4137)."""
-    row = conn.execute(
-        "SELECT max(known_at) FROM sec_form4_transactions WHERE known_at <= ?", [t]
-    ).fetchone()
-    return row[0] if row else None
+    """The newest `known_at` among `sec_form4_transactions` rows at or before `t`, or None
+    when there is none: the freshness stamp the desk pack reports beside its Form 4
+    columns (#3977, moved here by #4137). A clock-suspect filing reads at its later
+    time, like `sec_form4_transactions_as_of` (#3864, #4143)."""
+    return _newest_ownership_known_at(conn, t, "sec_form4_transactions", "issuer_cik", "", [])
 
 
 def sec_filing_events_newest_known_at(
     conn: duckdb.DuckDBPyConnection, t: datetime, forms: list[str]
 ) -> datetime | None:
-    """The newest stored `known_at` among `sec_filing_events` rows of `forms` at or
-    before `t`, or None when there is none: the 13D freshness stamp the desk pack
-    reports (#4165)."""
-    row = conn.execute(
-        "SELECT max(known_at) FROM sec_filing_events WHERE known_at <= ? AND form = ANY(?)",
-        [t, forms],
-    ).fetchone()
-    return row[0] if row else None
+    """The newest `known_at` among `sec_filing_events` rows of `forms` at or before `t`,
+    or None when there is none: the 13D freshness stamp the desk pack reports (#4165). A
+    clock-suspect filing reads at its later time, like `sec_filing_events_as_of`
+    (#3864, #4143)."""
+    return _newest_ownership_known_at(
+        conn, t, "sec_filing_events", "subject_cik", " AND form = ANY(?)", [forms]
+    )
 
 
 def _latest_assets_observation(conn: duckdb.DuckDBPyConnection, t: datetime) -> datetime | None:

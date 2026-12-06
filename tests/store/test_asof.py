@@ -2419,6 +2419,39 @@ def test_owner_spinoff_allocation_command_stamps_now_and_refuses_bad_fractions(
         assert spinoff_allocations_as_of(conn, second)["basis_allocation"].to_list() == [0.35]
 
 
+def test_newest_known_at_readers_apply_the_clock_suspect_override() -> None:
+    """#4143 item 3, #3864: a clock-suspect filing counts at its later effective time and
+    not at all before it, in both freshness readers (as the as-of readers do)."""
+    from tradepartner.store.asof import (
+        sec_filing_events_newest_known_at,
+        sec_form4_newest_known_at,
+    )
+
+    conn = duckdb.connect(":memory:")
+    schema.init_schema(conn)
+    accepted = datetime(2026, 12, 9, 15, tzinfo=UTC)
+    conn.execute(
+        "INSERT INTO sec_filing_events VALUES (?, ?, ?, ?, ?, '0000000999', ?, ?, 'x', 'filing')",
+        ["a1", "SC 13D", accepted, date(2026, 12, 10), "1", accepted, accepted],
+    )
+    inside = datetime(2026, 12, 10, 23, 59, 59, tzinfo=UTC)
+    after = datetime(2026, 12, 11, 12, tzinfo=UTC)
+    assert sec_filing_events_newest_known_at(conn, inside, ["SC 13D"]) is None
+    got = sec_filing_events_newest_known_at(conn, after, ["SC 13D"])
+    assert got is not None and got > accepted
+    conn.execute(
+        "INSERT INTO sec_form4_transactions (accession, issuer_cik, filer_cik, line_no, "
+        "is_director, is_officer, is_ten_percent_owner, is_other, transaction_date, "
+        "transaction_code, acquired_disposed, shares, ownership_form, security_title, "
+        "accepted_at, known_at, ingested_at, source, provenance) VALUES "
+        "('a1', '1', '2', 1, false, true, false, false, ?, 'P', 'A', 10, 'D', 'Common', "
+        "?, ?, ?, 'edgar', 'filing')",
+        [date(2026, 12, 9), accepted, accepted, accepted],
+    )
+    assert sec_form4_newest_known_at(conn, inside) is None
+    assert sec_form4_newest_known_at(conn, after) == got
+
+
 def test_sec_form4_newest_known_at_ignores_rows_known_after_t() -> None:
     """#4137, no look-ahead: the Form 4 freshness stamp is the newest `known_at <= t`."""
     from tradepartner.store.asof import sec_form4_newest_known_at

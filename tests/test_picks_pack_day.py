@@ -239,6 +239,20 @@ def test_old_form4_data_is_marked_stale(tmp_path: Path) -> None:
     assert "STALE" in md.split("sec_form4_transactions:")[1].splitlines()[0]
 
 
+def test_a_statement_known_at_is_dated_in_utc_not_the_shell(tmp_path: Path) -> None:
+    """#4163 nit: a statement fact's `_known_at` column is the UTC date. A fact known at
+    2026-10-16 01:30 UTC is 2026-10-15 21:30 in New York; `known_at.date()` (a naive date from
+    the shell-local datetime) would say 2026-10-15, the wrong day."""
+    st = _settings(tmp_path)
+    _build(st)
+    known = datetime(2026, 10, 16, 1, 30, tzinfo=UTC)
+    with duckdb.connect(st.store.path) as conn:
+        _fact(conn, "revenue", "2026-07-01", "2026-09-29", 120.0, known)
+        _fact(conn, "revenue", "2026-04-01", "2026-06-28", 100.0, datetime(2026, 7, 15, tzinfo=UTC))
+    row, _ = _run(st, tmp_path)
+    assert row["revenue_quarter_known_at"] == "2026-10-16", row["revenue_quarter_known_at"]
+
+
 def _fact(conn: duckdb.DuckDBPyConnection, name: str, start: str, end: str, v: float, known):
     conn.execute(
         "INSERT INTO statement_facts VALUES ('0001', ?, 'tag', ?, ?, 90, ?, 'USD', '10-Q', ?, "
@@ -367,6 +381,78 @@ def _index(
         "VALUES (?, ?, ?, 'x', ?, ?, ?, ?, ?, 'x', 'filing')",
         [cik, acc, form, at.date(), at, known.date(), known, known],
     )
+
+
+def _sec_event(
+    conn: duckdb.DuckDBPyConnection,
+    acc: str,
+    form: str,
+    accepted: datetime,
+    filed: date,
+    subject: str = "0001",
+) -> None:
+    conn.execute(
+        "INSERT INTO sec_filing_events VALUES (?, ?, ?, ?, ?, '0000000999', ?, ?, 'x', 'filing')",
+        [acc, form, accepted, filed, subject, accepted, accepted],
+    )
+
+
+def _run_states(st: Settings, tmp_path: Path) -> tuple[str, str, str]:
+    out = tmp_path / "pack.csv"
+    pack_cmd.pack_picks(
+        settings=lambda: st, clock=lambda: NOW, as_of=str(DAY), out=out, ticker=None,
+        echo=lambda _: None, book="fast",
+    )  # fmt: skip
+    return (
+        next(csv.DictReader(out.open())).get("n_13d_90d", ""),
+        out.with_suffix(".md").read_text(),
+        out.with_suffix(".columns.md").read_text(),
+    )
+
+
+def test_the_13d_staleness_read_runs_with_the_reader_on(tmp_path: Path) -> None:
+    """#4163: the pack's 13d staleness read (in `_source_states`) must run with
+    `events.sec_forms_read_enabled` on. #4113 removed `_13D` and this read kept using it, a
+    NameError on main before #4160: a missing name and a stale/source note must never look
+    the same, so a row known by the as-of day must give the column no STALE / SOURCE OFF note."""
+    st = _settings(tmp_path, forms=True)
+    _build(st)
+    with duckdb.connect(st.store.path) as conn:
+        _sec_event(conn, "0000000999-26-000001", "SC 13D", datetime(2026, 12, 9, 15, tzinfo=UTC),
+                   date(2026, 12, 9))  # fmt: skip
+    n, _, full = _run_states(st, tmp_path)
+    assert n == "1"
+    line = next(ln for ln in full.splitlines() if ln.startswith("- n_13d_90d "))
+    assert "STALE" not in line and "SOURCE OFF" not in line, line
+
+
+def test_the_13d_staleness_read_flags_an_old_row(tmp_path: Path) -> None:
+    """#4163, the other half: with the reader on, the same read says STALE for an old row."""
+    st = _settings(tmp_path, forms=True)
+    _build(st)
+    with duckdb.connect(st.store.path) as conn:
+        _sec_event(conn, "0000000999-26-000001", "SC 13D",
+                   datetime(2026, 10, 1, 15, tzinfo=UTC), date(2026, 10, 1))  # fmt: skip
+    _, _, full = _run_states(st, tmp_path)
+    line = next(ln for ln in full.splitlines() if ln.startswith("- n_13d_90d "))
+    assert "STALE" in line and "2026-10-01" in line, line
+
+
+def test_the_13d_staleness_read_applies_the_clock_suspect_override(tmp_path: Path) -> None:
+    """#4143 item 3: `_source_states` applies the #3864 clock-suspect override, like the as-of
+    readers and `_source_ages`. A 13D stamped 2026-12-09 15:00 UTC but filed 2026-12-10 (a
+    clock-suspect stamp) reads at the close of its filing date (22:00 New York on 2026-12-10,
+    03:00 UTC on 2026-12-11, past the 23:59:59 UTC as-of instant), so at the 2026-12-10 as-of
+    it is not readable yet: the 13d source is STALE (no row stored at `t`), not fresh at its
+    acceptance stamp. Without the override the raw `max(known_at)` is 12-09, inside `t`."""
+    st = _settings(tmp_path, forms=True)
+    _build(st)
+    with duckdb.connect(st.store.path) as conn:
+        _sec_event(conn, "0000000999-26-000001", "SC 13D",
+                   datetime(2026, 12, 9, 15, tzinfo=UTC), date(2026, 12, 10))  # fmt: skip
+    _, _, full = _run_states(st, tmp_path)
+    line = next(ln for ln in full.splitlines() if ln.startswith("- n_13d_90d "))
+    assert "STALE: no row stored" in line, line
 
 
 def test_n_13d_falls_back_to_the_filing_index_for_the_subject_only(tmp_path: Path) -> None:
