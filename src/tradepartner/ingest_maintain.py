@@ -69,7 +69,7 @@ import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -83,7 +83,11 @@ from tradepartner.config import Settings
 from tradepartner.ingest_status import FAILED, LOCKED, OK
 from tradepartner.progress import Progress, ResourceProbe, peak_rss_bytes
 from tradepartner.store import coupling, work_units
-from tradepartner.store.build_fingerprint import build_fingerprint, stage_rules_digests
+from tradepartner.store.build_fingerprint import (
+    build_fingerprint,
+    prior_statement_digests,
+    stage_rules_digests,
+)
 from tradepartner.store.db import (
     StoreLockedError,
     live_waiters,
@@ -224,6 +228,7 @@ class MaintainResult:
     legacy_row: bool = False
     failed_past_cap: int = 0
     dry_run: bool = False
+    scoped: str = ""
 
     @property
     def exit_code(self) -> int:
@@ -354,6 +359,22 @@ class Scan:
     ciks: frozenset[str]
     digests: dict[str, dict[str, str]]
     stale: dict[str, frozenset[str]]
+    #: statements units built under an earlier tag generation that carry none of the
+    #: appended tags (key to the digest it was built under), counted current (#4221).
+    equivalent: dict[str, str] = field(default_factory=dict)
+    #: stale or pending statements units of CIKs the cached companyfacts zip has no
+    #: member for: nothing to derive, so closed without a batch and not queued (#4221).
+    closable: frozenset[str] = frozenset()
+
+
+def _companyfacts_zip(source: object) -> Path | None:
+    """The cached companyfacts zip when it is the run's only company-facts source
+    (`--bulk-from-cache`), else None: an API-backed run may hold facts the zip lacks."""
+    cache = getattr(source, "_cache", None)
+    if not getattr(source, "_reuse_cached", False) or not isinstance(cache, Path):
+        return None
+    path = cache / "bulk" / "companyfacts.zip"
+    return path if work_units.zip_members(path) else None
 
 
 def scan(
@@ -379,12 +400,31 @@ def scan(
     digests = units.unit_digests(settings, unwrapped, ciks, clock, signals, snapshot, connect)
     rules = stage_rules_digests(settings)
     stale: dict[str, frozenset[str]] = {}
+    equivalent: dict[str, str] = {}
+    absent: frozenset[str] = frozenset()
+    zip_path = _companyfacts_zip(unwrapped) if "statements" in stages else None
     with connect() as conn:
+        if zip_path is not None:
+            members = work_units.zip_members(zip_path)
+            absent = frozenset(c for c in ciks if work_units.zip_member_name(c) not in members)
+            prior = prior_statement_digests(settings)
+            if prior:
+                equivalent = work_units.rules_equivalent(
+                    work_units.read_units(conn, "statements"),
+                    prior,
+                    lambda keys, tags: work_units.zip_carriers(zip_path, keys, tags),
+                )
         for stage in PER_CIK_STAGES:
             if stage in stages:
-                found = work_units.stale_units(conn, stage, digests[stage], rules[stage], now)
+                same = equivalent if stage == "statements" else {}
+                found = work_units.stale_units(
+                    conn, stage, digests[stage], rules[stage], now, same.keys()
+                )
                 stale[stage] = found & ciks
-    return Scan(clock, ciks, digests, stale)
+    closable = stale["statements"] & absent if "statements" in stale else frozenset()
+    if closable:
+        stale["statements"] = stale["statements"] - closable
+    return Scan(clock, ciks, digests, stale, equivalent, closable)
 
 
 def order_components(
@@ -621,7 +661,9 @@ def _closing_row(
         f"{result.message}; units: {by_stage}; queued: {queued}; quarters: {result.quarters}; "
         f"batches: {len(result.batches)}; skipped_batches: {result.skipped_batches}; "
         f"legacy_row: {str(result.legacy_row).lower()}; "
-        f"failed_past_cap: {result.failed_past_cap}; {run.probe.fields()}"
+        f"failed_past_cap: {result.failed_past_cap}; "
+        + (f"{result.scoped}; " if result.scoped else "")
+        + run.probe.fields()
     )
     status = result.status if result.status != REFUSED else FAILED
     row = _ingest.SourceRun(units.SOURCE, status, 0, "", _ingest._clean(message, settings))
@@ -670,6 +712,94 @@ def _index_phase(
             f"{position}/{len(quarters)} quarters"
         )
         run.progress.tick(position, len(quarters))
+    return None
+
+
+#: Statements units a closing write commits at once: a short hold, never one batch's.
+CLOSE_CHUNK_UNITS = 5000
+
+
+def _apply_scoped(
+    settings: Settings,
+    source: FilingSource,
+    clock: Callable[[], datetime],
+    run: _Run,
+    found: Scan,
+    version: tuple[str | None, int | None],
+    result: MaintainResult,
+) -> str | None:
+    """Write the two ledger moves the scan found (#4221); return the stop status or None.
+
+    - Units built under an earlier tag generation whose CIK carries no appended tag
+      move to today's `statements` digest (a relabel; their rows stay as stored).
+    - Stale or pending units of CIKs with no companyfacts member are closed `done`
+      under their absent-CIK input digest, with no derive. A later zip that carries
+      the CIK changes that digest, so the unit is stale again.
+
+    Each write re-checks the index snapshot id and writer version read before the scan
+    (as `write_legacy_row` does): if another writer moved the store the scan's digests
+    may be out of date, so nothing is written and the next run redoes the scan.
+    """
+    rules = stage_rules_digests(settings)["statements"]
+    unwrapped: object = _ingest._unwrap(source)
+    zip_path = _companyfacts_zip(unwrapped)
+    dated = (
+        datetime.fromtimestamp(zip_path.stat().st_mtime, UTC).date().isoformat()
+        if zip_path is not None
+        else "unknown"
+    )
+    if found.equivalent:
+        with run.probe.hold("write"), open_for_write(settings) as conn:
+            _budget(conn, settings)
+            if store_version(conn) != version:
+                return None
+            work_units.relabel_rules(conn, "statements", found.equivalent, rules)
+        run.echo(
+            f"maintain: statements: {len(found.equivalent)} units built under earlier tag "
+            "lists carry none of the appended tags; counted current"
+        )
+    keys = sorted(found.closable)
+    run.progress.phase("closing absent statements units", 0, len(keys))
+    for start in range(0, len(keys), CLOSE_CHUNK_UNITS):
+        if (stop := run.wait_turn(resume="closing")) is not None:
+            return stop
+        chunk = keys[start : start + CLOSE_CHUNK_UNITS]
+        now = ensure_tz_aware_utc(clock(), field_name="clock()")
+        note = f"no companyfacts member in the zip dated {dated}"
+        with run.probe.hold("write"), open_for_write(settings) as conn:
+            _budget(conn, settings)
+            if store_version(conn) != version:
+                return None
+            run_id = uuid.uuid4().hex
+            work_units.record_units(
+                conn,
+                [
+                    UnitRow(
+                        "statements",
+                        cik,
+                        found.digests["statements"][cik],
+                        rules,
+                        "done",
+                        0,
+                        run_id,
+                        now,
+                        last_error=note,
+                    )
+                    for cik in chunk
+                ],
+            )
+            message = f"closed {len(chunk)} statements units: {note}"
+            _ingest.write_run(
+                conn,
+                run_id,
+                now,
+                now,
+                _ingest.SourceRun(units.SOURCE, OK, 0, "", message),
+                MODE,
+            )
+        run.progress.tick(start + len(chunk), len(keys))
+    if keys:
+        run.echo(f"maintain: statements: closed {len(keys)} units with no companyfacts member")
     return None
 
 
@@ -897,7 +1027,23 @@ def _phases(
     run.progress.phase("scan")
     snapshot = list(source.companies_snapshot())
     now = ensure_tz_aware_utc(clock(), field_name="clock()")
+    with connect() as conn:
+        version = store_version(conn)
     found = scan(settings, source, snapshot, now, connect, per_cik)
+    result.scoped = (
+        f"statements scoped: {len(found.closable)} closed without a derive "
+        f"(no companyfacts member), {len(found.equivalent)} kept current "
+        "(earlier tag lists, no appended tag)"
+    )
+    if found.closable or found.equivalent:
+        run.echo(f"maintain: {result.scoped}")
+        if (
+            not dry_run
+            and (stop := _apply_scoped(settings, source, clock, run, found, version, result))
+            is not None
+        ):
+            result.status = stop
+            return result
     queue = frozenset().union(*found.stale.values()) if found.stale else frozenset()
     for stage, keys in found.stale.items():
         result.queued[stage] = len(keys)

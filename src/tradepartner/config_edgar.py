@@ -127,6 +127,21 @@ _STATEMENT_TAGS: dict[str, tuple[str, ...]] = {
     "long_term_debt_current": ("us-gaap:LongTermDebtCurrent",),
 }
 
+#: Tags appended to the end of a fact's fallback list in `_STATEMENT_TAGS`, oldest
+#: first, one mapping per change (#4221). An append is the lowest precedence, so it
+#: adds rows only for a filer whose companyfacts carry the tag; `maintain` uses this
+#: to queue those filers alone (`build_fingerprint.prior_statement_digests`). Add
+#: one entry for every PR that appends tags and changes nothing else in the
+#: statement rules; any other change (an inserted, removed or reordered tag, a unit
+#: or form change, a `STATEMENT_VERSION` bump) is not an entry and stays whole-stage.
+STATEMENT_TAG_APPENDS: tuple[dict[str, tuple[str, ...]], ...] = (
+    # #4122, #4123 (#4134): the parent totals of the long-term debt and capex lines.
+    {
+        "long_term_debt": ("us-gaap:LongTermDebtAndCapitalLeaseObligations",),
+        "capex": ("us-gaap:PaymentsToAcquireProductiveAssets",),
+    },
+)
+
 #: Names read in a unit other than `edgar.statement_units` (#2826: EPS).
 _STATEMENT_FACT_UNITS: dict[str, tuple[str, ...]] = {
     "eps_basic": ("USD/shares",),

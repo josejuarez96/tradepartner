@@ -217,6 +217,10 @@ def unit_digests(
     members: dict[str, tuple[int, int]] = {}
     if isinstance(cache, Path):
         members = work_units.zip_members(cache / "bulk" / "companyfacts.zip")
+    # #4221: under `--bulk-from-cache` the zip is the only company-facts source, so a
+    # CIK it has no member for has nothing to derive. An unreadable zip has no members
+    # and so marks no CIK absent.
+    zip_is_source = bool(getattr(source, "_reuse_cached", False)) and bool(members)
     unread_runs = getattr(source, "_unread_runs", None)
     unread = unread_runs() if callable(unread_runs) else {}
     inputs: dict[str, CikInputs] = {}
@@ -235,6 +239,7 @@ def unit_digests(
             per_name=names.get(cik, frozenset()),
             failures=frozenset(failing.get(cik, ())),
             unread_reached=unread.get(cik, 0) >= settings.edgar.stamp_sgml_fallback_runs,
+            zip_absent=zip_is_source and work_units.zip_member_name(cik) not in members,
         )
     return work_units.input_digests({cik: signals[cik] for cik in inputs}, inputs, clock)
 

@@ -1,0 +1,159 @@
+"""Scoped statements staleness (#4221): tag appends and CIKs with no companyfacts member.
+
+A change that only appends tags to a fact's list makes a statements unit stale only
+when its CIK's company facts carry an appended tag; a CIK the cached zip has no member
+for has nothing to derive. Both leave the whole-stage rule for every other change.
+"""
+
+from __future__ import annotations
+
+import zipfile
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+
+import duckdb
+
+from tradepartner.config import Settings
+from tradepartner.store import schema, work_units
+from tradepartner.store.build_fingerprint import prior_statement_digests, stage_rules_digest
+from tradepartner.store.work_units import (
+    CikInputs,
+    IndexSignal,
+    ScanClock,
+    UnitRow,
+)
+
+NOW = datetime(2026, 12, 6, 15, tzinfo=UTC)
+DEBT = "us-gaap:LongTermDebtAndCapitalLeaseObligations"
+CAPEX = "us-gaap:PaymentsToAcquireProductiveAssets"
+#: The `statements` digest of the store before #4134 appended the two tags above.
+PRE_4134_DIGEST = "640341c6108d5795"
+
+
+def _cut(settings: Settings, **drop: str) -> Settings:
+    tags = {n: [t for t in v if t != drop.get(n)] for n, v in settings.edgar.statement_tags.items()}
+    return settings.model_copy(
+        update={"edgar": settings.edgar.model_copy(update={"statement_tags": tags})}
+    )
+
+
+def test_the_earlier_generation_digest_is_the_lists_without_the_appended_tags() -> None:
+    settings = Settings()
+    prior = prior_statement_digests(settings)
+    cut = _cut(settings, long_term_debt=DEBT, capex=CAPEX)
+    assert prior == {stage_rules_digest(cut, "statements"): frozenset({DEBT, CAPEX})}
+    assert PRE_4134_DIGEST in prior  # the digest the production ledger holds
+    assert stage_rules_digest(settings, "statements") not in prior
+
+
+def test_a_list_that_does_not_end_with_the_appends_is_whole_stage() -> None:
+    settings = Settings()
+    tags = {n: list(v) for n, v in settings.edgar.statement_tags.items()}
+    tags["capex"] = [CAPEX, *tags["capex"][:-1]]  # reordered: not an append
+    other = settings.model_copy(
+        update={"edgar": settings.edgar.model_copy(update={"statement_tags": tags})}
+    )
+    assert prior_statement_digests(other) == {}
+    tags = {n: list(v) for n, v in settings.edgar.statement_tags.items()}
+    del tags["capex"]
+    gone = settings.model_copy(
+        update={"edgar": settings.edgar.model_copy(update={"statement_tags": tags})}
+    )
+    assert prior_statement_digests(gone) == {}
+
+
+def _zip(path: Path, members: dict[str, str]) -> Path:
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, body in members.items():
+            archive.writestr(name, body)
+    return path
+
+
+def test_zip_carriers_names_only_ciks_whose_member_holds_a_tag(tmp_path: Path) -> None:
+    path = _zip(
+        tmp_path / "companyfacts.zip",
+        {
+            "CIK0000000001.json": '{"facts":{"us-gaap":{"PaymentsToAcquireProductiveAssets":{}}}}',
+            "CIK0000000002.json": '{"facts":{"us-gaap":{"Revenues":{}}}}',
+            "CIK0000000003.json": "{}",
+        },
+    )
+    ciks = ["0000000001", "0000000002", "0000000003", "0000000004"]
+    assert work_units.zip_carriers(path, ciks, [DEBT, CAPEX]) == {"0000000001"}
+    assert work_units.zip_carriers(tmp_path / "missing.zip", ciks, [CAPEX]) is None
+
+
+def _row(key: str, **update: object) -> UnitRow:
+    base = UnitRow("statements", key, "i" * 16, PRE_4134_DIGEST, "done", 3, "r", NOW)
+    return replace(base, **update)  # type: ignore[arg-type]
+
+
+def test_only_real_done_units_without_an_appended_tag_are_equivalent() -> None:
+    rows = {
+        "0000000001": _row("0000000001"),  # carries a tag: stays stale
+        "0000000002": _row("0000000002"),  # carries none: counted current
+        "0000000003": _row("0000000003", input_digest=work_units.UNKNOWN_DIGEST),
+        "0000000004": _row("0000000004", input_digest=work_units.RETRY_DIGEST),
+        "0000000005": _row("0000000005", status="failed"),
+        "0000000006": _row("0000000006", rules_digest="x" * 16),  # another change: whole-stage
+    }
+    prior = {PRE_4134_DIGEST: frozenset({DEBT})}
+    asked: list[list[str]] = []
+
+    def carriers(keys: object, tags: object) -> frozenset[str]:
+        asked.append(sorted(keys))  # type: ignore[call-overload]
+        return frozenset({"0000000001"})
+
+    found = work_units.rules_equivalent(rows, prior, carriers)  # type: ignore[arg-type]
+    assert found == {"0000000002": PRE_4134_DIGEST}
+    assert asked == [["0000000001", "0000000002"]]  # sentinels and failed rows never read
+    assert work_units.rules_equivalent(rows, prior, lambda k, t: None) == {}  # unreadable zip
+
+
+def test_equivalent_units_classify_current_and_relabel_moves_only_matching_rows() -> None:
+    conn = duckdb.connect(":memory:")
+    schema.init_schema(conn)
+    digest = "i" * 16
+    work_units.record_units(
+        conn, [_row("0000000001"), _row("0000000002"), _row("0000000003", rules_digest="x" * 16)]
+    )
+    keys = {"0000000001": digest, "0000000002": digest, "0000000003": digest}
+    today = "t" * 16
+    plain = work_units.stale_units(conn, "statements", keys, today, NOW)
+    scoped = work_units.stale_units(conn, "statements", keys, today, NOW, ["0000000002"])
+    assert plain == set(keys)
+    assert scoped == {"0000000001", "0000000003"}
+    moves = {"0000000002": PRE_4134_DIGEST, "0000000003": PRE_4134_DIGEST}
+    work_units.relabel_rules(conn, "statements", moves, today)
+    rows = work_units.read_units(conn, "statements")
+    assert rows["0000000002"].rules_digest == today
+    assert rows["0000000003"].rules_digest == "x" * 16  # no longer at the digest it was moved from
+    assert work_units.stale_units(conn, "statements", keys, today, NOW) == {
+        "0000000001",
+        "0000000003",
+    }
+
+
+_SIGNAL = IndexSignal("m" * 32, 2, 3, 0, datetime(2026, 3, 11, 3, tzinfo=UTC))
+
+
+def _statements(tmp_path: Path, **inputs: object) -> str:
+    cache = tmp_path / "statements.json"
+    cache.write_text("{}")
+    given = CikInputs(caches={"statements": cache}, **inputs)  # type: ignore[arg-type]
+    out = work_units.input_digests(
+        {"0000000001": _SIGNAL}, {"0000000001": given}, ScanClock(NOW, None)
+    )
+    return out["statements"]["0000000001"]
+
+
+def test_an_absent_cik_digest_ignores_its_caches_and_moves_when_the_zip_gains_it(
+    tmp_path: Path,
+) -> None:
+    present = _statements(tmp_path)
+    absent = _statements(tmp_path, zip_absent=True)
+    assert present != absent  # a later zip that carries the CIK makes the unit stale again
+    (tmp_path / "statements.json").write_text('{"changed": true}')
+    assert _statements(tmp_path, zip_absent=True) == absent  # no cache read: stable once closed
+    assert _statements(tmp_path) != present
