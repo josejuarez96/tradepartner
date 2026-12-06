@@ -411,6 +411,7 @@ HALTED = "not filled: the fill halted first"
 
 
 _RETRACTED_MARK = "with a retracted session no id holds"
+_SPAN_MARK = re.compile(r"span=(\d{4}-\d\d-\d\d)\.\.(\d{4}-\d\d-\d\d)")
 
 
 def _retracted_note(retr: Collection[str]) -> str:
@@ -757,6 +758,10 @@ def _named_spans(
                 if (
                     _month_end(first) >= first_listed.get(sid, first)
                     and month not in months_with | assigned_months
+                    and (
+                        (stored and first < stored[-1])
+                        or resolver.symbols(sid, first, _month_end(first))
+                    )
                 ):
                     tally.add((), _assignable(resolver, [sid], (first, _month_end(first)))[1])
             retr = retracted.get(sid, set()) - holes
@@ -1102,12 +1107,23 @@ def _retracted_holes(
         ).fetchall()
     }
     was = _retracted_prices(conn, t, window)
-    answered = conn.execute(
-        "SELECT max(finished_at) FROM ingestion_runs WHERE source = 'alpaca' AND mode = ? "
-        "AND status = ? AND finished_at <= ? AND chunk_cursor LIKE ? AND message LIKE ?",
-        [HOLES, FILLED, t, f"%;through={last.isoformat()}", f"%{_RETRACTED_MARK}%"],
-    ).fetchone()
-    fetched_at = None if answered is None else answered[0]
+    answers = conn.execute(
+        "SELECT finished_at, chunk_cursor, message FROM ingestion_runs WHERE source = 'alpaca' "
+        "AND mode = ? AND status = ? AND finished_at <= ? AND message LIKE ?",
+        [HOLES, FILLED, t, f"%{_RETRACTED_MARK}%"],
+    ).fetchall()
+
+    def answered_at(session: date) -> datetime | None:
+        """When a fill that carried the retracted mark last covered `session`: a month
+        run ending on `last`, or a named span (#4218, `span=a..b` in its message)."""
+        times = []
+        for finished, cursor, message in answers:
+            span = _SPAN_MARK.search(message)
+            month = cursor.endswith(f";through={last.isoformat()}")
+            if month or (span and span[1] <= session.isoformat() <= span[2]):
+                times.append(finished)
+        return max(times, default=None)
+
     fetched = set(ids)
     out: set[str] = set()
     for sid, day in days:
@@ -1117,7 +1133,9 @@ def _retracted_holes(
             # An owner with its own bar there takes no refetch (#3455); a foreign
             # bar (the retracted line under the receiver) is still a hole.
             have = held.get((owner, session))
-            return have is not None and not _foreign(have, was.get((sid, session)), fetched_at)
+            return have is not None and not _foreign(
+                have, was.get((sid, session)), answered_at(session)
+            )
 
         owners = bar_owners(resolver, tickers, day, holds)
         # The id's own bar goes back to it only where no other id receives it (a
@@ -1425,6 +1443,8 @@ def _price_chunk(
                 message += f"; {resolution}"
             for key, value in sorted(action_counts.items()):
                 message += f"; {key}={value}"
+            if span_of is not None:
+                message += f"; span={first.isoformat()}..{last.isoformat()}"
             run = outcome(done, added, message)
             _write_run(conn, run_id, started, clock(), run, mode)
         if fill and tally is not None:
