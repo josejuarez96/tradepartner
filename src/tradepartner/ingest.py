@@ -425,6 +425,7 @@ from tradepartner.store.restamp_precheck import (
     read_instants,
     window_first_session,
 )
+from tradepartner.store.retracted_rows import unrestored_action_keys
 from tradepartner.store.retraction import (
     carry_forward_underived,
     record_underived,
@@ -8429,6 +8430,14 @@ def _identity(row: Mapping[str, Any]) -> _Identity:
     return (row["security_id"], row["action_type"], row["ex_date"])
 
 
+def _retracted_key(row: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    """`row`'s logical key as `store.retracted_rows` keys it (an id-bearing action is
+    one event across re-dated revisions)."""
+    if row["source_action_id"]:
+        return (str(row["security_id"]), str(row["source_action_id"]), "", "")
+    return (str(row["security_id"]), "", str(row["action_type"]), str(row["ex_date"]))
+
+
 def _same_action(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
     return all(a[c] == b[c] for c in _ACTION_VALUES)
 
@@ -8572,14 +8581,23 @@ def _add_actions(
     contract requires. A stored key that is only absent stays live: absence
     is not a withdrawal. An id-less key re-dated out of `window` is not
     seen, so both keys stay live; sources with ids (Alpaca) avoid that.
+    A row whose logical key is retracted and unrestored (`retracted_rows`) is not
+    written and is counted `actions_retracted_skipped` (#4215); `restore` lifts it.
     A live record of an identity whose latest stored revision is a cancel
     an `action-retract` run wrote, with that cancel's type, ex-date and
     ratio, is not written and is counted `actions_retracted_kept` (#2092):
     the owner's withdrawal stands until the source changes the event.
     """
     groups: dict[_Identity, list[tuple[datetime, Row]]] = defaultdict(list)
+    held = unrestored_action_keys(conn, [a.security_id for a in actions])
     for action in actions:
         row = _action_row(action, ingested_at)
+        if _retracted_key(row) in held:
+            # A repair moved this key out (`retracted_rows`, ADR 0029); the source still
+            # serving it must not bring it back until `restore` (#4215).
+            if stats is not None:
+                stats["actions_retracted_skipped"] = stats.get("actions_retracted_skipped", 0) + 1
+            continue
         if action.action_type.value == "spinoff":
             # A spin-off is stamped no earlier than health's floor (#1712):
             # max(source stamp, session_close(previous_session(ex_date))), the
