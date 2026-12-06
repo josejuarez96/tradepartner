@@ -99,24 +99,8 @@ def test_the_baseline_is_not_stale() -> None:
     baseline = _load_baseline()
 
     assert current == baseline, (
-        "Baseline is stale. Regenerate with:\n"
-        '  python -c "\n'
-        "import ast\n"
-        "from pathlib import Path\n"
-        "SRC_ROOT = Path('src/tradepartner')\n"
-        "EXCLUDE_FILES = {'cli.py', 'cli_record.py', 'config.py'}\n"
-        "EXCLUDE_PREFIXES = {'dashboard'}\n"
-        "results = []\n"
-        "for py_file in SRC_ROOT.rglob('*.py'):\n"
-        "    rel = py_file.relative_to(SRC_ROOT)\n"
-        "    if len(rel.parts) == 1 and rel.name in EXCLUDE_FILES: continue\n"
-        "    if rel.parts[0] in EXCLUDE_PREFIXES: continue\n"
-        "    tree = ast.parse(py_file.read_text())\n"
-        "    count = sum(1 for n in ast.walk(tree) if _is_get_settings_call(n))\n"
-        "    if count: results.append((count, str(rel)))\n"
-        "results.sort(key=lambda x: x[1])\n"
-        "print('\\n'.join(f'{c} {p}' for c, p in results))\n"
-        '" > tests/fixtures/get_settings_baseline.txt'
+        "Baseline is stale. Write `<count> <path>` lines, sorted by path, from "
+        "`_scan()` into tests/fixtures/get_settings_baseline.txt."
     )
 
 
