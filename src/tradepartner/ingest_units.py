@@ -184,6 +184,37 @@ def _quarantined(settings: Settings, entry: Mapping[str, Any]) -> bool:
     )
 
 
+def companyfacts_absent(
+    source: object,
+    members: Mapping[str, tuple[int, int]],
+    signals: Mapping[str, IndexSignal],
+    statements: object,
+    ciks: Collection[str],
+) -> frozenset[str]:
+    """The CIKs with nothing to derive for `statements` (#4221, as #2837's rule): the
+    run reads company facts from the cached zip only (`--bulk-from-cache`), the zip
+    has no member for the CIK, it was built at or after the CIK's latest acceptance
+    (else the CIK's facts may postdate it and the derive asks the API), and the CIK's
+    statement cache holds no record and no conflict."""
+    cache = getattr(source, "_cache", None)
+    if not (getattr(source, "_reuse_cached", False) and members and isinstance(cache, Path)):
+        return frozenset()
+    built = work_units.zip_built_at(cache / "bulk" / "companyfacts.zip")
+    if built is None:
+        return frozenset()
+    found = set()
+    for cik in ciks:
+        signal = signals.get(cik)
+        if signal is None or work_units.zip_member_name(cik) in members:
+            continue
+        if signal.last_accepted is not None and built < signal.last_accepted:
+            continue
+        if callable(statements) and not work_units.statement_cache_empty(statements(cik)):
+            continue
+        found.add(cik)
+    return frozenset(found)
+
+
 def unit_digests(
     settings: Settings,
     source: object,
@@ -220,7 +251,7 @@ def unit_digests(
     # #4221: under `--bulk-from-cache` the zip is the only company-facts source, so a
     # CIK it has no member for has nothing to derive. An unreadable zip has no members
     # and so marks no CIK absent.
-    zip_is_source = bool(getattr(source, "_reuse_cached", False)) and bool(members)
+    absent = companyfacts_absent(source, members, signals, statements, wanted)
     unread_runs = getattr(source, "_unread_runs", None)
     unread = unread_runs() if callable(unread_runs) else {}
     inputs: dict[str, CikInputs] = {}
@@ -239,7 +270,7 @@ def unit_digests(
             per_name=names.get(cik, frozenset()),
             failures=frozenset(failing.get(cik, ())),
             unread_reached=unread.get(cik, 0) >= settings.edgar.stamp_sgml_fallback_runs,
-            zip_absent=zip_is_source and work_units.zip_member_name(cik) not in members,
+            zip_absent=cik in absent,
         )
     return work_units.input_digests({cik: signals[cik] for cik in inputs}, inputs, clock)
 

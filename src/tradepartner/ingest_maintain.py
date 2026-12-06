@@ -401,19 +401,20 @@ def scan(
     rules = stage_rules_digests(settings)
     stale: dict[str, frozenset[str]] = {}
     equivalent: dict[str, str] = {}
-    absent: frozenset[str] = frozenset()
     zip_path = _companyfacts_zip(unwrapped) if "statements" in stages else None
+    rows: dict[str, UnitRow] = {}
     with connect() as conn:
         if zip_path is not None:
-            members = work_units.zip_members(zip_path)
-            absent = frozenset(c for c in ciks if work_units.zip_member_name(c) not in members)
-            prior = prior_statement_digests(settings)
-            if prior:
-                equivalent = work_units.rules_equivalent(
-                    work_units.read_units(conn, "statements"),
-                    prior,
-                    lambda keys, tags: work_units.zip_carriers(zip_path, keys, tags),
-                )
+            rows = work_units.read_units(conn, "statements")
+    prior = prior_statement_digests(settings) if zip_path is not None else {}
+    if zip_path is not None and prior:  # the zip read runs with no connection held
+        accepted = {c: sig.last_accepted for c, sig in signals.items()}
+        equivalent = work_units.rules_equivalent(
+            rows,
+            prior,
+            lambda keys, tags: work_units.zip_carriers(zip_path, keys, tags, accepted),
+        )
+    with connect() as conn:
         for stage in PER_CIK_STAGES:
             if stage in stages:
                 same = equivalent if stage == "statements" else {}
@@ -421,8 +422,22 @@ def scan(
                     conn, stage, digests[stage], rules[stage], now, same.keys()
                 )
                 stale[stage] = found & ciks
-    closable = stale["statements"] & absent if "statements" in stale else frozenset()
-    if closable:
+    closable: frozenset[str] = frozenset()
+    if zip_path is not None and "statements" in stale:
+        absent = units.companyfacts_absent(
+            unwrapped,
+            work_units.zip_members(zip_path),
+            signals,
+            getattr(unwrapped, "_statement_cache_path", None),
+            ciks,
+        )
+        # A retry or failed unit is asked again by the next run that can reach the API.
+        closable = frozenset(
+            cik
+            for cik in stale["statements"] & absent
+            if (row := rows.get(cik)) is None
+            or (row.status != "failed" and row.input_digest != RETRY_DIGEST)
+        )
         stale["statements"] = stale["statements"] - closable
     return Scan(clock, ciks, digests, stale, equivalent, closable)
 
@@ -715,6 +730,14 @@ def _index_phase(
     return None
 
 
+def _moved_stop(run: _Run, result: MaintainResult) -> str:
+    """Another writer moved the store since the scan: the scan's digests may be out of
+    date, so the run stops `partial` with nothing more written; a rerun scans again."""
+    result.message = "the store moved during the scan; scoped statements not applied, rerun"
+    run.echo(f"maintain: {result.message}")
+    return PARTIAL
+
+
 #: Statements units a closing write commits at once: a short hold, never one batch's.
 CLOSE_CHUNK_UNITS = 5000
 
@@ -752,7 +775,7 @@ def _apply_scoped(
         with run.probe.hold("write"), open_for_write(settings) as conn:
             _budget(conn, settings)
             if store_version(conn) != version:
-                return None
+                return _moved_stop(run, result)
             work_units.relabel_rules(conn, "statements", found.equivalent, rules)
         run.echo(
             f"maintain: statements: {len(found.equivalent)} units built under earlier tag "
@@ -769,7 +792,7 @@ def _apply_scoped(
         with run.probe.hold("write"), open_for_write(settings) as conn:
             _budget(conn, settings)
             if store_version(conn) != version:
-                return None
+                return _moved_stop(run, result)
             run_id = uuid.uuid4().hex
             work_units.record_units(
                 conn,

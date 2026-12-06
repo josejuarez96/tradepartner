@@ -870,24 +870,57 @@ def zip_member_name(cik: str) -> str:
     return f"CIK{cik}.json"
 
 
-def zip_carriers(path: Path, ciks: Collection[str], tags: Collection[str]) -> frozenset[str] | None:
-    """The CIKs among `ciks` whose companyfacts member names any of `tags`
-    (`taxonomy:tag`), by one read of those members; None when the zip cannot be read.
+def zip_built_at(path: Path) -> datetime | None:
+    """When the cached zip file was written (tz-aware UTC), None when it is absent."""
+    try:
+        return datetime.fromtimestamp(os.stat(path).st_mtime, UTC)
+    except OSError:
+        return None
 
-    The test is the quoted local tag name in the member's bytes, whatever its
-    taxonomy: it never misses a carrier, and a rare false hit only queues a CIK that
-    gains no rows. A CIK without a member carries nothing.
+
+def statement_cache_empty(path: Path) -> bool:
+    """Whether a CIK's statement cache file is absent or holds no record and no conflict."""
+    try:
+        data = json.loads(path.read_bytes())
+        return bool(data["records"] == [] and data["conflicts"] == [])
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def zip_carriers(
+    path: Path,
+    ciks: Collection[str],
+    tags: Collection[str],
+    last_accepted: Mapping[str, datetime | None],
+) -> frozenset[str] | None:
+    """The CIKs among `ciks` that may gain rows from `tags` (`taxonomy:tag`), by one
+    read of their companyfacts members; None when the zip cannot be read.
+
+    A CIK is a carrier when its member names a tag (the quoted local name, whatever
+    its taxonomy: it never misses one, and a rare false hit only queues a CIK that
+    gains no rows), and also when the zip cannot show it carries none: it has no
+    member or an empty one (the derive asks the per-CIK API then), or the zip was
+    built before the CIK's latest acceptance (the member trails its filings).
     """
     needles = [f'"{tag.partition(":")[2]}"'.encode() for tag in tags]
+    built = zip_built_at(path)
     found: set[str] = set()
     try:
         with zipfile.ZipFile(path) as archive:
             names = set(archive.namelist())
             for cik in sorted(ciks):
-                if zip_member_name(cik) not in names:
+                accepted = last_accepted.get(cik)
+                if (
+                    zip_member_name(cik) not in names
+                    or built is None
+                    or (accepted is not None and built < accepted)
+                ):
+                    found.add(cik)
                     continue
                 body = archive.read(zip_member_name(cik))
-                if any(needle in body for needle in needles):
+                if b'"facts"' not in body or any(needle in body for needle in needles):
                     found.add(cik)
     except (OSError, zipfile.BadZipFile):
         return None

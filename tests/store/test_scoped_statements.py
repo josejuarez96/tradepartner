@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import zipfile
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import duckdb
 
+from tradepartner import ingest_units
 from tradepartner.config import Settings
 from tradepartner.store import schema, work_units
 from tradepartner.store.build_fingerprint import prior_statement_digests, stage_rules_digest
@@ -64,24 +65,72 @@ def test_a_list_that_does_not_end_with_the_appends_is_whole_stage() -> None:
 
 
 def _zip(path: Path, members: dict[str, str]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(path, "w") as archive:
         for name, body in members.items():
             archive.writestr(name, body)
     return path
 
 
-def test_zip_carriers_names_only_ciks_whose_member_holds_a_tag(tmp_path: Path) -> None:
+def test_zip_carriers_names_tag_holders_and_every_cik_the_zip_cannot_clear(tmp_path: Path) -> None:
     path = _zip(
         tmp_path / "companyfacts.zip",
         {
             "CIK0000000001.json": '{"facts":{"us-gaap":{"PaymentsToAcquireProductiveAssets":{}}}}',
             "CIK0000000002.json": '{"facts":{"us-gaap":{"Revenues":{}}}}',
             "CIK0000000003.json": "{}",
+            "CIK0000000005.json": '{"facts":{"us-gaap":{"Revenues":{}}}}',
         },
     )
-    ciks = ["0000000001", "0000000002", "0000000003", "0000000004"]
-    assert work_units.zip_carriers(path, ciks, [DEBT, CAPEX]) == {"0000000001"}
-    assert work_units.zip_carriers(tmp_path / "missing.zip", ciks, [CAPEX]) is None
+    built = work_units.zip_built_at(path)
+    assert built is not None
+    ciks = ["0000000001", "0000000002", "0000000003", "0000000004", "0000000005"]
+    late = {"0000000005": built + timedelta(days=1)}  # a filing the zip does not hold
+    found = work_units.zip_carriers(path, ciks, [DEBT, CAPEX], late)
+    # 1 holds a tag; 3 is an empty member and 4 has none (the API is asked); 5 trails.
+    assert found == {"0000000001", "0000000003", "0000000004", "0000000005"}
+    assert work_units.zip_carriers(path, ["0000000002"], [CAPEX], {}) == frozenset()
+    assert work_units.zip_carriers(tmp_path / "missing.zip", ciks, [CAPEX], {}) is None
+
+
+def test_a_statement_cache_is_empty_only_when_absent_or_without_records(tmp_path: Path) -> None:
+    path = tmp_path / "c.json"
+    assert work_units.statement_cache_empty(path)
+    path.write_text('{"records": [], "conflicts": []}')
+    assert work_units.statement_cache_empty(path)
+    path.write_text('{"records": [{"x": 1}], "conflicts": []}')
+    assert not work_units.statement_cache_empty(path)
+    path.write_text("not json")
+    assert not work_units.statement_cache_empty(path)
+
+
+def test_a_cik_is_absent_only_when_the_zip_is_the_source_and_clears_it(tmp_path: Path) -> None:
+    zip_path = _zip(tmp_path / "bulk" / "companyfacts.zip", {"CIK0000000001.json": "{}"})
+    built = work_units.zip_built_at(zip_path)
+    assert built is not None
+    members = work_units.zip_members(zip_path)
+    caches = {c: tmp_path / f"{c}.json" for c in ("0000000002", "0000000003", "0000000004")}
+    caches["0000000004"].write_text('{"records": [{"x": 1}], "conflicts": []}')
+    before, after = built - timedelta(days=1), built + timedelta(days=1)
+    signals = {
+        "0000000001": IndexSignal("m", 1, 1, 0, before),  # has a member
+        "0000000002": IndexSignal("m", 1, 1, 0, before),  # absent: closed
+        "0000000003": IndexSignal("m", 1, 1, 0, after),  # filed after the zip
+        "0000000004": IndexSignal("m", 1, 1, 0, before),  # its cache holds records
+    }
+
+    class Source:
+        _cache = tmp_path
+        _reuse_cached = True
+
+    def asked() -> frozenset[str]:
+        return ingest_units.companyfacts_absent(
+            Source(), members, signals, lambda cik: caches[cik], list(signals)
+        )
+
+    assert asked() == {"0000000002"}
+    Source._reuse_cached = False  # an API-backed run: the zip proves nothing
+    assert asked() == frozenset()
 
 
 def _row(key: str, **update: object) -> UnitRow:
