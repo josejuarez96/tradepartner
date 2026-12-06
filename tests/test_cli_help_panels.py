@@ -13,6 +13,7 @@ PINNED_NAMES = {
     "paper",
     "jobs",
     "picks",
+    "maintain",
     # Research and lab
     "backtest",
     "trials",
@@ -43,7 +44,6 @@ PINNED_NAMES = {
     "archive",
     # Data repair (one-off; follow the runbook)
     "backfill-benchmark",
-    "maintain",
     "repair-resolution",
     "repair-bars",
     "recheck-form4-multi-owner",
