@@ -33,10 +33,12 @@ from lookahead.test_incremental_edgar import (
     _with_chain,
 )
 from test_ingest_units_batches import (
+    DERIVED,
     SCENARIO,
     _batch_settings,
     _Clock,
     _empty_derived,
+    _table,
     _UnitsSource,
 )
 from typer.testing import CliRunner
@@ -44,6 +46,7 @@ from typer.testing import CliRunner
 from tradepartner import cli, diskfloor
 from tradepartner import ingest as ingest_module
 from tradepartner import ingest_maintain as maintain
+from tradepartner import ingest_units as units
 from tradepartner.adapters.edgar_source import EdgarFilingSource
 from tradepartner.config import Settings
 from tradepartner.ingest import ingest_session
@@ -798,7 +801,9 @@ def test_after_adoption_maintain_processes_exactly_the_listed_units_then_writes_
     assert result.quarters == 1  # the quarter adoption could not prove, and only it
     assert {stage: result.queued[stage] for stage in PER_CIK_STAGES} == listed
     processed = {cik for outcome in result.batches for cik in outcome.ciks}
-    assert len(processed) == max(listed.values())
+    # #4090: the CIK that files no form a builder reads is settled, not batched.
+    assert result.settled == 1
+    assert len(processed) + result.settled == max(listed.values())
 
     for _ in range(3):  # first sightings ask one confirming build (#2295)
         if result.legacy_row:
@@ -923,3 +928,170 @@ def test_with_the_flag_off_the_seed_is_not_routed(
         _app(settings, base.night), ["ingest", "--source", "edgar", "--rebuild-index"]
     )
     assert result.exit_code == 0, result.output
+
+
+# --- settling CIKs no builder reads (#4090) -------------------------------------------
+
+#: The scenario's one filer of no form a per-CIK builder reads (an SC 13D only).
+NON_COMPANY = "0000950123"
+#: The exchange that files the scenario's 25-NSE under its own CIK: a delisting form,
+#: so it is never settled although the build derives nothing for it either.
+EXCHANGE = "0000876661"
+
+
+def _add_index_row(settings: Settings, cik: str, form: str, accession: str) -> None:
+    """One more `filing_index` row, copied from the SC 13D row with `cik`, `form` and
+    `accession` replaced."""
+    with open_for_write(settings) as conn:
+        conn.execute(
+            "INSERT INTO filing_index SELECT * REPLACE (? AS cik, ? AS form, ? AS accession) "
+            "FROM filing_index WHERE cik = ? LIMIT 1",
+            [cik, form, accession, NON_COMPANY],
+        )
+
+
+def _candidates(settings: Settings, night: datetime, ciks: Sequence[str]) -> frozenset[str]:
+    source = _UnitsSource(settings, _sec(night))
+    try:
+        connect = maintain._reader(settings)
+        return units.settle_candidates(
+            settings, source, ciks, connect, list(source.companies_snapshot())
+        )
+    finally:
+        source.close()
+
+
+def test_the_form_set_comes_from_the_builders_own_lists(base: _Base) -> None:
+    forms = units.builder_forms(base.settings)
+    assert set(base.settings.master.issuer_forms) <= forms
+    assert {"25/A", "25-NSE/A", "15-12G", "8-K12B", "N-CSR"} <= forms  # adapter, master, classify
+    assert set(base.settings.edgar.event_forms) <= forms
+    assert not {"4", "4/A", "SC 13D", "D", "3"} & forms  # SEC forms and Form D: no per-CIK build
+
+
+def test_only_ciks_filing_no_builder_form_with_nothing_stored_are_candidates(
+    base: _Base, tmp_path: Path
+) -> None:
+    settings = _copy(base, tmp_path / "s")
+    _empty_derived(settings)
+    _add_index_row(settings, "0000999001", "4", "0000999001-26-000001")  # a Form 4 filer
+    _add_index_row(settings, "0000999002", "10-K/A", "0000999002-26-000001")  # an amendment
+    _add_index_row(settings, "0000884394", "4", "0000884394-26-000001")  # a snapshot sighting
+    ciks = [c for (c,) in _rows(settings, "SELECT DISTINCT cik FROM filing_index")]
+    assert _candidates(settings, base.night, ciks) == {NON_COMPANY, "0000999001"}
+
+
+def test_maintain_settles_the_non_company_ciks_in_one_write_and_batches_the_rest(
+    base: _Base, tmp_path: Path
+) -> None:
+    settings = _copy(base, tmp_path / "s")
+    _empty_derived(settings)
+    clock = _Clock(base.night)
+    result = _maintain(settings, base.night, clock, stages=PER_CIK_STAGES)
+    assert result.status == "ok", result.message
+    assert result.settled == 1
+    batched = {cik for outcome in result.batches for cik in outcome.ciks}
+    assert NON_COMPANY not in batched and EXCHANGE in batched
+    rows = _rows(
+        settings,
+        "SELECT stage, status, rows_written, input_digest FROM work_units WHERE unit_key = ?",
+        [NON_COMPANY],
+    )
+    assert sorted(r[0] for r in rows) == sorted(PER_CIK_STAGES)
+    assert all(r[1:3] == ("done", 0) and r[3] != work_units.RETRY_DIGEST for r in rows)
+    settle_runs = _rows(
+        settings,
+        "SELECT count(*) FROM ingestion_runs WHERE source = 'edgar_units' "
+        "AND message LIKE 'settled: 1 ciks%'",
+    )
+    assert settle_runs == [(1,)]
+    again = _maintain(settings, base.night, clock, stages=PER_CIK_STAGES)
+    assert again.status == "ok" and again.settled == 0  # current: neither settled nor batched
+    assert NON_COMPANY not in {c for o in again.batches for c in o.ciks}
+
+
+def test_settling_writes_exactly_what_the_batched_build_writes(
+    base: _Base, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Equality (#4090): with settling off, the batched build writes no derived row
+    for the settled CIK, and both stores are equal table for table, ledger included."""
+    settled = _copy(base, tmp_path / "settled")
+    batched = _copy(base, tmp_path / "batched")
+    for settings in (settled, batched):
+        _empty_derived(settings)
+    result = _maintain(settled, base.night, _Clock(base.night), stages=PER_CIK_STAGES)
+    assert result.status == "ok" and result.settled == 1
+    with monkeypatch.context() as patch:
+        patch.setattr(units, "settle_candidates", lambda *args, **kwargs: frozenset())
+        plain = _maintain(batched, base.night, _Clock(base.night), stages=PER_CIK_STAGES)
+    assert plain.status == "ok" and plain.settled == 0
+    assert NON_COMPANY in {c for o in plain.batches for c in o.ciks}
+    for table in DERIVED:
+        assert _table(settled, table, base.night) == _table(batched, table, base.night), table
+    for table in DERIVED[:-3]:  # the batch wrote no derived row for it
+        assert not [r for r in _table(batched, table, base.night) if NON_COMPANY in repr(r)]
+    assert _rows(batched, "SELECT count(*) FROM underived_checks WHERE cik = ?", [NON_COMPANY]) == [
+        (1,)
+    ]
+
+
+def test_a_settled_cik_is_stale_again_once_it_files_a_form_a_builder_reads(
+    base: _Base, tmp_path: Path
+) -> None:
+    settings = _copy(base, tmp_path / "s")
+    _empty_derived(settings)
+    clock = _Clock(base.night)
+    assert _maintain(settings, base.night, clock, stages=PER_CIK_STAGES).settled == 1
+    _add_index_row(settings, NON_COMPANY, "10-K", "0000950123-26-000099")
+    assert _candidates(settings, base.night, [NON_COMPANY]) == frozenset()
+    source = _UnitsSource(settings, _sec(base.night))
+    try:
+        found = maintain.scan(
+            settings,
+            source,
+            list(source.companies_snapshot()),
+            clock(),
+            maintain._reader(settings),
+            PER_CIK_STAGES,
+        )
+    finally:
+        source.close()
+    assert all(NON_COMPANY in found.stale[stage] for stage in PER_CIK_STAGES)
+
+
+def test_a_settle_write_after_the_store_moved_writes_nothing(base: _Base, tmp_path: Path) -> None:
+    settings = _copy(base, tmp_path / "s")
+    _empty_derived(settings)
+    with open_read_only(settings) as conn:
+        snapshot, writer = maintain.store_version(conn)
+    digests = {stage: {NON_COMPANY: "d"} for stage in PER_CIK_STAGES}
+    clock = _Clock(base.night)
+    later = (snapshot, (writer or 0) + 1)
+    moved = units.settle_units(settings, [NON_COMPANY], digests, clock, later)
+    assert moved.status == units.MOVED and not moved.ciks
+    assert _rows(settings, "SELECT count(*) FROM work_units") == [(0,)]
+    done = units.settle_units(settings, [NON_COMPANY], digests, clock, (snapshot, writer))
+    assert done.status == "ok" and done.ciks == {NON_COMPANY}
+    assert _rows(settings, "SELECT count(*) FROM work_units") == [(len(PER_CIK_STAGES),)]
+
+
+def test_a_settle_write_that_fails_leaves_the_store_unchanged_and_batches_the_cik(
+    base: _Base, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _copy(base, tmp_path / "s")
+    _empty_derived(settings)
+
+    def broken(*args: Any, **kwargs: Any) -> int:
+        raise RuntimeError("disk said no")
+
+    monkeypatch.setattr(work_units, "record_settled", broken)
+    result = _maintain(settings, base.night, _Clock(base.night), stages=PER_CIK_STAGES)
+    assert result.status == "ok", result.message
+    assert result.settled == 0
+    assert NON_COMPANY in {c for o in result.batches for c in o.ciks}  # built as before
+    failed = _rows(
+        settings,
+        "SELECT count(*) FROM ingestion_runs WHERE source = 'edgar_units' AND status = 'failed' "
+        "AND message LIKE '%disk said no%'",
+    )
+    assert failed == [(1,)]
