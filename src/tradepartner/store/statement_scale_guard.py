@@ -11,9 +11,12 @@ same security, field and period-length class that were already known at the row'
 `known_at`, and only when those two agree within `recover_factor` (a stable baseline).
 The next figure (among the rows given) must also be back at the prior scale, so a genuine
 rescale that persists is kept. Without that evidence nothing is flagged: a correct figure
-after a bad one is kept, and so is the latest figure until a next one is known.
+after a bad one is kept, and so is the newest figure of a field, which is never flagged
+because its check needs a next figure.
 A flag uses only rows the caller passes (`statement_facts_as_of` cuts them at its `t`), so
-a verdict at `t` rests on filings known by `t`; it can change only as later filings arrive.
+a verdict at `t` rests on filings known by `t`. It is not fixed: a late-filed earlier-period
+figure can become a row's neighbour and leave that row unflagged, so a flag can disappear at
+a later cut.
 """
 
 from __future__ import annotations

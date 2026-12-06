@@ -892,3 +892,58 @@ def test_health_cache_key_sees_a_wal_change_and_stays_bounded(
         )
     assert len(health_page._health_cache) <= health_page._CACHE_LIMIT
     health_page._health_cache.clear()
+
+
+# --- Latest-run badge (#4060) -----------------------------------------------
+
+
+def test_latest_run_badge_treats_a_skip_or_pause_as_a_caution() -> None:
+    """#4060: a `skipped` (or paused) run is a caution, never a failure."""
+    assert health_page.latest_run_badge(None) == ("never run", "warning")
+    assert health_page.latest_run_badge("ok") == ("latest run: ok", "good")
+    for status in ("skipped", "paused_disk", "paused_quiet"):
+        assert health_page.latest_run_badge(status) == (f"latest run: {status}", "warning")
+    for status in ("failed", "partial", "mixed"):
+        assert health_page.latest_run_badge(status) == (f"latest run: {status}", "critical")
+
+
+def test_sources_card_shows_a_skipped_latest_run_as_a_warning(
+    store_path: Path,
+) -> None:
+    """#4060: a `skipped` latest run on the sources card gets the orange badge."""
+    later = FINISHED + timedelta(minutes=30)
+    _write(
+        store_path,
+        "INSERT INTO ingestion_runs VALUES (?, ?, ?, 'skipped', ?, 'session', 0, 'x', 'lock held')",
+        ["4060skip", later, later, SOURCES[0]],
+    )
+    with _connect(store_path) as conn:
+        view = health_page.load_health_view(
+            conn, later + timedelta(minutes=1), _settings(store_path), WINDOW
+        )
+    [ingest] = [i for i in view.report.ingests if i.source == SOURCES[0]]
+    assert ingest.latest_status == "skipped"
+    assert health_page.latest_run_badge(ingest.latest_status) == (
+        f"latest run: {ingest.latest_status}",
+        "warning",
+    )
+
+
+def test_sources_card_keeps_a_failed_latest_run_critical(store_path: Path) -> None:
+    """#4060: a failure stays red; only a skip or pause becomes a caution."""
+    later = FINISHED + timedelta(minutes=30)
+    _write(
+        store_path,
+        "INSERT INTO ingestion_runs VALUES (?, ?, ?, 'failed', ?, 'session', 0, 'x', 'boom')",
+        ["4060fail", later, later, SOURCES[0]],
+    )
+    with _connect(store_path) as conn:
+        view = health_page.load_health_view(
+            conn, later + timedelta(minutes=1), _settings(store_path), WINDOW
+        )
+    [ingest] = [i for i in view.report.ingests if i.source == SOURCES[0]]
+    assert ingest.latest_status == "failed"
+    assert health_page.latest_run_badge(ingest.latest_status) == (
+        f"latest run: {ingest.latest_status}",
+        "critical",
+    )

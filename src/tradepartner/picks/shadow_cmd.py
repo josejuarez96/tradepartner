@@ -30,6 +30,7 @@ from tradepartner.picks.record import RecordError
 from tradepartner.picks.rules import PickList, PicksConfig, Refused
 from tradepartner.picks.score import Market, Rebalance, ResumedState, simulate
 from tradepartner.store.asof import live_actions_as_of
+from tradepartner.store.db import open_read_only
 
 
 def first_sessions(plans: Mapping[str, Sequence[Rebalance]]) -> dict[str, date]:
@@ -382,7 +383,7 @@ def _run(
     # every name any variant can hold is on the price-free plans (exits only drop names)
     blank = Market({}, {}, {}, {}, {})
     seen_first = first_sessions(shadow.build_plans(lists, risk, blank, days, max_hold))
-    with duckdb.connect(s.store.path, read_only=True) as conn:
+    with open_read_only(s) as conn:
         market, split_seen, action_known = load_market(conn, seen_first, days[0], at)
     plans = shadow.build_plans(lists, risk, market, days, max_hold, split_seen)
     real = real_equity(rows, through, at)
