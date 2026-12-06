@@ -394,6 +394,8 @@ STORE_READERS: Mapping[str, frozenset[str]] = {
         {"BenchmarkIdentityError", "research_benchmark_security_ids"}
     ),
     "tradepartner.store.delistings": frozenset({"listing_ends_as_of", "delistings_as_of"}),
+    #: The stdlib-only file digest (#3596); it reads one local file and writes nothing.
+    "tradepartner.store.hashing": frozenset({"file_sha256"}),
     "tradepartner.store.master": frozenset({"securities_as_of", "primary_security_id"}),
 }
 _DYNAMIC = frozenset({"import_module", "__import__"})

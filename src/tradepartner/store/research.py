@@ -115,6 +115,7 @@ from tradepartner.research.gates import (
     is_split_sealed,
 )
 from tradepartner.store.db import insert_row, utc_now
+from tradepartner.store.hashing import file_sha256
 from tradepartner.store.registry import (
     RealStoreRefused,
     RegistryError,
@@ -1384,8 +1385,11 @@ def _exposure_from_row(row: Sequence[Any]) -> ExposureRecord:
 
 
 def _sha256_file(path: Path, what: str) -> str:
+    """Wrapper around `tradepartner.store.hashing.file_sha256` that converts
+    `OSError` to `ResearchError` with a contextual message.
+    """
     try:
-        return sha256(path.read_bytes()).hexdigest()
+        return file_sha256(path)
     except OSError as exc:
         raise ResearchError(f"{what} {str(path)!r} cannot be read: {exc}") from exc
 

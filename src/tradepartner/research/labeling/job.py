@@ -129,6 +129,7 @@ from tradepartner.research.models import (
     claude_call_cost_usd,
     claude_estimate_usd,
 )
+from tradepartner.store.hashing import file_sha256
 from tradepartner.store.research import (
     close_run,
     get_dataset,
@@ -1018,10 +1019,6 @@ def _run_lock(settings: Settings) -> Iterator[None]:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def _file_sha256(path: Path) -> str:
-    return sha256(path.read_bytes()).hexdigest()
-
-
 def _open_durable_run(
     conn: duckdb.DuckDBPyConnection,
     settings: Settings,
@@ -1132,7 +1129,7 @@ def _run_drift(
     try:
         expected = _baseline_sha256(conn, probe.baseline_run_id)
         baseline_path = datafiles.inference_path(settings, probe.baseline_run_id)
-        if not baseline_path.is_file() or _file_sha256(baseline_path) != expected:
+        if not baseline_path.is_file() or file_sha256(baseline_path) != expected:
             raise _Stop(f"drift baseline run {probe.baseline_run_id} records changed")
         rows = {str(r["listing_end_id"]): r for r in select_rows(load_dataset(handle))}
         baseline = {
@@ -1183,7 +1180,7 @@ def _run_drift(
             n_observations=len(comparisons),
             n_clusters=len(comparisons),
             n_configurations=1,
-            artifact_sha256=_file_sha256(path) if path.is_file() else "",
+            artifact_sha256=file_sha256(path) if path.is_file() else "",
             artifact_path=str(path),
             exploratory={
                 "baseline_run_id": probe.baseline_run_id,
@@ -1236,7 +1233,7 @@ def _prepare_reversed_baseline(
     except _Stop as stop:
         raise ValueError(stop.message) from None
     baseline_path = datafiles.inference_path(settings, baseline_run_id)
-    if not baseline_path.is_file() or _file_sha256(baseline_path) != expected:
+    if not baseline_path.is_file() or file_sha256(baseline_path) != expected:
         raise ValueError(f"reversed baseline run {baseline_run_id} records changed")
     records = jev_label_record(datafiles.read_jsonl(baseline_path))
     comparable = 0
@@ -1313,7 +1310,7 @@ def _label_reversed(
         n_observations=len(comparisons),
         n_clusters=len(comparisons),
         n_configurations=1,
-        artifact_sha256=_file_sha256(path) if records else "",
+        artifact_sha256=file_sha256(path) if records else "",
         artifact_path=str(path),
         exploratory={
             "baseline_run_id": baseline.run_id,
@@ -1545,7 +1542,7 @@ def _label_batch(
     path = caller.records_path
     records = datafiles.read_jsonl(path) if path.is_file() else []
     inferences_id = _register_records(conn, handle, path, rows, len(records)) if records else None
-    artifact_sha = _file_sha256(path) if records else ""
+    artifact_sha = file_sha256(path) if records else ""
     exploratory: dict[str, Any] = {
         "inferences_dataset_id": inferences_id,
         "model": model,
@@ -1627,7 +1624,7 @@ def _register_records(
         name=INFERENCES_DATASET,
         version=f"run-{handle.run_id}",
         path=str(path),
-        sha256=_file_sha256(path),
+        sha256=file_sha256(path),
         event_start=min(days),
         event_end=max(days),
         n_rows=n_records,
