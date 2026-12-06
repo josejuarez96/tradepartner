@@ -695,7 +695,7 @@ def _no_shared_edgar_pace_file(
     `USES_SHARED_EDGAR_PACE = True` and passes its own tmp lock path."""
     if getattr(request.module, "USES_SHARED_EDGAR_PACE", False):
         return
-    monkeypatch.setattr(edgar_raw, "_shared_lock_path", lambda _settings: None)
+    monkeypatch.setattr(edgar_raw, "shared_lock_path", lambda _settings: None)
 
 
 @pytest.fixture(autouse=True)

@@ -144,9 +144,11 @@ def _non_blank_secret(secret: SecretStr | None) -> str | None:
 shared_limit_fallbacks = 0
 
 _STAMP = struct.Struct("<d")
+#: How many intervals a send polls for the shared flock before it falls back.
+_LOCK_WAIT_INTERVALS = 10
 
 
-def _shared_lock_path(settings: Settings) -> Path | None:
+def shared_lock_path(settings: Settings) -> Path | None:
     """The machine-wide pace lock file `settings` asks for, or `None` (off)."""
     edgar = settings.edgar
     return Path(edgar.rate_lock_path) if edgar.shared_rate_limit else None
@@ -200,12 +202,22 @@ class _RateLimiter:
 
     def _wait_shared(self, min_interval_seconds: float, lock_path: Path) -> None:
         """Sleep off the interval since the last send any process stamped in
-        `lock_path`, then stamp this send. Raises `OSError` if the file
-        cannot be opened or locked (the caller falls back)."""
+        `lock_path`, then stamp this send. The flock is polled for at most
+        `_LOCK_WAIT_INTERVALS` intervals, so a stopped holder (Ctrl-Z) cannot
+        stall ingest unseen. Raises `OSError` if the file cannot be opened or
+        locked in time (the caller falls back and counts it)."""
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            deadline = time.monotonic() + _LOCK_WAIT_INTERVALS * min_interval_seconds
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(min(0.002, min_interval_seconds / 10))
             raw = os.pread(fd, _STAMP.size, 0)
             last: float | None = None
             if len(raw) == _STAMP.size:
@@ -504,7 +516,7 @@ def _execute_with_retry(
     """
     policy = _RetryPolicy(settings)
     while True:
-        _wait_to_send(min_interval_seconds, method, url, _shared_lock_path(settings))
+        _wait_to_send(min_interval_seconds, method, url, shared_lock_path(settings))
         try:
             response = make_request()
         except httpx.TransportError:
@@ -1066,7 +1078,7 @@ def filing_document_head(
     min_interval_seconds = 1.0 / settings.edgar.requests_per_second
     policy = _RetryPolicy(settings)
     while True:
-        _wait_to_send(min_interval_seconds, "GET", url, _shared_lock_path(settings))
+        _wait_to_send(min_interval_seconds, "GET", url, shared_lock_path(settings))
         buffer = bytearray()
         try:
             with http_client.stream("GET", url, headers=headers, timeout=timeout) as response:
@@ -1177,7 +1189,7 @@ def _bounded_get(
     policy = _RetryPolicy(settings)
     while True:
         _wait_to_send(
-            1.0 / settings.edgar.requests_per_second, "GET", url, _shared_lock_path(settings)
+            1.0 / settings.edgar.requests_per_second, "GET", url, shared_lock_path(settings)
         )
         try:
             with http_client.stream(
@@ -1405,7 +1417,7 @@ def _stream_to_with_headers(
     policy = _RetryPolicy(settings)
     zip_redownloaded = False
     while True:
-        _wait_to_send(min_interval_seconds, "GET", url, _shared_lock_path(settings))
+        _wait_to_send(min_interval_seconds, "GET", url, shared_lock_path(settings))
         try:
             with http_client.stream("GET", url, headers=headers, timeout=timeout) as response:
                 if sent_validator and response.status_code == httpx.codes.NOT_MODIFIED:
