@@ -163,6 +163,51 @@ def test_columns_files_is_pure_and_counts_non_zero() -> None:
     assert "x.columns.md" in short
 
 
+def test_a_flag_with_no_inputs_is_empty_but_a_blank_flag_is_not(tmp_path: Path) -> None:
+    """#4143 item 1: `columns_files` must mark a flag column EMPTY when its inputs are blank
+    everywhere (e.g. `ret_3m` empty, so `exhaustion` is never computed): a "0 filled" flag read
+    as "nothing flagged" is the unknown read as a finding. A blank flag whose inputs are
+    present is still "not flagged", never EMPTY."""
+    cols = (
+        Column("ret_3m", "trailing return over 90 days", "prices", "fraction", "90 days"),
+        Column("exhaustion", "the exhaustion flag", "pack", "flag", "the cut-offs",
+               inputs=("ret_3m",)),
+        Column("form4_stale", "the Form 4 staleness flag", "form4", "flag", "older than 7 days",
+               inputs=("form4_latest_known_at",)),
+    )  # fmt: skip
+    # the flag's inputs are blank everywhere: it is EMPTY, not "0 filled"
+    _short, full = columns_files(
+        cols,
+        [{"ret_3m": "", "exhaustion": "", "form4_stale": "stale", "form4_latest_known_at": "x"}],
+        {},
+        "x.columns.md",
+        date(2026, 12, 1),
+    )
+    line = next(ln for ln in full.splitlines() if ln.startswith("- exhaustion "))
+    assert "EMPTY" in line, line
+    # a flag whose inputs are present (so it was computed) and blank is not flagged, not EMPTY
+    _short, full = columns_files(
+        cols,
+        [{"ret_3m": 0.8, "exhaustion": "", "form4_stale": "", "form4_latest_known_at": "x"}],
+        {},
+        "x.columns.md",
+        date(2026, 12, 1),
+    )
+    line = next(ln for ln in full.splitlines() if ln.startswith("- exhaustion "))
+    assert "EMPTY" not in line, line
+    form4 = next(ln for ln in full.splitlines() if ln.startswith("- form4_stale "))
+    assert "EMPTY" not in form4, form4  # inputs present, blank flag: not flagged
+
+
+def test_the_flags_unmarked_flag_has_no_inputs_to_read() -> None:
+    """The registry names each flag's inputs (item 1 reads them): a flag's rule line names
+    the columns it is computed from, and each such column exists in the registry."""
+    names = {c.name for c in columns(PackConfig())}
+    assert {"ret_3m", "from_52w_high"} <= names  # exhaustion's inputs
+    assert {"form4_latest_known_at"} <= names  # form4_stale's input
+    assert {"filings_latest_known_at"} <= names  # filings_stale's input
+
+
 def test_equal_insider_windows_are_refused() -> None:
     with pytest.raises(ValueError, match="must differ"):
         PackConfig(insider_short_days=30, insider_long_days=30)

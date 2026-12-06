@@ -567,13 +567,16 @@ def summary(
 @dataclass(frozen=True)
 class Column:
     """One CSV column of the pack: its meaning, the `SOURCES` key it is read from, its unit,
-    and the window or as-of rule it follows."""
+    and the window or as-of rule it follows. A flag also names the columns it is computed
+    from (`inputs`), so the columns file can say EMPTY when those inputs are blank everywhere:
+    an uncomputed flag is unknown, not "nothing flagged" (#4143)."""
 
     name: str
     meaning: str
     source: str
     unit: str
     rule: str
+    inputs: tuple[str, ...] = ()
 
 
 #: Where the pack's columns come from, by the key a `Column` names. Every row is read with
@@ -653,7 +656,8 @@ def columns(pc: PackConfig) -> tuple[Column, ...]:
           "(0 at the high)", "prices", "fraction", f"last {HIGH_DAYS} calendar days"),
         c("exhaustion", "'exhausted' when the close is near its 52-week high after a large "
           "3-month gain", "pack", "flag",
-          "cut-offs PICKS_PACK_EXHAUSTION_NEAR_HIGH and PICKS_PACK_EXHAUSTION_RET_3M"),
+          "cut-offs PICKS_PACK_EXHAUSTION_NEAR_HIGH and PICKS_PACK_EXHAUSTION_RET_3M",
+          inputs=("from_52w_high", "ret_3m")),
         c("sic", "SEC industry code", "classifications", "code", _AS_OF),
         c("sic_division", "SIC division (coarse sector) of the code", "classifications", "text",
           _AS_OF),
@@ -691,7 +695,7 @@ def columns(pc: PackConfig) -> tuple[Column, ...]:
           "rows)", "form4", "date", _AS_OF),
         c("form4_stale", "'stale' when the newest Form 4 row is too old (blank on a name with "
           "no Form 4 rows)", "form4", "flag",
-          "older than PICKS_PACK_FORM4_STALE_DAYS"),
+          "older than PICKS_PACK_FORM4_STALE_DAYS", inputs=("form4_latest_known_at",)),
         c("n_8k_today", "8-Ks accepted since the previous session's close", "8k", "count",
           "previous close to the end of the as-of day"),
         c("n_8k_30d", "8-Ks known", "8k", "count", "last 30 days"),
@@ -699,7 +703,7 @@ def columns(pc: PackConfig) -> tuple[Column, ...]:
           "last 30 days; blank under the filing_index fallback"),
         c("filings_latest_known_at", "newest 8-K row in the store", "8k", "date", _AS_OF),
         c("filings_stale", "'stale' when the newest 8-K row is too old", "8k", "flag",
-          "older than PICKS_PACK_FILINGS_STALE_DAYS"),
+          "older than PICKS_PACK_FILINGS_STALE_DAYS", inputs=("filings_latest_known_at",)),
         c("n_13d_90d", "13D/13D/A filer rows naming the company as subject (one per reporting "
           "person per filing, so a joint filing counts once per filer)", "13d", "count",
           "known in the last 90 days"),
@@ -739,9 +743,16 @@ def columns_files(
         nums = [v for v in got if _num(v)]
         return len(got), sum(1 for v in nums if v != 0), bool(nums)
 
+    def any_filled(names: Sequence[str]) -> bool:
+        return any(_filled(r.get(name)) for r in rows for name in names)
+
     def flag(c: Column, filled: int) -> str:
         notes = [states[c.source]] if c.source in states else []
-        if filled == 0 and c.unit != "flag":  # a blank flag is "not flagged", not missing
+        # a blank flag is "not flagged", not missing, unless its inputs are blank everywhere
+        # and its source says nothing (a source note, STALE or OFF, already explains a blank):
+        # an uncomputed flag is unknown, not "nothing flagged" (#4143)
+        uncomputed = c.unit == "flag" and bool(c.inputs) and not any_filled(c.inputs)
+        if filled == 0 and (c.unit != "flag" or (uncomputed and not notes)):
             notes.insert(0, "EMPTY")
         return f" — {'; '.join(notes)}" if notes else ""
 
