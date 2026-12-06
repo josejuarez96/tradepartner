@@ -7,6 +7,7 @@ import importlib.util
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import ModuleType
 
@@ -176,6 +177,66 @@ def test_each_guarded_form_is_refused(command: str) -> None:
 @pytest.mark.parametrize("command", ALLOWED)
 def test_ordinary_commands_pass(command: str) -> None:
     assert hook.check(command) == [], command
+
+
+def _timed(command: str) -> tuple[list[str], float]:
+    start = time.monotonic()
+    found = hook.check(command)
+    return found, time.monotonic() - start
+
+
+@pytest.mark.parametrize("opener", ['echo "oops', "echo $(oops", "echo 'oops", "echo `oops"])
+@pytest.mark.parametrize("lines", [3_000, 12_000])
+def test_a_parse_failure_costs_linear_time_not_quadratic(opener: str, lines: int) -> None:
+    """#3883: the unclosed construct is on line 2, every later line is its tail. The old
+    fallback re-parsed each shorter run of lines (13.4 s at 3000 lines, past the hook's
+    10 s timeout, which lets the command through)."""
+    command = "git commit --no-verify\n" + opener + "\n" + "echo hi\n" * lines
+    found, seconds = _timed(command)
+    assert any("--no-verify" in p for p in found)
+    assert seconds < 1.0, seconds
+
+
+def test_a_near_cap_command_of_repeated_pushes_stays_fast() -> None:
+    """The fallback's risky-word scan must be linear too (safety review of #3951)."""
+    command = (
+        "git push " * 10_000 + "git push --no-verify origin feat\n" + 'echo "x $(' + "y" * 5_000
+    )
+    assert len(command) < hook.MAX_CHARS
+    found, seconds = _timed(command)
+    assert found
+    assert seconds < 1.0, seconds
+
+
+def test_an_unexpected_crash_is_a_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(command: str, depth: int) -> list[str]:
+        raise KeyError("x")
+
+    monkeypatch.setattr(hook, "_check", boom)
+    found = hook.check("echo hi")
+    assert found and "KeyError" in found[0]
+
+
+def test_a_command_over_the_cap_is_refused_quickly() -> None:
+    """30,000 lines is past MAX_CHARS: deny without analysing, fail closed."""
+    found, seconds = _timed("echo hi\n" * 30_000)
+    assert found and "too large" in found[0]
+    assert seconds < 1.0, seconds
+    over = _run({"tool_name": "Bash", "tool_input": {"command": "echo hi\n" * 30_000}})
+    assert over.returncode == 2 and "too large" in over.stderr
+
+
+def test_a_command_that_runs_out_of_time_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hook, "MAX_SECONDS", -1.0)
+    found = hook.check("echo hi\n" * 2_000)
+    assert found and "too slow" in found[0]
+    assert hook.check("echo hi") == []  # the deadline is reset after a refusal
+
+
+def test_a_long_ordinary_command_still_passes() -> None:
+    found, seconds = _timed("echo hi\n" * 3_000)
+    assert found == []
+    assert seconds < 1.0, seconds
 
 
 def _run(payload: object) -> subprocess.CompletedProcess[str]:
