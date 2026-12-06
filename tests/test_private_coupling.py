@@ -69,14 +69,6 @@ def scan(source: str) -> tuple[int, int]:
     return patches, imports
 
 
-def _private_patches(source: str) -> int:
-    return scan(source)[0]
-
-
-def _private_imports(source: str) -> int:
-    return scan(source)[1]
-
-
 def _scan() -> dict[str, dict[str, int]]:
     """Per-file counts over every `tests/**/*.py` (conftest and helpers
     included), keyed by the posix path under `tests/`; zero-count files left
