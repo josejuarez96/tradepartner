@@ -210,3 +210,39 @@ def test_a_build_that_disagrees_with_the_store_leaves_the_form25_out(
     assert out["mismatched_ids"] == [extra]
     assert out["left_out"] == [ACCESSION]
     assert (out["derived"], out["added"]) == (0, 0)
+
+
+def test_a_disagreeing_id_known_after_the_form25_leaves_it_in(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`_resolve` reads only ids known at the Form 25's acceptance: an id on
+    one side only, known later, cannot change it, so the Form 25 stays in."""
+    later = f"{CIK}@2026-01-05"
+
+    def built(settings: Settings, now: datetime, ciks: list[str]) -> MasterBuild:
+        known = datetime(2026, 1, 5, 21, tzinfo=UTC)
+        with open_read_only(settings) as read:
+            ids = security_ids_for_ciks(read, ciks, now)
+            securities = securities_as_of(read, now, ids).to_dicts()
+            listings = listings_as_of(read, now, ids).to_dicts()
+        securities.append({**securities[0], "security_id": later, "known_at": known})
+        return MasterBuild(
+            securities=tuple(securities),
+            listings=tuple(listings),
+            unmatched_snapshot=(),
+            missing_benchmarks=(),
+        )
+
+    conn = duckdb.connect(settings.store.path)
+    known = datetime(2024, 1, 2, 21, tzinfo=UTC)
+    common = {"known_at": known, "ingested_at": known, "source": "edgar", "provenance": "filing"}
+    insert_row(
+        conn, "securities", {"security_id": f"{CIK}@2024-01-02", "cik": CIK, "name": "X", **common}
+    )
+    conn.close()
+    monkeypatch.setattr(runner, "EdgarFilingSource", _FakeSource)
+    monkeypatch.setattr(runner, "successor_master", built)
+    out = runner.run_batch(settings, NOW, limit=10)
+    assert out["mismatched_ids"] == [later]
+    assert out["left_out"] == []
+    assert (out["derived"], out["added"]) == (1, 1)
