@@ -199,6 +199,23 @@ def test_a_flag_with_no_inputs_is_empty_but_a_blank_flag_is_not(tmp_path: Path) 
     assert "EMPTY" not in form4, form4  # inputs present, blank flag: not flagged
 
 
+def test_a_flag_missing_one_of_its_inputs_everywhere_is_empty() -> None:
+    """Safety review: exhaustion needs both inputs; one blank everywhere leaves it uncomputed."""
+    cols = (
+        Column("ret_3m", "r", "prices", "fraction", "90 days"),
+        Column("from_52w_high", "h", "prices", "fraction", "52w"),
+        Column(
+            "exhaustion", "flag", "pack", "flag", "cut-offs", inputs=("ret_3m", "from_52w_high")
+        ),
+    )
+    _s, full = columns_files(
+        cols, [{"ret_3m": "", "from_52w_high": 0.1, "exhaustion": ""}], {}, "x.columns.md",
+        date(2026, 12, 1),
+    )  # fmt: skip
+    line = next(ln for ln in full.splitlines() if ln.startswith("- exhaustion "))
+    assert "EMPTY" in line, line
+
+
 def test_the_flags_unmarked_flag_has_no_inputs_to_read() -> None:
     """The registry names each flag's inputs (item 1 reads them): a flag's rule line names
     the columns it is computed from, and each such column exists in the registry."""

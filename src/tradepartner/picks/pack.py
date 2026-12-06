@@ -743,15 +743,16 @@ def columns_files(
         nums = [v for v in got if _num(v)]
         return len(got), sum(1 for v in nums if v != 0), bool(nums)
 
-    def any_filled(names: Sequence[str]) -> bool:
-        return any(_filled(r.get(name)) for r in rows for name in names)
+    def any_computed(names: Sequence[str]) -> bool:
+        # a flag is computable on a row only when every one of its inputs is filled
+        return any(all(_filled(r.get(name)) for name in names) for r in rows)
 
     def flag(c: Column, filled: int) -> str:
         notes = [states[c.source]] if c.source in states else []
         # a blank flag is "not flagged", not missing, unless its inputs are blank everywhere
         # and its source says nothing (a source note, STALE or OFF, already explains a blank):
         # an uncomputed flag is unknown, not "nothing flagged" (#4143)
-        uncomputed = c.unit == "flag" and bool(c.inputs) and not any_filled(c.inputs)
+        uncomputed = c.unit == "flag" and bool(c.inputs) and not any_computed(c.inputs)
         if filled == 0 and (c.unit != "flag" or (uncomputed and not notes)):
             notes.insert(0, "EMPTY")
         return f" — {'; '.join(notes)}" if notes else ""
