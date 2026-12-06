@@ -1,6 +1,6 @@
 """One bounded batch of the scoped Form 25 backfill (#4104).
 
-`uv run python -m tradepartner.backfill_delistings [--limit N] [--after ACC]
+`uv run python -m tradepartner.ingest_delisting_backfill [--limit N] [--after ACC]
 [--transfers | --any-cik] [--dry-run]` reads the Form 25/25-NSE accessions
 in `filing_index` that have no `delistings` row and whose CIK still has a
 live exchange listing (`--any-cik`: any CIK with a listing row)

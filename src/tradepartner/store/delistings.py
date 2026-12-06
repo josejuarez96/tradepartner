@@ -152,6 +152,7 @@ from tradepartner.config import Settings
 from tradepartner.store import filing_index
 from tradepartner.store.asof import (
     _EXCHANGE_TZ,
+    _has_table,
     _latest_as_of,
     _security_filter,
     _validate_t,
@@ -1105,7 +1106,13 @@ def listing_ends_as_of(
     by_security: dict[str, list[Row]] = defaultdict(list)
     for listing in listings.to_dicts():
         by_security[listing["security_id"]].append(listing)
-    for change in symbol_changes_as_of(conn, t, security_ids).to_dicts():
+    # A store before schema 28 has no `symbol_changes` (read-only, unmigrated).
+    changes = (
+        symbol_changes_as_of(conn, t, security_ids).to_dicts()
+        if _has_table(conn, "symbol_changes")
+        else []
+    )
+    for change in changes:
         old, new = change["old_symbol"], change["new_symbol"]
         if old.endswith("Q") or new != f"{old}Q":
             continue

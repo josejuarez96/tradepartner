@@ -10,7 +10,7 @@ from typing import Any
 import duckdb
 import pytest
 
-from tradepartner import backfill_delistings as runner
+from tradepartner import ingest_delisting_backfill as runner
 from tradepartner.adapters.filings import DelistingFiling
 from tradepartner.config import Settings
 from tradepartner.store import filing_index, schema

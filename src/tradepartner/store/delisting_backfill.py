@@ -1,6 +1,6 @@
 """Store side of the scoped Form 25 backfill (#4104): which missing Form 25
 accessions to replay, a scratch index for the adapter, and the batch write.
-The runner is `tradepartner.backfill_delistings`."""
+The runner is `tradepartner.ingest_delisting_backfill`."""
 
 from __future__ import annotations
 
