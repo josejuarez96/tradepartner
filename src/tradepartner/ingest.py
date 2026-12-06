@@ -277,6 +277,7 @@ from tradepartner.adapters.filings import (
     CompanySnapshotEntry,
     CoverPage,
     DelistingFiling,
+    ExchangeTransferRegistration,
     FactRecord,
     FilenameListing,
     FilingEvent,
@@ -383,9 +384,13 @@ from tradepartner.store.delistings import (
     _DEFAULT_EFFECTIVE_DAYS,
     DELISTED,
     LISTED,
+    REREGISTRATION_FORMS,
     TRANSFERRED,
     build_delistings,
     listing_ends_as_of,
+    reregistrations_by_cik,
+    resolved_filings,
+    transfer_listing_rows,
 )
 from tradepartner.store.filing_index import snapshot_id as index_snapshot_id
 from tradepartner.store.listing_selection import prefer_current_listing
@@ -393,6 +398,7 @@ from tradepartner.store.master import (
     ChainCandidate,
     MasterBuild,
     RenameChange,
+    _filing_index_for_forms,
     build_chains,
     build_master,
     chain_candidates,
@@ -1729,6 +1735,14 @@ class _Recorded(FilingSource):
             if self.limited_ciks is not None
             else rows
         )
+
+    def transfer_registrations(
+        self, filings: Sequence[DelistingFiling]
+    ) -> list[ExchangeTransferRegistration]:
+        """Record a bounded 8-A read alongside the Form 25 fetch pass."""
+        if not callable(getattr(self._source, "transfer_registrations", None)):
+            return []
+        return list(self._ask("transfer_registrations", tuple(filings)))
 
     def filename_listings(self, cik: str) -> list[FilenameListing]:
         """Record the CIK's filename evidence in the fetch pass, before the lock."""
@@ -5844,7 +5858,29 @@ def _build_filings(
     )
     if progress is not None:
         progress.phase("build delistings")
-    delistings = build_delistings(filings.delistings(), master, ingested_at=ingested_at)
+    form25 = filings.delistings()
+    delistings = build_delistings(
+        form25,
+        master,
+        ingested_at=ingested_at,
+        reregistrations=reregistrations_by_cik(
+            _filing_index_for_forms(filings, REREGISTRATION_FORMS)
+        ),
+        transfer_window_sessions=settings.master.transfer_window_sessions,
+    )
+    registration_reader = getattr(filings, "transfer_registrations", None)
+    if callable(registration_reader):
+        # #4114: only a Form 25 that ended a class can move it to another exchange.
+        resolved = resolved_filings(form25, delistings)
+        transfer_rows = transfer_listing_rows(
+            master,
+            delistings,
+            resolved,
+            registration_reader(resolved) if resolved else [],
+            ingested_at=ingested_at,
+        )
+        if transfer_rows:
+            master = replace(master, listings=(*master.listings, *transfer_rows))
     if progress is not None:
         progress.phase("build classifications")
     classes = build_classifications(filings, master, settings, ingested_at=ingested_at)

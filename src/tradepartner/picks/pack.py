@@ -706,7 +706,7 @@ def columns(pc: PackConfig) -> tuple[Column, ...]:
         c("delisting", "Form 25 form and effective date", "delistings", "text", _AS_OF),
         c("shortable", "broker marks it shortable", "borrow", "bool", _AS_OF),
         c("easy_to_borrow", "broker marks it easy to borrow", "borrow", "bool", _AS_OF),
-        c("candidates", "ids of the recorded screens that listed the name", "screens", "text",
+        c("candidates", "recorded screen labels; AVOID means a name to avoid", "screens", "text",
           "the screen record written for the as-of day"),
     )  # fmt: skip
 
