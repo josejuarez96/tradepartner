@@ -317,7 +317,7 @@ The technical calls are decided above: unit granularity, coupled batches, budget
 
 ## Amendment 2026-12-05: Form 25 rules reach history by a scoped backfill (#4104, #4114)
 
-**Decision.** #4104's Form 25 class rule (the one equity class on the exchange) and #4114's paired 8-A transfer listings ship with **no** `BUILD_RULES_VERSION` or `MASTER_RULES_VERSION` bump, and `TRANSFER_8A_VERSION` stays out of `CACHE_VERSION_NAMES`. Stored history gets them from `uv run python -m tradepartner.backfill_delistings`, run in bounded, resumable batches. This holds until `maintain` runs with `edgar.units_enabled` on (DP5, DP6). After that, a Form 25 rule change bumps `MASTER_RULES_VERSION`, and `maintain` rebuilds the stale units.
+**Decision.** #4104's Form 25 class rule (the one equity class on the exchange) and #4114's paired 8-A transfer listings ship with **no** `BUILD_RULES_VERSION` or `MASTER_RULES_VERSION` bump, and `TRANSFER_8A_VERSION` stays out of `CACHE_VERSION_NAMES`. Stored history gets them from `uv run python -m tradepartner.ingest_delisting_backfill`, run in bounded, resumable batches. This holds until `maintain` runs with `edgar.units_enabled` on (DP5, DP6). After that, a Form 25 rule change bumps `MASTER_RULES_VERSION`, and `maintain` rebuilds the stale units.
 
 **Why.** On 2026-12-05 the bump's `--rebuild-index` was timed on a copy of the production store, with the full EDGAR cache cloned:
 
@@ -338,6 +338,6 @@ On the 2026-12-05 copy:
 - 15 `delistings` rows and 125 transfer listings were added.
 - Of the 52 successor-CIK Form 25s, 20 resolve, and all 20 were already stored. They add 3 transfer listings. The 11 left out also fail to match when they are not left out.
 
-**Cache version.** The `transfer_8a` cache path carries `TRANSFER_8A_VERSION` (`transfer_8a/v{N}/`), so a parser bump never reads an old result. `backfill_delistings --transfers` re-derives the stored rows.
+**Cache version.** The `transfer_8a` cache path carries `TRANSFER_8A_VERSION` (`transfer_8a/v{N}/`), so a parser bump never reads an old result. `ingest_delisting_backfill --transfers` re-derives the stored rows.
 
 **Guard.** quant-auditor checks that a later Form 25 or `delistings` rule change ships either a scoped backfill like this one or a bump with a rebuild measured on a copy.
