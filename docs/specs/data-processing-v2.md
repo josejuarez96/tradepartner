@@ -314,3 +314,30 @@ The technical calls are decided above: unit granularity, coupled batches, budget
 2. **Reverse #2629 owner decision 5 (your earlier decision).** Decision 5 says that on a fingerprint mismatch EDGAR "fails and names `--rebuild-index`; it never rebuilds unasked."
    - *Recommended:* replace it with "a rules change makes only its stage's units stale; the nightly and `maintain` rebuild them in bounded batches unasked, and health shows the census." That is principle 1 applied to the rule.
    - *Keeping decision 5* means every rule change still waits for an owner-started `maintain`. That is still batched and resumable, but nothing moves until you start it.
+
+## Amendment 2026-12-05: Form 25 rules reach history by a scoped backfill (#4104, #4114)
+
+**Decision.** #4104's Form 25 class rule (the one equity class on the exchange) and #4114's paired 8-A transfer listings ship with **no** `BUILD_RULES_VERSION` or `MASTER_RULES_VERSION` bump, and `TRANSFER_8A_VERSION` stays out of `CACHE_VERSION_NAMES`. Stored history gets them from `uv run python -m tradepartner.backfill_delistings`, run in bounded, resumable batches. This holds until `maintain` runs with `edgar.units_enabled` on (DP5, DP6). After that, a Form 25 rule change bumps `MASTER_RULES_VERSION`, and `maintain` rebuilds the stale units.
+
+**Why.** On 2026-12-05 the bump's `--rebuild-index` was timed on a copy of the production store, with the full EDGAR cache cloned:
+
+| Phase | Wall time | Peak memory | Kill and resume |
+|---|---|---|---|
+| Index quarters (136) | about 25 min | 2.9 GB (7.1 GB on a first attempt that stopped at the archive disk floor) | yes: killed at quarter 118, the rerun started at the next uncommitted quarter |
+| Full master build | killed after 7 min, unfinished | 4.6 GB, then the machine's swap reached 18.7 of 19.5 GB and the process was paged out | no: one in-memory pass |
+
+The 2026-12-04 production rebuild ran 17.5 hours and logged no `ok` row. The rebuild fails this spec's principles: work should take minutes, use bounded memory, and stay isolated from daily trading. Its row diff could not be measured because it never finished.
+
+**What the backfill covers.** Each batch selects Form 25/25-NSE accessions that have no `delistings` row, first for CIKs with a live listing and then for any CIK with a listing. A separate pass selects stored Form 25s that have a nearby 8-A, for the transfer listings. A CIK with a `<cik>@<date>` successor id gets its own master build, scoped to that CIK the way a `maintain` batch scopes it. That build supplies the successions the CIK's Form 25s resolve against.
+
+One case is left out and named on the batch output as `left_out`: a Form 25 whose resolution could change because the scoped build and the store disagree on an id known at its acceptance. A batch with a failed document read writes nothing.
+
+`known_at` is the later filing's acceptance, as in the nightly build.
+
+On the 2026-12-05 copy:
+- 15 `delistings` rows and 125 transfer listings were added.
+- Of the 52 successor-CIK Form 25s, 20 resolve, and all 20 were already stored. They add 3 transfer listings. The 11 left out also fail to match when they are not left out.
+
+**Cache version.** The `transfer_8a` cache path carries `TRANSFER_8A_VERSION` (`transfer_8a/v{N}/`), so a parser bump never reads an old result. `backfill_delistings --transfers` re-derives the stored rows.
+
+**Guard.** quant-auditor checks that a later Form 25 or `delistings` rule change ships either a scoped backfill like this one or a bump with a rebuild measured on a copy.
