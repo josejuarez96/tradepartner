@@ -16,7 +16,6 @@ an account.
 
 from __future__ import annotations
 
-import hashlib
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -29,6 +28,7 @@ from tradepartner.config import Settings
 from tradepartner.store import raw_archive_migrate as migrate
 from tradepartner.store import raw_rederive
 from tradepartner.store.db import StoreLockedError, open_read_only
+from tradepartner.store.hashing import file_sha256
 from tradepartner.store.raw_archive import (
     ICloudItems,
     MacICloud,
@@ -90,14 +90,6 @@ def _folder(path: str) -> str:
     return "/".join(parts[:depth]) if len(parts) > depth else "/".join(parts[:-1]) or "."
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(1 << 20):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _pending_paths(cache_dir: Path) -> set[str]:
     return {path for paths in migrate.pending_evictions(cache_dir).values() for path in paths}
 
@@ -110,7 +102,8 @@ def _dry_run(settings: Settings, cache_dir: Path) -> list[str]:
     # Hash only what can be moved or copied; a kept file's hash is never needed.
     wanted = {f.path for f in first.files if f.klass is not MigrationClass.KEEP}
     listing = [
-        replace(f, sha256=_sha256(cache_dir / f.path)) if f.path in wanted else f for f in listing
+        replace(f, sha256=file_sha256(cache_dir / f.path)) if f.path in wanted else f
+        for f in listing
     ]
     known = {f.sha256 for f in listing if f.sha256 and is_archived(settings, f.sha256)}
     plan = plan_migration(

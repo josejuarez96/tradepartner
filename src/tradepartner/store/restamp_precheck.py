@@ -29,7 +29,6 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
 
 import duckdb
 
@@ -39,11 +38,10 @@ from tradepartner.calendar import (
     previous_session,
     session_close,
 )
+from tradepartner.store.hashing import file_sha256 as _file_sha256
 from tradepartner.store.journal import CLOSING_STOP_STATES
 from tradepartner.store.registry import store_max_ingested_at
-from tradepartner.timeutil import ensure_tz_aware_utc
-
-_NEW_YORK = ZoneInfo("America/New_York")
+from tradepartner.timeutil import NEW_YORK, ensure_tz_aware_utc, ny_date
 
 CORRECTION_REACH = timedelta(hours=5)
 """How far a correction can move a stamp earlier: New York's largest UTC
@@ -79,12 +77,8 @@ def _utc(value: datetime, field: str) -> datetime:
     return ensure_tz_aware_utc(value, field_name=field).astimezone(UTC)
 
 
-def _ny_date(instant: datetime) -> date:
-    return instant.astimezone(_NEW_YORK).date()
-
-
 def _ny_midnight(day: date) -> datetime:
-    return datetime.combine(day, time(0), tzinfo=_NEW_YORK).astimezone(UTC)
+    return datetime.combine(day, time(0), tzinfo=NEW_YORK).astimezone(UTC)
 
 
 def _session_on_or_after(day: date) -> date:
@@ -124,7 +118,7 @@ def window_first_session(conn: duckdb.DuckDBPyConnection) -> date | None:
     if not windows:
         return None
     started = min(w.started_at for w in windows)
-    return _session_on_or_after(_ny_date(started))
+    return _session_on_or_after(ny_date(started))
 
 
 @dataclass(frozen=True)
@@ -200,7 +194,7 @@ def read_instant_sources(conn: duckdb.DuckDBPyConnection) -> list[ReadInstant]:
         # `paper reconcile`'s session: the clock's New York date when it is
         # a session, else the latest session before it
         # (`execution.reconcile_run.command_session`).
-        day = _ny_date(_utc(at, "at"))
+        day = ny_date(_utc(at, "at"))
         session = day if is_session(day) else previous_session(day)
         found.append(
             ReadInstant(
@@ -232,7 +226,7 @@ def _near_boundary(stamp: datetime) -> bool:
     """Whether ``stamp`` lies within `CORRECTION_REACH` after a New York
     midnight or after a session close, so an earlier correction could move
     its New York date or its session (the store restamp's refusals)."""
-    day = _ny_date(stamp)
+    day = ny_date(stamp)
     midnight = _ny_midnight(day)
     if midnight <= stamp <= midnight + CORRECTION_REACH:
         return True
@@ -412,8 +406,11 @@ def precheck_file_name(release: str) -> str:
 
 
 def file_sha256(path: Path) -> str:
-    """SHA-256 over the file's bytes, the hash the `before` record carries."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    """SHA-256 over the file's bytes, the hash the `before` record carries.
+
+    Public alias for `tradepartner.store.hashing.file_sha256`.
+    """
+    return _file_sha256(path)
 
 
 @dataclass(frozen=True)
