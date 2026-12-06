@@ -838,9 +838,9 @@ def _dividends(
     Also return held names with an equal-amount dividend group the reviewed list
     does not explain (#1625, #1613), each with its detail.
 
-    Each `(security_id, ex_date, amount)` held by more than one live identity
-    is classed by `store.dividend_reviews.dividend_groups` (equal-amount keys, and a
-    combined row beside its legs, #4115): a listed
+    Each group `store.dividend_reviews.dividend_groups` returns is classed against
+    the reviewed list: an equal-amount `(security_id, ex_date, amount)` key held by
+    more than one live identity, or a combined row beside its legs (#4115). A listed
     `duplicate` not yet repaired (`pending`) counts once (its retract id's row
     is skipped); a listed `distinct` or `unresolved` pair counts as stored; any
     other group (`violation`) is never summed and, on a held name, is a
@@ -874,8 +874,15 @@ def _dividends(
             ids = ", ".join(
                 f"{i.source_action_id} known {i.known_at.isoformat()}" for i in group.identities
             )
+            sums = (
+                f"combined {group.amount!r} = "
+                + " + ".join(repr(leg.amount) for leg in group.legs)
+                + ": "
+                if group.legs
+                else ""
+            )
             unexplained[group.key] = (
-                f"{len(group.identities)} live dividend records of {group.amount!r} with "
+                f"{sums}{len(group.identities)} live dividend records of {group.amount!r} with "
                 f"ex-date {group.ex_date} ({ids}) that the reviewed list does not explain"
             )
     live_rows = list(rows.iter_rows(named=True))
