@@ -381,11 +381,11 @@ from tradepartner.adapters.form4_route import Quarter as IndexQuarter
 from tradepartner.adapters.index_reconcile import FileRow, StoredRow, reconcile_quarter
 from tradepartner.calendar import is_session, next_session
 from tradepartner.config import Settings, clean_message
-from tradepartner.health import EDGAR_FILING_DATE_CUTOFF, clock_suspect
 from tradepartner.store import filing_index as stored_index
 from tradepartner.store.db import StoreLockedError, _is_lock_error, configure_connection
 from tradepartner.store.filing_index import FilingRow
 from tradepartner.store.master import _is_plain_common
+from tradepartner.store.sec_clock import EDGAR_FILING_DATE_CUTOFF, clock_suspect
 from tradepartner.timeutil import ensure_tz_aware_utc
 
 #: The cache versions below each name a directory under `edgar.cache_dir`;

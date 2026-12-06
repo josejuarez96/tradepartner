@@ -7,10 +7,10 @@ tradepartner.adapters.alpaca_prices -> tradepartner.store.master
 tradepartner.adapters.alpaca_prices -> tradepartner.store.reviewed_spinoffs
 tradepartner.adapters.alpaca_prices -> tradepartner.store.spinoff_splits
 tradepartner.adapters.alpaca_prices -> tradepartner.universe
-tradepartner.adapters.edgar_source -> tradepartner.health
 tradepartner.adapters.edgar_source -> tradepartner.store.db
 tradepartner.adapters.edgar_source -> tradepartner.store.filing_index
 tradepartner.adapters.edgar_source -> tradepartner.store.master
+tradepartner.adapters.edgar_source -> tradepartner.store.sec_clock
 tradepartner.adapters.filings -> tradepartner.store.filing_index
 tradepartner.adapters.fixture_filings -> tradepartner.store.filing_index
 tradepartner.adapters.openfigi_raw -> tradepartner.cli_record
@@ -68,7 +68,6 @@ tradepartner.repair_restore -> tradepartner.repair
 tradepartner.retract -> tradepartner.ingest
 tradepartner.retract -> tradepartner.repair
 tradepartner.store.archive_cmd -> tradepartner.diskfloor
-tradepartner.store.identity_check -> tradepartner.repair
 tradepartner.store.lab_queries -> tradepartner.backtest.frozen
 tradepartner.store.lab_queries -> tradepartner.backtest.holdout
 tradepartner.store.lab_queries -> tradepartner.backtest.sweep
