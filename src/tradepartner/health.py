@@ -541,32 +541,47 @@ from tradepartner.config import (
 )
 from tradepartner.config_backtest import DELISTING_POLICIES
 from tradepartner.gap import survivorship_gap
-
-# Re-exports from health_reports.py (split per #3657)
+from tradepartner.health_reports import _CHAIN_RULE_SCHEMA as _CHAIN_RULE_SCHEMA
+from tradepartner.health_reports import _COVERAGE_SAMPLE_SCHEMA as _COVERAGE_SAMPLE_SCHEMA
 from tradepartner.health_reports import (
     _DUPLICATE_DIVIDENDS_SCHEMA as _DUPLICATE_DIVIDENDS_SCHEMA,
 )
 from tradepartner.health_reports import (
     _ET as _ET,
 )
+from tradepartner.health_reports import _FILENAME_SCHEMA as _FILENAME_SCHEMA
+from tradepartner.health_reports import _INDEX_HIT_SCHEMA as _INDEX_HIT_SCHEMA
+from tradepartner.health_reports import _INDEX_MISS_SCHEMA as _INDEX_MISS_SCHEMA
+from tradepartner.health_reports import _INDEX_SAMPLE_SCHEMA as _INDEX_SAMPLE_SCHEMA
+from tradepartner.health_reports import _LATE_KNOWN_SCHEMA as _LATE_KNOWN_SCHEMA
+from tradepartner.health_reports import _PREDECESSOR_FACT_SCHEMA as _PREDECESSOR_FACT_SCHEMA
+from tradepartner.health_reports import _REFERENCE_MISSING_SCHEMA as _REFERENCE_MISSING_SCHEMA
 from tradepartner.health_reports import (
     _SPLICED_SCHEMA as _SPLICED_SCHEMA,
 )
+from tradepartner.health_reports import _STALE_NAMES as _STALE_NAMES
+from tradepartner.health_reports import _SUCCESSOR_CHAIN_SCHEMA as _SUCCESSOR_CHAIN_SCHEMA
 from tradepartner.health_reports import (
     COVERAGE_REFERENCE_NAMES as COVERAGE_REFERENCE_NAMES,
 )
+
+# Re-exports from health_reports.py (split per #3657)
+from tradepartner.health_reports import EDGAR_STALE as EDGAR_STALE
 from tradepartner.health_reports import (
     FIGI_IDENTITY_DISAGREEMENTS as FIGI_IDENTITY_DISAGREEMENTS,
 )
 from tradepartner.health_reports import (
     FIGI_TYPES_DISAGREEMENTS as FIGI_TYPES_DISAGREEMENTS,
 )
+from tradepartner.health_reports import FRED_STALE as FRED_STALE
 from tradepartner.health_reports import (
     INDEX_MEMBERS_MISSING as INDEX_MEMBERS_MISSING,
 )
 from tradepartner.health_reports import (
     INGEST_TIME_ET as INGEST_TIME_ET,
 )
+from tradepartner.health_reports import NOT_CONSIDERED as NOT_CONSIDERED
+from tradepartner.health_reports import SEC_FORMS_STALE as SEC_FORMS_STALE
 from tradepartner.health_reports import (
     STORE_STALE as STORE_STALE,
 )
@@ -820,11 +835,6 @@ SEC_FORM4_TRANSACTIONS_KNOWN_AT_IS_ACCEPTED_AT = "sec_form4_transactions_known_a
 SEC_FORM4_TRANSACTIONS_TIMESTAMPS_AWARE = "sec_form4_transactions_timestamps_aware"
 SEC_FORM4_TRANSACTIONS_UNIQUE = "sec_form4_transactions_unique"
 SEC_FORM4_TRANSACTIONS_IDENTITY_NOT_NULL = "sec_form4_transactions_identity_not_null"
-#: `check_failures` names for a source whose last `ok` run is older than its limit
-#: (#3553), after `STORE_STALE`.
-EDGAR_STALE = "edgar_stale"
-FRED_STALE = "fred_stale"
-SEC_FORMS_STALE = "sec_forms_stale"
 #: The session-hole rule (#1575): an XNYS session in the universe history
 #: window whose `prices_daily` row count is below
 #: `health.min_session_rows_share` of the previous session's.
@@ -1135,33 +1145,6 @@ def _form4_compare_report(conn: duckdb.DuckDBPyConnection, t: datetime) -> Form4
     return form4_compare_from_message(None if row is None else row[0])
 
 
-_REFERENCE_MISSING_SCHEMA: dict[str, Any] = {
-    "session": pl.Date,
-    "cik": pl.Utf8,
-    "ticker": pl.Utf8,
-    "security_id": pl.Utf8,
-    "rule": pl.Int64,
-    "rule_name": pl.Utf8,
-    "reason": pl.Utf8,
-}
-_COVERAGE_SAMPLE_SCHEMA: dict[str, Any] = {
-    "session": pl.Date,
-    "members": pl.Int64,
-    "references": pl.Int64,
-    "reference_missing": pl.Int64,
-    "listed": pl.Int64,
-    "late_known": pl.Int64,
-    "late_share": pl.Float64,
-}
-_LATE_KNOWN_SCHEMA: dict[str, Any] = {
-    "session": pl.Date,
-    "security_id": pl.Utf8,
-    "ticker": pl.Utf8,
-    "exchange": pl.Utf8,
-    "valid_from": pl.Date,
-    "provenance": pl.Utf8,
-    "first_known_at": pl.Datetime("us", "UTC"),
-}
 #: The companies-snapshot provenances, the (c) cross-check's rows.
 _SNAPSHOT_PROVENANCES: frozenset[str] = frozenset({"snapshot", STATIC})
 
@@ -1643,43 +1626,6 @@ def figi_identity(
     return FigiIdentity(settings.openfigi.max_identity_disagreements, observations, rows)
 
 
-_INDEX_SAMPLE_SCHEMA: dict[str, Any] = {
-    "session": pl.Date,
-    "beyond_key": pl.Boolean,
-    "members": pl.Int64,
-    "hits": pl.Int64,
-    "misses": pl.Int64,
-    "unresolved": pl.Int64,
-    "hit_share": pl.Float64,
-}
-_INDEX_HIT_SCHEMA: dict[str, Any] = {
-    "session": pl.Date,
-    "ticker": pl.Utf8,
-    "security_id": pl.Utf8,
-}
-_INDEX_MISS_SCHEMA: dict[str, Any] = {
-    "session": pl.Date,
-    "ticker": pl.Utf8,
-    "security_id": pl.Utf8,
-    "outcome": pl.Utf8,
-    "rule_name": pl.Utf8,
-    "reason": pl.Utf8,
-    "bucket": pl.Utf8,
-}
-#: A resolved security the universe neither admits nor excludes (no
-#: `securities` row at the session's close, say).
-NOT_CONSIDERED = "not_considered"
-
-
-_FILENAME_SCHEMA: dict[str, Any] = {
-    "security_id": pl.Utf8,
-    "ticker": pl.Utf8,
-    "exchange": pl.Utf8,
-    "valid_from": pl.Date,
-    "known_at": pl.Datetime("us", "UTC"),
-}
-
-
 def duplicate_dividends(
     conn: duckdb.DuckDBPyConnection, t: datetime, reviewed: Sequence[ReviewedGroup]
 ) -> DuplicateDividends:
@@ -1691,35 +1637,6 @@ def duplicate_dividends(
     groups = dividend_groups(live_actions_as_of(conn, t), reviewed)
     return DuplicateDividends(tuple(g for g in groups if g.group_class != "repaired"))
 
-
-_SUCCESSOR_CHAIN_SCHEMA: dict[str, Any] = {
-    "predecessor_id": pl.Utf8,
-    "successor_id": pl.Utf8,
-    "evidence_accession": pl.Utf8,
-    "evidence_form": pl.Utf8,
-    "known_at": pl.Datetime("us", "UTC"),
-    "handover": pl.Date,
-    "ratio": pl.Float64,
-    "price_break": pl.Boolean,
-}
-
-#: One row per predecessor fact dated after the hand-over a read returns under
-#: the successor (#821; the subsidiary case).
-_PREDECESSOR_FACT_SCHEMA: dict[str, Any] = {
-    "predecessor_id": pl.Utf8,
-    "fact_name": pl.Utf8,
-    "as_of_date": pl.Date,
-    "value": pl.Float64,
-}
-
-#: A successor-chain rule's violations: the two ids, the row's stamp and a
-#: one-line detail (module docstring, `successor_chains`).
-_CHAIN_RULE_SCHEMA: dict[str, Any] = {
-    "predecessor_id": pl.Utf8,
-    "successor_id": pl.Utf8,
-    "known_at": pl.Datetime("us", "UTC"),
-    "detail": pl.Utf8,
-}
 
 #: `chain_candidates` on the run row: `none`, or `N: id, id`.
 _CHAIN_CANDIDATES = re.compile(r"\bchain_candidates: (none|\d+:(?: [^;]*)?)")
@@ -1953,9 +1870,6 @@ def _chain_rule_rows(conn: duckdb.DuckDBPyConnection, t: datetime) -> dict[str, 
     return {
         rule: pl.DataFrame(rows, schema=_CHAIN_RULE_SCHEMA) for rule, rows in violations.items()
     }
-
-
-_STALE_NAMES = {"edgar": EDGAR_STALE, "fred": FRED_STALE, "sec_forms": SEC_FORMS_STALE}
 
 
 def _ingest_running(report: HealthReport) -> bool:
