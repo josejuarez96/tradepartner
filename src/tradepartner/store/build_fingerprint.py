@@ -107,6 +107,8 @@ EXCLUDED_SETTINGS_KEYS = (
     "master.chain_max_price_ratio",
     "edgar.cache_dir",
     "edgar.requests_per_second",
+    "edgar.shared_rate_limit",  # #3544: request pacing only
+    "edgar.rate_lock_path",  # #3544: machine path, never hashed
     "edgar.retry_backoff_seconds",
     "edgar.request_timeout_seconds",
     "edgar.header_bytes",

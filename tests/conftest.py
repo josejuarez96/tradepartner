@@ -687,6 +687,18 @@ def _no_real_env_file() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _no_shared_edgar_pace_file(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tests never touch `~/.cache/tradepartner/edgar-rate.lock` (#3544): the
+    shared cross-process pace file is off unless a test module sets
+    `USES_SHARED_EDGAR_PACE = True` and passes its own tmp lock path."""
+    if getattr(request.module, "USES_SHARED_EDGAR_PACE", False):
+        return
+    monkeypatch.setattr(edgar_raw, "shared_lock_path", lambda _settings: None)
+
+
+@pytest.fixture(autouse=True)
 def _reset_edgar_rate_limit_block() -> None:
     """Start every test with `edgar_raw`'s process-wide block cleared (#761)
     and its limiter's stamp forgotten (#3039: a test that fakes
