@@ -29,7 +29,6 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
 
 import duckdb
 
@@ -42,7 +41,7 @@ from tradepartner.calendar import (
 from tradepartner.store.hashing import file_sha256 as _file_sha256
 from tradepartner.store.journal import CLOSING_STOP_STATES
 from tradepartner.store.registry import store_max_ingested_at
-from tradepartner.timeutil import ensure_tz_aware_utc, ny_date
+from tradepartner.timeutil import NEW_YORK, ensure_tz_aware_utc, ny_date
 
 CORRECTION_REACH = timedelta(hours=5)
 """How far a correction can move a stamp earlier: New York's largest UTC
@@ -79,7 +78,7 @@ def _utc(value: datetime, field: str) -> datetime:
 
 
 def _ny_midnight(day: date) -> datetime:
-    return datetime.combine(day, time(0), tzinfo=ZoneInfo("America/New_York")).astimezone(UTC)
+    return datetime.combine(day, time(0), tzinfo=NEW_YORK).astimezone(UTC)
 
 
 def _session_on_or_after(day: date) -> date:

@@ -90,11 +90,6 @@ def _folder(path: str) -> str:
     return "/".join(parts[:depth]) if len(parts) > depth else "/".join(parts[:-1]) or "."
 
 
-def _sha256(path: Path) -> str:
-    """Alias for `tradepartner.store.hashing.file_sha256`."""
-    return file_sha256(path)
-
-
 def _pending_paths(cache_dir: Path) -> set[str]:
     return {path for paths in migrate.pending_evictions(cache_dir).values() for path in paths}
 
@@ -107,7 +102,8 @@ def _dry_run(settings: Settings, cache_dir: Path) -> list[str]:
     # Hash only what can be moved or copied; a kept file's hash is never needed.
     wanted = {f.path for f in first.files if f.klass is not MigrationClass.KEEP}
     listing = [
-        replace(f, sha256=_sha256(cache_dir / f.path)) if f.path in wanted else f for f in listing
+        replace(f, sha256=file_sha256(cache_dir / f.path)) if f.path in wanted else f
+        for f in listing
     ]
     known = {f.sha256 for f in listing if f.sha256 and is_archived(settings, f.sha256)}
     plan = plan_migration(

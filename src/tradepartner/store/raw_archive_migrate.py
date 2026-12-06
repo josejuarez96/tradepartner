@@ -154,11 +154,6 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
-def _sha256_file(path: Path) -> str:
-    """Alias for `tradepartner.store.hashing.file_sha256`."""
-    return file_sha256(path)
-
-
 def _fsync_dir(directory: Path) -> None:
     fd = os.open(directory, os.O_RDONLY)
     try:
@@ -325,7 +320,7 @@ def _settle(
         raise MigrationStoppedError(
             f"{intent['path']}: in the journal, but neither in the cache nor in the archive"
         )
-    if (verified or _sha256_file(source)) != sha:
+    if (verified or file_sha256(source)) != sha:
         return "changed"
     try:
         adopted = adopt_file(settings, source, sha, size=intent["bytes"])
@@ -336,7 +331,7 @@ def _settle(
         _step("rename")
         return "moved"
     _step("rename")
-    if local_body_matches(settings, sha, icloud) and _sha256_file(source) == sha:
+    if local_body_matches(settings, sha, icloud) and file_sha256(source) == sha:
         source.unlink()
         return "duplicate"
     return "duplicate_kept"
@@ -392,7 +387,7 @@ def apply_migration(
             and planned.path not in intents
             and not manifest_written
         ):
-            sha = _sha256_file(cache_dir / planned.path)
+            sha = file_sha256(cache_dir / planned.path)
             intent = _intent(planned, sha)
             _append(journal, intent)
             intents[planned.path] = intent
@@ -565,7 +560,7 @@ def _backup_one(
             archive_body(settings, body)  # the floor error stops the run, resumable
         _step("backup_copy")
         try:
-            stable = _sha256_file(source) == sha
+            stable = file_sha256(source) == sha
         except FileNotFoundError:
             break
         if stable:

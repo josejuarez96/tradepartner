@@ -231,11 +231,6 @@ class FinishResult:
 # --- the session ------------------------------------------------------------------
 
 
-def _sha256(path: Path) -> str:
-    """Alias for `tradepartner.store.hashing.file_sha256`."""
-    return file_sha256(path)
-
-
 def a_side(run_id: int, listing_end_id: str) -> Side:
     """Which side is answer `a` for this item: drawn from a seed derived from the run
     id and the listing end id (stable per item, varying across items)."""
@@ -281,7 +276,7 @@ def build_review_session(
     records_file = datafiles.inference_path(settings, run_id)
     present = records_file.is_file()
     # A batch whose every packet was refused writes no records file and an empty hash.
-    if (_sha256(records_file) if present else "") != listed["records_sha256"]:
+    if (file_sha256(records_file) if present else "") != listed["records_sha256"]:
         raise ReviewRefused(f"run {run_id}'s inference records differ from its shortlist's")
     finals: dict[str, Mapping[str, Any]] = {}
     cost = 0.0
@@ -651,7 +646,7 @@ def finish(session: ReviewSession) -> FinishResult:
     path = session.review_path
     path.parent.mkdir(parents=True, exist_ok=True)
     path.touch()  # a session with no item still registers its (empty) review file
-    sha = _sha256(path)
+    sha = file_sha256(path)
     days = [e.accepted_at.astimezone(UTC).date() for e in session.entries.values()] or [
         session.handle.dataset.event_start,
         session.handle.dataset.event_end,
