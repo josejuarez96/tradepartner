@@ -7,6 +7,7 @@ for has nothing to derive. Both leave the whole-stage rule for every other chang
 
 from __future__ import annotations
 
+import json
 import zipfile
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -206,3 +207,25 @@ def test_an_absent_cik_digest_ignores_its_caches_and_moves_when_the_zip_gains_it
     (tmp_path / "statements.json").write_text('{"changed": true}')
     assert _statements(tmp_path, zip_absent=True) == absent  # no cache read: stable once closed
     assert _statements(tmp_path) != present
+
+
+def test_the_zip_build_time_is_sec_s_not_the_download_time(tmp_path: Path) -> None:
+    path = _zip(tmp_path / "companyfacts.zip", {"CIK0000000001.json": '{"facts":{}}'})
+    stat = path.stat()
+    sidecar = tmp_path / "companyfacts.zip.validators.json"
+    sidecar.write_text(
+        json.dumps(
+            {
+                "last_modified": "Sat, 05 Dec 2026 02:00:00 GMT",
+                "size": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns,
+            }
+        )
+    )
+    built = work_units.zip_built_at(path)
+    assert built is not None
+    # a filing accepted after SEC's build but before the download is not in the zip
+    accepted = datetime(2026, 12, 5, 12, tzinfo=UTC)
+    assert built < accepted < datetime.fromtimestamp(stat.st_mtime, UTC)
+    found = work_units.zip_carriers(path, ["0000000001"], [CAPEX], {"0000000001": accepted})
+    assert found == {"0000000001"}

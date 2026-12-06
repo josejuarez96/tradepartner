@@ -34,6 +34,7 @@ from zoneinfo import ZoneInfo
 import duckdb
 import polars as pl
 
+from tradepartner.adapters import edgar_raw
 from tradepartner.store.build_fingerprint import (
     STAGE_DIGEST_HEX,
     STAGES,
@@ -871,11 +872,10 @@ def zip_member_name(cik: str) -> str:
 
 
 def zip_built_at(path: Path) -> datetime | None:
-    """When the cached zip file was written (tz-aware UTC), None when it is absent."""
-    try:
-        return datetime.fromtimestamp(os.stat(path).st_mtime, UTC)
-    except OSError:
-        return None
+    """When SEC built the cached zip (`edgar_raw.bulk_built_at`: its sidecar's
+    `Last-Modified`, else the file's mtime), tz-aware UTC; None when it is absent. The
+    download time is later than the build, so it must not stand for it (#2837)."""
+    return edgar_raw.bulk_built_at(path)
 
 
 def statement_cache_empty(path: Path) -> bool:

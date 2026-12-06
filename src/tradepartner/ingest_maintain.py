@@ -69,7 +69,7 @@ import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -766,11 +766,8 @@ def _apply_scoped(
     rules = stage_rules_digests(settings)["statements"]
     unwrapped: object = _ingest._unwrap(source)
     zip_path = _companyfacts_zip(unwrapped)
-    dated = (
-        datetime.fromtimestamp(zip_path.stat().st_mtime, UTC).date().isoformat()
-        if zip_path is not None
-        else "unknown"
-    )
+    built = work_units.zip_built_at(zip_path) if zip_path is not None else None
+    dated = built.date().isoformat() if built is not None else "unknown"
     if found.equivalent:
         with run.probe.hold("write"), open_for_write(settings) as conn:
             _budget(conn, settings)
