@@ -230,6 +230,24 @@ class DelistingFiling:
 
 
 @dataclass(frozen=True)
+class ExchangeTransferRegistration:
+    """A nearby 8-A naming the destination exchange for a Form 25 class."""
+
+    cik: str
+    form25_accession: str
+    registration_accession: str
+    accepted_at: datetime
+    exchange: str
+    valid_from: date
+    old_class: str
+    old_exchange: str
+
+    def __post_init__(self) -> None:
+        _check_cik(self.cik)
+        _utc(self, "accepted_at")
+
+
+@dataclass(frozen=True)
 class StatementFactRecord:
     """One as-filed statement-fact entry (amendment 2026-10-03, #660):
     revenue, cost of revenue, gross profit, total assets or operating

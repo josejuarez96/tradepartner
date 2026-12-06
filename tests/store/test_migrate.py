@@ -27,6 +27,7 @@ INIT_SCHEMA_CALLERS = {
     "ingest_units.py": (1, 0, "fail-closed"),
     "ingest_maintain.py": (2, 0, "fail-closed"),
     "retract.py": (1, 0, "fail-closed"),
+    "store/delisting_backfill.py": (1, 0, "fail-closed"),  # an in-memory scratch index
     "store/migrate.py": (1, 0, "migrate-adopting"),
 }
 

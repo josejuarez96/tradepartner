@@ -30,7 +30,6 @@ from dataclasses import dataclass
 from statistics import NormalDist
 from typing import Literal
 
-import empyrical
 import numpy as np
 import numpy.typing as npt
 
@@ -154,14 +153,20 @@ def _array(values: Sequence[float]) -> FloatArray:
 
 def _cagr(returns: FloatArray, periods_per_year: int) -> float:
     """Years = n_periods / periods_per_year."""
+    import empyrical  # local import: avoids empyrical/scipy load at CLI start-up
+
     return float(empyrical.cagr(returns, annualization=periods_per_year))
 
 
 def _annualized_std(returns: FloatArray, periods_per_year: int) -> float:
+    import empyrical  # local import: avoids empyrical/scipy load at CLI start-up
+
     return float(empyrical.annual_volatility(returns, annualization=periods_per_year))
 
 
 def _period_sharpe(returns: FloatArray) -> float:
+    import empyrical  # local import: avoids empyrical/scipy load at CLI start-up
+
     return float(empyrical.sharpe_ratio(returns, risk_free=0.0, annualization=1))
 
 
@@ -264,6 +269,8 @@ def series_metrics(
     `ValueError` when the series (or, except for SPY, its excess over SPY) or its excess
     over `rf` is constant, or `periods_per_year` is not positive.
     """
+    import empyrical  # local import: avoids empyrical/scipy load at CLI start-up
+
     if periods_per_year < 1:
         raise ValueError(f"periods_per_year must be positive, got {periods_per_year}")
     ppy = periods_per_year
