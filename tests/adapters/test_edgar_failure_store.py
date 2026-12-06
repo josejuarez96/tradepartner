@@ -72,6 +72,7 @@ def test_accepted_needs_the_same_error_class_and_hash(tmp_path: Path) -> None:
     the stored entry."""
     store = FailedFilingsStore(tmp_path, version=lambda: 1)
     store.save({"acc1": {"error_class": "ValueError", "message_hash": "abc123", "accepted": True}})
+    store.cache = None  # save() leaves the cache alone: re-read from disk
 
     # Same error class and hash -> accepted
     assert store.accepted("acc1", "ValueError", "abc123") is True
@@ -87,6 +88,7 @@ def test_accepted_needs_the_same_error_class_and_hash(tmp_path: Path) -> None:
 
     # Entry exists but not accepted
     store.save({"acc2": {"error_class": "ValueError", "message_hash": "abc123", "accepted": False}})
+    store.cache = None  # save() leaves the cache alone: re-read from disk
     assert store.accepted("acc2", "ValueError", "abc123") is False
 
 
@@ -97,18 +99,22 @@ def test_a_collision_entry_is_never_quarantined(tmp_path: Path) -> None:
 
     # Collision kind -> never quarantined
     store.save({"acc1": {"count": 100, "kind": "collision"}})
+    store.cache = None  # save() leaves the cache alone: re-read from disk
     assert store.quarantined("acc1", max_failures=5) is False
 
     # Transient kind -> never quarantined
     store.save({"acc2": {"count": 100, "kind": "transient"}})
+    store.cache = None  # save() leaves the cache alone: re-read from disk
     assert store.quarantined("acc2", max_failures=5) is False
 
     # Fetch kind with count >= max_failures -> quarantined
     store.save({"acc3": {"count": 5, "kind": "fetch"}})
+    store.cache = None  # save() leaves the cache alone: re-read from disk
     assert store.quarantined("acc3", max_failures=5) is True
 
     # Fetch kind with count < max_failures -> not quarantined
     store.save({"acc4": {"count": 4, "kind": "fetch"}})
+    store.cache = None  # save() leaves the cache alone: re-read from disk
     assert store.quarantined("acc4", max_failures=5) is False
 
     # Missing entry -> not quarantined

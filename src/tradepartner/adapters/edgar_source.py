@@ -4894,10 +4894,14 @@ class EdgarFilingSource(FilingSource):
             yield
 
     def _accepted(self, accession: str, error_class: str, message: str) -> bool:
-        return self._failures.accepted(accession, error_class, _message_hash(message))
+        return self._failures.accepted(
+            accession, error_class, _message_hash(message), self._failure_store()
+        )
 
     def _is_quarantined(self, accession: str) -> bool:
-        return self._failures.quarantined(accession, self._settings.edgar.max_filing_failures)
+        return self._failures.quarantined(
+            accession, self._settings.edgar.max_filing_failures, self._failure_store()
+        )
 
     @property
     def _failed_filings_cache(self) -> dict[str, dict[str, Any]] | None:

@@ -10,19 +10,12 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
-import hashlib
 import json
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
 from tradepartner.adapters import edgar_raw
-
-
-def _message_hash(message: str) -> str:
-    """The `failed_filings.json` key `accepted` is bound to (with the error
-    class): the SHA-256 of the raw, unredacted message."""
-    return hashlib.sha256(message.encode("utf-8")).hexdigest()
 
 
 class FailedFilingsStore:
@@ -76,7 +69,6 @@ class FailedFilingsStore:
     def save(self, entries: Mapping[str, dict[str, Any]]) -> None:
         data = {"version": self._version(), "entries": dict(entries)}
         edgar_raw.write_atomic(self.path(), json.dumps(data).encode("utf-8"))
-        self.cache = dict(entries)
 
     @contextlib.contextmanager
     def lock(self) -> Iterator[None]:
@@ -97,11 +89,17 @@ class FailedFilingsStore:
             self.cache = self.load()
         return self.cache
 
-    def accepted(self, accession: str, error_class: str, message_hash: str) -> bool:
+    def accepted(
+        self,
+        accession: str,
+        error_class: str,
+        message_hash: str,
+        entries: Mapping[str, dict[str, Any]] | None = None,
+    ) -> bool:
         """Whether this run's failure of `accession` is `accepted`: only when
         its stored entry is accepted for this same error class and message
         hash (fail closed: a different failure is judged again)."""
-        entry = self.entries().get(accession)
+        entry = (self.entries() if entries is None else entries).get(accession)
         return (
             entry is not None
             and bool(entry.get("accepted", False))
@@ -109,13 +107,18 @@ class FailedFilingsStore:
             and entry.get("message_hash") == message_hash
         )
 
-    def quarantined(self, accession: str, max_failures: int) -> bool:
+    def quarantined(
+        self,
+        accession: str,
+        max_failures: int,
+        entries: Mapping[str, dict[str, Any]] | None = None,
+    ) -> bool:
         """Whether `accession` failed identically on `max_failures`
         consecutive counted days: no further request until its
         `failed_filings.json` entry is deleted by hand or the version
         changes. `accepted` does not lift a quarantine, only
         `check_failures`'s thresholds."""
-        entry = self.entries().get(accession)
+        entry = (self.entries() if entries is None else entries).get(accession)
         if entry is None or entry.get("kind") in ("collision", "transient"):
             # a collision counts toward the pair rule only; an SEC 5xx (#3814) is
             # SEC's outage, not the document's fault: asked again each run
