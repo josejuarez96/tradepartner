@@ -1,0 +1,50 @@
+# STARTING SCREEN, NOT A FINDING. Finding f-14 is the source of this forward record.
+# The list is an avoid list: names crossing a 63-session fall of 25% while SPY rises.
+# This screen does not establish a new return result. Run nightly for its forward record.
+# Campaign count: 18,129 over 1998-2023 on Sharadar. The store clone has 6,641
+# condition-only common-stock events over its available 2016-2023 history (the count
+# applied `eligibility(q, ld.bench, ld.common_ids)` after `load`). These counts are not
+# directly comparable: source, start date, classification vintages, and the campaign's
+# requirement for a completed 120-session outcome differ. See the #4175 PR body.
+question_id = "f-14-forward"
+expected_sign = "-"
+proposer = "campaign 2026-12-03-market-rising-losers (f-14)"
+name = "avoid: first 63-session fall through 25% while SPY rises"
+
+[screen]
+id = "f-14"
+top_n = 20
+# Bounded read (#4175): 63-session return + spacing + 120-session memory + 20-bar
+# liquidity window, with margin. The read widens itself when a name's greedy crossing
+# state is not yet independent of earlier bars (see discovery.screens.evaluate).
+lookback_sessions = 504
+
+[screen.rank]
+by = "dollar_volume"
+order = "highest"
+
+[universe]
+min_price = 5
+min_median_dollar_volume = 1_000_000
+common_only = true
+
+[[event]]
+condition = "first_crossing_return"
+n = 63
+threshold = -0.25
+spacing = 63
+min_price = 5
+min_median_dollar_volume = 1_000_000
+
+[[event]]
+condition = "spy_return"
+n = 63
+threshold = 0
+side = "above"
+
+[comparison]
+kind = "all_other"
+
+[outcome]
+kind = "excess_spy"
+horizons = [120]

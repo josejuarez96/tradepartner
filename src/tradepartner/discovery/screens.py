@@ -45,10 +45,12 @@ import polars as pl
 
 from tradepartner.calendar import all_sessions, is_session, last_completed_session
 from tradepartner.config import RiskConfig, Settings
+from tradepartner.explore.conditions import Ctx, unsynced_crossing_names
 from tradepartner.explore.engine import eligibility, event_flags, load
 from tradepartner.explore.spec import Question, QuestionError, parse_question
 from tradepartner.picks import record
 from tradepartner.picks.rules import Pick, PickList, PicksConfig, weight_cap
+from tradepartner.store.asof import securities_first_traded_since
 
 DIRNAME = "discovery"
 FILENAME = "screens.jsonl"
@@ -57,6 +59,8 @@ ORDERS = ("highest", "lowest")
 #: bars per name before the date the panel keeps beyond the longest condition window (the
 #: 20-bar median dollar volume needs 20; the margin covers a day a bar is missing)
 MARGIN_SESSIONS = 30
+#: event conditions whose greedy spacing state depends on all earlier bars
+GREEDY_CONDITIONS = frozenset({"first_crossing_return", "had_event"})
 #: the control book's `model` field: its picks come from code, never a model
 CONTROL_MODEL = "mechanical"
 
@@ -84,13 +88,22 @@ class ScreenSpec:
     rank: Rank
     question: Question
     sha256: str
+    #: sessions of each name's own bars read before the date, for a screen whose events
+    #: keep greedy state (crossings with spacing). None for every other screen.
+    lookback_sessions: int | None = None
 
     def params(self) -> dict[str, Any]:
         """The spec as plain JSON-able data, recorded beside every list."""
         return {
             "question": self.question.params(),
+            "expected_sign": self.question.expected_sign,
             "top_n": self.top_n,
             "rank": {"by": self.rank.by, "order": self.rank.order, "n": self.rank.n},
+            **(
+                {"lookback_sessions": self.lookback_sessions}
+                if self.lookback_sessions is not None
+                else {}
+            ),
         }
 
 
@@ -114,7 +127,7 @@ def parse_screen(raw: bytes) -> ScreenSpec:
     tbl = d.get("screen")
     if not isinstance(tbl, dict):
         raise ScreenError("a screen file needs a [screen] table")
-    extra = set(tbl) - {"id", "top_n", "rank"}
+    extra = set(tbl) - {"id", "top_n", "rank", "lookback_sessions"}
     if extra:
         raise ScreenError(f"unknown [screen] keys: {sorted(extra)}")
     sid = tbl.get("id")
@@ -136,7 +149,25 @@ def parse_screen(raw: bytes) -> ScreenSpec:
     u = question.universe
     if u.start is not None or u.end is not None:
         raise ScreenError("a screen runs on one date: universe.start and universe.end are refused")
-    return ScreenSpec(sid, top_n, Rank(by, order, n), question, hashlib.sha256(raw).hexdigest())
+    lookback = tbl.get("lookback_sessions")
+    greedy = any(c.name in GREEDY_CONDITIONS for c in question.event)
+    if lookback is not None and (
+        isinstance(lookback, bool) or not isinstance(lookback, int) or lookback < 1
+    ):
+        raise ScreenError("screen.lookback_sessions must be a positive whole number")
+    if greedy and lookback is None:
+        raise ScreenError("a screen with a greedy crossing needs screen.lookback_sessions")
+    if lookback is not None and not greedy:
+        raise ScreenError("screen.lookback_sessions applies only to a greedy crossing screen")
+    for c in question.event:
+        if c.name in GREEDY_CONDITIONS and (
+            c.params["min_price"] != u.min_price
+            or c.params["min_median_dollar_volume"] != u.min_median_dollar_volume
+        ):
+            raise ScreenError(f"{c.name} eligibility must match [universe]")
+    return ScreenSpec(
+        sid, top_n, Rank(by, order, n), question, hashlib.sha256(raw).hexdigest(), lookback
+    )
 
 
 def load_screen(path: Path) -> ScreenSpec:
@@ -150,7 +181,11 @@ def screens_path(store_path: str | Path) -> Path:
 
 
 def _lookback_start(
-    conn: duckdb.DuckDBPyConnection, spec: ScreenSpec, day: date, t: datetime
+    conn: duckdb.DuckDBPyConnection,
+    spec: ScreenSpec,
+    day: date,
+    t: datetime,
+    lookback: int | None = None,
 ) -> date | None:
     """The first session the panel needs so every name's windows ending on `day` are complete.
 
@@ -158,6 +193,15 @@ def _lookback_start(
     halt needs its last `widest + MARGIN_SESSIONS` bars: the start is the earliest session
     of that many bars over every name with a bar on `day`. None (read all) when no name has
     that many bars."""
+    lookback = lookback if lookback is not None else spec.lookback_sessions
+    if lookback is not None:
+        # A greedy crossing scan keeps state from earlier crossings, so its window is the
+        # file's pinned number of calendar sessions (plus the margin) before `day`. It is
+        # not the per-name bar count below: one sparsely traded name would push that start
+        # back to the first bar in the store and read the whole history.
+        sessions = [d for d in all_sessions() if d <= day]
+        cut = len(sessions) - (lookback + MARGIN_SESSIONS)
+        return sessions[cut] if cut > 0 else None
     widest = 1
     for c in (*spec.question.event, *spec.question.comparison):
         n = c.params.get("n")
@@ -177,6 +221,21 @@ def _lookback_start(
     return None if row is None or row[0] is None else row[0]
 
 
+def _unsynced(ctx: Ctx, spec: ScreenSpec, only: set[str] | None) -> bool:
+    """Whether any name's greedy crossing scan may depend on bars before the panel."""
+    for c in spec.question.event:
+        if c.name not in GREEDY_CONDITIONS:
+            continue
+        a = c.params
+        if c.name == "had_event":
+            unsynced = unsynced_crossing_names(ctx, {**a, "n": a["crossing_n"]}, int(a["n"]), only)
+        else:
+            unsynced = unsynced_crossing_names(ctx, a, 0, only)
+        if unsynced:
+            return True
+    return False
+
+
 def known_by(day: date, now: datetime) -> datetime:
     """The instant the day is read as of: its end in UTC, never past `now` (the pack's)."""
     return min(now, datetime.combine(day, time(23, 59, 59), tzinfo=UTC))
@@ -193,9 +252,24 @@ def evaluate(
         raise ScreenError(f"{day} is not a trading session")
     if day > last_completed_session(now):
         raise ScreenError(f"{day} has not closed yet")
-    start = _lookback_start(conn, spec, day, known_by(day, now))
-    q = replace(spec.question, universe=replace(spec.question.universe, start=start))
-    ld = load(conn, settings, q, known_by(day, now), day)
+    lookback = spec.lookback_sessions
+    while True:
+        start = _lookback_start(conn, spec, day, known_by(day, now), lookback)
+        q = replace(spec.question, universe=replace(spec.question.universe, start=start))
+        ld = load(conn, settings, q, known_by(day, now), day)
+        if start is None or lookback is None:
+            break
+        # a name whose first stored bar is inside the window has no unseen history
+        seen_whole = securities_first_traded_since(conn, start, known_by(day, now))
+        only = {str(x) for x in ld.p["security_id"].unique()} - seen_whole
+        if ld.common_ids is not None:
+            only &= set(ld.common_ids)
+        if not _unsynced(ld.ctx, spec, only):
+            break
+        # a name's greedy crossing state may still depend on bars before the window:
+        # read twice as far back, never trust a truncated scan
+        lookback *= 2
+        del ld  # one panel in memory at a time
     ev, _ = event_flags(ld, q)
     rank = spec.rank
     value = (
@@ -306,12 +380,19 @@ def recorded(path: Path, day: date, screen_id: str | None = None) -> list[dict[s
     ]
 
 
+def is_avoid(row: dict[str, object]) -> bool:
+    """Whether a recorded screen is an avoid list (old unsigned records remain neutral)."""
+    spec = row.get("spec")
+    return isinstance(spec, dict) and spec.get("expected_sign") == -1
+
+
 def candidates_by_security(rows: list[dict[str, object]]) -> dict[str, list[str]]:
-    """security id -> the ids of the recorded screens that listed it (the pack column)."""
+    """Security id -> signed screen labels for the analyst pack column."""
     out: dict[str, list[str]] = {}
     for r in rows:
+        label = f"AVOID {r['screen_id']}" if is_avoid(r) else str(r["screen_id"])
         for _tick, sid, _value, _pos in r["candidates"]:  # type: ignore[attr-defined]
-            out.setdefault(str(sid), []).append(str(r["screen_id"]))
+            out.setdefault(str(sid), []).append(label)
     return out
 
 
@@ -325,6 +406,8 @@ def control_list(row: dict[str, object], cfg: PicksConfig, risk: RiskConfig) -> 
     """The control book's list from one recorded screen row: the top `top_n` candidates in
     the recorded rank order, equal weight (never over the book's cap). Mechanical: no model.
     Raises `ScreenError` when the book cannot hold `top_n` names."""
+    if is_avoid(row):
+        raise ScreenError(f"screen {row['screen_id']} is an avoid list, not a long control list")
     top_n = int(row["spec"]["top_n"])  # type: ignore[index]
     if top_n > cfg.profile.max_names:
         raise ScreenError(f"top_n {top_n} exceeds the book's max_names {cfg.profile.max_names}")

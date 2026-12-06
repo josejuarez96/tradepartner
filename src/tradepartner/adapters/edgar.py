@@ -1409,6 +1409,67 @@ def parse_cover_page(
 # --- Forms 25 and 25-NSE ------------------------------------------------------------
 
 
+def parse_8a_exchange_transfer(
+    html_text: str, *, old_class: str, old_exchange: str, accepted_day: date
+) -> tuple[str, date] | None:
+    """Read an 8-A's 12(b) class table, fail closed on ambiguity.
+
+    The form must name the Form 25 class and one destination exchange in its
+    registration table. An explicit first-trading date wins; otherwise the
+    next session after acceptance is the earliest defensible start.
+    """
+    from tradepartner.calendar import next_session
+
+    # No transfer wording is required: the pairing (a Form 25 for the class on
+    # its old exchange within the window) is the transfer; USAC's and SUN's
+    # 2026 8-A12Bs for the Texas Stock Exchange say only the class and venue.
+    plain = _form25_html_text(html_text)
+    start = re.search(r"securities to be registered pursuant to section\s*12\(b\)", plain, re.I)
+    if start is None:
+        return None
+    stop = re.search(r"if this form relates to the registration", plain[start.end() :], re.I)
+    if stop is None:
+        return None
+    section = plain[start.end() : start.end() + stop.start()]
+    title = re.sub(r"[^a-z0-9]+", " ", old_class.split(",", 1)[0].lower()).strip()
+    section_words = re.sub(r"[^a-z0-9]+", " ", section.lower())
+    if not title or title not in section_words:
+        return None
+    venues = {
+        code
+        for code, pattern in (
+            ("NASDAQ", r"\b(?:the\s+)?nasdaq\s+stock\s+market\b"),
+            ("NYSE", r"\bnew\s+york\s+stock\s+exchange\b"),
+            ("TXSE", r"\btexas\s+stock\s+exchange\b"),
+            ("NYSE_AMERICAN", r"\bnyse\s+american\b"),
+        )
+        if re.search(pattern, section, re.I)
+    }
+    if len(venues) != 1:
+        return None
+    exchange = venues.pop()
+    if exchange == old_exchange:
+        return None
+    day = next_session(accepted_day)
+    begun = re.search(
+        r"\b(?:begin|commence|start)\b[^.]{0,180}?\b"
+        r"(January|February|March|April|May|June|July|August|September|October|November|December)"
+        r"\s+(\d{1,2}),\s+(20\d{2})",
+        plain,
+        re.I,
+    )
+    if begun is not None:
+        stated = (
+            datetime.strptime(f"{begun.group(1)} {begun.group(2)} {begun.group(3)}", "%B %d %Y")
+            .replace(tzinfo=UTC)
+            .date()
+        )
+        if stated < accepted_day:
+            return None
+        day = stated
+    return exchange, day
+
+
 @_fail_closed
 def parse_delisting(
     xml_text: str, *, form: str, accession: str, accepted_at: datetime
