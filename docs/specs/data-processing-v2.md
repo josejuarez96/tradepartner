@@ -314,3 +314,62 @@ The technical calls are decided above: unit granularity, coupled batches, budget
 2. **Reverse #2629 owner decision 5 (your earlier decision).** Decision 5 says that on a fingerprint mismatch EDGAR "fails and names `--rebuild-index`; it never rebuilds unasked."
    - *Recommended:* replace it with "a rules change makes only its stage's units stale; the nightly and `maintain` rebuild them in bounded batches unasked, and health shows the census." That is principle 1 applied to the rule.
    - *Keeping decision 5* means every rule change still waits for an owner-started `maintain`. That is still batched and resumable, but nothing moves until you start it.
+
+## Amendment 2026-12-05: Form 25 rules reach history by a scoped backfill (#4104, #4114)
+
+This is a one-time exception to the rule that a builder change bumps its rules version (data-foundation; Decisions above: "a builder PR bumps only its stage's constant"). It does not widen this spec's scope: the #4104 and #4114 rules are built under those issues, not here.
+
+**Decision.** #4104's Form 25 class rule (the one equity class on the exchange) and #4114's paired 8-A transfer listings ship with **no** `BUILD_RULES_VERSION` or `MASTER_RULES_VERSION` bump, and `TRANSFER_8A_VERSION` stays out of `CACHE_VERSION_NAMES`. Stored history gets their rows from `uv run python -m tradepartner.ingest_delisting_backfill`, run in batches.
+
+The exception ends when DP6e sets `edgar.units_enabled = true` and the first post-adoption pass has made every `master` unit current. That pass rebuilds every CIK under the #4104 and #4114 rules, the left-out cases included. From then on, a Form 25, delistings or 8-A transfer rule change bumps `MASTER_RULES_VERSION`. If the flag is turned off again (req 15), such a change bumps and rebuilds; it does not reopen this exception. `ingest_delisting_backfill` is deleted with the old `--rebuild-index` functions (Commands).
+
+DP4a adds `TRANSFER_8A_VERSION` to `CACHE_VERSION_NAMES` and to the `master` rules digest. It also adds the CIK's `transfer_8a` cache files (path, mtime, size) to the `master` input digest, so an 8-A parser bump makes the unit stale under v2. DP4a's "every cache version belongs to a stage" test covers it.
+
+**Why.** On 2026-12-05 the bump's `--rebuild-index` was timed on a copy of the production store, with the full EDGAR cache cloned:
+
+| Phase | Wall time | Peak memory | Kill and resume |
+|---|---|---|---|
+| Index quarters (136) | about 25 min | 2.9 GB (7.1 GB on a first attempt that stopped at the archive disk floor) | yes: killed at quarter 118, the rerun started at the next uncommitted quarter |
+| Full master build | killed after 7 min, unfinished | 4.6 GB, then the machine's swap reached 18.7 of 19.5 GB and the process was paged out | no: one in-memory pass |
+
+The 2026-12-04 production rebuild ran 17.5 hours and logged no `ok` row. The rebuild fails this spec's principles: work should take minutes, use bounded memory, and stay isolated from daily trading. Its row diff could not be measured because it never finished.
+
+**The rules only add rows.**
+- The #4104 class rule runs only where the existing rules resolve nothing (`tests/store/test_form25_sole_equity.py`), so no stored `delistings` row changes.
+- #4114's transfer listings are new keys.
+- The Q-symbol and superseded-snapshot ends that #4104 adds are derived on read (`listing_ends_as_of`) and are not stored.
+- A stored row that is wrong goes through the repair path (ADR #3275), never through this backfill.
+
+**What the backfill covers.**
+- **Delistings.** Each batch selects Form 25/25-NSE accessions that have no `delistings` row, first for CIKs with a live listing and then for any CIK with a listing.
+- **Transfers.** A separate pass selects stored Form 25s that have a nearby 8-A, for the transfer listings.
+- **Successor CIKs.** A CIK with a `<cik>@<date>` successor id gets its own master build, scoped to that CIK the way a `maintain` batch scopes it. That build supplies the successions the CIK's Form 25s resolve against.
+- **Left out.** A Form 25 is named in the batch output as `left_out` when the scoped build and the store disagree on an id known at its acceptance, or when the fetch pass fenced its CIK.
+- **Failures.** A batch with a failed document read writes nothing.
+
+A delisting row's `known_at` is the Form 25's acceptance. A transfer listing's `known_at` is the later of the Form 25's and the paired 8-A's acceptance, as in the nightly build. `ingested_at` is the batch's clock.
+
+**Acceptance.**
+
+These hold on the copy and are pinned by `tests/test_ingest_delisting_backfill.py`:
+- **One transaction per batch.** Each batch commits its rows and one `ingestion_runs` row (`source = 'edgar_delisting_backfill'`, chunk cursor = the batch's last accession).
+- **Resume.** A kill redoes at most the batch in flight; `--after` resumes.
+- **Idempotent.** A second run adds 0 rows.
+- **Bounded.** Each batch takes about 30 s, its write-lock hold is ≤ 30 s, and its peak RSS is ≤ 2 GB (measured 1.54 GB).
+
+The backfill does not yet yield to waiter files or quiet intervals. The orchestrator runs it as one sitting while no scheduled job is due: outside `lab.quiet_intervals` (16:00-21:00 ET, which covers the 18:30 ingest) and the paper interval. The sitting finishes before the next trial-registry confirmation. That sitting's `ingestion_runs` rows record when the store reached the #4104/#4114 rules.
+
+After the production run, one query shows no Form 25/25-NSE accession without a `delistings` row, other than those the batch output names under `unmatched`, `left_out` and `skipped` (the adapter's own skips).
+
+On the 2026-12-05 copy:
+- 15 `delistings` rows and 125 transfer listings were added.
+- Of the 52 successor-CIK Form 25s:
+  - 20 resolve. All 20 were already stored, and they add 3 transfer listings.
+  - 11 are left out. All 11 also fail to match when not left out.
+  - 21 resolve to no class under either rule set: notes, guarantees, warrants, units, rights, and six common-stock titles listed on #4179.
+
+Until the exception ends, drift on the `left_out` CIKs, and on CIKs the backfill has not yet reached, is expected. It is listed separately in the drift report.
+
+**Cache version.** The `transfer_8a` cache path carries `TRANSFER_8A_VERSION` (`transfer_8a/v{N}/`), so a parser bump never reads an old result. Until the exception ends, such a bump re-runs `ingest_delisting_backfill --transfers`.
+
+**Guard.** Until the exception ends, quant-auditor checks any PR that changes Form 25, delistings or 8-A transfer derivation. The PR either bumps the rules version, or ships its own spec amendment naming a scoped backfill, with timing evidence from a copy. A backfill is never the default. After the exception ends, the guard is the ordinary stage-constant bump.
