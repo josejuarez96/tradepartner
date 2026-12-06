@@ -37,7 +37,7 @@
   },
   "tests/adapters/test_edgar_source.py": {
     "imports": 2,
-    "patches": 84
+    "patches": 86
   },
   "tests/adapters/test_edgar_stamp_check.py": {
     "imports": 2,
