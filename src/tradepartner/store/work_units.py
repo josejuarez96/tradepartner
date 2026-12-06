@@ -25,7 +25,7 @@ import time
 import zipfile
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -34,6 +34,7 @@ from zoneinfo import ZoneInfo
 import duckdb
 import polars as pl
 
+from tradepartner.adapters import edgar_raw
 from tradepartner.store.build_fingerprint import (
     STAGE_DIGEST_HEX,
     STAGES,
@@ -386,7 +387,10 @@ class CikInputs:
     of the company snapshot; `per_name` every per-name list entry naming the CIK
     (list, entry, value); `failures` its failure-store entries (accession,
     quarantined, accepted), every CIK listing the accession included; `unread_reached`
-    whether its unread-run count reached `edgar.stamp_sgml_fallback_runs`.
+    whether its unread-run count reached `edgar.stamp_sgml_fallback_runs`;
+    `zip_absent` that the cached companyfacts zip was read and has no member for it
+    (#4221: nothing to derive; `statements` then digests the `master` input alone, so
+    a later zip that carries the CIK moves the digest and the unit is stale again).
     """
 
     caches: Mapping[str, Path] = field(default_factory=dict)
@@ -395,6 +399,7 @@ class CikInputs:
     per_name: frozenset[tuple[str, str, str]] = frozenset()
     failures: frozenset[tuple[str, bool, bool]] = frozenset()
     unread_reached: bool = False
+    zip_absent: bool = False
 
 
 def _fsn_count(signal: IndexSignal, clock: ScanClock) -> int:
@@ -449,7 +454,11 @@ def input_digests(
         out["facts"][cik] = _digest(
             {"master": master, "caches": stats("facts"), "bulk": given.bulk_member}
         )
-        out["statements"][cik] = _digest({"master": master, "caches": stats("statements")})
+        out["statements"][cik] = _digest(
+            {"master": master, "absent_from_companyfacts": True}
+            if given.zip_absent
+            else {"master": master, "caches": stats("statements")}
+        )
         out["events"][cik] = _digest({"master": master, "caches": stats("events")})
     return out
 
@@ -521,16 +530,22 @@ def unit_status(
     digests: Mapping[str, str],
     rules_digest: str,
     now: datetime,
+    equivalent: Collection[str] = (),
 ) -> list[UnitStatus]:
     """Every unit of `stage` named in `digests` or the ledger, with its state, the
     rules digest it was built under and when it committed, in key order.
 
     Pass the full scan's digests: a ledger key missing from `digests` reads stale.
+    A key in `equivalent` was built under rules that differ from `rules_digest` only
+    by tags it does not carry (#4221): its row is classified as built under
+    `rules_digest`.
     """
     rows = read_units(conn, stage)
     out = []
     for key in sorted(digests.keys() | rows.keys()):
         row = rows.get(key)
+        if row is not None and key in equivalent:
+            row = replace(row, rules_digest=rules_digest)
         # A ledger row whose key the scan no longer lists is stale, never current.
         state = classify(row, digests.get(key, UNKNOWN_DIGEST), rules_digest, now)
         out.append(
@@ -550,11 +565,12 @@ def stale_units(
     digests: Mapping[str, str],
     rules_digest: str,
     now: datetime,
+    equivalent: Collection[str] = (),
 ) -> frozenset[str]:
     """The keys of `stage` to process: stale or pending (req 3, P1)."""
     return frozenset(
         s.key
-        for s in unit_status(conn, stage, digests, rules_digest, now)
+        for s in unit_status(conn, stage, digests, rules_digest, now, equivalent)
         if s.state in ("stale", "pending")
     )
 
@@ -845,3 +861,115 @@ def insert_absent(conn: duckdb.DuckDBPyConnection, rows: Sequence[UnitRow]) -> i
         return count() - before
     finally:
         conn.unregister("_absent_units")
+
+
+# --- scoped statements (#4221) --------------------------------------------------------
+
+
+def zip_member_name(cik: str) -> str:
+    """The companyfacts zip's member for a 10-digit CIK."""
+    return f"CIK{cik}.json"
+
+
+def zip_built_at(path: Path) -> datetime | None:
+    """When SEC built the cached zip (`edgar_raw.bulk_built_at`: its sidecar's
+    `Last-Modified`, else the file's mtime), tz-aware UTC; None when it is absent. The
+    download time is later than the build, so it must not stand for it (#2837)."""
+    return edgar_raw.bulk_built_at(path)
+
+
+def statement_cache_empty(path: Path) -> bool:
+    """Whether a CIK's statement cache file is absent or holds no record and no conflict."""
+    try:
+        data = json.loads(path.read_bytes())
+        return bool(data["records"] == [] and data["conflicts"] == [])
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def zip_carriers(
+    path: Path,
+    ciks: Collection[str],
+    tags: Collection[str],
+    last_accepted: Mapping[str, datetime | None],
+) -> frozenset[str] | None:
+    """The CIKs among `ciks` that may gain rows from `tags` (`taxonomy:tag`), by one
+    read of their companyfacts members; None when the zip cannot be read.
+
+    A CIK is a carrier when its member names a tag (the quoted local name, whatever
+    its taxonomy: it never misses one, and a rare false hit only queues a CIK that
+    gains no rows), and also when the zip cannot show it carries none: it has no
+    member or an empty one (the derive asks the per-CIK API then), or the zip was
+    built before the CIK's latest acceptance (the member trails its filings).
+    """
+    needles = [f'"{tag.partition(":")[2]}"'.encode() for tag in tags]
+    built = zip_built_at(path)
+    found: set[str] = set()
+    try:
+        with zipfile.ZipFile(path) as archive:
+            names = set(archive.namelist())
+            for cik in sorted(ciks):
+                accepted = last_accepted.get(cik)
+                if (
+                    zip_member_name(cik) not in names
+                    or built is None
+                    or (accepted is not None and built < accepted)
+                ):
+                    found.add(cik)
+                    continue
+                body = archive.read(zip_member_name(cik))
+                if b'"facts"' not in body or any(needle in body for needle in needles):
+                    found.add(cik)
+    except (OSError, zipfile.BadZipFile):
+        return None
+    return frozenset(found)
+
+
+def rules_equivalent(
+    rows: Mapping[str, UnitRow],
+    prior: Mapping[str, frozenset[str]],
+    carriers: Callable[[Collection[str], Collection[str]], frozenset[str] | None],
+) -> dict[str, str]:
+    """Units built under an earlier tag generation that need no rebuild (#4221): the
+    key mapped to its row's rules digest.
+
+    A row qualifies when it is `done` or `fenced` with a real input digest (an
+    `unknown` or `retry` unit re-derives) and was built under a digest of `prior`
+    (`build_fingerprint.prior_statement_digests`, tags appended since). It stays stale
+    when its CIK carries one of those tags, and when `carriers` cannot read the zip.
+    """
+    by_digest: dict[str, list[str]] = {}
+    for key, row in rows.items():
+        if (
+            row.status in ("done", "fenced")
+            and row.input_digest not in _SENTINELS
+            and row.rules_digest in prior
+        ):
+            by_digest.setdefault(row.rules_digest, []).append(key)
+    out: dict[str, str] = {}
+    for digest, keys in by_digest.items():
+        hit = carriers(keys, prior[digest])
+        if hit is None:
+            continue
+        out.update({key: digest for key in keys if key not in hit})
+    return out
+
+
+def relabel_rules(
+    conn: duckdb.DuckDBPyConnection, stage: str, moves: Mapping[str, str], rules_digest: str
+) -> int:
+    """Move each key of `moves` (key to the digest it was built under) to `rules_digest`
+    in place: only a row still at that digest moves. Returns the rows moved."""
+    moved = 0
+    for old in sorted(set(moves.values())):
+        keys = sorted(k for k, v in moves.items() if v == old)
+        for start in range(0, len(keys), 5000):
+            conn.execute(
+                "UPDATE work_units SET rules_digest = ? WHERE stage = ? AND rules_digest = ? "
+                "AND unit_key IN (SELECT unnest(?::VARCHAR[]))",
+                [rules_digest, stage, old, keys[start : start + 5000]],
+            )
+            moved += len(keys[start : start + 5000])
+    return moved

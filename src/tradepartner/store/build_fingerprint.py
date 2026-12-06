@@ -15,7 +15,7 @@ from typing import Any
 
 from tradepartner.adapters import edgar_source
 from tradepartner.config import Settings
-from tradepartner.config_edgar import PRE_2826_STATEMENT_FACTS
+from tradepartner.config_edgar import PRE_2826_STATEMENT_FACTS, STATEMENT_TAG_APPENDS
 from tradepartner.store.listing_reviews import reviewed_listings
 
 # Bump when a builder changes its derivation from unchanged inputs. Cache
@@ -458,6 +458,42 @@ def stage_rules_digest(settings: Settings, stage: str) -> str:
     if stage not in STAGE_RULES:
         raise KeyError(f"unknown unit stage {stage!r}")
     return stage_rules_digests(settings)[stage]
+
+
+def prior_statement_digests(settings: Settings) -> dict[str, frozenset[str]]:
+    """The `statements` digests of earlier tag generations, with the tags added since (#4221).
+
+    `config_edgar.STATEMENT_TAG_APPENDS` lists, oldest first, each change that only
+    appended tags to the end of a fact's list. For each earlier generation this cuts
+    the later appends off the configured lists and returns that cut's `statements`
+    digest, keyed to the `taxonomy:tag` names appended after it. A unit built under
+    such a digest differs from one built now only by those tags, so it is stale
+    exactly when its filer's company facts carry one of them.
+
+    Returns `{}` (every old digest stays whole-stage stale) when the configured lists
+    do not end with the registered appends, in order, so a settings override or a
+    registry that does not describe the lists never scopes anything.
+    """
+    current = stage_rules_digest(settings, "statements")
+    tags = settings.edgar.statement_tags
+    out: dict[str, frozenset[str]] = {}
+    for generation in range(len(STATEMENT_TAG_APPENDS)):
+        later = STATEMENT_TAG_APPENDS[generation:]
+        cut: dict[str, list[str]] = {}
+        added: set[str] = set()
+        for name, listed in tags.items():
+            removed = [tag for step in later for tag in step.get(name, ())]
+            if removed and (len(removed) >= len(listed) or listed[-len(removed) :] != removed):
+                return {}
+            cut[name] = listed[: len(listed) - len(removed)]
+            added.update(removed)
+        if any(name not in tags for step in later for name in step):
+            return {}
+        edgar = settings.edgar.model_copy(update={"statement_tags": cut})
+        digest = stage_rules_digest(settings.model_copy(update={"edgar": edgar}), "statements")
+        if digest != current and added:
+            out[digest] = frozenset(added)
+    return out
 
 
 @dataclass(frozen=True)
