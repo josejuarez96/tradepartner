@@ -331,6 +331,17 @@ def test_openfigi_partial_run_writes_the_prefix_only(settings: Settings) -> None
         assert conn.execute(
             "SELECT status FROM ingestion_runs WHERE source='openfigi'"
         ).fetchall() == [("partial",)]
+        assert conn.execute("SELECT known_at FROM openfigi_types").fetchall() == [
+            (datetime(2026, 10, 16, 20, 0, 1, tzinfo=UTC),)
+        ]
+
+    def first_batch_fails(
+        tickers: list[str], _config: object, **_kwargs: object
+    ) -> list[tuple[list[object], datetime, datetime]]:
+        raise OpenfigiPartialError([])
+
+    failed = ingest_module.ingest_openfigi(enabled, clock=lambda: now, mapping=first_batch_fails)
+    assert failed.runs[0].status == FAILED
 
 
 def test_openfigi_selection_leaves_out_delisted_and_barless_names(settings: Settings) -> None:

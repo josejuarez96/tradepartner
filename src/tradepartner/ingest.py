@@ -543,6 +543,8 @@ def ingest_openfigi(
             )
         except OpenfigiPartialError as err:
             # Keep the batches that finished; the names never asked get no row.
+            if not err.completed:
+                raise
             responses.extend(err.completed)
             unasked[0] = len(prepared) - sum(len(batch) for batch, _, _ in err.completed)
 
