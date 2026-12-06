@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from itertools import pairwise
 from typing import Any, Protocol
 
 import polars as pl
@@ -121,6 +122,135 @@ def _spy_vs_sma(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
     )
     out: pl.Series = ctx.p.select("si").join(spy, on="si", how="left")["f"]
     return out
+
+
+def _spy_return(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    """SPY's event-vintage return, aligned with every stock on that session."""
+    if ctx.spy_id is None:
+        raise ValueError("the market filter needs the SPY benchmark in the store")
+    flags = _ret(ctx, a)
+    spy = ctx.p.with_columns(flags.alias("f")).filter(pl.col("security_id") == ctx.spy_id)
+    return ctx.p.select("si").join(spy.select("si", "f"), on="si", how="left")["f"]
+
+
+def _raw_crossings(ctx: Ctx, a: Mapping[str, Any]) -> pl.DataFrame:
+    """Per row: (security_id, si, raw), `raw` an eligible downward crossing before spacing
+    (None where the window is not yet known). Event-vintage prices only."""
+    above = _ret(ctx, {"n": a["n"], "threshold": a["threshold"], "side": "above"})
+    p = ctx.p.select("security_id", "si", "rclose", "dv20").with_columns(above.alias("above"))
+    p = p.with_columns(
+        pl.col("above").shift(1).over("security_id").alias("prior_above"),
+        (pl.col("si") - pl.col("si").shift(a["n"]).over("security_id") == a["n"]).alias(
+            "exact_window"
+        ),
+    ).with_columns(pl.col("exact_window").shift(1).over("security_id").alias("prior_exact"))
+    eligible = (
+        pl.col("rclose").is_not_null()
+        & (pl.col("rclose") >= a["min_price"])
+        & pl.col("dv20").is_not_null()
+        & (pl.col("dv20") >= a["min_median_dollar_volume"])
+    )
+    crossing = ~pl.col("above") & pl.col("prior_above") & pl.col("exact_window")
+    raw = (
+        pl.when(pl.col("above").is_null() | pl.col("prior_above").is_null())
+        .then(None)
+        .otherwise(crossing & pl.col("prior_exact") & eligible)
+    )
+    return p.select("security_id", "si", raw.alias("raw"))
+
+
+def _first_crossing_return(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    """First downward threshold crossing, with greedy spacing after event-day eligibility.
+
+    Price windows use only each event's price vintage. The scan sees each name in
+    session order and remembers only earlier eligible crossings.
+    """
+    out: list[bool | None] = []
+    last_sid: str | None = None
+    last_si = -(10**9)
+    for sid, si, raw in _raw_crossings(ctx, a).iter_rows():
+        if sid != last_sid:
+            last_sid, last_si = sid, -(10**9)
+        if raw is None:
+            out.append(None)
+            continue
+        hit = bool(raw and si - last_si > a["spacing"])
+        out.append(hit)
+        if hit:
+            last_si = si
+    return pl.Series("f", out, dtype=pl.Boolean)
+
+
+def unsynced_crossing_names(
+    ctx: Ctx, a: Mapping[str, Any], horizon: int = 0, only: set[str] | None = None
+) -> list[str]:
+    """Names whose greedy crossing scan may depend on bars before the panel's first session.
+
+    A scan is independent of earlier history once a raw crossing follows more than
+    `spacing` sessions of none: that crossing is accepted whatever came before. Each name's
+    first rows cannot show a crossing (the return window and the 20-bar liquidity window
+    are not yet full), yet a full read would see one there, so the name is anchored at its
+    row `max(n + 1, 19)`. A name whose first raw crossing is within `spacing` of that
+    anchor, with no such gap afterwards, is unsynced. It matters only when that unbroken
+    chain reaches a crossing within `horizon` sessions of the panel's last session (0 for
+    the event on the day itself, the memory length for `had_event`); `only` limits the check to the
+    names the screen can list. An earlier chain
+    ends before it can touch the day. A bounded read must widen for such a name."""
+    if ctx.p.is_empty():
+        return []
+    warm = max(int(a["n"]) + 1, 19)
+    anchors = {
+        str(sid): sorted(sis)[min(warm, len(sis) - 1)]
+        for sid, sis in ctx.p.group_by("security_id").agg(pl.col("si")).iter_rows()
+    }
+    last_si = int(ctx.p["si"].max())  # type: ignore[arg-type]
+    raw = _raw_crossings(ctx, a).filter(pl.col("raw"))
+    out: list[str] = []
+    for sid, sis in raw.group_by("security_id", maintain_order=True).agg(pl.col("si")).iter_rows():
+        if only is not None and str(sid) not in only:
+            continue
+        anchor = anchors[str(sid)]
+        # an unseen crossing may sit before the anchor; one seen there (a shorter liquidity
+        # window) is not the full read's, so only crossings after it count
+        marks = [anchor, *sorted(x for x in sis if x > anchor)]
+        if (
+            all(b - x <= a["spacing"] for x, b in pairwise(marks))
+            and marks[-1] >= last_si - horizon
+        ):
+            out.append(str(sid))
+    return out
+
+
+def _had_event(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    """Whether this name had the configured f-14 event in the last `n` SPY sessions.
+
+    The current session is included. Crossing and market flags reuse the same
+    event-vintage functions as f-14; the latest event session is carried forward
+    only within its own security.
+    """
+    crossing = _first_crossing_return(
+        ctx,
+        {
+            "n": a["crossing_n"],
+            "threshold": a["threshold"],
+            "spacing": a["spacing"],
+            "min_price": a["min_price"],
+            "min_median_dollar_volume": a["min_median_dollar_volume"],
+        },
+    )
+    market = _spy_return(
+        ctx, {"n": a["crossing_n"], "threshold": a["market_threshold"], "side": "above"}
+    )
+    hit = crossing.fill_null(False) & market.fill_null(False)
+    p = ctx.p.select("security_id", "si").with_columns(hit.alias("hit"))
+    last = (
+        pl.when(pl.col("hit")).then(pl.col("si")).otherwise(None).forward_fill().over("security_id")
+    )
+    within = (pl.col("si") - last) <= a["n"]
+    known = crossing.is_not_null() & market.is_not_null()
+    return p.select(pl.when(within).then(True).when(known).then(False).otherwise(None).alias("f"))[
+        "f"
+    ]
 
 
 def _aligned(ctx: Ctx, found: pl.DataFrame, col: str) -> pl.Series:
@@ -336,6 +466,30 @@ CONDITIONS: dict[str, Cond] = {
     "new_extreme": Cond({"n": _REQ, "side": ("high", "low")}, _extreme),
     "rel_volume": Cond({"n": 20, "multiple": _REQ}, _rel_volume),
     "spy_vs_sma": Cond({"n": _REQ, "side": _SIDE}, _spy_vs_sma),
+    "spy_return": Cond({"n": _REQ, "threshold": _REQ, "side": _SIDE}, _spy_return),
+    "first_crossing_return": Cond(
+        {
+            "n": _REQ,
+            "threshold": _REQ,
+            "spacing": _REQ,
+            "min_price": _REQ,
+            "min_median_dollar_volume": _REQ,
+        },
+        _first_crossing_return,
+    ),
+    "had_event": Cond(
+        {
+            "source": ("f-14",),
+            "n": _REQ,
+            "crossing_n": _REQ,
+            "threshold": _REQ,
+            "spacing": _REQ,
+            "market_threshold": _REQ,
+            "min_price": _REQ,
+            "min_median_dollar_volume": _REQ,
+        },
+        _had_event,
+    ),
     "insider_net": Cond(
         {"n": _REQ, "side": ("buy", "sell"), "min_shares": 0.0}, _insider, needs=("f4",)
     ),
@@ -375,7 +529,9 @@ def validate_condition(name: Any, given: dict[str, Any], where: str) -> dict[str
         v = given[key]
         if isinstance(default, tuple) and v not in default:
             raise ValueError(f"{where}/{name}: `{key}` must be one of {list(default)}")
-        if key in ("n", "max_age_days") and (not isinstance(v, int) or v < 1):
+        if key in ("n", "crossing_n", "spacing", "max_age_days") and (
+            not isinstance(v, int) or v < 1
+        ):
             raise ValueError(f"{where}/{name}: `{key}` must be a positive whole number")
         out[key] = v
     return out
