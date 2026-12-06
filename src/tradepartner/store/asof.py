@@ -3014,10 +3014,13 @@ def securities_first_traded_since(
     """Securities whose first stored bar (known by `known_by`) is on or after `since`.
 
     A panel that starts at `since` holds their whole history. Any earlier bar, traded or
-    not, keeps a security out, so the answer errs towards "has unseen history"."""
+    not, keeps a security out, so the answer errs towards "has unseen history". A chained
+    successor is always out: the panel gives it its predecessor's bars, which this read
+    of its own stored rows does not see."""
     rows = conn.execute(
         "SELECT security_id FROM prices_daily WHERE known_at <= ? "
         "GROUP BY security_id HAVING MIN(session) >= ?",
         [known_by, since],
     ).fetchall()
-    return {str(r[0]) for r in rows}
+    successors = {succ for _pred, succ in live_chains(conn, known_by)}
+    return {str(r[0]) for r in rows} - successors

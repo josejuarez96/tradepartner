@@ -209,7 +209,10 @@ def unsynced_crossing_names(
     for sid, sis in raw.group_by("security_id", maintain_order=True).agg(pl.col("si")).iter_rows():
         if only is not None and str(sid) not in only:
             continue
-        marks = [anchors[str(sid)], *sorted(sis)]  # an unseen crossing may sit before it
+        anchor = anchors[str(sid)]
+        # an unseen crossing may sit before the anchor; one seen there (a shorter liquidity
+        # window) is not the full read's, so only crossings after it count
+        marks = [anchor, *sorted(x for x in sis if x > anchor)]
         if (
             all(b - x <= a["spacing"] for x, b in pairwise(marks))
             and marks[-1] >= last_si - horizon

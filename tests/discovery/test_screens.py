@@ -813,3 +813,15 @@ def test_greedy_screen_needs_a_pinned_lookback() -> None:
         spec(body=body)
     with pytest.raises(screens.ScreenError, match="applies only"):
         spec(body=BODY.replace("top_n = 1", "top_n = 1\nlookback_sessions = 9"))
+
+
+def test_a_chained_successor_is_never_born_inside_the_window(
+    store: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tradepartner.store import asof
+
+    since = date(2018, 1, 1)
+    assert asof.securities_first_traded_since(store, since, NOW) >= {"SEC_A", "SEC_B"}
+    monkeypatch.setattr(asof, "live_chains", lambda _c, _t: (("SEC_OLD", "SEC_A"),))
+    born = asof.securities_first_traded_since(store, since, NOW)
+    assert "SEC_A" not in born and "SEC_B" in born

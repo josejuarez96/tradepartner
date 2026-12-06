@@ -243,3 +243,14 @@ def test_top_n_liquidity_tie_breaks_by_security_id() -> None:
     )
     for order in (p, p.reverse()):
         assert order.filter(eligibility(q, [], None))["security_id"].to_list() == ["a"]
+
+
+def test_crossings_before_the_anchor_do_not_settle_a_name() -> None:
+    from tradepartner.explore.conditions import unsynced_crossing_names
+
+    closes = [10.0] * 40
+    closes[3:5] = [7.0, 10.0]  # a crossing in the warm-up rows of a short window
+    closes[30:32] = [7.0, 10.0]  # within spacing of the anchor: still unsynced
+    ctx = _ctx(closes)
+    a = {"n": 1, "threshold": -0.25, "spacing": 20, "min_price": 5, "min_median_dollar_volume": 0}
+    assert unsynced_crossing_names(ctx, a, 10) == ["stock"]
