@@ -1,0 +1,47 @@
+# STARTING SCREEN, NOT A FINDING. Finding f-15 is the source of this forward record.
+# AVOID these names among the 500 most liquid eligible common stocks. The campaign
+# selected at month-end; this forward screen records the same rule each latest session.
+# `n = 120` means event session >= decision session - 120, inclusive, as in analyze.py.
+# The campaign used a current vendor common-stock label: this screen filters common
+# stocks at the decision session, while its prior crossing scan has no separate type
+# filter at the event session.
+question_id = "f-15-forward"
+expected_sign = "-"
+proposer = "campaign 2026-12-03-market-rising-losers (f-15)"
+name = "avoid: top-500 liquid stocks with a recent rising-market decline"
+
+[screen]
+id = "f-15"
+top_n = 20
+# Bounded read (#4175): 63-session return + spacing + 120-session memory + 20-bar
+# liquidity window, with margin. The read widens itself when a name's greedy crossing
+# state is not yet independent of earlier bars (see discovery.screens.evaluate).
+lookback_sessions = 504
+
+[screen.rank]
+by = "dollar_volume"
+order = "highest"
+
+[universe]
+min_price = 5
+min_median_dollar_volume = 1_000_000
+common_only = true
+top_n_by_liquidity = 500
+
+[[event]]
+condition = "had_event"
+source = "f-14"
+n = 120
+crossing_n = 63
+threshold = -0.25
+spacing = 63
+market_threshold = 0
+min_price = 5
+min_median_dollar_volume = 1_000_000
+
+[comparison]
+kind = "all_other"
+
+[outcome]
+kind = "excess_spy"
+horizons = [120]
