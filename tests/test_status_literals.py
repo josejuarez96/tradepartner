@@ -113,7 +113,7 @@ def _scan_execution_status_literals() -> set[tuple[str, str]]:
     literal that is a member of one of the three status enums.
     """
     found: set[tuple[str, str]] = set()
-    src = Path("src/tradepartner/execution")
+    src = Path(__file__).resolve().parents[1] / "src" / "tradepartner" / "execution"
     for py_file in sorted(src.rglob("*.py")):
         source = py_file.read_text(encoding="utf-8")
         tree = ast.parse(source)
