@@ -139,3 +139,65 @@ def test_oracle_never_screens_even_below_one() -> None:
     plan = engine.plan(provider, _screen_params(0.5), T_SESSION, "oracle")
     assert "turnover_inputs" not in {call.method for call in provider.calls}
     assert plan.counts == {"n_excluded_no_history": 1}
+
+
+def test_guarded_signal_read_drops_names_with_a_jump_in_the_window() -> None:
+    """#4169: a name with a flagged month in the formation window leaves the signal read."""
+    from datetime import date as _date
+
+    import polars as _pl
+
+    from tradepartner.backtest.strategies import _guarded
+    from tradepartner.config import Settings as _Settings
+
+    class _Stub:
+        def jump_months(self, t: object, ids: object, since: object) -> _pl.DataFrame:
+            return _pl.DataFrame(
+                {"security_id": ["A"], "month": [_date(2019, 3, 1)], "session": [_date(2019, 3, 5)]}
+            )
+
+    frame = _pl.DataFrame(
+        {"security_id": ["A", "B"], "session": [_date(2019, 3, 5)] * 2, "close": [1.0, 2.0]}
+    )
+    params = _Settings(_env_file=None)
+    out = _guarded(_Stub(), params, None, ["A", "B"], frame, _date(2019, 2, 1))  # type: ignore[arg-type]
+    assert out["security_id"].to_list() == ["B"]
+    off = params.model_copy(
+        update={"jump_guard": params.jump_guard.model_copy(update={"enabled": False})}
+    )
+    assert _guarded(_Stub(), off, None, ["A", "B"], frame, _date(2019, 2, 1)).height == 2  # type: ignore[arg-type]
+    assert _guarded(object(), params, None, ["A", "B"], frame, _date(2019, 2, 1)).height == 2  # type: ignore[arg-type]
+
+
+def test_jump_months_flow_through_the_engine_shared_reads() -> None:
+    """#4169: the engine's shared view and request stand-in carry `jump_months`, so a
+    backtest (not only paper planning) reaches the guard."""
+    from datetime import UTC
+    from datetime import date as _date
+    from datetime import datetime as _dt
+
+    import polars as _pl
+
+    from tradepartner.backtest.engine import _Requests, _SharedReads
+
+    class _Prov:
+        def jump_months(
+            self, t: object, ids: object, sessions_from: object = None
+        ) -> _pl.DataFrame:
+            return _pl.DataFrame(
+                {
+                    "security_id": ["A"],
+                    "month": [_date(2019, 3, 1)],
+                    "session": [_date(2019, 3, 31)],
+                }
+            )
+
+    t = _dt(2019, 4, 1, 21, tzinfo=UTC)
+    view = _SharedReads(_Prov(), covering=False)  # type: ignore[arg-type]
+    assert view.jump_months(t, ["A"], _date(2019, 2, 1))["security_id"].to_list() == ["A"]
+    req = _Requests(view)
+    assert req.jump_months(t, ["A"], _date(2019, 2, 1)).is_empty()
+    assert ("jump_months", t) in req.asked
+    # a provider without the read is left alone
+    bare = _SharedReads(object(), covering=False)  # type: ignore[arg-type]
+    assert bare.jump_months(t, ["A"]).is_empty()

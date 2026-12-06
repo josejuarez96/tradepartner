@@ -23,6 +23,7 @@ Rules (stated once, they are the caveats the output prints):
 from __future__ import annotations
 
 import json
+import logging
 import math
 from bisect import bisect_left
 from collections import defaultdict
@@ -60,8 +61,10 @@ from tradepartner.store.asof import (
 )
 from tradepartner.store.classify import classification_revisions_as_of, classifications_as_of
 from tradepartner.store.delistings import listing_ends_as_of
+from tradepartner.store.jump_guard import listed_months, mark_panel, present_months
 from tradepartner.store.master import securities_as_of
 
+_log = logging.getLogger(__name__)
 BLOCK_MIN = 21  # sessions in a month
 ORACLE_FAMILY = "oracle"  # test-only family; its holdout is not a real exam (store.registry)
 
@@ -760,6 +763,8 @@ class Loaded:
     revisions: pl.DataFrame | None = None
     stop_reads: _StopReads | None = None
     late_bars: set[tuple[str, date]] = field(default_factory=set)
+    # #4169: flagged name-months the jump guard dropped from this read (`p` carries `jbad`, `jms`)
+    jump_months: int = 0
 
 
 def load(
@@ -772,6 +777,7 @@ def load(
     outcomes: bool = False,
     extra_needs: frozenset[str] = frozenset(),
     revise_classes: bool = False,
+    jump_guard: bool = False,
 ) -> Loaded:
     """Read the panel and the extra tables `q` needs, as of `t`, sessions up to `cut`.
 
@@ -783,7 +789,9 @@ def load(
     `revise_classes` reads the classification revisions even for a universe that is not
     common-only (an event frame carries each event's industry as of its close). A
     `rel_volume` condition, or `rel_volume` in `extra_needs`, builds the event-vintage
-    windows too, so volume is read on each event's split basis (#3869)."""
+    windows too, so volume is read on each event's split basis (#3869). `jump_guard` (explore
+    runs and frames only, never a screen or paper read) drops the audited exclusion list's
+    name-months (#4169)."""
     needs = q.needs() | set(extra_needs)
     if "f4" in needs and not settings.events.sec_forms_read_enabled:
         raise QuestionError(
@@ -792,6 +800,14 @@ def load(
             "computed, which is not the same as zero events."
         )
     p, cal, raw = _panel(conn, settings, q, t, cut)
+    guard = settings.jump_guard
+    jump_months = (
+        present_months(p, listed_months(guard, through=cut))
+        if jump_guard
+        else listed_months(guard).clear()
+    )
+    p = mark_panel(p, jump_months, guard)
+    _log.info("jump guard: %d name-months dropped (read as of %s)", jump_months.height, t.date())
     price_conditions = [
         c
         for c in (*q.event, *q.comparison)
@@ -853,13 +869,25 @@ def load(
     if release is not None:
         release()
     ctx = Ctx(p, cal, spy_id, ciks, f4, facts, windows)
-    return Loaded(p, cal, spy_id, ctx, bench, common_ids, revisions, stop_reads, late_bars)
+    return Loaded(
+        p,
+        cal,
+        spy_id,
+        ctx,
+        bench,
+        common_ids,
+        revisions,
+        stop_reads,
+        late_bars,
+        jump_months.height,
+    )
 
 
 def eligibility(q: Question, bench: list[str], common_ids: list[str] | None) -> pl.Expr:
     """The universe filter of `q` as one expression over the panel (shared with screens)."""
     u = q.universe
     elig = (pl.col("rclose") >= u.min_price) & (pl.col("dv20") >= u.min_median_dollar_volume)
+    elig = elig & ~pl.col("jbad")  # #4169: a fake jump in its month or a trailing window
     elig = elig & ~pl.col("security_id").is_in(bench)
     if common_ids is not None:
         elig = elig & pl.col("security_id").is_in(common_ids)
@@ -904,7 +932,7 @@ def run_question(
     boundary = edge[0]
     cut = _cut(boundary, now)
     t = session_close(cut)
-    ld = load(conn, settings, q, t, cut, release, outcomes=True)
+    ld = load(conn, settings, q, t, cut, release, outcomes=True, jump_guard=True)
     p, cal, spy_id, ctx = ld.p, ld.cal, ld.spy_id, ld.ctx
     # the last session an outcome window may reach: the cut, and never beyond the last bar
     # actually read (an unfinished ingest must not make every name look delisted)
@@ -1052,6 +1080,8 @@ def run_question(
             if cost_bp and q.outcome != "vol_change":
                 y = y.with_columns(pl.col("y") - cost_bp / 1e4)  # round trip, every row alike
             dh = d.join(y, on="rid").drop_nulls("y")
+            # #4169: an outcome window holding a listed bad price has a fake return
+            dh = dh.filter(pl.col("jsi").is_null() | (pl.col("jsi") - pl.col("si") > h))
             if q.comparison_kind == "same_date_fail":
                 # comparison dates are those of the events that kept an outcome at this horizon
                 event_days = dh.filter(pl.col("ev"))["si"].unique().to_list()
@@ -1121,6 +1151,7 @@ def run_question(
         )
     notes = []
     notes.append(f"{edge[1]} {edge[0]} sets the limit; reads stop at the close of {cut}")
+    notes.append(jump_note(ld.jump_months))
     notes.append(
         "Event flags and price features use raw bars with splits and dividends effective "
         "and known by each event close; outcomes use prices known by the read limit. "
@@ -1210,6 +1241,14 @@ def _other_delisting_policy(policy: DelistingFailureReturn) -> DelistingFailureR
     if policy == "severe_v1":
         return "failure_v1"
     return None
+
+
+def jump_note(n: int) -> str:
+    """The jump guard's per-run line (#4169): the listed name-months it dropped."""
+    return (
+        f"jump guard: {n} name-months on the audited exclusion list dropped (events in them "
+        "or in a trailing window are left out; a data-quality exclusion, not a signal)"
+    )
 
 
 def _bp(x: float | None) -> str:

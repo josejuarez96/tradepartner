@@ -112,8 +112,10 @@ Phase 3 plan T42, backtest spec reqs 10-12 and 16).
   (#1613, data-foundation plan T186) under the same rules: it deletes the
   retract identity of every `duplicate` entry of the reviewed list
   (`store/dividend_reviews.csv`) with an ex-date on or before `--to`, counts
-  the later ones deferred, and lists every stale entry (a dry run exits 1 on
-  any; a real run refuses). `tradepartner repair-spinoff-splits --release
+  the later ones deferred, retracts and lists (`COMBINED`) every live dividend
+  that equals the sum of its key's other dividends (#4099), and lists every
+  stale entry (a dry run exits 1 on any; a real run refuses).
+  `tradepartner repair-spinoff-splits --release
   <name> [--dry-run | --expect-action-rows N]` runs
   `repair.retract_spinoff_splits` (#3058) under the same rules: it deletes
   every row of each split identity on the reviewed spin-off list
@@ -3242,9 +3244,18 @@ def make_app(
             if scheduled_ingest:
                 heartbeat.ping(s, "ingest", ok=False)  # same shape as the scheduled job (#2155)
             raise _fail(refusal, 1)
+        # #4153: under `all` EDGAR runs only with `ingest.session_edgar` (or a rebuild
+        # flag, which needs it); otherwise it is the EDGAR job's, after this one.
+        session_edgar = s.ingest.session_edgar or (
+            rebuild_statement_facts or rebuild_filing_events or rebuild_classifications
+        )
         if scheduled_ingest and (
             unreachable := wait_for_hosts(
-                s.ingest.network_wait_hosts,
+                [
+                    host
+                    for host in s.ingest.network_wait_hosts
+                    if session_edgar or not host.endswith("sec.gov")
+                ],
                 max_wait_seconds=s.ingest.network_wait_seconds,
                 initial_delay_seconds=s.ingest.network_wait_initial_delay_seconds,
             )
@@ -3466,6 +3477,7 @@ def make_app(
                         on_restamp=restamped.append,
                         restamp_window_ok=window_ok,
                         assets=lambda: assets_source(base, clock),
+                        edgar=session_edgar,
                     )
             except Exception:
                 if scheduled_shape:

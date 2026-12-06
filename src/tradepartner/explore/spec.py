@@ -56,7 +56,12 @@ class Question:
     proposer: str | None = None
     prompted_by: str | None = None  # set on a follow-up: what (look, finding, residual) prompted it
 
-    def fingerprint(self, cost_bp: float | None, delisting_policy: str | None = None) -> str:
+    def fingerprint(
+        self,
+        cost_bp: float | None,
+        delisting_policy: str | None = None,
+        jump_guard: dict[str, object] | None = None,
+    ) -> str:
         """sha256 of the canonical spec: what is measured, not how the file is spelt.
 
         The name, the registration fields and the expected sign are left out, so the
@@ -77,6 +82,8 @@ class Question:
             seen = {json.dumps(c, sort_keys=True) for c in p[key]}
             p[key] = sorted(seen)
         p["horizons"] = sorted(set(p["horizons"]))
+        if jump_guard is not None and jump_guard.get("enabled"):
+            p["jump_guard"] = jump_guard
         body = json.dumps(p, sort_keys=True)
         return hashlib.sha256(body.encode()).hexdigest()
 

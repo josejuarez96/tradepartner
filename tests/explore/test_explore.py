@@ -1899,3 +1899,17 @@ def test_rel_volume_is_read_on_the_split_basis_through_a_run(
     _split_with_volume(store, "SEC_B", 80, 70, 2_000_000)
     vol = '[[event]]\ncondition = "rel_volume"\nn = 5\nmultiple = 1.5\n'
     assert _run(store, _q(vol)).rows[0].events == 0
+
+
+def test_the_jump_guard_makes_a_guarded_look_a_different_look() -> None:
+    """#4169: the look fingerprint records the guard and the list; an off guard is the old one."""
+    from tradepartner.config import JumpGuardConfig
+    from tradepartner.store.jump_guard import identity
+
+    q = parse_question(_q(BELOW))
+    on = identity(JumpGuardConfig())
+    off = identity(JumpGuardConfig(enabled=False))
+    assert q.fingerprint(None, "none", on) != q.fingerprint(None, "none")
+    assert q.fingerprint(None, "none", off) == q.fingerprint(None, "none")
+    other = identity(JumpGuardConfig(trailing_sessions=100))
+    assert q.fingerprint(None, "none", on) != q.fingerprint(None, "none", other)

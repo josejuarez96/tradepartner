@@ -95,6 +95,14 @@ so it is a delete under the same rules as `delete_bars`; it refuses the
 whole run on any stale entry (the vendor touched it, or the kept row
 differs or is gone), so the list is never half-applied.
 
+The same run also retracts a combined row (#4099): a live Alpaca dividend that
+equals, within `alpaca.combined_dividend_tolerance`, the sum of two or more
+other live dividends of its security and ex-date (the feed sent one payment as
+a combined record plus its legs). The combined row goes to `retracted_rows`
+like a duplicate (ADR 0029, with its rule and release), the legs stay, so the
+payment is counted once; it needs no list entry, and a combined row with more
+than one revision is stale.
+
 `delete_master_rows` (`tradepartner delete-master-rows`, #1682 lever B,
 T191) deletes stored `listings` and `delistings` rows that were never right
 at any instant (a note's listing or its Form 25 on the common's primary id)
@@ -115,6 +123,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -161,7 +170,15 @@ from tradepartner.store.restamp_precheck import (
 )
 from tradepartner.store.retracted_rows import retract
 from tradepartner.store.spinoff_splits import SpinoffSplit, spinoff_splits
+from tradepartner.store.successor_actions import (
+    action_identities,
+    copy_actions,
+    holds_action,
+    holds_identity,
+    identity_ex_dates,
+)
 from tradepartner.timeutil import ensure_tz_aware_utc
+from tradepartner.universe import alpaca_asset_symbols, alpaca_listed_symbols
 
 REPAIR = "repair"
 REPAIRED = "repaired"
@@ -191,9 +208,12 @@ def store_resolver(
         listing_ends_as_of(conn, at, settings).iter_rows(named=True),
         as_of=at.date(),
         quiet_after_days=settings.alpaca.registrant_quiet_days,
+        successor_count_tolerance=settings.alpaca.successor_count_tolerance,
         transfer_window_sessions=settings.master.transfer_window_sessions,
         class_symbols=settings.alpaca.class_symbols,
         filed_bars=filed_bars(conn, at),
+        listed_symbols=alpaca_listed_symbols(conn, at, settings.universe.exchanges),
+        asset_symbols=alpaca_asset_symbols(conn, at),
     )
     return ListingResolver(
         listings_as_of(conn, at).iter_rows(named=True),
@@ -411,6 +431,79 @@ def successor_moves(
         owners = bar_owners(resolver, tickers(sid, day), day, holds_bar) - {sid}
         if len(owners) == 1 and _succeeds(owner := next(iter(owners)), sid):
             out[(sid, day)] = owner
+    return out
+
+
+def successor_action_moves(
+    resolver: ListingResolver,
+    action_keys: Iterable[Key],
+    tickers: Callable[[str, date], Sequence[str]],
+    identities: Callable[[str, date], frozenset[str]],
+    successor_holds_day: Callable[[str, date], bool],
+    successor_holds_identity: Callable[[str, str], bool],
+    identity_days: Callable[[str, str], frozenset[date]] = lambda _sid, _i: frozenset(),
+) -> dict[Key, str]:
+    """The misattributed split and dividend keys `(security_id, ex_date)` a
+    real run copies to their company's repair successor before retracting
+    them (#4127), as `successor_moves` does for bars. Judged on the session
+    before the ex-date (#843), a key moves only when
+
+    - its company's repair successor owns that session
+      (`resolver.successor_from`) and the resolver assigns it the session;
+    - every ticker the old id held that session (`tickers`) resolves, for an
+      action or a first-span lead, to the successor or to no one: never to
+      another security, whose own payment a fetch by that ticker may have
+      stored here (quant-auditor on #4154);
+    - the successor holds no split or dividend on the ex-date
+      (`successor_holds_day`) and no revision of any of the key's action
+      identities on any ex-date (`successor_holds_identity`), so a re-dated
+      payment it already holds is not copied back at a superseded date;
+    - every other key of the old id carrying one of those identities moves
+      too (all of an identity's revisions or none), including any the old id
+      keeps (`identity_days`: every ex-date the old id stores the identity
+      on), and no key moved earlier in this run, from this or another old
+      id, already claims the successor's ex-date or identity.
+
+    Returns `{key: successor}`. Pure."""
+    candidates: dict[Key, str] = {}
+    for sid, ex_date in action_keys:
+        day = previous_session(ex_date)
+        successor = resolver.successor_from(sid, day)
+        if successor is None or not resolver.holds(successor, day, actions=True):
+            continue
+        held = tickers(sid, day)
+        owners = {resolver.resolve_action(t, day) for t in held}
+        owners |= {resolver.lead(t, day, actions=True) for t in held}
+        if owners - {None, sid, successor}:
+            continue
+        ids = identities(sid, ex_date)
+        if successor_holds_day(successor, ex_date) or any(
+            successor_holds_identity(successor, i) for i in ids
+        ):
+            continue
+        candidates[(sid, ex_date)] = successor
+    keys_of: dict[tuple[str, str], set[Key]] = defaultdict(set)
+    for sid, ex_date in action_keys:
+        for i in identities(sid, ex_date):
+            keys_of[(sid, i)].add((sid, ex_date))
+    out: dict[Key, str] = {}
+    claimed_days: set[tuple[str, date]] = set()
+    claimed_ids: dict[tuple[str, str], str] = {}
+    for key in sorted(candidates):
+        sid, ex_date = key
+        successor = candidates[key]
+        ids = identities(sid, ex_date)
+        if any(other not in candidates for i in ids for other in keys_of[(sid, i)]) or any(
+            not identity_days(sid, i) <= {d for _, d in keys_of[(sid, i)]} for i in ids
+        ):
+            continue  # an identity's other revision stays: move none of it
+        if (successor, ex_date) in claimed_days or any(
+            claimed_ids.get((successor, i), sid) != sid for i in ids
+        ):
+            continue
+        claimed_days.add((successor, ex_date))
+        claimed_ids.update({(successor, i): sid for i in ids})
+        out[key] = successor
     return out
 
 
@@ -690,6 +783,9 @@ class RepairResult:
     #: The securities whose keys the run judged (#3541), sorted; `None` for the
     #: whole store.
     scope: tuple[str, ...] | None = None
+    #: The split and dividend keys a real run copies to their company's repair
+    #: successor before retracting them (#4127, `successor_action_moves`).
+    action_moves: Mapping[Key, str] = field(default_factory=dict)
 
     @property
     def scope_text(self) -> str:
@@ -736,6 +832,12 @@ class RepairResult:
                 f"; {len(self.moves)} bar keys {'to move' if self.dry_run else 'moved'} "
                 "to a repair successor that lacks them"
                 if self.moves
+                else ""
+            )
+            + (
+                f"; {len(self.action_moves)} action keys "
+                f"{'to move' if self.dry_run else 'moved'} to a repair successor that lacks them"
+                if self.action_moves
                 else ""
             )
             + (f"; {len(self.wider)} extra rows held by the same keys" if self.wider else "")
@@ -787,6 +889,16 @@ class RepairResult:
             name = self.names.get(_base_id(sid), "?")
             out.append(
                 f"  MOVE {sid} ({name}): {len(days)} bar keys {min(days)}..{max(days)} "
+                f"to {owner}, which lacks them"
+            )
+        moved_actions: dict[tuple[str, str], list[date]] = defaultdict(list)
+        for (sid, day), owner in self.action_moves.items():
+            moved_actions[(sid, owner)].append(day)
+        for sid, owner in sorted(moved_actions):
+            days = moved_actions[(sid, owner)]
+            name = self.names.get(_base_id(sid), "?")
+            out.append(
+                f"  MOVE ACTIONS {sid} ({name}): {len(days)} ex-dates {min(days)}..{max(days)} "
                 f"to {owner}, which lacks them"
             )
         out += [f"  WIDER {line}" for line in self.wider]
@@ -1284,6 +1396,20 @@ def repair_resolution(
             held_tickers,
             holds_bar,
         )
+        action_ids = action_identities(conn, ordinary, ACTIONS_SOURCE, ("split", "dividend"))
+        action_moves = successor_action_moves(
+            resolver,
+            ordinary,
+            held_tickers,
+            lambda sid, ex_date: action_ids.get((sid, ex_date), frozenset()),
+            lambda sid, ex_date: holds_action(
+                conn, sid, ex_date, ACTIONS_SOURCE, ("split", "dividend")
+            ),
+            lambda sid, identity: holds_identity(conn, sid, identity, ACTIONS_SOURCE),
+            lambda sid, identity: identity_ex_dates(
+                conn, sid, identity, ACTIONS_SOURCE, ("split", "dividend")
+            ),
+        )
         names = {
             _base_id(str(sid)): str(name)
             for sid, name in conn.execute(
@@ -1313,6 +1439,7 @@ def repair_resolution(
             wider=wider,
             moves=moves,
             scope=scope,
+            action_moves=action_moves,
         )
         if not dry_run:
             if result.orphan_keys != (allow_orphans or 0):
@@ -1345,6 +1472,31 @@ def repair_resolution(
                     f"repair copied {copied} bar rows to successors where it counted "
                     f"{sum(found.bars[key] for key in moves)}; rolled back"
                 )
+            want = sum(found.actions[key] for key in action_moves)
+            copied_actions = copy_actions(
+                conn, action_moves, ACTIONS_SOURCE, ("split", "dividend"), started
+            )
+            if copied_actions != want:  # never a partial move
+                raise RuntimeError(
+                    f"repair copied {copied_actions} action rows to successors where it "
+                    f"counted {want}; rolled back"
+                )
+            actions_to: dict[str, set[str]] = defaultdict(set)
+            for (sid, _), owner in action_moves.items():
+                actions_to[sid].add(owner)
+
+            def action_rule(sid: str, days: Sequence[date]) -> str:
+                text = why_rule(
+                    "the session before ex-date", sid, [previous_session(d) for d in days]
+                )
+                if sid in actions_to:
+                    count = sum(1 for key in action_moves if key[0] == sid)
+                    text += (
+                        f"; {count} of these ex-dates copied first to "
+                        f"{', '.join(sorted(actions_to[sid]))}, which lacked them (#4127)"
+                    )
+                return text
+
             moved_to: dict[str, set[str]] = defaultdict(set)
             for (sid, _), owner in moves.items():
                 moved_to[sid].add(owner)
@@ -1379,9 +1531,7 @@ def repair_resolution(
                     action_types=("split", "dividend"),
                     reason=reason,
                     release=release,
-                    rule=lambda sid, days: why_rule(
-                        "the session before ex-date", sid, [previous_session(d) for d in days]
-                    ),
+                    rule=action_rule,
                 )
                 + _delete_spinoffs(
                     conn,
@@ -1618,6 +1768,11 @@ class DividendsRetracted:
     #: Rows beyond the counted ones that retracting these keys would also move
     #: (`_wider`); a real run refuses on any.
     wider: tuple[str, ...] = ()
+    #: #4099: of `action_rows`, the combined rows (each equals the sum of other
+    #: live dividends of its key); the legs stay.
+    combined: int = 0
+    #: One line per combined row: the row, its amount and the legs it equals.
+    combined_lines: tuple[str, ...] = ()
 
     def summary(self) -> str:
         """One line for the run row and the terminal."""
@@ -1632,12 +1787,74 @@ class DividendsRetracted:
             f"{verb} {self.action_rows} duplicate dividend rows of {self.identities} identities"
             f"{span}; entries {self.entries}{bound}, deferred {self.deferred}, "
             f"already repaired {self.already_repaired}, stale {len(self.stale)}"
+            + (f"; {self.combined} combined" if self.combined else "")
             + (f"; {len(self.wider)} extra rows held by the same keys" if self.wider else "")
         )
 
     def lines(self) -> list[str]:
-        """One line per extra row a retraction would also move, for the terminal."""
-        return [f"  WIDER {line}" for line in self.wider]
+        """One line per combined row and per extra row a retraction would also
+        move, for the terminal."""
+        return [f"  COMBINED {line}" for line in self.combined_lines] + [
+            f"  WIDER {line}" for line in self.wider
+        ]
+
+
+@dataclass(frozen=True)
+class CombinedDividend:
+    """One stored dividend that equals the sum of its legs (#4099)."""
+
+    security_id: str
+    ex_date: date
+    source_action_id: str
+    amount: float
+    #: The `(source_action_id, amount)` of the legs it equals, largest first.
+    legs: tuple[tuple[str, float], ...]
+
+    def describe(self) -> str:
+        """One line: the row, its amount and its legs."""
+        legs = " + ".join(f"{amount!r} {leg}" for leg, amount in self.legs)
+        return f"{self.security_id} {self.ex_date} {self.amount!r} {self.source_action_id} = {legs}"
+
+
+def find_combined_dividends(
+    rows: Iterable[tuple[str, date, str, float]], *, tolerance: float, max_legs: int
+) -> tuple[list[CombinedDividend], list[str]]:
+    """The live dividends `(security_id, ex_date, source_action_id, amount)`
+    that equal, within `tolerance`, the sum of two to `max_legs` other live
+    rows of the same security and ex-date (#4099), and one line per key too
+    large to search. Largest amounts first; a combined row is never a leg of
+    another, so one payment stored as `1.00`, `0.28` and `1.28` twice loses
+    both `1.28` rows and keeps the legs. Pure: no store."""
+    keys: dict[tuple[str, date], list[tuple[str, float]]] = defaultdict(list)
+    for sid, ex_date, action_id, amount in rows:
+        keys[(sid, ex_date)].append((action_id, amount))
+    found: list[CombinedDividend] = []
+    skipped: list[str] = []
+    for (sid, ex_date), held in sorted(keys.items()):
+        if len(held) < 3:
+            continue
+        if len(held) > max_legs + 1:
+            skipped.append(f"{sid} {ex_date}: {len(held)} live rows, more than {max_legs} legs")
+            continue
+        held.sort(key=lambda r: (-r[1], r[0]))
+        combined: set[str] = set()
+        for action_id, amount in held:
+            pool = [
+                r for r in held if r[0] != action_id and r[0] not in combined and 0 < r[1] < amount
+            ]
+            hit = next(
+                (
+                    legs
+                    for size in range(2, min(max_legs, len(pool)) + 1)
+                    for legs in combinations(pool, size)
+                    if abs(sum(a for _, a in legs) - amount) <= tolerance
+                ),
+                None,
+            )
+            if hit is not None:
+                combined.add(action_id)
+                found.append(CombinedDividend(sid, ex_date, action_id, amount, tuple(hit)))
+    return found, skipped
 
 
 def _stale_reason(
@@ -1716,8 +1933,7 @@ def retract_dividends(
     with opened as conn:
         if release is not None and not dry_run and (why := release_refusal(conn, release)):
             raise RepairRefused(f"{why}; nothing retracted")
-        live = live_actions_as_of(conn, started, sorted({e.security_id for e in entries}))
-        live = live.filter(pl.col("action_type") == "dividend")
+        live = live_actions_as_of(conn, started).filter(pl.col("action_type") == "dividend")
         deferred = already = 0
         found: list[ReviewedGroup] = []
         stale: list[str] = []
@@ -1758,20 +1974,31 @@ def retract_dividends(
                 )
                 continue
             found.append(entry)
+        combined, not_searched, combined_stale = _combined_dividends(
+            conn,
+            live,
+            settings,
+            to=to,
+            retracting={(e.security_id, e.retract_source_action_id) for e in found},
+        )
+        stale += combined_stale
+        retracting = [(e.security_id, e.retract_source_action_id) for e in found] + [
+            (c.security_id, c.source_action_id) for c in combined
+        ]
         result = DividendsRetracted(
             to=to,
             entries=len(entries),
-            identities=len(found),
-            action_rows=len(found),
+            identities=len(retracting),
+            action_rows=len(retracting),
             deferred=deferred,
             already_repaired=already,
             stale=tuple(stale),
-            ex_dates=tuple(sorted({e.ex_date for e in found})),
+            ex_dates=tuple(sorted({e.ex_date for e in found} | {c.ex_date for c in combined})),
             dry_run=dry_run,
-            wider=tuple(
-                _wider_identities(
-                    conn, [(e.security_id, e.retract_source_action_id) for e in found]
-                )
+            wider=tuple(_wider_identities(conn, retracting)),
+            combined=len(combined),
+            combined_lines=tuple(
+                [c.describe() for c in combined] + [f"not searched: {n}" for n in not_searched]
             ),
         )
         if not dry_run:
@@ -1788,18 +2015,25 @@ def retract_dividends(
             _refuse_wider(result.wider)
             refuse_inside_open_window(conn, result.ex_dates)
             assert release is not None  # checked above
+            rules = {
+                (e.security_id, e.retract_source_action_id): (
+                    f"reviewed duplicate {e.security_id} {e.ex_date} amount {e.amount!r} "
+                    f"({e.ticker or 'no ticker'}): retract {e.retract_source_action_id}"
+                )
+                for e in found
+            } | {
+                (c.security_id, c.source_action_id): (
+                    f"combined dividend {c.security_id} {c.ex_date} amount {c.amount!r} equals "
+                    f"its legs {', '.join(leg for leg, _ in c.legs)}: retract {c.source_action_id}"
+                )
+                for c in combined
+            }
             deleted = _delete_identities(
                 conn,
-                [(e.security_id, e.retract_source_action_id) for e in found],
+                retracting,
                 reason="repair-dividends: duplicate cash dividend",
                 release=release,
-                rules={
-                    (e.security_id, e.retract_source_action_id): (
-                        f"reviewed duplicate {e.security_id} {e.ex_date} amount {e.amount!r} "
-                        f"({e.ticker or 'no ticker'}): retract {e.retract_source_action_id}"
-                    )
-                    for e in found
-                },
+                rules=rules,
             )
             if deleted != result.action_rows:  # never a partial repair
                 raise RuntimeError(
@@ -1810,6 +2044,48 @@ def retract_dividends(
             run = SourceRun("alpaca", REPAIRED, 0, "", message)
             _write_run(conn, uuid.uuid4().hex, started, clock(), run, REPAIR)
     return result
+
+
+def _combined_dividends(
+    conn: duckdb.DuckDBPyConnection,
+    live: pl.DataFrame,
+    settings: Settings,
+    *,
+    to: date | None,
+    retracting: set[tuple[str, str]],
+) -> tuple[list[CombinedDividend], list[str], list[str]]:
+    """The combined dividends (#4099) among the live `ACTIONS_SOURCE` dividends
+    on or before `to`, without the rows a reviewed duplicate already retracts,
+    the keys too large to search, and one stale line per combined row whose
+    identity has more than one revision (it never had one `known_at` right, so
+    the vendor touched it: re-review, never a silent move)."""
+    rows = [
+        (str(sid), ex, str(action_id), float(amount))
+        for sid, ex, action_id, amount in live.filter(
+            (pl.col("source") == ACTIONS_SOURCE) & (pl.col("source_action_id") != "")
+        )
+        .select("security_id", "ex_date", "source_action_id", "ratio_or_amount")
+        .rows()
+        if (to is None or ex <= to) and (str(sid), str(action_id)) not in retracting
+    ]
+    found, skipped = find_combined_dividends(
+        rows,
+        tolerance=settings.alpaca.combined_dividend_tolerance,
+        max_legs=settings.alpaca.combined_dividend_max_legs,
+    )
+    kept: list[CombinedDividend] = []
+    stale: list[str] = []
+    for c in found:
+        revisions = len(_select_actions(conn, "dividend", [(c.security_id, c.source_action_id)]))
+        if revisions == 0:  # the live view re-keyed it to a successor: leave it, say so
+            skipped.append(
+                f"{c.security_id} {c.ex_date} {c.source_action_id}: held under a predecessor id"
+            )
+        elif revisions > 1:
+            stale.append(f"  combined {c.describe()}: the identity has {revisions} revisions")
+        else:
+            kept.append(c)
+    return kept, skipped, stale
 
 
 def _wider_identities(

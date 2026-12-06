@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import ast
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import duckdb
@@ -16,6 +16,7 @@ from typer.testing import CliRunner
 from tradepartner.calendar import all_sessions, session_close
 from tradepartner.cli import make_app
 from tradepartner.config import RiskConfig, Settings
+from tradepartner.discovery import commands as discovery_commands
 from tradepartner.discovery import screens
 from tradepartner.explore.engine import run_question
 from tradepartner.explore.spec import parse_question
@@ -361,6 +362,35 @@ def test_the_control_book_never_reads_a_model() -> None:
 
 
 # --- the CLI and the pack column ---------------------------------------------------------
+
+
+def test_the_screen_reads_utc_under_a_new_york_shell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4159: `discovery screen` opens the store itself. A New York-time shell must not move
+    its TIMESTAMPTZ reads off UTC: the connection is pinned when `run_screen` opens it."""
+    import time
+
+    s = _file_store(tmp_path)
+    f = tmp_path / "s.toml"
+    f.write_text(f'name = "t"\n{BODY}')
+    seen: list[datetime] = []
+    real = discovery_commands.read_limit
+
+    def spy(conn: duckdb.DuckDBPyConnection, *args: object, **kwargs: object) -> object:
+        seen.append(conn.execute("SELECT max(known_at) FROM prices_daily").fetchone()[0])  # type: ignore[index]
+        return real(conn, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(discovery_commands, "read_limit", spy)
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    try:
+        out = discovery_commands.run_screen(s, lambda: NOW, f, S[50], save=False)
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    assert seen and all(v.utcoffset() == timedelta(0) for v in seen), seen
+    assert out.startswith(f"screen below-5 on {S[50]}: ")
 
 
 def _file_store(tmp_path: Path) -> Settings:
