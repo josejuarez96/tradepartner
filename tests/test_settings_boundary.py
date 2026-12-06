@@ -13,8 +13,9 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-SRC_ROOT = Path("src/tradepartner")
-BASELINE_PATH = Path("tests/fixtures/get_settings_baseline.txt")
+_REPO = Path(__file__).resolve().parents[1]
+SRC_ROOT = _REPO / "src" / "tradepartner"
+BASELINE_PATH = _REPO / "tests" / "fixtures" / "get_settings_baseline.txt"
 
 EXCLUDE_FILES = {"cli.py", "cli_record.py", "config.py"}
 EXCLUDE_PREFIXES = {"dashboard"}
@@ -38,9 +39,9 @@ def _scan() -> dict[str, int]:
     counts: dict[str, int] = {}
     for py_file in SRC_ROOT.rglob("*.py"):
         rel = py_file.relative_to(SRC_ROOT)
-        if rel.name in EXCLUDE_FILES:
+        if len(rel.parts) == 1 and rel.name in EXCLUDE_FILES:
             continue
-        if any(str(rel).startswith(p) for p in EXCLUDE_PREFIXES):
+        if rel.parts[0] in EXCLUDE_PREFIXES:
             continue
         content = py_file.read_text()
         tree = ast.parse(content)
@@ -108,8 +109,8 @@ def test_the_baseline_is_not_stale() -> None:
         "results = []\n"
         "for py_file in SRC_ROOT.rglob('*.py'):\n"
         "    rel = py_file.relative_to(SRC_ROOT)\n"
-        "    if rel.name in EXCLUDE_FILES: continue\n"
-        "    if any(str(rel).startswith(p) for p in EXCLUDE_PREFIXES): continue\n"
+        "    if len(rel.parts) == 1 and rel.name in EXCLUDE_FILES: continue\n"
+        "    if rel.parts[0] in EXCLUDE_PREFIXES: continue\n"
         "    tree = ast.parse(py_file.read_text())\n"
         "    count = sum(1 for n in ast.walk(tree) if _is_get_settings_call(n))\n"
         "    if count: results.append((count, str(rel)))\n"

@@ -3,21 +3,18 @@
 from __future__ import annotations
 
 import inspect
+from collections.abc import Callable
 from datetime import UTC, datetime
 
+import duckdb
 import pytest
 
-from tradepartner.config import Settings
 from tradepartner.store.asof import (
     price_jumps_as_of,
     sec_filing_events_as_of,
     sec_form4_transactions_as_of,
     unvalued_spin_offs_as_of,
 )
-
-
-def _settings() -> Settings:
-    return Settings(_env_file=None)
 
 
 @pytest.mark.parametrize(
@@ -29,7 +26,9 @@ def _settings() -> Settings:
         unvalued_spin_offs_as_of,
     ],
 )
-def test_the_four_readers_refuse_a_call_without_settings(fn, fixture_store) -> None:
+def test_the_four_readers_refuse_a_call_without_settings(
+    fn: Callable[..., object], fixture_store: duckdb.DuckDBPyConnection
+) -> None:
     """Each reader's `settings` parameter has no default, and calling without
     it raises `TypeError`."""
     sig = inspect.signature(fn)
