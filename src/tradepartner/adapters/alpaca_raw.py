@@ -58,7 +58,7 @@ def default_feed(settings: Settings | None = None) -> DataFeed:
 
 
 #: Sleeps between retries; a module name so tests replace it and never wait.
-_sleep: Callable[[float], None] = _time.sleep
+retry_sleep: Callable[[float], None] = _time.sleep
 
 
 def _is_transient(exc: Exception) -> bool:
@@ -84,7 +84,7 @@ def _with_retry(
     before; any other error (a 4xx) raises at once. Wrap one batch's call, never a
     multi-batch loop, so finished batches are not sent again (#3542).
     """
-    wait = sleep or _sleep
+    wait = sleep or retry_sleep
     attempts = settings.alpaca.fetch_max_attempts
     for attempt in range(attempts):
         try:

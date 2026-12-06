@@ -605,7 +605,7 @@ def _api_error(status: int) -> APIError:
 @pytest.fixture
 def _alpaca_sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     sleeps: list[float] = []
-    monkeypatch.setattr(alpaca_raw, "_sleep", sleeps.append)
+    monkeypatch.setattr(alpaca_raw, "retry_sleep", sleeps.append)
     return sleeps
 
 
