@@ -11,8 +11,9 @@ class ExitCode(enum.IntEnum):
     """Main CLI exit codes.
 
     `WRITE_FAILED` and `NON_TRADING_DAY` share 3: a write failure ends a run,
-    a non-trading day ends a `paper` command with nothing to do, and no command
-    uses both. Keep both named so neither call site has to guess (issue #3651).
+    `discovery trading-day` exits 3 on a non-trading day, and no command uses
+    both. The alias is why this class is not `@enum.unique`. Keep both named so
+    neither call site has to guess (issue #3651).
     """
 
     OK = 0
