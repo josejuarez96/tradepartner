@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from itertools import pairwise
 from typing import Any, Protocol
 
 import polars as pl
@@ -132,12 +133,9 @@ def _spy_return(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
     return ctx.p.select("si").join(spy.select("si", "f"), on="si", how="left")["f"]
 
 
-def _first_crossing_return(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
-    """First downward threshold crossing, with greedy spacing after event-day eligibility.
-
-    Price windows use only each event's price vintage. The scan sees each name in
-    session order and remembers only earlier eligible crossings.
-    """
+def _raw_crossings(ctx: Ctx, a: Mapping[str, Any]) -> pl.DataFrame:
+    """Per row: (security_id, si, raw), `raw` an eligible downward crossing before spacing
+    (None where the window is not yet known). Event-vintage prices only."""
     above = _ret(ctx, {"n": a["n"], "threshold": a["threshold"], "side": "above"})
     p = ctx.p.select("security_id", "si", "rclose", "dv20").with_columns(above.alias("above"))
     p = p.with_columns(
@@ -146,27 +144,58 @@ def _first_crossing_return(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
             "exact_window"
         ),
     ).with_columns(pl.col("exact_window").shift(1).over("security_id").alias("prior_exact"))
+    eligible = (
+        pl.col("rclose").is_not_null()
+        & (pl.col("rclose") >= a["min_price"])
+        & pl.col("dv20").is_not_null()
+        & (pl.col("dv20") >= a["min_median_dollar_volume"])
+    )
+    crossing = ~pl.col("above") & pl.col("prior_above") & pl.col("exact_window")
+    raw = (
+        pl.when(pl.col("above").is_null() | pl.col("prior_above").is_null())
+        .then(None)
+        .otherwise(crossing & pl.col("prior_exact") & eligible)
+    )
+    return p.select("security_id", "si", raw.alias("raw"))
+
+
+def _first_crossing_return(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:
+    """First downward threshold crossing, with greedy spacing after event-day eligibility.
+
+    Price windows use only each event's price vintage. The scan sees each name in
+    session order and remembers only earlier eligible crossings.
+    """
     out: list[bool | None] = []
     last_sid: str | None = None
     last_si = -(10**9)
-    for sid, si, price, dv, is_above, prior_above, exact, prior_exact in p.iter_rows():
+    for sid, si, raw in _raw_crossings(ctx, a).iter_rows():
         if sid != last_sid:
             last_sid, last_si = sid, -(10**9)
-        if is_above is None or prior_above is None:
+        if raw is None:
             out.append(None)
             continue
-        crossing = not is_above and prior_above and exact and prior_exact
-        eligible = (
-            price is not None
-            and price >= a["min_price"]
-            and dv is not None
-            and dv >= a["min_median_dollar_volume"]
-        )
-        hit = bool(crossing and eligible and si - last_si > a["spacing"])
+        hit = bool(raw and si - last_si > a["spacing"])
         out.append(hit)
         if hit:
             last_si = si
     return pl.Series("f", out, dtype=pl.Boolean)
+
+
+def unsynced_crossing_names(ctx: Ctx, a: Mapping[str, Any]) -> list[str]:
+    """Names whose greedy crossing scan may depend on bars before the panel's first session.
+
+    A scan is independent of earlier history once a raw crossing follows more than
+    `spacing` sessions of none: that crossing is accepted whatever came before. A name
+    whose first raw crossing is within `spacing` of the panel start, and has no such gap
+    afterwards, is unsynced; a bounded read must widen its window for it."""
+    start = int(ctx.p["si"].min())  # type: ignore[arg-type]
+    raw = _raw_crossings(ctx, a).filter(pl.col("raw"))
+    out: list[str] = []
+    for sid, sis in raw.group_by("security_id", maintain_order=True).agg(pl.col("si")).iter_rows():
+        marks = [start, *sorted(sis)]  # an unseen crossing may sit just before the start
+        if all(b - x <= a["spacing"] for x, b in pairwise(marks)):
+            out.append(str(sid))
+    return out
 
 
 def _had_event(ctx: Ctx, a: Mapping[str, Any]) -> pl.Series:

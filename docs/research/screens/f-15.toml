@@ -14,7 +14,8 @@ name = "avoid: top-500 liquid stocks with a recent rising-market decline"
 id = "f-15"
 top_n = 20
 # Bounded read (#4175): 63-session return + spacing + 120-session memory + 20-bar
-# liquidity window, with margin; proven equal to a full-history read.
+# liquidity window, with margin. The read widens itself when a name's greedy crossing
+# state is not yet independent of earlier bars (see discovery.screens.evaluate).
 lookback_sessions = 504
 
 [screen.rank]

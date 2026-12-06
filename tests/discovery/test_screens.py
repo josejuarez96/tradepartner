@@ -750,28 +750,40 @@ horizons = [5]
 """
 
 
-def test_bounded_crossing_read_matches_full_read_when_the_window_covers_the_spacing(
+def _names(conn: duckdb.DuckDBPyConnection, day: date, lookback: int) -> list[str]:
+    body = CROSSING.format(lookback=lookback)
+    return tickers(screens.evaluate(conn, SETTINGS, spec(body=body), day, at(day)))
+
+
+def test_bounded_crossing_read_widens_until_the_greedy_state_is_synced(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # SEC_A crosses at S10 and again at S60: the full read suppresses S60 (spacing 60).
-    # A window that starts after S10 cannot see the first crossing and flags S60; a
-    # window that reaches back past it gives the full-history answer.
+    # SEC_A crosses at S10, S60 and S110 with spacing 60: the full read accepts S10, drops
+    # S60 (50 sessions on) and accepts S110. A window starting after S10 would accept S60
+    # and drop S110; the read must widen until it reaches back far enough to agree.
     closes = {"SEC_SPY": [100.0] * 120, "SEC_A": [10.0] * 120}
-    closes["SEC_A"][10:12] = [8.0, 10.0]
-    closes["SEC_A"][60:62] = [8.0, 10.0]
+    for k in (10, 60, 110):
+        closes["SEC_A"][k : k + 2] = [8.0, 10.0]
     monkeypatch.setattr(sys.modules[__name__], "CLOSES", closes)
     conn = _store()
-    day = S[60]
+    full = _names(conn, S[110], 10**6)
+    assert full == ["A"]
+    assert _names(conn, S[110], 60) == full  # first window (90 sessions) widens
+    assert _names(conn, S[110], 200) == full
+    assert _names(conn, S[60], 1) == _names(conn, S[60], 10**6) == []
 
-    def names(lookback: int) -> list[str]:
-        body = CROSSING.format(lookback=lookback)
-        found = screens.evaluate(conn, SETTINGS, spec(body=body), day, at(day))
-        return tickers(found)
 
-    assert names(200) == []  # full history: the S10 crossing suppresses S60
-    assert names(60) == []  # a window reaching past S10 agrees
-    assert names(1) == ["A"]  # too short: the window edge hides the earlier crossing
-    assert screens._lookback_start(conn, spec(body=CROSSING.format(lookback=1)), day, at(day))
+def test_bounded_crossing_read_is_one_pass_once_a_gap_syncs_the_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # crossings at S10 and S100 are more than the spacing apart: a window holding both
+    # (or only the second, with a quiet start) needs no widening
+    closes = {"SEC_SPY": [100.0] * 120, "SEC_A": [10.0] * 120}
+    for k in (10, 100):
+        closes["SEC_A"][k : k + 2] = [8.0, 10.0]
+    monkeypatch.setattr(sys.modules[__name__], "CLOSES", closes)
+    conn = _store()
+    assert _names(conn, S[100], 1) == _names(conn, S[100], 10**6) == ["A"]
 
 
 def test_greedy_screen_needs_a_pinned_lookback() -> None:

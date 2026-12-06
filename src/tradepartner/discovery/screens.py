@@ -45,6 +45,7 @@ import polars as pl
 
 from tradepartner.calendar import all_sessions, is_session, last_completed_session
 from tradepartner.config import RiskConfig, Settings
+from tradepartner.explore.conditions import Ctx, unsynced_crossing_names
 from tradepartner.explore.engine import eligibility, event_flags, load
 from tradepartner.explore.spec import Question, QuestionError, parse_question
 from tradepartner.picks import record
@@ -179,7 +180,11 @@ def screens_path(store_path: str | Path) -> Path:
 
 
 def _lookback_start(
-    conn: duckdb.DuckDBPyConnection, spec: ScreenSpec, day: date, t: datetime
+    conn: duckdb.DuckDBPyConnection,
+    spec: ScreenSpec,
+    day: date,
+    t: datetime,
+    lookback: int | None = None,
 ) -> date | None:
     """The first session the panel needs so every name's windows ending on `day` are complete.
 
@@ -187,14 +192,15 @@ def _lookback_start(
     halt needs its last `widest + MARGIN_SESSIONS` bars: the start is the earliest session
     of that many bars over every name with a bar on `day`. None (read all) when no name has
     that many bars."""
-    if spec.lookback_sessions is not None:
+    lookback = lookback if lookback is not None else spec.lookback_sessions
+    if lookback is not None:
         # A greedy crossing scan keeps state from earlier crossings, so its window is the
         # file's pinned number of calendar sessions (plus the margin) before `day`. It is
         # not the per-name bar count below: one sparsely traded name would push that start
         # back to the first bar in the store and read the whole history.
         sessions = [d for d in all_sessions() if d <= day]
-        cut = len(sessions) - (spec.lookback_sessions + MARGIN_SESSIONS)
-        return sessions[max(cut, 0)]
+        cut = len(sessions) - (lookback + MARGIN_SESSIONS)
+        return sessions[cut] if cut > 0 else None
     widest = 1
     for c in (*spec.question.event, *spec.question.comparison):
         n = c.params.get("n")
@@ -214,6 +220,18 @@ def _lookback_start(
     return None if row is None or row[0] is None else row[0]
 
 
+def _unsynced(ctx: Ctx, spec: ScreenSpec) -> bool:
+    """Whether any name's greedy crossing scan may depend on bars before the panel."""
+    for c in spec.question.event:
+        if c.name not in GREEDY_CONDITIONS:
+            continue
+        a = c.params
+        args = {**a, "n": a["crossing_n"]} if c.name == "had_event" else a
+        if unsynced_crossing_names(ctx, args):
+            return True
+    return False
+
+
 def known_by(day: date, now: datetime) -> datetime:
     """The instant the day is read as of: its end in UTC, never past `now` (the pack's)."""
     return min(now, datetime.combine(day, time(23, 59, 59), tzinfo=UTC))
@@ -230,9 +248,16 @@ def evaluate(
         raise ScreenError(f"{day} is not a trading session")
     if day > last_completed_session(now):
         raise ScreenError(f"{day} has not closed yet")
-    start = _lookback_start(conn, spec, day, known_by(day, now))
-    q = replace(spec.question, universe=replace(spec.question.universe, start=start))
-    ld = load(conn, settings, q, known_by(day, now), day)
+    lookback = spec.lookback_sessions
+    while True:
+        start = _lookback_start(conn, spec, day, known_by(day, now), lookback)
+        q = replace(spec.question, universe=replace(spec.question.universe, start=start))
+        ld = load(conn, settings, q, known_by(day, now), day)
+        if start is None or lookback is None or not _unsynced(ld.ctx, spec):
+            break
+        # a name's greedy crossing state may still depend on bars before the window:
+        # read twice as far back, never trust a truncated scan
+        lookback *= 2
     ev, _ = event_flags(ld, q)
     rank = spec.rank
     value = (
