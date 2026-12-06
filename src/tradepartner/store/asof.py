@@ -3036,6 +3036,36 @@ def last_bar_session(conn: duckdb.DuckDBPyConnection, t: datetime) -> date | Non
     return None if row is None else row[0]
 
 
+def session_volumes(
+    conn: duckdb.DuckDBPyConnection, security_id: str, t: datetime
+) -> list[tuple[date, int | None]]:
+    """#4218: each session of `security_id` with a bar known at `t`, with the
+    largest volume among its revisions, by session."""
+    t = _validate_t(t)
+    rows = conn.execute(
+        "SELECT session, max(volume) FROM prices_daily "
+        "WHERE security_id = ? AND known_at <= ? GROUP BY session ORDER BY session",
+        [security_id, t],
+    ).fetchall()
+    return [(session, volume) for session, volume in rows]
+
+
+def bar_spans(
+    conn: duckdb.DuckDBPyConnection, security_ids: Sequence[str], t: datetime
+) -> dict[str, tuple[date, date]]:
+    """#4218: the first and last session with a bar known at `t`, per id of
+    `security_ids` that has one."""
+    t = _validate_t(t)
+    return {
+        sid: (lo, hi)
+        for sid, lo, hi in conn.execute(
+            "SELECT security_id, min(session), max(session) FROM prices_daily "
+            "WHERE known_at <= ? AND security_id IN (SELECT unnest(?)) GROUP BY ALL",
+            [t, sorted(security_ids)],
+        ).fetchall()
+    }
+
+
 def securities_first_traded_since(
     conn: duckdb.DuckDBPyConnection, since: date, known_by: datetime
 ) -> set[str]:
