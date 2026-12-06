@@ -43,6 +43,7 @@ from tradepartner.picks.journal_exec import Condition
 from tradepartner.picks.journal_risk import JournalConfig
 from tradepartner.picks.reconcile import NEW_YORK, RecordedFill, Sent
 from tradepartner.picks.rules import PickList, PicksConfig
+from tradepartner.store.db import open_read_only
 
 PAPER_BASIS = "Alpaca paper fills: impact, queue and price improvement not modelled"
 LIVE_BASIS = "broker fills and stored daily bars"
@@ -453,7 +454,7 @@ def write_execution_rows(
         return 0, []
     if not Path(s.store.path).exists():
         return 0, [f"no store at {s.store.path}"]
-    with duckdb.connect(s.store.path, read_only=True) as conn:
+    with open_read_only(s) as conn:
         n, skipped = _shortfalls(conn, directory, ctx, jcfg.exec_retry_sessions)
         if current:
             n += _checks(conn, directory, ctx, current[0])

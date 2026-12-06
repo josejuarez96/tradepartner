@@ -2075,6 +2075,23 @@ class TestBorrowStatusAsOf:
             assert rows["observed_at"].to_list() == [expected] * rows.height, t
         assert borrow_status_as_of(synthetic_store, second)["known_at"].to_list() == [first]
 
+    def test_a_non_utc_session_time_zone_still_reads_utc(
+        self, synthetic_store: duckdb.DuckDBPyConnection
+    ) -> None:
+        """#4140: a connection opened without `configure_connection` takes the
+        shell's time zone (the desk's is New York), so DuckDB hands back the
+        cursor in local time. The read converts it, and every datetime column,
+        to UTC rather than raising a polars time-zone `TypeError`."""
+        known = datetime(2026, 12, 4, 22, 10, tzinfo=UTC)  # 17:10 New York time
+        _borrow_row(synthetic_store, "asset-1", "AAAA", known_at=known)
+        _assets_run(synthetic_store, "run-1", cursor=known)
+        synthetic_store.execute("SET TimeZone='America/New_York'")
+        rows = borrow_status_as_of(synthetic_store, known + timedelta(hours=1))
+        assert rows["observed_at"].to_list() == [known]
+        assert rows["known_at"].to_list() == [known]
+        assert rows.schema["observed_at"] == pl.Datetime("us", "UTC")
+        assert rows.schema["known_at"] == pl.Datetime("us", "UTC")
+
     def test_observed_at_is_null_when_no_run_was_ok(
         self, fixture_store: duckdb.DuckDBPyConnection
     ) -> None:
