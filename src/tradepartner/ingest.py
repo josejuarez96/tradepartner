@@ -374,6 +374,7 @@ from tradepartner.store.classify import (
 )
 from tradepartner.store.db import (
     StoreLockedError,
+    _is_lock_error,
     insert_row,
     open_for_write,
     open_read_only,
@@ -8022,6 +8023,17 @@ def _read(settings: Settings) -> Iterator[duckdb.DuckDBPyConnection]:
             time.sleep(min(delay, remaining))
             delay = min(delay * 2, cfg.lock_retry_max_delay_seconds)
             continue
+        except duckdb.IOException as exc:
+            # #4063: a held store can raise DuckDB's raw "Database file is locked"
+            # instead of its "Could not set lock" one, which `open_read_only` maps to
+            # `StoreLockedError`. A lock here is `locked`, never a source `failed`;
+            # any other I/O error still propagates.
+            if not _is_lock_error(exc):
+                raise
+            raise StoreLockedError(
+                f"could not open a read-only connection to {cfg.path!r}: "
+                "the file is locked for writing by another process"
+            ) from exc
         try:
             yield conn
         finally:

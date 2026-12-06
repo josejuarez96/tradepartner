@@ -121,7 +121,7 @@ from tradepartner.store.asof import (
 )
 from tradepartner.store.build_fingerprint import build_fingerprint
 from tradepartner.store.classify import build_classifications, classifications_as_of
-from tradepartner.store.db import insert_row, open_for_write
+from tradepartner.store.db import StoreLockedError, insert_row, open_for_write
 from tradepartner.store.filing_index import FilingRow
 from tradepartner.store.filing_index import by_cik as stored_index_by_cik
 from tradepartner.store.master import Chain, MasterBuild, build_chains, build_master, security_cik
@@ -779,6 +779,41 @@ def test_source_all_a_locked_store_stops_before_fred(
         ("alpaca", LOCKED),
     ]
     assert read("SELECT count(*) FROM rates") == [(1,)]
+
+
+def test_raw_database_file_locked_is_locked_not_failed(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4063: under a writer's load a read-only open can raise DuckDB's raw "Database
+    file is locked" `IOException` instead of its "Could not set lock" one. `_read`,
+    which the EDGAR prepare and `rates_seeded` route through, maps it to `locked`, so
+    the run never reports `failed`. Only that message, never any other I/O error."""
+    _run(settings, source="edgar")
+    raw = (
+        "IO Error: failed to open database: The process cannot access the file: "
+        "Database file is locked"
+    )
+
+    def held(settings: Settings, *args: Any, **kwargs: Any) -> Any:
+        raise duckdb.IOException(raw)
+
+    monkeypatch.setattr(ingest_module, "open_read_only", held)
+    with pytest.raises(StoreLockedError, match="locked for writing"), ingest_module._read(settings):
+        pass
+
+
+def test_a_non_lock_io_error_still_fails(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4063: only a lock is `locked`; any other `IOException` keeps failing."""
+    _run(settings, source="edgar")
+
+    def broken(settings: Settings, *args: Any, **kwargs: Any) -> Any:
+        raise duckdb.IOException('IO Error: Cannot open file "store.duckdb": No such file')
+
+    monkeypatch.setattr(ingest_module, "open_read_only", broken)
+    with pytest.raises(duckdb.IOException, match="No such file"), ingest_module._read(settings):
+        pass
 
 
 def test_source_all_skips_fred_without_seeded_rate(settings: Settings) -> None:

@@ -258,7 +258,11 @@ def _is_lock_error(exc: duckdb.IOException) -> bool:
     opposed to some other I/O failure (e.g. a missing parent directory)
     that retrying will never fix."""
     message = str(exc)
-    return "Could not set lock" in message or "Conflicting lock" in message
+    return (
+        "Could not set lock" in message
+        or "Conflicting lock" in message
+        or "Database file is locked" in message  # #4063: the raw Windows form
+    )
 
 
 def _same_process_locked_error(settings: Settings, *, mode: str) -> StoreLockedError:
