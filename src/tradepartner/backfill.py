@@ -186,7 +186,7 @@ from tradepartner.ingest import (
     expected_session,
 )
 from tradepartner.repair import _held_tickers, bar_owners, store_resolver
-from tradepartner.store.asof import last_bar_session, listings_as_of
+from tradepartner.store.asof import bar_spans, last_bar_session, listings_as_of, session_volumes
 from tradepartner.store.benchmarks import (
     BenchmarkIdentityError,
     benchmark_candidates,
@@ -339,6 +339,7 @@ class HoleFill:
     dry_run: bool
     dropped: tuple[tuple[str, int], ...] = ()
     named: tuple[NamedSecurity, ...] = ()
+    spans: int = 0  # #4218: hole spans a named fill listed (dry run) or fetched
 
     @property
     def exit_code(self) -> int:
@@ -356,8 +357,15 @@ class HoleFill:
             f"{len(self.holes)} holes (security, month) over {len(securities)} securities "
             f"in {len(months)} months; {len(between)} of them between a security's stored "
             f"bars ({len({hole.security_id for hole in between})} securities)"
-            f"{renamed}{self.dropped_note()}"
+            f"{renamed}{self.dropped_note()}{self._spans_note()}"
         )
+
+    def _spans_note(self) -> str:
+        return f"; {self.spans} hole spans" if self.spans else ""
+
+    def spans_line(self) -> str:
+        """`"N hole spans fetched"` for a named fill, else `""` (#4218)."""
+        return f"{self.spans} hole spans fetched" if self.spans and not self.dry_run else ""
 
     def dropped_note(self) -> str:
         """`"; N holes the resolver cannot assign, not fetched (...)"`, the
@@ -403,6 +411,7 @@ HALTED = "not filled: the fill halted first"
 
 
 _RETRACTED_MARK = "with a retracted session no id holds"
+_SPAN_MARK = re.compile(r"span=(\d{4}-\d\d-\d\d)\.\.(\d{4}-\d\d-\d\d)")
 
 
 def _retracted_note(retr: Collection[str]) -> str:
@@ -453,6 +462,10 @@ def _named(
             reason = HALTED if halted else NO_HOLE
         out.append(NamedSecurity(sid, reason))
     return tuple(out)
+
+
+def _month_end(month: date) -> date:
+    return _next_month(month) - timedelta(days=1)
 
 
 def _next_month(month: date) -> date:
@@ -574,36 +587,55 @@ def fill_holes(
     except StoreLockedError as exc:
         run = SourceRun("alpaca", LOCKED, 0, cursor, _clean(str(exc), settings))
         return HoleFill((), (run,), dry_run)
-    if frontier is not None and frontier >= max(since, end):
+    past = frontier is not None and frontier >= max(since, end)
+    if frontier is not None and past:
         # #4102: named ids are also filled past the backfill cursor, up to the
         # store's last bar, as whole months (their retracted sessions included).
         windows += month_windows(max(since, end), frontier)
         tail = []
     windows += tail
     tally = _Tally()
+    resolvers = _Resolvers(settings)
+    # #4218: a named fill reads session-level hole spans, not the months of history.
+    months = windows if only is None else [w for w in windows if w in tail]
+    bounds = None
+    if only is not None and (body := [w for w in windows if w not in tail]):
+        bounds = (max(since, body[0][0]), max(w[1] for w in body))
+        if frontier is not None and past:
+            bounds = (bounds[0], min(bounds[1], frontier))
     if dry_run:
         try:
             t = ensure_tz_aware_utc(clock(), field_name="clock()")
-            holes, known = _holes(settings, windows, t, only, tally, frozenset(tail))
+            holes, known = _holes(settings, months, t, only, tally, frozenset(tail))
+            found: list[tuple[str, tuple[date, date]]] = []
+            if only is not None and bounds is not None and bounds[0] <= bounds[1]:
+                found, listed = _named_spans(settings, t, only, bounds, tally, resolvers)
+                known |= listed
+                holes += _span_holes(settings, t, found, resolvers)
         except StoreLockedError as exc:
             run = SourceRun("alpaca", LOCKED, 0, cursor, _clean(str(exc), settings))
             return HoleFill((), (run,), dry_run)
         tally.fetched.update(hole.security_id for hole in holes)
         named = _named(only, known, tally, halted=False)
-        return HoleFill(tuple(holes), (), dry_run, tally.totals(), named)
+        return HoleFill(tuple(holes), (), dry_run, tally.totals(), named, len(found))
     known = set()
+    found = []
     if only is not None:
         try:
             with _read(settings) as conn:
                 at = ensure_tz_aware_utc(clock(), field_name="clock()")
                 known = set(listings_as_of(conn, at)["security_id"].to_list())
+            if bounds is not None and bounds[0] <= bounds[1]:
+                found, _ = _named_spans(settings, at, only, bounds, tally, resolvers)
         except StoreLockedError as exc:
             run = SourceRun("alpaca", LOCKED, 0, cursor, _clean(str(exc), settings))
             return HoleFill((), (run,), dry_run)
     runs: list[SourceRun] = []
     halted = False
-    resolvers = _Resolvers(settings)
-    for n, window in enumerate(windows, start=1):
+    jobs: list[tuple[tuple[date, date], str | None]] = [(w, None) for w in months]
+    jobs = [(span, sid) for sid, span in found] + jobs
+    fetched = 0
+    for n, (window, span_of) in enumerate(jobs, start=1):
         began = time.monotonic()
         chunk = _price_chunk(
             settings,
@@ -615,19 +647,196 @@ def fill_holes(
             only=only,
             tally=tally,
             resolvers=resolvers,
-            tail=window in tail,
+            tail=window in tail and span_of is None,
+            span_of=span_of,
         )
         if progress is not None:
-            progress(_progress_line(window, n, len(windows), chunk, time.monotonic() - began))
+            progress(_progress_line(window, n, len(jobs), chunk, time.monotonic() - began, span_of))
         if chunk is None:
             continue
-        resolvers.drop()  # this month wrote (bars, or its run row): read the store again
+        resolvers.drop()  # this span wrote (bars, or its run row): read the store again
         runs.append(chunk)
+        fetched += span_of is not None
         if chunk.status != FILLED:
             halted = True
             break
     named = _named(only, known, tally, halted=halted)
-    return HoleFill((), tuple(runs), dry_run, tally.totals(), named)
+    return HoleFill((), tuple(runs), dry_run, tally.totals(), named, fetched)
+
+
+def _named_spans(
+    settings: Settings,
+    t: datetime,
+    only: frozenset[str],
+    bounds: tuple[date, date],
+    tally: _Tally,
+    resolvers: _Resolvers,
+) -> tuple[list[tuple[str, tuple[date, date]]], set[str]]:
+    """The hole spans of the named ids over `bounds`, as of `t` (#4218): per
+    security the runs of consecutive trading-calendar sessions that make a hole
+    by `_month_holes`' rules at session level, each `(id, (first, last))`; and the
+    ids with a listing known at `t`. A session is a hole when the store's resolver
+    at `t` assigns it to the id under an Alpaca symbol (`_lands`) and: its calendar
+    month holds no bar of the id known at `t` (`_assignable`'s empty month); or it
+    lies strictly between the id's traded bars with none of its own (#1721, so
+    one missing session inside a month with bars counts); or a lead assigns it
+    and no later lead session has a bar (`_rename_gaps`); or a rule-8 window of
+    the id covers it (`_handed_over`). An id no listing at `t` assigns an Alpaca
+    symbol and with no bar is counted in `tally` as dropped, as for months."""
+    sessions = _sessions_in(bounds)
+    fetch = timedelta(days=settings.alpaca.rename_lead_days)
+    spans: list[tuple[str, tuple[date, date]]] = []
+    with _read(settings) as conn:
+        listed = listings_as_of(conn, t)
+        known = set(listed["security_id"].to_list())
+        first_listed: dict[str, date] = {}
+        for sid_, start in listed.select("security_id", "valid_from").iter_rows():
+            first_listed[sid_] = min(start, first_listed.get(sid_, start))
+        resolver = resolvers.get(conn, t)
+        fetched, *_ = _window_names(conn, t, bounds, settings, resolver)
+        retracted: dict[str, set[date]] = defaultdict(set)  # #3431: a retracted bar's receiver
+        marked = [
+            (sid, day) for sid, day in _retracted_sessions(conn, t) if bounds[0] <= day <= bounds[1]
+        ]
+        for day in sorted({day for _, day in marked}):
+            for receiver in _retracted_holes(conn, resolver, t, (day, day), fetched, only, marked):
+                retracted[receiver].add(day)
+        for sid in sorted(only & known):
+            rows = session_volumes(conn, sid, t)
+            stored = [session for session, _ in rows]
+            traded = [session for session, volume in rows if volume is not None and volume > 0]
+            have, active = set(stored), set(traded)
+            months_with = {(day.year, day.month) for day in stored}
+            tickers = [tk for tk in resolver.symbols(sid, *bounds) if alpaca_symbol(tk) is not None]
+            if not tickers and not stored:
+                held = bool(resolver.symbols(sid, *bounds))
+                tally.add((), {sid: NOT_ALPACA if held else UNASSIGNED})
+                continue
+            if sid not in fetched:
+                if not stored:
+                    tally.add((), {sid: UNASSIGNED})  # a hole no fetch could fill
+                continue
+            lo, hi = (traded[0], traded[-1]) if traded else (None, None)
+            holes: set[date] = set()
+            before = _before_listing(resolver, sid, first_listed.get(sid))
+            lead_taken: bool | None = None
+            assigned_months: set[tuple[int, int]] = set()
+            for day in sessions:
+                led = any(resolver.lead(tk, day) == sid for tk in tickers)
+                if not (led or any(resolver.resolve(tk, day) == sid for tk in tickers)):
+                    continue
+                if before is not None and day < before[0]:
+                    # No listing yet: fetched only by a lead that `_window_names` takes
+                    # (its first listing row passes `_fetched`), judged on the first such month.
+                    if not before[1](day):
+                        continue
+                    if lead_taken is None:
+                        span = (max(day.replace(day=1), bounds[0]), _month_end(day))
+                        lead_taken = sid in _window_names(conn, t, span, settings, resolver)[0]
+                    if not lead_taken:
+                        continue
+                assigned_months.add((day.year, day.month))
+                empty_month = (day.year, day.month) not in months_with
+                inside = lo is not None and hi is not None and lo < day < hi
+                if empty_month or (inside and day not in active):
+                    holes.add(day)
+                elif led and day not in have:
+                    later = next((s for s in stored if s > day), None)
+                    if (
+                        later is None
+                        or later > day + fetch
+                        or not any(resolver.lead(tk, later) == sid for tk in tickers)
+                    ):
+                        holes.add(day)
+            for handover in resolver.handovers(sid):
+                if alpaca_symbol(handover.ticker) is not None:
+                    holes.update(d for d in sessions if handover.start <= d < handover.end)
+            for month in sorted({(d.year, d.month) for d in sessions}):
+                # A month between its first and last bar with no bar and no session
+                # the resolver gives it: not fetched, counted as before (`_assignable`).
+                first = date(*month, 1)
+                if (
+                    _month_end(first) >= first_listed.get(sid, first)
+                    and month not in months_with | assigned_months
+                    and (
+                        (stored and first < stored[-1])
+                        or resolver.symbols(sid, first, _month_end(first))
+                    )
+                ):
+                    tally.add((), _assignable(resolver, [sid], (first, _month_end(first)))[1])
+            retr = retracted.get(sid, set()) - holes
+            for run in _session_runs(sorted(holes | retr), sessions):
+                # A retracted session is answered by the run row of the span that fetched
+                # it (`through=` the span's last session): judge it over its whole run.
+                days = {day for day in retr if run[0] <= day <= run[1]}
+                if days and sid not in _retracted_holes(
+                    conn, resolver, t, run, fetched, only, marked
+                ):
+                    retr -= days
+            holes |= retr
+            spans.extend((sid, span) for span in _session_runs(sorted(holes), sessions))
+    return spans, known
+
+
+def _before_listing(
+    resolver: ListingResolver, sid: str, first: date | None
+) -> tuple[date, Callable[[date], bool]] | None:
+    """`(first, led)` for an id whose first listing row starts on `first`: a session
+    before it is fetched only if `led(day)`, a first-span lead (#974, `_led`) or a
+    rule-9 chain window (`_chained`) under an Alpaca symbol gives it to the id; the
+    fetch set `_window_names` builds takes no other session before a listing."""
+    if first is None:
+        return None
+    lead = resolver.first_span_lead(sid)
+    chains = [c for c in resolver.chain_windows(sid) if alpaca_symbol(c.ticker) is not None]
+
+    def led(day: date) -> bool:
+        first = lead is not None and alpaca_symbol(lead.ticker) is not None and day < lead.end
+        if first and lead is not None and resolver.lead(lead.ticker, day) == sid:
+            return True
+        return any(c.start <= day < c.end for c in chains)
+
+    return first, led
+
+
+def _session_runs(holes: Sequence[date], sessions: Sequence[date]) -> list[tuple[date, date]]:
+    """`holes` (sessions of `sessions`, sorted) as runs of consecutive sessions
+    of the trading calendar: `(first, last)` each, never across a session between."""
+    at = {day: i for i, day in enumerate(sessions)}
+    runs: list[tuple[date, date]] = []
+    for day in holes:
+        if runs and at[runs[-1][1]] + 1 == at[day]:
+            runs[-1] = (runs[-1][0], day)
+        else:
+            runs.append((day, day))
+    return runs
+
+
+def _span_holes(
+    settings: Settings,
+    t: datetime,
+    found: Sequence[tuple[str, tuple[date, date]]],
+    resolvers: _Resolvers,
+) -> list[Hole]:
+    """A dry run's `Hole` per named span (#4218), its window the span."""
+    if not found:
+        return []
+    out: list[Hole] = []
+    with _read(settings) as conn:
+        resolver = resolvers.get(conn, t)
+        tickers: dict[str, list[tuple[date, str]]] = defaultdict(list)
+        for row in listings_as_of(conn, t).iter_rows(named=True):
+            tickers[row["security_id"]].append((row["valid_from"], row["ticker"]))
+        spans = bar_spans(conn, sorted({sid for sid, _ in found}), t)
+        for sid, span in found:
+            rows = sorted(tickers.get(sid, []))
+            live = [ticker for start, ticker in rows if start <= span[1]]
+            ticker = live[-1] if live else (rows[0][1] if rows else None)
+            lo, hi = spans.get(sid, (None, None))
+            between = lo is not None and hi is not None and lo < span[0] and hi > span[1]
+            handed = bool(_handed_over(resolver, [sid], span))
+            out.append(Hole(sid, ticker, span, between, False, handed))
+    return out
 
 
 def _frontier(settings: Settings, clock: Callable[[], datetime]) -> date | None:
@@ -650,10 +859,21 @@ def _retracted_at(settings: Settings, clock: Callable[[], datetime]) -> list[tup
 
 
 def _progress_line(
-    window: tuple[date, date], n: int, of: int, run: SourceRun | None, seconds: float
+    window: tuple[date, date],
+    n: int,
+    of: int,
+    run: SourceRun | None,
+    seconds: float,
+    span_of: str | None = None,
 ) -> str:
-    """`alpaca holes 2019-06 (3/130): filled, 46 rows, 2.1 s`, or `no hole`."""
-    head = f"alpaca holes {_month(window[0])} ({n}/{of}): "
+    """`alpaca holes 2019-06 (3/130): filled, 46 rows, 2.1 s`, or `no hole`; a
+    named fill's span (#4218): `alpaca holes span <id> 2026-02-27..2026-02-27 (1/1): ...`."""
+    where = (
+        _month(window[0])
+        if span_of is None
+        else (f"span {span_of} {window[0].isoformat()}..{window[1].isoformat()}")
+    )
+    head = f"alpaca holes {where} ({n}/{of}): "
     if run is None:
         return f"{head}no hole, {seconds:.1f} s"
     return f"{head}{run.status}, {run.rows_added} rows, {seconds:.1f} s"
@@ -887,12 +1107,23 @@ def _retracted_holes(
         ).fetchall()
     }
     was = _retracted_prices(conn, t, window)
-    answered = conn.execute(
-        "SELECT max(finished_at) FROM ingestion_runs WHERE source = 'alpaca' AND mode = ? "
-        "AND status = ? AND finished_at <= ? AND chunk_cursor LIKE ? AND message LIKE ?",
-        [HOLES, FILLED, t, f"%;through={last.isoformat()}", f"%{_RETRACTED_MARK}%"],
-    ).fetchone()
-    fetched_at = None if answered is None else answered[0]
+    answers = conn.execute(
+        "SELECT finished_at, chunk_cursor, message FROM ingestion_runs WHERE source = 'alpaca' "
+        "AND mode = ? AND status = ? AND finished_at <= ? AND message LIKE ?",
+        [HOLES, FILLED, t, f"%{_RETRACTED_MARK}%"],
+    ).fetchall()
+
+    def answered_at(session: date) -> datetime | None:
+        """When a fill that carried the retracted mark last covered `session`: a month
+        run ending on `last`, or a named span (#4218, `span=a..b` in its message)."""
+        times = []
+        for finished, cursor, message in answers:
+            span = _SPAN_MARK.search(message)
+            month = (cursor or "").endswith(f";through={last.isoformat()}")
+            if month or (span and span[1] <= session.isoformat() <= span[2]):
+                times.append(finished)
+        return max(times, default=None)
+
     fetched = set(ids)
     out: set[str] = set()
     for sid, day in days:
@@ -902,7 +1133,9 @@ def _retracted_holes(
             # An owner with its own bar there takes no refetch (#3455); a foreign
             # bar (the retracted line under the receiver) is still a hole.
             have = held.get((owner, session))
-            return have is not None and not _foreign(have, was.get((sid, session)), fetched_at)
+            return have is not None and not _foreign(
+                have, was.get((sid, session)), answered_at(session)
+            )
 
         owners = bar_owners(resolver, tickers, day, holds)
         # The id's own bar goes back to it only where no other id receives it (a
@@ -1074,8 +1307,11 @@ def _price_chunk(
     tally: _Tally | None = None,
     resolvers: _Resolvers | None = None,
     tail: bool = False,
+    span_of: str | None = None,
 ) -> SourceRun | None:
-    """One month. The store is read as of the clock when the month starts
+    """One month (with `span_of`, #4218, one hole span of that named id: `window`
+    is the span and the id the only hole, `_named_spans` having judged it).
+    The store is read as of the clock when the month starts
     (after the EDGAR chunk committed) and rows are stamped with the clock
     after the fetch returns, so a revision is never dated before it was
     fetched. With `fill` (a hole fill), only the holes then (of the `only`
@@ -1118,7 +1354,12 @@ def _price_chunk(
                 retr = _retracted_holes(
                     conn, resolver, started, window, ids, only, _retracted_sessions(conn, started)
                 )
-                if tail:
+                if span_of is not None:
+                    retr &= {span_of}  # its retracted sessions answer on this run's row
+                    stored = _with_bars(conn, started, window)
+                    handed = _handed_over(resolver, [span_of], window)
+                    holes = [span_of] if span_of in ids else []
+                elif tail:
                     stored = _with_bars(conn, started, window)
                 else:
                     holes, renames, stored, dropped, handed = _month_holes(
@@ -1202,6 +1443,8 @@ def _price_chunk(
                 message += f"; {resolution}"
             for key, value in sorted(action_counts.items()):
                 message += f"; {key}={value}"
+            if span_of is not None:  # at the front: a long message is cut at its end
+                message = f"span={first.isoformat()}..{last.isoformat()}; {message}"
             run = outcome(done, added, message)
             _write_run(conn, run_id, started, clock(), run, mode)
         if fill and tally is not None:

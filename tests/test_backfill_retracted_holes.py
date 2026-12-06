@@ -335,7 +335,8 @@ def test_a_named_month_past_the_cursor_is_a_hole_for_the_named_id_only(
         dry_run=True,
         securities=[ACME],
     )
-    assert _holes(found) == [(ACME, JUNE_WINDOW)]
+    june = (date(2019, 6, 3), JUNE_WINDOW[1])  # the month's sessions: a span, not the month
+    assert _holes(found) == [(ACME, june)]
     prices = _History()
     result = fill_holes(
         settings, prices=prices, since=SINCE, clock=lambda: LATER, securities=[ACME]
@@ -343,3 +344,47 @@ def test_a_named_month_past_the_cursor_is_a_hole_for_the_named_id_only(
     assert [r.status for r in result.runs] == [FILLED]
     assert prices.fetched == {date(2019, 6, 1): {ACME, SPY}}
     assert _acme_sessions(settings, JUNE_WINDOW) == _sessions(*JUNE_WINDOW)
+
+
+def _foreign_run(settings: Settings, days: list[date]) -> None:
+    """Retract `days` of ACME and plant a different bar under each (#3431's foreign bar)."""
+    with open_for_write(settings) as conn:
+        retract(conn, "prices_daily", [(ACME, d) for d in days], "foreign", RELEASE, "r", at=THEN)
+    _open_release(settings)
+    with open_for_write(settings) as conn:
+        for d in days:
+            conn.execute(
+                "INSERT INTO prices_daily (security_id, session, open, high, low, close, volume, "
+                "known_at, ingested_at, source, provenance) "
+                "SELECT ?, ?, 3.0, 4.0, 2.0, 3.0, 1000000, ?, ?, source, provenance "
+                "FROM prices_daily WHERE security_id = ? LIMIT 1",
+                [ACME, d, bar_known_at(d), bar_known_at(d) + timedelta(hours=1), SPY],
+            )
+
+
+def _named_twice(settings: Settings) -> Any:
+    """A named fill whose vendor serves the planted bar again, then a dry run."""
+    same = _History(close=3.0)
+    kwargs: dict[str, Any] = {"since": SINCE, "clock": lambda: LATER, "securities": [ACME]}
+    first = fill_holes(settings, prices=same, dry_run=True, **kwargs)
+    assert first.holes
+    assert fill_holes(settings, prices=same, **kwargs).exit_code == 0
+    return fill_holes(settings, prices=same, dry_run=True, **kwargs)
+
+
+def test_a_named_multi_session_retracted_run_is_answered_by_its_span(settings: Settings) -> None:
+    """#4218: the span's run row answers every retracted session in it, not only the last."""
+    assert _backfill(settings, _History()).ok
+    _foreign_run(settings, _sessions(date(2019, 6, 17), date(2019, 6, 20)))
+    assert _named_twice(settings).holes == ()
+
+
+def test_a_named_retracted_run_next_to_an_ordinary_hole_is_answered(settings: Settings) -> None:
+    assert _backfill(settings, _History()).ok
+    _foreign_run(settings, _sessions(date(2019, 6, 17), date(2019, 6, 20)))
+    with duckdb.connect(settings.store.path) as conn:
+        conn.execute(
+            "DELETE FROM prices_daily WHERE security_id = ? AND session = DATE '2019-06-21'",
+            [ACME],
+        )
+    assert _named_twice(settings).holes == ()
