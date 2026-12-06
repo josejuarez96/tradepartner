@@ -18,12 +18,15 @@ message if either is missing, before any network call.
 
 from __future__ import annotations
 
+import time as _time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
+from functools import partial
 from typing import Any
 
 import requests
+from alpaca.common.exceptions import APIError
 from alpaca.data.enums import Adjustment, CorporateActionsType, DataFeed
 from alpaca.data.historical.corporate_actions import CorporateActionsClient
 from alpaca.data.historical.news import NewsClient
@@ -52,6 +55,45 @@ _FEEDS = {"sip": DataFeed.SIP, "iex": DataFeed.IEX}
 def default_feed(settings: Settings | None = None) -> DataFeed:
     """The configured historical feed (`settings.alpaca.historical_feed`)."""
     return _FEEDS[(settings or get_settings()).alpaca.historical_feed]
+
+
+#: Sleeps between retries; a module name so tests replace it and never wait.
+retry_sleep: Callable[[float], None] = _time.sleep
+
+
+def _is_transient(exc: Exception) -> bool:
+    """A connection error, a timeout, or an API error of HTTP 429 or 5xx (#3542)."""
+    if isinstance(exc, requests.ConnectionError | requests.Timeout):
+        return True
+    if isinstance(exc, APIError):
+        status = exc.status_code
+        return isinstance(status, int) and (status == 429 or status >= 500)
+    return False
+
+
+def _with_retry(
+    call: Callable[[], Any],
+    settings: Settings,
+    *,
+    sleep: Callable[[float], None] | None = None,
+) -> Any:
+    """`call()`, retried on a transient error up to `alpaca.fetch_max_attempts` tries.
+
+    The wait before try `n + 1` is `alpaca.fetch_backoff_seconds * 2**n`. The last
+    error is re-raised unchanged, so callers see the same exception types as
+    before; any other error (a 4xx) raises at once. Wrap one batch's call, never a
+    multi-batch loop, so finished batches are not sent again (#3542).
+    """
+    wait = sleep or retry_sleep
+    attempts = settings.alpaca.fetch_max_attempts
+    for attempt in range(attempts):
+        try:
+            return call()
+        except Exception as exc:
+            if attempt + 1 >= attempts or not _is_transient(exc):
+                raise
+            wait(settings.alpaca.fetch_backoff_seconds * 2**attempt)
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 class AlpacaCredentialsError(RuntimeError):
@@ -250,7 +292,7 @@ def daily_bars(
     `adjustment=raw` per ADR 0003 rule 1 (adjustment happens at read time
     in the store, never at the source). Symbols go out in batches of at most
     `alpaca.symbols_per_request` (#789), each paged by the SDK, merged in order;
-    any failing batch fails the whole call.
+    a batch is retried on a transient error (#3542), then a failing batch fails the whole call.
 
     `asof` (#1314) is Alpaca's symbol-mapping day: each symbol names the
     company that traded under it that day, not today's holder (a reused
@@ -275,19 +317,23 @@ def daily_bars(
     if end_utc < start_utc:
         return {"feed": feed.value, "bars": {}}
     client = _stock_data_client(settings)
+
+    def fetch(batch: list[str]) -> Any:
+        return client.get_stock_bars(
+            StockBarsRequest(
+                symbol_or_symbols=batch,
+                start=start_utc,
+                end=end_utc,
+                timeframe=TimeFrame.Day,
+                adjustment=Adjustment.RAW,
+                feed=feed,
+                asof=None if asof is None else asof.isoformat(),
+            )
+        )
+
     raw_bars = _merge_batches(
         [
-            client.get_stock_bars(
-                StockBarsRequest(
-                    symbol_or_symbols=batch,
-                    start=start_utc,
-                    end=end_utc,
-                    timeframe=TimeFrame.Day,
-                    adjustment=Adjustment.RAW,
-                    feed=feed,
-                    asof=None if asof is None else asof.isoformat(),
-                )
-            )
+            _with_retry(partial(fetch, batch), settings)
             for batch in _symbol_batches(symbols, settings)
         ]
     )
@@ -326,18 +372,22 @@ def corporate_actions(
     """
     settings = settings or get_settings()
     client = _corporate_actions_client(settings)
+
+    def fetch(batch: list[str]) -> Any:
+        return client.get_corporate_actions(
+            CorporateActionsRequest(
+                symbols=batch,
+                types=None if types is None else list(types),
+                start=start,
+                end=end,
+                limit=None,
+            )
+        )
+
     return _merge_batches(
         _drop_actions_seen_in_earlier_batches(
             [
-                client.get_corporate_actions(
-                    CorporateActionsRequest(
-                        symbols=batch,
-                        types=None if types is None else list(types),
-                        start=start,
-                        end=end,
-                        limit=None,
-                    )
-                )
+                _with_retry(partial(fetch, batch), settings)
                 for batch in _symbol_batches(symbols, settings)
             ]
         )
@@ -354,8 +404,11 @@ def corporate_actions_scan(
     """Fully paged, symbol-less corporate-action scan over process dates."""
     settings = settings or get_settings()
     client = _corporate_actions_client(settings)
-    payload = client.get_corporate_actions(
-        CorporateActionsRequest(types=list(types), start=start, end=end, limit=None)
+    payload = _with_retry(
+        lambda: client.get_corporate_actions(
+            CorporateActionsRequest(types=list(types), start=start, end=end, limit=None)
+        ),
+        settings,
     )
     if not isinstance(payload, dict):
         raise TypeError(f"expected a raw dict payload, got {type(payload).__name__}")

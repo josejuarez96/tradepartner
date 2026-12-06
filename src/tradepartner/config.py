@@ -199,6 +199,11 @@ class AlpacaConfig(BaseModel):
     )
 
     historical_feed: Literal["sip", "iex"] = "sip"
+    #: #3542: tries per batch of a bars or corporate-actions fetch before a transient
+    #: error (connection, timeout, HTTP 429 or 5xx) fails the call, and the first
+    #: backoff in seconds (doubled after each failed try).
+    fetch_max_attempts: int = Field(default=3, ge=1)
+    fetch_backoff_seconds: float = Field(default=2.0, ge=0, allow_inf_nan=False)
     #: Paper spec amendment 2026-11-01 item 7 (T369): minutes before open(S) at which
     #: an `opg` row stops being journaled. Alpaca refuses OPG from 09:28 ET, so 3 keeps
     #: a margin; below 2 the margin is gone. Nothing reads it until T376.
