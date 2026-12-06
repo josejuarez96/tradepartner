@@ -49,7 +49,7 @@ from tradepartner.config import Settings
 from tradepartner.ingest import ingest_session
 from tradepartner.store import work_units
 from tradepartner.store.build_fingerprint import build_fingerprint
-from tradepartner.store.db import open_for_write, open_read_only
+from tradepartner.store.db import StoreLockedError, open_for_write, open_read_only
 from tradepartner.store.work_units import PER_CIK_STAGES, UNKNOWN_DIGEST
 
 EASTERN = ZoneInfo("America/New_York")
@@ -923,3 +923,95 @@ def test_with_the_flag_off_the_seed_is_not_routed(
         _app(settings, base.night), ["ingest", "--source", "edgar", "--rebuild-index"]
     )
     assert result.exit_code == 0, result.output
+
+
+class _FsnFailsSource(_UnitsSource):
+    """The scenario's source whose FSN refresh raises `error` (#4082)."""
+
+    def __init__(self, settings: Settings, sec: Any, error: Exception) -> None:
+        super().__init__(settings, sec)
+        self._error = error
+
+    def _ensure_fsn(self) -> None:
+        raise self._error
+
+
+def _closing_status(settings: Settings) -> list[tuple[Any, ...]]:
+    return _rows(
+        settings,
+        "SELECT status, message FROM ingestion_runs WHERE source = 'edgar_units' "
+        "AND mode = 'maintain' ORDER BY rowid DESC LIMIT 1",
+    )
+
+
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        (httpx.ConnectError("fsn listing unreachable"), "failed"),
+        (StoreLockedError("a daily job holds the store"), "locked"),
+    ],
+    ids=["network", "locked"],
+)
+def test_a_failed_refresh_on_a_renewed_adapter_stops_the_run_with_a_status(
+    base: _Base,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    status: str,
+) -> None:
+    """#4082: the renewed adapter's FSN refresh raising stops the run like a failed
+    batch: a status and message, the committed batches kept, a closing row."""
+    settings = _copy(base, tmp_path / "s")
+    _empty_derived(settings)
+    monkeypatch.setattr(maintain, "RENEW_SOURCE_BATCHES", 1)
+    lines: list[str] = []
+
+    def renew() -> _UnitsSource:
+        return _FsnFailsSource(settings, _sec(base.night), error)
+
+    source = _UnitsSource(settings, _sec(base.night))
+    try:
+        result = maintain.run_maintain(
+            settings,
+            source,
+            clock=_Clock(base.night),
+            stages=PER_CIK_STAGES,
+            edges=_Edges().edges(),
+            echo=lines.append,
+            renew=renew,
+        )
+    finally:
+        source.close()
+    assert result.status == status
+    assert "fsn refresh" in result.message
+    assert len(result.batches) == 1  # the batch before the renewal committed
+    assert _rows(settings, "SELECT count(*) FROM work_units WHERE status = 'done'") != [(0,)]
+    [(row_status, message)] = _closing_status(settings)
+    assert row_status == status and "fsn refresh" in message
+    assert lines[-1].startswith(f"maintain: {status};")
+
+
+def test_a_failed_first_refresh_stops_the_run_failed_with_a_closing_row(
+    base: _Base, tmp_path: Path
+) -> None:
+    """#4082: the first FSN refresh raising stops the run `failed` before any batch,
+    with a message and a closing row, never a traceback."""
+    settings = _copy(base, tmp_path / "s")
+    _empty_derived(settings)
+    source = _FsnFailsSource(settings, _sec(base.night), httpx.ConnectError("unreachable"))
+    try:
+        result = maintain.run_maintain(
+            settings,
+            source,
+            clock=_Clock(base.night),
+            stages=PER_CIK_STAGES,
+            edges=_Edges().edges(),
+            echo=lambda line: None,
+        )
+    finally:
+        source.close()
+    assert result.status == "failed"
+    assert result.message.startswith("fsn refresh: ConnectError")
+    assert result.batches == []
+    [(row_status, _message)] = _closing_status(settings)
+    assert row_status == "failed"
