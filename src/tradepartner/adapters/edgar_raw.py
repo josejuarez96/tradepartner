@@ -67,12 +67,14 @@ callers omit it and get the module's shared, lazily-built client.
 
 from __future__ import annotations
 
+import fcntl
 import gzip
 import hashlib
 import json
 import math
 import os
 import re
+import struct
 import tempfile
 import threading
 import time
@@ -136,35 +138,89 @@ def _non_blank_secret(secret: SecretStr | None) -> str | None:
     return value if value.strip() else None
 
 
+#: How many sends fell back to the in-process pace because the shared lock
+#: file could not be opened or locked (#3544). A nonzero count means this
+#: process may have overlapped another one's pace.
+shared_limit_fallbacks = 0
+
+_STAMP = struct.Struct("<d")
+
+
+def _shared_lock_path(settings: Settings) -> Path | None:
+    """The machine-wide pace lock file `settings` asks for, or `None` (off)."""
+    edgar = settings.edgar
+    return Path(edgar.rate_lock_path) if edgar.shared_rate_limit else None
+
+
 class _RateLimiter:
     """Sleeps as needed so calls through it never run faster than a given interval.
 
     `threading.Lock`-guarded: the compute-sleep-update sequence is a single
     critical section, so two threads calling `wait()` concurrently can't
     both observe a stale `_last_request_monotonic` and skip the sleep
-    (T2 review round 2, safety-reviewer SHOULD FIX). This is
-    process-local only — it does not coordinate a rate ceiling across
-    multiple processes.
+    (T2 review round 2, safety-reviewer SHOULD FIX). With a `lock_path`
+    the pace is also shared across processes on this machine (#3544): inside
+    the thread lock the call takes `flock(LOCK_EX)` on that file, which holds
+    the last send time, so every process and worktree spaces its sends off
+    the same stamp. Without one (or when the file cannot be used) the pace
+    is this process's alone.
     """
 
     def __init__(self) -> None:
         self._last_request_monotonic: float | None = None
         self._lock = threading.Lock()
 
-    def wait(self, min_interval_seconds: float) -> None:
+    def wait(self, min_interval_seconds: float, lock_path: Path | None = None) -> None:
         """Sleep off what is left of `min_interval_seconds` since the last
         call, never more than one interval: a stamp ahead of the clock
         (a clock that stepped back, or another caller's fake) waits one full
         interval, not the gap to the stamp (#3039: that gap, slept under the
-        lock, hung every thread behind it)."""
+        lock, hung every thread behind it). Never raises on a lock-file
+        problem: it falls back to the in-process pace and counts it in
+        `shared_limit_fallbacks`."""
+        global shared_limit_fallbacks
         with self._lock:
-            now = time.monotonic()
-            if self._last_request_monotonic is not None:
-                elapsed = now - self._last_request_monotonic
+            if lock_path is not None:
+                try:
+                    self._wait_shared(min_interval_seconds, lock_path)
+                except OSError:
+                    shared_limit_fallbacks += 1
+                else:
+                    return
+            self._wait_local(min_interval_seconds)
+
+    def _wait_local(self, min_interval_seconds: float) -> None:
+        now = time.monotonic()
+        if self._last_request_monotonic is not None:
+            elapsed = now - self._last_request_monotonic
+            remaining = min(min_interval_seconds - elapsed, min_interval_seconds)
+            if remaining > 0:
+                time.sleep(remaining)
+        self._last_request_monotonic = time.monotonic()
+
+    def _wait_shared(self, min_interval_seconds: float, lock_path: Path) -> None:
+        """Sleep off the interval since the last send any process stamped in
+        `lock_path`, then stamp this send. Raises `OSError` if the file
+        cannot be opened or locked (the caller falls back)."""
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            raw = os.pread(fd, _STAMP.size, 0)
+            last: float | None = None
+            if len(raw) == _STAMP.size:
+                (stamp,) = _STAMP.unpack(raw)
+                if math.isfinite(stamp):
+                    last = stamp
+            if last is not None:
+                elapsed = time.time() - last
                 remaining = min(min_interval_seconds - elapsed, min_interval_seconds)
                 if remaining > 0:
                     time.sleep(remaining)
-            self._last_request_monotonic = time.monotonic()
+            os.pwrite(fd, _STAMP.pack(time.time()), 0)
+        finally:
+            os.close(fd)  # closing releases the flock
+        self._last_request_monotonic = time.monotonic()
 
 
 # Module-level and process-wide on purpose: the requests/second ceiling is
@@ -297,13 +353,19 @@ class RateLimitRefusedError(httpx.HTTPStatusError):
     wait is over (#3931)."""
 
 
-def _wait_to_send(min_interval_seconds: float, method: str, url: str) -> None:
+def _wait_to_send(
+    min_interval_seconds: float, method: str, url: str, lock_path: Path | None = None
+) -> None:
     """`_LIMITER`'s wait, then the block check every send makes (#3205): while
     another request waits SEC's block out, raise the block's `403` as an
     `httpx.HTTPStatusError` (every caller already handles it as a block)
     instead of sending. Checked after the limiter, so a send that queued
-    there before the block began is refused too."""
-    _LIMITER.wait(min_interval_seconds)
+    there before the block began is refused too. `lock_path` is the shared
+    cross-process pace file (`None`: this process's pace only, #3544)."""
+    if lock_path is None:
+        _LIMITER.wait(min_interval_seconds)
+    else:
+        _LIMITER.wait(min_interval_seconds, lock_path)
     if _RATE_LIMIT_BLOCK.in_cooldown():
         request = httpx.Request(method, url)
         raise RateLimitRefusedError(
@@ -442,7 +504,7 @@ def _execute_with_retry(
     """
     policy = _RetryPolicy(settings)
     while True:
-        _wait_to_send(min_interval_seconds, method, url)
+        _wait_to_send(min_interval_seconds, method, url, _shared_lock_path(settings))
         try:
             response = make_request()
         except httpx.TransportError:
@@ -1004,7 +1066,7 @@ def filing_document_head(
     min_interval_seconds = 1.0 / settings.edgar.requests_per_second
     policy = _RetryPolicy(settings)
     while True:
-        _wait_to_send(min_interval_seconds, "GET", url)
+        _wait_to_send(min_interval_seconds, "GET", url, _shared_lock_path(settings))
         buffer = bytearray()
         try:
             with http_client.stream("GET", url, headers=headers, timeout=timeout) as response:
@@ -1114,7 +1176,9 @@ def _bounded_get(
     )
     policy = _RetryPolicy(settings)
     while True:
-        _wait_to_send(1.0 / settings.edgar.requests_per_second, "GET", url)
+        _wait_to_send(
+            1.0 / settings.edgar.requests_per_second, "GET", url, _shared_lock_path(settings)
+        )
         try:
             with http_client.stream(
                 "GET", url, headers=headers, timeout=settings.edgar.request_timeout_seconds
@@ -1341,7 +1405,7 @@ def _stream_to_with_headers(
     policy = _RetryPolicy(settings)
     zip_redownloaded = False
     while True:
-        _wait_to_send(min_interval_seconds, "GET", url)
+        _wait_to_send(min_interval_seconds, "GET", url, _shared_lock_path(settings))
         try:
             with http_client.stream("GET", url, headers=headers, timeout=timeout) as response:
                 if sent_validator and response.status_code == httpx.codes.NOT_MODIFIED:

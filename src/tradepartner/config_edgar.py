@@ -208,6 +208,12 @@ class EdgarConfig(BaseModel):
     # shrink `edgar_raw`'s minimum interval toward 0. Tests that need no throttle
     # raise it with `model_copy(update=...)`, which does not validate.
     requests_per_second: float = Field(default=9.0, gt=0, le=10)
+    # One machine-wide pace file shared by every process and worktree, so
+    # concurrent fetchers together stay under `requests_per_second` (#3544).
+    shared_rate_limit: bool = True
+    rate_lock_path: str = Field(
+        default_factory=lambda: str(Path.home() / ".cache" / "tradepartner" / "edgar-rate.lock")
+    )
     retry_backoff_seconds: float = Field(default=1.0, gt=0)
     request_timeout_seconds: float = Field(default=30.0, gt=0)
     header_bytes: int = Field(default=4096, gt=0)
