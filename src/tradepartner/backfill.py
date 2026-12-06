@@ -716,7 +716,7 @@ def _named_spans(
                     tally.add((), {sid: UNASSIGNED})  # a hole no fetch could fill
                 continue
             lo, hi = (traded[0], traded[-1]) if traded else (None, None)
-            holes: set[date] = set(retracted.get(sid, ()))
+            holes: set[date] = set()
             before = _before_listing(resolver, sid, first_listed.get(sid))
             lead_taken: bool | None = None
             assigned_months: set[tuple[int, int]] = set()
@@ -755,11 +755,20 @@ def _named_spans(
                 # the resolver gives it: not fetched, counted as before (`_assignable`).
                 first = date(*month, 1)
                 if (
-                    stored
-                    and stored[0] < first < stored[-1]
+                    _month_end(first) >= first_listed.get(sid, first)
                     and month not in months_with | assigned_months
                 ):
                     tally.add((), _assignable(resolver, [sid], (first, _month_end(first)))[1])
+            retr = retracted.get(sid, set()) - holes
+            for run in _session_runs(sorted(holes | retr), sessions):
+                # A retracted session is answered by the run row of the span that fetched
+                # it (`through=` the span's last session): judge it over its whole run.
+                days = {day for day in retr if run[0] <= day <= run[1]}
+                if days and sid not in _retracted_holes(
+                    conn, resolver, t, run, fetched, only, marked
+                ):
+                    retr -= days
+            holes |= retr
             spans.extend((sid, span) for span in _session_runs(sorted(holes), sessions))
     return spans, known
 

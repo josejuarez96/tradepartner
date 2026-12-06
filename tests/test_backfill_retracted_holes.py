@@ -344,3 +344,28 @@ def test_a_named_month_past_the_cursor_is_a_hole_for_the_named_id_only(
     assert [r.status for r in result.runs] == [FILLED]
     assert prices.fetched == {date(2019, 6, 1): {ACME, SPY}}
     assert _acme_sessions(settings, JUNE_WINDOW) == _sessions(*JUNE_WINDOW)
+
+
+def test_a_named_fill_fetches_a_multi_session_retracted_tail_as_one_span(
+    settings: Settings,
+) -> None:
+    """#4218: the retracted sessions of a run are one span, and a second named fill has none."""
+    assert _backfill(settings, _History()).ok
+    tail = _sessions(date(2019, 6, 17), JUNE_WINDOW[1])
+    _retract(settings, tail)
+    _open_release(settings)
+    prices = _History()
+    result = fill_holes(
+        settings, prices=prices, since=SINCE, clock=lambda: LATER, securities=[ACME]
+    )
+    assert [r.status for r in result.runs] == [FILLED] and result.spans == 1
+    assert [c[1:] for c in prices.calls if c[0] == "bars"] == [(tail[0], tail[-1])]
+    again = fill_holes(
+        settings,
+        prices=_History(),
+        since=SINCE,
+        clock=lambda: LATER,
+        dry_run=True,
+        securities=[ACME],
+    )
+    assert again.holes == ()
