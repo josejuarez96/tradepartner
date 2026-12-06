@@ -8,7 +8,7 @@ import pytest
 from pydantic import SecretStr
 
 from tradepartner.adapters import openfigi_raw
-from tradepartner.adapters.openfigi_raw import map_tickers
+from tradepartner.adapters.openfigi_raw import OpenfigiPartialError, map_tickers
 from tradepartner.config import OpenfigiConfig
 
 
@@ -66,6 +66,7 @@ def test_keyed_limits_and_secret_free_error(monkeypatch: pytest.MonkeyPatch) -> 
             OpenfigiConfig(enabled=True),
             api_key=SecretStr(f"  {secret} "),
             client=client,
+            sleep=lambda _seconds: None,
         )
     assert secret not in str(caught.value)
 
@@ -172,3 +173,100 @@ def test_owned_client_ignores_environment_proxy(monkeypatch: pytest.MonkeyPatch)
     map_tickers(["VZ"], OpenfigiConfig(enabled=True), api_key=SecretStr("synthetic-key"))
     assert len(seen) == 1
     assert seen[0].get("trust_env") is False
+
+
+def _run(
+    statuses: list[object], config: OpenfigiConfig | None = None, tickers: int = 1
+) -> tuple[list[object], list[float], list[tuple[list[object], datetime, datetime]]]:
+    """Feed `statuses` to successive posts (an Exception is raised); return the
+    statuses seen, the sleeps and the batches."""
+    seen: list[object] = []
+    slept: list[float] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        item = statuses[len(seen)]
+        seen.append(item)
+        if isinstance(item, Exception):
+            raise item
+        assert isinstance(item, int)
+        body = json.loads(request.content)
+        return httpx.Response(item, json=[{} for _ in body] if item == 200 else {})
+
+    tick = [0.0]
+
+    def clock() -> datetime:
+        tick[0] += 0.001
+        return datetime(2026, 10, 16, tzinfo=UTC) + timedelta(seconds=tick[0])
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        result = map_tickers(
+            [f"T{i}" for i in range(tickers)],
+            config or OpenfigiConfig(enabled=True),
+            client=client,
+            clock=clock,
+            monotonic=lambda: tick[0],
+            sleep=slept.append,
+        )
+    return seen, slept, result
+
+
+def test_transport_error_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPENFIGI_API_KEY", raising=False)
+    seen, slept, result = _run([httpx.ConnectError("dropped"), 200])
+    assert len(seen) == 2 and len(result) == 1
+    assert slept == [5.0]
+
+
+def test_5xx_is_retried_with_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPENFIGI_API_KEY", raising=False)
+    config = OpenfigiConfig(enabled=True, backoff_seconds=2.0)
+    seen, slept, result = _run([503, 502, 200], config)
+    assert len(seen) == 3 and len(result) == 1
+    assert slept == [2.0, 4.0]
+
+
+def test_4xx_is_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPENFIGI_API_KEY", raising=False)
+    with pytest.raises(OpenfigiPartialError):
+        _run([400, 200])
+
+
+def test_two_429s_then_200_succeed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPENFIGI_API_KEY", raising=False)
+    seen, slept, result = _run([429, 429, 200])
+    assert len(seen) == 3 and len(result) == 1
+    assert slept == [60, 60]
+
+
+def test_attempts_are_bounded_by_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPENFIGI_API_KEY", raising=False)
+    config = OpenfigiConfig(enabled=True, max_attempts=2)
+    with pytest.raises(OpenfigiPartialError):
+        _run([503, 503, 200], config)
+
+
+def test_failure_on_batch_3_keeps_batches_1_and_2(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPENFIGI_API_KEY", raising=False)
+    secret = "synthetic-short-key"
+    codes = [200, 200, 500, 500, 500]
+    seen: list[int] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        code = codes[len(seen)]
+        seen.append(code)
+        return httpx.Response(code, json=[{} for _ in json.loads(request.content)])
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(respond)) as client,
+        pytest.raises(OpenfigiPartialError) as caught,
+    ):
+        map_tickers(
+            [f"T{i}" for i in range(400)],
+            OpenfigiConfig(enabled=True),
+            api_key=SecretStr(secret),
+            client=client,
+            sleep=lambda _seconds: None,
+        )
+    assert len(caught.value.completed) == 2
+    assert all(len(batch) == 100 for batch, _, _ in caught.value.completed)
+    assert secret not in str(caught.value) and "openfigi.com" not in str(caught.value)

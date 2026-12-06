@@ -545,6 +545,10 @@ class OpenfigiConfig(_ClosedConfig):
     #: The identity cross-check's gate (plan T399, #3437): unset, it reports and
     #: fails nothing.
     max_identity_disagreements: int | None = Field(default=None, ge=0)
+    #: Tries per mapping batch for a transport error, 5xx or 429 (#3543).
+    max_attempts: int = Field(default=3, ge=1)
+    #: Wait before retrying a transport error or 5xx: `backoff_seconds * 2**attempt`.
+    backoff_seconds: float = Field(default=5.0, ge=0, allow_inf_nan=False)
 
     def limits(self, *, keyed: bool) -> tuple[int, float, int]:
         """Mapping API's documented defaults, bounded even when configured."""

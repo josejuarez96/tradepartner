@@ -276,6 +276,63 @@ def test_openfigi_revisions_errors_and_unmapped(settings: Settings) -> None:
         ).fetchall() == [(False, ""), (True, "BBG3"), (False, "")]
 
 
+def test_openfigi_partial_run_writes_the_prefix_only(settings: Settings) -> None:
+    from tradepartner.adapters.openfigi_raw import OpenfigiPartialError
+
+    enabled = settings.model_copy(
+        update={"openfigi": settings.openfigi.model_copy(update={"enabled": True})}
+    )
+    t0 = datetime(2026, 10, 15, 20, tzinfo=UTC)
+    with open_for_write(enabled) as conn:
+        init_schema(conn)
+        conn.execute(
+            "CREATE TEMP TABLE figi_jobs AS SELECT * FROM (VALUES "
+            "('S1', 'VZ'), ('S2', 'BAC'), ('S3', 'CRH')) AS v(sid, ticker)"
+        )
+        conn.execute(
+            "INSERT INTO securities (security_id, cik, name, benchmark, known_at, "
+            "ingested_at, source, provenance) "
+            "SELECT sid, sid, sid, FALSE, ?, ?, 'test', 'filing' FROM figi_jobs",
+            [t0, t0],
+        )
+        conn.execute(
+            "INSERT INTO listings (security_id, ticker, exchange, valid_from, known_at, "
+            "ingested_at, source, provenance) "
+            "SELECT sid, ticker, 'NYSE', DATE '2025-01-01', ?, ?, 'test', 'filing' FROM figi_jobs",
+            [t0, t0],
+        )
+        conn.execute(
+            "INSERT INTO prices_daily (security_id, session, open, high, low, close, "
+            "volume, known_at, ingested_at, source, provenance) "
+            "SELECT sid, DATE '2026-10-15', 10, 11, 9, 10, 1000, ?, ?, "
+            "'test', 'bar' FROM figi_jobs",
+            [t0, t0],
+        )
+
+    def fake_mapping(
+        tickers: list[str], _config: object, **_kwargs: object
+    ) -> list[tuple[list[object], datetime, datetime]]:
+        assert len(tickers) == 3
+        stamp = datetime(2026, 10, 16, 20, tzinfo=UTC)
+        item = {"figi": "BBG1", "compositeFIGI": "BBG1", "exchCode": "US"}
+        batch: list[object] = [{"data": [{**item, "securityType": "Common Stock"}]}]
+        raise OpenfigiPartialError([(batch, stamp, stamp + timedelta(seconds=1))])
+
+    now = datetime(2026, 10, 16, 21, tzinfo=UTC)
+    result = ingest_module.ingest_openfigi(enabled, clock=lambda: now, mapping=fake_mapping)
+    run = result.runs[0]
+    assert run.status == "partial"
+    assert run.rows_added == 1
+    assert "unasked=2" in run.message
+    with open_for_write(enabled) as conn:
+        assert conn.execute(
+            "SELECT security_id, mapped FROM openfigi_types ORDER BY security_id"
+        ).fetchall() == [("S1", True)]
+        assert conn.execute(
+            "SELECT status FROM ingestion_runs WHERE source='openfigi'"
+        ).fetchall() == [("partial",)]
+
+
 def test_openfigi_selection_leaves_out_delisted_and_barless_names(settings: Settings) -> None:
     """The universe-size set: a live listing on a `universe.exchanges` exchange
     with a bar in the `min_history_months` window. A line a Form 25 ended before
