@@ -68,7 +68,6 @@ tradepartner.repair_restore -> tradepartner.repair
 tradepartner.retract -> tradepartner.ingest
 tradepartner.retract -> tradepartner.repair
 tradepartner.store.archive_cmd -> tradepartner.diskfloor
-tradepartner.store.identity_check -> tradepartner.repair
 tradepartner.store.lab_queries -> tradepartner.backtest.frozen
 tradepartner.store.lab_queries -> tradepartner.backtest.holdout
 tradepartner.store.lab_queries -> tradepartner.backtest.sweep
