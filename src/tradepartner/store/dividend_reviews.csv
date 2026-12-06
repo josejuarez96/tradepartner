@@ -188,3 +188,6 @@ security_id,ex_date,amount,verdict,retract_source_action_id,ticker,evidence
 0001496048,2020-02-27,0.3325,duplicate,fd1db0ac-43a5-4c23-ba50-5aca3529891f,BPR,same rate and ex-date under old symbol BPR and new BPYU; one quarterly payment
 0001514281,2019-06-27,0.5,duplicate,88cc3d07-5c7d-4cc7-9938-01e731b705b2,MITT,raw records differ by cusip only
 0001504619,2026-10-15,0.0033,duplicate,764fdbfa-b7dd-47af-b79d-dd57095cc021,PFLT,one $0.0033 supplemental beside the $0.08 base: https://pflt.pennantpark.com/stock-information/dividends-splits
+0000831259,2026-10-15,0.075,distinct,,FCX,"base $0.075 plus variable $0.075 declared together, $0.15 a quarter: every other FCX quarter since 2025 stores one $0.15 record; the combined $0.15 (20303880) was retracted in release repair-4099 (#4215)"
+0001886428,2026-11-23,0.07,duplicate,5546a8bb-8a36-49d7-8550-17204a3b4ff7,SLDE,"one $0.07 quarterly declared 2026-10-27 beside a $1.50 special, both record 11-23 (8-K 0001193125-26-434282 ex 99.2); two $0.07 ids for the one quarterly (#4215)"
+0002048519,2026-11-12,0.025,duplicate,e6358f7b-3191-4332-aa2a-9423ae85a067,AEBI,"one $0.025 quarterly; 8-K 0001171843-26-007367 ex 99.1 shows one quarterly payment of about $2.0M; two ids, same known_at (#4215)"

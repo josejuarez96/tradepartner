@@ -94,12 +94,12 @@ def test_the_amount_is_the_stored_double_exactly() -> None:
 
 
 def test_the_committed_list_pins_its_counts() -> None:
-    """189 hand groups; PNNT's seven pairs are covered by the recurring entry."""
+    """192 hand groups; PNNT's seven pairs are covered by the recurring entry."""
     groups = reviewed_groups()
-    assert Counter(g.verdict for g in groups) == {"duplicate": 181, "distinct": 6, "unresolved": 2}
+    assert Counter(g.verdict for g in groups) == {"duplicate": 183, "distinct": 7, "unresolved": 2}
     assert all(g.evidence for g in groups)
     assert min(g.ex_date for g in groups) == date(2019, 6, 27)
-    assert max(g.ex_date for g in groups) == date(2026, 10, 15)
+    assert max(g.ex_date for g in groups) == date(2026, 11, 23)
 
 
 @pytest.mark.parametrize(
@@ -157,7 +157,7 @@ def test_every_retract_id_is_the_greater_of_its_groups_two_ids() -> None:
         for g in export
     }
     duplicates = [g for g in reviewed_groups() if g.verdict == "duplicate"]
-    assert len(duplicates) == 181
+    assert len(duplicates) == 183
     for group in duplicates:
         pair = ids.get(group.key)
         if pair is None:
